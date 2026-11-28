@@ -6,6 +6,7 @@
 import {
   calculateVatMinorUnits,
   type FeeArrangementBasis,
+  type MinorUnits,
   minorUnitsToPounds,
   percentToBasisPoints,
   poundsToMinorUnits,
@@ -85,6 +86,161 @@ export function roundCurrency(value: number): number {
     return minorUnitsToPounds(poundsToMinorUnits(num.toFixed(4)));
   }
   return minorUnitsToPounds(poundsToMinorUnits(raw));
+}
+
+export type NormalizedQuotePaymentOnAccountResult =
+  | {
+      readonly ok: true;
+      readonly paymentOnAccountRequired: boolean;
+      readonly paymentOnAccountPence: MinorUnits | null;
+      readonly paymentOnAccountGbp: number | null;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    };
+
+/**
+ * Pure minor-unit validation and normalisation for Payment on Account on quotes (`S1-07`).
+ * Rejects negative/fractional pence and enforces > £0.00 whenever POA is required.
+ */
+export function validateAndNormalizeQuotePoa(input: {
+  readonly paymentOnAccountRequired?: boolean;
+  readonly paymentOnAccountPence?: number | null;
+  readonly paymentOnAccountGbp?: number | string | null;
+}): NormalizedQuotePaymentOnAccountResult {
+  if (input.paymentOnAccountRequired === false) {
+    return {
+      ok: true,
+      paymentOnAccountRequired: false,
+      paymentOnAccountPence: null,
+      paymentOnAccountGbp: null,
+    };
+  }
+
+  let pence: MinorUnits | null = null;
+  if (
+    input.paymentOnAccountPence !== undefined &&
+    input.paymentOnAccountPence !== null
+  ) {
+    if (
+      typeof input.paymentOnAccountPence !== 'number' ||
+      !Number.isFinite(input.paymentOnAccountPence) ||
+      !Number.isSafeInteger(input.paymentOnAccountPence)
+    ) {
+      return {
+        ok: false,
+        error: 'Payment on Account amount must be a whole number of pence.',
+      };
+    }
+    if (input.paymentOnAccountPence < 0) {
+      return {
+        ok: false,
+        error: 'Payment on Account amount cannot be negative.',
+      };
+    }
+    pence = input.paymentOnAccountPence;
+  } else if (
+    input.paymentOnAccountGbp !== undefined &&
+    input.paymentOnAccountGbp !== null &&
+    String(input.paymentOnAccountGbp).trim() !== ''
+  ) {
+    const raw = input.paymentOnAccountGbp;
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) {
+        return {
+          ok: false,
+          error: 'Payment on Account amount must be a valid finite number.',
+        };
+      }
+      if (raw < 0) {
+        return {
+          ok: false,
+          error: 'Payment on Account amount cannot be negative.',
+        };
+      }
+      const rawText = String(raw);
+      if (/[eE]/.test(rawText) || !/^\d+(?:\.\d{1,2})?$/.test(rawText)) {
+        return {
+          ok: false,
+          error:
+            'Payment on Account amount must be a valid GBP amount with at most two decimal places.',
+        };
+      }
+      const [wholeStr, fracStr = ''] = rawText.split('.');
+      const computed =
+        Number.parseInt(wholeStr!, 10) * 100 +
+        Number.parseInt(fracStr.padEnd(2, '0'), 10);
+      if (!Number.isSafeInteger(computed)) {
+        return {
+          ok: false,
+          error: 'Payment on Account amount is too large.',
+        };
+      }
+      pence = computed as MinorUnits;
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (/^-/.test(trimmed)) {
+        const numeric = Number(trimmed);
+        if (Number.isFinite(numeric) && numeric < 0) {
+          return {
+            ok: false,
+            error: 'Payment on Account amount cannot be negative.',
+          };
+        }
+      }
+      if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) {
+        return {
+          ok: false,
+          error:
+            'Payment on Account amount must be a valid GBP amount with at most two decimal places.',
+        };
+      }
+      const [wholeStr, fracStr = ''] = trimmed.split('.');
+      const computed =
+        Number.parseInt(wholeStr!, 10) * 100 +
+        Number.parseInt(fracStr.padEnd(2, '0'), 10);
+      if (!Number.isSafeInteger(computed)) {
+        return {
+          ok: false,
+          error: 'Payment on Account amount is too large.',
+        };
+      }
+      pence = computed as MinorUnits;
+    } else {
+      return {
+        ok: false,
+        error: 'Payment on Account amount must be a valid number.',
+      };
+    }
+  }
+
+  const required = Boolean(
+    input.paymentOnAccountRequired ?? (pence !== null && pence > 0),
+  );
+  if (!required) {
+    if (pence === null || pence === 0) {
+      return {
+        ok: true,
+        paymentOnAccountRequired: false,
+        paymentOnAccountPence: null,
+        paymentOnAccountGbp: null,
+      };
+    }
+  }
+  if (required && (pence === null || pence <= 0)) {
+    return {
+      ok: false,
+      error: 'Please enter a Payment on Account amount greater than £0.00.',
+    };
+  }
+
+  return {
+    ok: true,
+    paymentOnAccountRequired: true,
+    paymentOnAccountPence: pence,
+    paymentOnAccountGbp: pence !== null ? minorUnitsToPounds(pence) : null,
+  };
 }
 
 export function formatGbp(amount: number | null | undefined, includePence = false): string {
