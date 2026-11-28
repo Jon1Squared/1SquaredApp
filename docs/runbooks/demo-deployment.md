@@ -236,6 +236,15 @@ foreach ($JobName in @("caj-provision-demo", "caj-migrate-demo", "caj-seed-demo-
 ```
 
 **Expected output:** Each job transitions from `Running` to `Succeeded`.
+
+**Upgrade order for a release that adds `0027` (`S1-12`).** The previous release writes PMS and retainer money only to the old columns, so anything it writes after `0027` has run would show as £0. Upgrade in this order:
+1. scale the web app to zero, and don't run any import or seed;
+2. update the job images to the new release and run `caj-migrate-demo`;
+3. check that `job.migrate.pms_pence_verified` shows `mismatchCount: 0`;
+4. update the web app to the new image and restore scaling.
+
+Never let the previous web release serve traffic once `0027` has been applied.
+
 - To re-seed an already-seeded demo database from the CLI at any time, either use **Administration → Demo data → Load demo dataset** in the UI (requires MFA-verified Admin) or temporarily pass `SEED_DEMO_FORCE=true` to `caj-seed-demo-demo`:
   ```powershell
   az containerapp job update --name "caj-seed-demo-demo" --resource-group $RG --set-env-vars "SEED_DEMO_FORCE=true" | Out-Null
