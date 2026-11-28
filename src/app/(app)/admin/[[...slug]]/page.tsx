@@ -83,6 +83,7 @@ export default async function AdminCatchAllPage({
         matterNumberingConfig={data.matterNumberingConfig}
         effectiveChasingConfig={data.effectiveChasingConfig}
         effectiveEngagementConfig={data.effectiveEngagementConfig}
+        moneyOnAccountSummary={data.moneyOnAccountSummary}
         emailProviderDisabled={data.emailProviderDisabled}
         hasMfaVerified={actor.mfaVerified}
         entraSession={actor.session}

@@ -84,6 +84,7 @@ import type {
   RegisterTypeDefinition,
   WorkTypesConfiguration,
 } from '@platform/core-api';
+import type { MoneyOnAccountDisplaySummary } from '@/domain/moneyOnAccount';
 import { KeyDatesAdminPanel } from './KeyDatesAdminPanel';
 import { RegistersAdminPanel } from './RegistersAdminPanel';
 import { WorkTypesAdminPanel } from './WorkTypesAdminPanel';
@@ -215,6 +216,7 @@ interface Props {
   matterNumberingConfig?: import('@platform/core-api').MatterNumberingConfig;
   effectiveChasingConfig?: ChasingConfiguration;
   effectiveEngagementConfig?: EngagementConfiguration;
+  moneyOnAccountSummary?: MoneyOnAccountDisplaySummary | null;
   emailProviderDisabled?: boolean;
   hasMfaVerified?: boolean;
   currentUserKeyDatePermissions?: KeyDatePermission[];
@@ -269,6 +271,7 @@ export function AdminClient({
   matterNumberingConfig,
   effectiveChasingConfig,
   effectiveEngagementConfig,
+  moneyOnAccountSummary,
   emailProviderDisabled = false,
   hasMfaVerified = false,
   currentUserKeyDatePermissions = [],
@@ -4685,6 +4688,7 @@ export function AdminClient({
           <AdminEmailOutboxPanel
             effectiveChasingConfig={effectiveChasingConfig}
             effectiveEngagementConfig={effectiveEngagementConfig}
+            moneyOnAccountSummary={moneyOnAccountSummary}
             emailProviderDisabled={emailProviderDisabled}
             hasMfaVerified={hasMfaVerified}
           />

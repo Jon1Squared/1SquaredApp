@@ -14,12 +14,14 @@ import {
 } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
 import { formatDateTime } from '@/domain/dates';
+import type { MoneyOnAccountDisplaySummary } from '@/domain/moneyOnAccount';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
 
 interface AdminEmailOutboxPanelProps {
   effectiveChasingConfig?: ChasingConfiguration;
   effectiveEngagementConfig?: EngagementConfiguration;
+  moneyOnAccountSummary?: MoneyOnAccountDisplaySummary | null;
   emailProviderDisabled?: boolean;
   hasMfaVerified?: boolean;
 }
@@ -41,6 +43,7 @@ function outboxStatusTone(status: EmailOutboxStatus) {
 export function AdminEmailOutboxPanel({
   effectiveChasingConfig,
   effectiveEngagementConfig,
+  moneyOnAccountSummary,
   emailProviderDisabled = false,
   hasMfaVerified = false,
 }: AdminEmailOutboxPanelProps) {
@@ -340,6 +343,54 @@ export function AdminEmailOutboxPanel({
               {effectiveEngagementConfig.clientCareTermsSummary
                 ? 'Client Care introduction, terms summary, signature instruction, and non-engagement wording (conflict, outside expertise, not viable, referred out, default).'
                 : 'Using platform fallback wording.'}
+            </div>
+          ) : null}
+          {moneyOnAccountSummary ? (
+            <div
+              className="subcard"
+              data-testid="admin-moa-config-summary"
+              style={{ background: 'var(--bg-subtle)', marginTop: 12 }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <div style={{ fontWeight: 700, fontSize: 13 }}>
+                  Money on account settings (read-only summary)
+                </div>
+                <StatusPill
+                  label={
+                    moneyOnAccountSummary.enabled
+                      ? moneyOnAccountSummary.bankConfigured
+                        ? 'Enabled · Bank configured'
+                        : 'Enabled · Bank not set'
+                      : 'Disabled'
+                  }
+                  tone={
+                    moneyOnAccountSummary.enabled &&
+                    moneyOnAccountSummary.bankConfigured
+                      ? 'positive'
+                      : 'warning'
+                  }
+                />
+              </div>
+              <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
+                <strong>Reference prefix:</strong> {moneyOnAccountSummary.paymentReferencePrefix} &middot;{' '}
+                <strong>Bank:</strong>{' '}
+                {moneyOnAccountSummary.bankName || 'Not set'} &middot;{' '}
+                <strong>Sort code:</strong>{' '}
+                {moneyOnAccountSummary.maskedSortCode}{' '}
+                &middot; <strong>Account:</strong>{' '}
+                {moneyOnAccountSummary.maskedAccountNumber}
+                {moneyOnAccountSummary.maskedIban
+                  ? ` · IBAN: ${moneyOnAccountSummary.maskedIban}`
+                  : ''}
+              </div>
+              {moneyOnAccountSummary.allowDemoPlaceholderDetails ? (
+                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                  Demonstration placeholder bank details are allowed in this non-live environment and are automatically blocked in live client deployments.
+                </div>
+              ) : null}
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                Changes to client account bank details require administrator multi-factor authentication and are recorded (masked) in the firm audit log.
+              </div>
             </div>
           ) : null}
         </section>
