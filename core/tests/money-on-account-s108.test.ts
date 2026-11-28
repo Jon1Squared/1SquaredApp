@@ -55,10 +55,11 @@ import {
   resolveEffectiveMoneyOnAccountConfig,
 } from '@/domain/moneyOnAccount';
 import type { ConflictCheckRecordInput, Matter, Person, Task } from '@/domain/types';
-import { setActiveTenantConfigForTesting } from '@/platform/tenantRuntime';
+import { getActiveTenantConfiguration, setActiveTenantConfigForTesting } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { getDocumentStorage } from '@/server/documentGenerationServices';
 import { loadAdminPageData, loadMatterDetailPageData } from '@/server/pageLoaders';
+import { resolvePersonPermissionSet } from '@/server/rbacRuntime';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 import {
   completeClientCddRecord,
@@ -1781,6 +1782,99 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
     );
     expect(cddPurposeRes).toMatchObject({ ok: false, code: 'NOT_FOUND' });
 
+    // R883: Non-MoA evidence download refusals for a user with money_on_account permissions only.
+    // Every seeded built-in role that grants money_on_account:view also grants document:view
+    // (finance needs document:view for signed engagement letters), so use a test-only
+    // tenant-config role override removing document:view, cdd:view, and matter:edit while
+    // keeping matter access.
+    setActiveTenantConfigForTesting(raw, {
+      rbac: {
+        roles: {
+          finance: {
+            key: 'finance',
+            label: 'Finance (test-only MoA-only override)',
+            permissions: [
+              'finance:view',
+              'finance:view_matter',
+              'money_on_account:view',
+              'money_on_account:record_receipt',
+            ],
+          },
+        },
+      },
+    });
+    try {
+      const pFinanceMoaOnly = await partyRepo.getPersonById<Person>(adminCtx, 'P-000009');
+      expect(pFinanceMoaOnly).not.toBeNull();
+      const financePermSet = resolvePersonPermissionSet(pFinanceMoaOnly);
+      expect(financePermSet.permissions.has('money_on_account:view')).toBe(true);
+      expect(financePermSet.permissions.has('money_on_account:record_receipt')).toBe(true);
+      expect(financePermSet.permissions.has('cdd:view')).toBe(false);
+      expect(financePermSet.permissions.has('document:view')).toBe(false);
+      expect(financePermSet.permissions.has('matter:edit')).toBe(false);
+
+      const moaOnlyCtx = makeVerifiedTenantCtx('not-a-law-firm', 'P-000009', ['finance'], false);
+      const moaOnlyStorage = getDocumentStorage(getActiveTenantConfiguration());
+      const cddDlToken = await moaOnlyStorage.issueScopedDownloadToken(moaOnlyCtx, {
+        blobKey: cddUpload.artifact.blobKey,
+        fileName: cddUpload.artifact.fileName,
+        documentId: cddUpload.artifact.id,
+      });
+      const engDlToken = await moaOnlyStorage.issueScopedDownloadToken(moaOnlyCtx, {
+        blobKey: engUpload.artifact.blobKey,
+        fileName: engUpload.artifact.fileName,
+        documentId: engUpload.artifact.id,
+      });
+
+      const cddDlRes = await runAsActionActor(
+        'P-000009',
+        () =>
+          evidenceDownloadRoute.GET(
+            new Request(
+              `http://localhost/api/evidence/download?token=${encodeURIComponent(cddDlToken.token)}`,
+              { method: 'GET' },
+            ),
+          ),
+        { roles: ['finance'], mfaVerified: false },
+      );
+      expect(cddDlRes.status).toBe(404);
+      expect(await cddDlRes.json()).toEqual({
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Evidence file not found or access denied.',
+      });
+
+      const engDlRes = await runAsActionActor(
+        'P-000009',
+        () =>
+          evidenceDownloadRoute.GET(
+            new Request(
+              `http://localhost/api/evidence/download?token=${encodeURIComponent(engDlToken.token)}`,
+              { method: 'GET' },
+            ),
+          ),
+        { roles: ['finance'], mfaVerified: false },
+      );
+      expect(engDlRes.status).toBe(404);
+      expect(await engDlRes.json()).toEqual({
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Evidence file not found or access denied.',
+      });
+
+      const moaControlDlRes = await runAsActionActor(
+        'P-000009',
+        () =>
+          evidenceDownloadRoute.GET(
+            new Request(`http://localhost${finUpBody.downloadUrl}`, { method: 'GET' }),
+          ),
+        { roles: ['finance'], mfaVerified: false },
+      );
+      expect(moaControlDlRes.status).toBe(200);
+    } finally {
+      setActiveTenantConfigForTesting(raw, {});
+    }
+
     // Invalid calendar date rejected cleanly (Lesson 4)
     const badDateRes = await runAsActionActor(
       'P-000009',
@@ -3378,6 +3472,63 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
         });
         expect(res).toMatchObject({ ok: false, code: 'NOT_FOUND' });
       }
+
+      // R882: Unlisted Finance user P-000009 gets 404 downloading moa_receipt evidence on a restricted staff matter;
+      // listed user P-000001 downloads the same artifact with 200.
+      const alphaStaffProof = await runAsActionActor(
+        'P-000001',
+        () =>
+          uploadEvidenceArtifactRecord(
+            {
+              subjectType: 'matter',
+              subjectId: alphaMatterId,
+              purpose: 'moa_receipt',
+              fileName: 'alpha-staff-proof.pdf',
+              contentType: 'application/pdf',
+              bytes: Buffer.from('%PDF-1.4\n% Alpha Staff Proof\n%%EOF\n'),
+            },
+            'P-000001',
+          ),
+        { tenantId: 'tenant-alpha', roles: ['partner'], mfaVerified: false },
+      );
+      if (!alphaStaffProof.ok) throw new Error(alphaStaffProof.message);
+
+      const alphaFinanceCtx = makeVerifiedTenantCtx('tenant-alpha', 'P-000009', ['finance'], false);
+      const alphaStaffProofTokenForFinance = await getDocumentStorage(
+        getActiveTenantConfiguration(),
+      ).issueScopedDownloadToken(alphaFinanceCtx, {
+        blobKey: alphaStaffProof.artifact.blobKey,
+        fileName: alphaStaffProof.artifact.fileName,
+        documentId: alphaStaffProof.artifact.id,
+      });
+
+      const staffProofUnauthDl = await runAsActionActor(
+        'P-000009',
+        () =>
+          evidenceDownloadRoute.GET(
+            new Request(
+              `http://localhost/api/evidence/download?token=${encodeURIComponent(alphaStaffProofTokenForFinance.token)}`,
+              { method: 'GET' },
+            ),
+          ),
+        { tenantId: 'tenant-alpha', roles: ['finance'], mfaVerified: false },
+      );
+      expect(staffProofUnauthDl.status).toBe(404);
+      expect(await staffProofUnauthDl.json()).toEqual({
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Evidence file not found or access denied.',
+      });
+
+      const staffProofControlDl = await runAsActionActor(
+        'P-000001',
+        () =>
+          evidenceDownloadRoute.GET(
+            new Request(`http://localhost${alphaStaffProof.downloadUrl}`, { method: 'GET' }),
+          ),
+        { tenantId: 'tenant-alpha', roles: ['partner'], mfaVerified: false },
+      );
+      expect(staffProofControlDl.status).toBe(200);
 
       // Cross-tenant setup in Bravo for tampered TX/artifact tests + cross-tenant isolation
       setActiveTenantConfigForTesting(bravoRaw, {});

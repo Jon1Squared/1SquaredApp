@@ -253,6 +253,8 @@ foreach ($JobName in @("caj-provision-demo", "caj-migrate-demo", "caj-seed-demo-
   - **Rolling back through `S1-06` (to `S1-12`):** Run Step A (`0030 -> 0029`), Step B (`0029 -> 0028`), and Step C (`0028 -> 0027`) on the newest (`S1-08`) image, confirm schema version `0027`, then skip Step D and roll containers back to `<s1-12-release-tag>`.
   - **Rolling back through `S1-12` (to a pre-`S1-12` release):** Run Step A -> Step B -> Step C -> Step D (`0030 -> 0029 -> 0028 -> 0027 -> 0026`) sequentially on the newest (`S1-08`) image, confirming schema version after every step (`0029`, `0028`, `0027`, `0026`), before rolling containers back to `<pre-s1-12-release-tag>`. *(While `S1-12` reads solely from integer-pence columns, it still dual-writes legacy float columns so rolling back `0027 -> 0026` remains reversible.)*
 
+**Rolling back deletes data.** Undoing `0030` deletes every money on account request and receipt. Undoing `0029` removes the quote dispatch, price transparency snapshot and payment on account details recorded on quotes. Undoing `0028` deletes engagement dispatch records and chasing records and events (and removes the record links on queued emails, enquiry links on documents and stored purposes on evidence files). Only roll back these migrations before a tenant goes live, or on the demo tenant. After go-live, take a database export of the tenant first and agree the rollback with the firm, because the receipt ledger is a financial record. A forward fix is normally the better choice.
+
 Execute the rollback steps in this exact newest-first order (replace `<placeholders>` with the environment values):
   1. **Stop traffic or scale app containers to zero:**
      ```powershell
