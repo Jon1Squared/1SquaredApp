@@ -8,7 +8,7 @@
  * page loaders, and client UI evaluate opening readiness identically.
  */
 
-import type { RegisterRecord } from '@platform/core-api';
+import { getEngagementStatusRank, type RegisterRecord } from '@platform/core-api';
 import type { CddWorkflowStatus } from './cdd';
 import { hasUnapprovedRestrictedMatches } from './matterConflicts';
 import type { WorkTypeOpeningGateFields } from './workTypeConfig';
@@ -32,6 +32,12 @@ export const ENGAGEMENT_SIGNED_STATUSES = [
 ] as const;
 
 export type EngagementSignedStatus = (typeof ENGAGEMENT_SIGNED_STATUSES)[number];
+
+export function getEngagementLetterStatusRank(
+  status: string | null | undefined,
+): 0 | 1 | 2 | 3 {
+  return getEngagementStatusRank(status);
+}
 
 export function isEngagementLetterSignedStatus(
   status: string | null | undefined,

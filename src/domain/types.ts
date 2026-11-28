@@ -320,7 +320,8 @@ export type JobOnlyPermissionKey =
   | 'register:run_reminders'
   | 'notification:drain_outbox'
   | 'notification:send_digests'
-  | 'quote:run_expiry';
+  | 'quote:run_expiry'
+  | 'communication:run_chases';
 
 export type PermissionKey =
   | EmployeePermission
@@ -1104,7 +1105,8 @@ export type AutoTaskTrigger =
 export type TaskAutoTrigger =
   | AutoTaskTrigger
   | 'conflict_check_review'
-  | 'work_type_auto_task';
+  | 'work_type_auto_task'
+  | 'communication_chase_escalation';
 
 export interface Task {
   id: string; // TSK-000001
