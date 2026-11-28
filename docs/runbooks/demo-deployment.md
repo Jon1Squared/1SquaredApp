@@ -236,12 +236,48 @@ foreach ($JobName in @("caj-provision-demo", "caj-migrate-demo", "caj-seed-demo-
 ```
 
 **Expected output:** Each job transitions from `Running` to `Succeeded`.
+
+**Upgrade order for a release that adds `0027` (`S1-12`).** The previous release writes PMS and retainer money only to the old columns, so anything it writes after `0027` has run would show as £0. Upgrade in this order:
+1. scale the web app to zero, and don't run any import or seed;
+2. update the job images to the new release and run `caj-migrate-demo`;
+3. check that `job.migrate.pms_pence_verified` shows `mismatchCount: 0`;
+4. update the web app to the new image and restore scaling.
+
+Never let the previous web release serve traffic once `0027` has been applied.
+
 - To re-seed an already-seeded demo database from the CLI at any time, either use **Administration → Demo data → Load demo dataset** in the UI (requires MFA-verified Admin) or temporarily pass `SEED_DEMO_FORCE=true` to `caj-seed-demo-demo`:
   ```powershell
   az containerapp job update --name "caj-seed-demo-demo" --resource-group $RG --set-env-vars "SEED_DEMO_FORCE=true" | Out-Null
   az containerapp job start  --name "caj-seed-demo-demo" --resource-group $RG
   az containerapp job update --name "caj-seed-demo-demo" --resource-group $RG --remove-env-vars "SEED_DEMO_FORCE" | Out-Null
   ```
+
+### In-Place Upgrade & Rollback Rule for Migration `0027` (`S1-12`, `R821` Option B)
+
+- **In-place demo conversion:** Deploying `S1-12` upgrades the existing demo tenant in place via `caj-migrate-demo` (`0027_pms_money_and_retainer_pence_expand`, zero automatic re-seeding). After `caj-migrate-demo` finishes, inspect `ContainerAppConsoleLogs_CL` (and Application Insights) for `job.migrate.pms_pence_verified` and confirm `mismatchCount: 0` across all 21 verified monetary columns (`maxColumnTotalDiffPence: 0`; logs contain counts and per-column differences only). Re-seeding is used only as a manual fallback if conversion verification fails and only with owner approval.
+- **Mandatory `0027` rollback rule (`R821` Option (b), `R828`):** While `S1-12` reads solely from integer-pence columns, it still dual-writes the legacy floating-point columns so rollback stays reversible. **Rolling the application back to a pre-`S1-12` release after `0027` has been applied always requires running migration `0027` down using the `S1-12` image before rolling back the app containers**, because the pre-`S1-12` image does not contain migration `0027`'s `downSql` script and writes only to legacy columns. Execute the steps in this exact order (replace `<placeholders>` with the environment values):
+  1. **Stop traffic or scale app containers to zero:**
+     ```powershell
+     az containerapp update --name <web-app-name> --resource-group <resource-group> --min-replicas 0 --max-replicas 0
+     ```
+  2. **Run migrate-down using the `S1-12` image (one version at a time, newest applied migration only):**
+     ```powershell
+     az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=0027" "PLATFORM_MIGRATE_DOWN_CONFIRM=true" | Out-Null
+     az containerapp job start --name <migrate-job-name> --resource-group <resource-group>
+     az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=" "PLATFORM_MIGRATE_DOWN_CONFIRM=false" | Out-Null
+     ```
+     *(Direct CLI invocation on the `S1-12` image: `node dist/jobs/run-job.mjs migrate --down --target 0027 --confirm-rollback`. The tenant list always comes from the tenant registry, never a free-text flag, and non-newest or unconfirmed rollbacks are refused.)*
+  3. **Confirm the schema version is `0026`:**
+     ```powershell
+     az containerapp job execution show --name <migrate-job-name> --resource-group <resource-group> --job-execution-name <execution-name> --query "properties.status" -o tsv
+     az containerapp job logs show --name <migrate-job-name> --resource-group <resource-group> --job-execution-name <execution-name>
+     ```
+     Verify `Succeeded` and the `job.migrate.down` log showing `"previousVersion":"0027"`, `"resultingVersion":"0026"`, and `"outcome":"rolled_back"` for each tenant.
+  4. **Roll the application containers back to the previous pre-`S1-12` release and restore traffic:**
+     ```powershell
+     az containerapp update --name <web-app-name> --resource-group <resource-group> --image <acr-login-server>/<web-image>:<previous-release-tag> --min-replicas 1 --max-replicas <max-replicas>
+     ```
+     Repeat for any scheduled-job Container Apps jobs on `<previous-release-tag>`. Re-deploying `S1-12` later runs `0027` up cleanly from the live legacy columns.
 
 ---
 
