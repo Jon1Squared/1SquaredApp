@@ -51,6 +51,8 @@
 - **No renames, reformatting, tidying, or dead-code or lint clean-ups** in moved code. Reviewers will check it with `git diff --color-moved`.
 - The bot's #87 point about pre-existing lint warnings in `services.ts` stays out of scope.
 
+> **Deviation recorded after the build:** `eslint.config.mjs` gives `src/server/serviceSupport.ts` the same narrow exception that `services.ts` already has. It may import only `@/seed/demo`, `@/seed/lists` and the `FirmStore` type from `@/seed/seedStoreBuilder`. This was needed to move `loadTenantCatalogueStoreView` without changing it. It adds no new exposure. Moving the catalogue loader off seed modules is a P14 follow-up.
+
 **Moving the UI code.** In `src/components/`, move S1-08's money on account workspace out of `MatterProfileClient.tsx` into `MatterMoneyOnAccountPanel.tsx`:
 - Pass in the props it needs.
 - Keep the markup, text, `data-testid`s, behaviour and state ownership the same.
