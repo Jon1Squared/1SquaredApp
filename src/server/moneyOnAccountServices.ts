@@ -11,6 +11,7 @@ import {
   getCatalogueRepository,
   getChasingRepository,
   getEvidenceArtifactRepository,
+  getInformationBarrierRepository,
   getIntakeCheckRepository,
   getIntakeQuoteRepository,
   getMatterRepository,
@@ -378,13 +379,27 @@ export async function createAndSendMoneyOnAccountRequestRecord(
     const matterPre = await matterRepo.getMatterById<Matter>(ctx, matterIdClean, {
       includeRestricted: true,
     });
+    const barrierContext = matterPre
+      ? await getInformationBarrierRepository().listBarrierContextForTargets(
+          ctx,
+          actor.id,
+          { matterIds: [matterPre.id] },
+        )
+      : null;
     if (
       !matterPre ||
-      !canPersonAccessMatter(matterPre, actor.id, actor, {
-        allPeople: people,
-        teams,
-        config: { rbac: rbacConfig },
-      })
+      !barrierContext ||
+      !canPersonAccessMatter(
+        matterPre,
+        actor.id,
+        actor,
+        {
+          allPeople: people,
+          teams,
+          config: { rbac: rbacConfig },
+        },
+        barrierContext,
+      )
     ) {
       return registerServiceFailure(
         'NOT_FOUND',
@@ -1024,14 +1039,28 @@ export async function cancelMoneyOnAccountRequestRecord(
           includeRestricted: true,
         })
       : null;
+    const cancelBarrierCtx = matterPre
+      ? await getInformationBarrierRepository().listBarrierContextForTargets(
+          ctx,
+          actor.id,
+          { matterIds: [matterPre.id] },
+        )
+      : null;
     if (
       !requestPre ||
       !matterPre ||
-      !canPersonAccessMatter(matterPre, actor.id, actor, {
-        allPeople: people,
-        teams,
-        config: { rbac: rbacConfig },
-      })
+      !cancelBarrierCtx ||
+      !canPersonAccessMatter(
+        matterPre,
+        actor.id,
+        actor,
+        {
+          allPeople: people,
+          teams,
+          config: { rbac: rbacConfig },
+        },
+        cancelBarrierCtx,
+      )
     ) {
       return registerServiceFailure(
         'NOT_FOUND',
@@ -1322,14 +1351,28 @@ export async function recordMoneyOnAccountReceiptRecord(
           includeRestricted: true,
         })
       : null;
+    const receiptBarrierCtx = matterPre
+      ? await getInformationBarrierRepository().listBarrierContextForTargets(
+          ctx,
+          actor.id,
+          { matterIds: [matterPre.id] },
+        )
+      : null;
     if (
       !requestPre ||
       !matterPre ||
-      !canPersonAccessMatter(matterPre, actor.id, actor, {
-        allPeople: people,
-        teams,
-        config: { rbac: rbacConfig },
-      })
+      !receiptBarrierCtx ||
+      !canPersonAccessMatter(
+        matterPre,
+        actor.id,
+        actor,
+        {
+          allPeople: people,
+          teams,
+          config: { rbac: rbacConfig },
+        },
+        receiptBarrierCtx,
+      )
     ) {
       return registerServiceFailure(
         'NOT_FOUND',
@@ -1698,14 +1741,28 @@ export async function matchPmsClientLedgerReceiptRecord(
           includeRestricted: true,
         })
       : null;
+    const matchBarrierCtx = matterPre
+      ? await getInformationBarrierRepository().listBarrierContextForTargets(
+          ctx,
+          actor.id,
+          { matterIds: [matterPre.id] },
+        )
+      : null;
     if (
       !requestPre ||
       !matterPre ||
-      !canPersonAccessMatter(matterPre, actor.id, actor, {
-        allPeople: people,
-        teams,
-        config: { rbac: rbacConfig },
-      })
+      !matchBarrierCtx ||
+      !canPersonAccessMatter(
+        matterPre,
+        actor.id,
+        actor,
+        {
+          allPeople: people,
+          teams,
+          config: { rbac: rbacConfig },
+        },
+        matchBarrierCtx,
+      )
     ) {
       return registerServiceFailure(
         'NOT_FOUND',
@@ -1949,15 +2006,29 @@ export async function reverseMoneyOnAccountReceiptRecord(
           includeRestricted: true,
         })
       : null;
+    const reverseBarrierCtx = matterPre
+      ? await getInformationBarrierRepository().listBarrierContextForTargets(
+          ctx,
+          actor.id,
+          { matterIds: [matterPre.id] },
+        )
+      : null;
     if (
       !receiptPre ||
       !requestPre ||
       !matterPre ||
-      !canPersonAccessMatter(matterPre, actor.id, actor, {
-        allPeople: people,
-        teams,
-        config: { rbac: rbacConfig },
-      })
+      !reverseBarrierCtx ||
+      !canPersonAccessMatter(
+        matterPre,
+        actor.id,
+        actor,
+        {
+          allPeople: people,
+          teams,
+          config: { rbac: rbacConfig },
+        },
+        reverseBarrierCtx,
+      )
     ) {
       return registerServiceFailure(
         'NOT_FOUND',

@@ -1049,6 +1049,31 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       : this.withTenantReadTransaction(ctx, run);
   }
 
+  public async listKeyDatesByMatterIdsForCalendarSync(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<KeyDate[]> {
+    if (!this.isSystemReminderSchedulerContext(ctx)) {
+      throw new Error(
+        'FORBIDDEN: System reminder scheduler context is required to query key dates for calendar sync.',
+      );
+    }
+    const cleanIds = Array.from(
+      new Set(matterIds.map((id) => id.trim()).filter(Boolean)),
+    );
+    if (cleanIds.length === 0) return [];
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<DbKeyDateRow>(
+        'SELECT * FROM key_dates WHERE tenant_id = $1 AND matter_id = ANY($2::text[]) ORDER BY due_date ASC, id ASC',
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
+        return mapKeyDateRow(r);
+      });
+    });
+  }
+
   public async listAllKeyDatesUnfilteredForScheduler(
     ctx: TenantContext,
     options?: { forUpdate?: boolean },
@@ -1894,6 +1919,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   ): Promise<KeyDateCalendarSync | null> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const kd = await this.getKeyDateById(ctx, keyDateId, viewerId, {
+        includeRestricted: this.isSystemReminderSchedulerContext(ctx),
         hasRestrictedMatterAccess: options?.hasRestrictedMatterAccess,
       });
       if (!kd) return null;

@@ -159,6 +159,31 @@ export const ACTION_PERMISSIONS = {
     key: 'matter:restriction:lift',
     enforcedBy: 'service',
   },
+  listInformationBarriersAction: {
+    kind: 'permission',
+    key: 'barrier:view',
+    enforcedBy: 'service',
+  },
+  getInformationBarrierDetailAction: {
+    kind: 'permission',
+    key: 'barrier:view',
+    enforcedBy: 'service',
+  },
+  createInformationBarrierAction: {
+    kind: 'permission',
+    key: 'barrier:manage',
+    enforcedBy: 'service',
+  },
+  updateInformationBarrierAction: {
+    kind: 'permission',
+    key: 'barrier:manage',
+    enforcedBy: 'service',
+  },
+  liftInformationBarrierAction: {
+    kind: 'permission',
+    key: 'barrier:manage',
+    enforcedBy: 'service',
+  },
   runMatterConflictSearchAction: {
     kind: 'permission',
     key: { anyOf: ['matter:create', 'matter:edit'] },

@@ -4,13 +4,19 @@
  * - Server-authoritative matter retention & destruction_date computation (Driver c)
  * - Bidirectional Department <-> Practice-Area taxonomy synchronisation (P13)
  */
-import type {
-  TenantContext,
-  TenantTaskRecord,
-  WorkTypeAutoTaskTemplateConfig,
-  WorkTypeAutoTaskTrigger,
-  WorkTypesConfiguration,
+import {
+  createViewerBarrierContextInternal,
+  evaluateBarriersListForViewer,
+  type InformationBarrierRecord,
+  type TenantContext,
+  type TenantSqlClient,
+  type TenantTaskRecord,
+  type ViewerBarrierContext,
+  type WorkTypeAutoTaskTemplateConfig,
+  type WorkTypeAutoTaskTrigger,
+  type WorkTypesConfiguration,
 } from '@platform/core';
+import { getInformationBarrierRepository } from '@/platform/tenantRuntime';
 import type {
   AuditEntry,
   ChoiceValue,
@@ -97,6 +103,7 @@ export function resolveAssigneeForWorkTypeAutoTask(
   matter: Matter,
   people: readonly Person[],
   teams: readonly Team[],
+  getCandidateBarrierContext: (candidatePersonId: string) => ViewerBarrierContext,
 ): { assignedPersonId: string | null; assignedTeamId: string | null } {
   const peopleById = new Map(people.map((p) => [p.id, p]));
   const assignedTeamId = matter.owningTeamId || null;
@@ -161,10 +168,16 @@ export function resolveAssigneeForWorkTypeAutoTask(
         person.isEmployee &&
         !person.mergedIntoId &&
         !isLeaverPerson(person) &&
-        canPersonAccessMatter(matter, person.id, person, {
-          allPeople: [...people],
-          teams: [...teams],
-        }),
+        canPersonAccessMatter(
+          matter,
+          person.id,
+          person,
+          {
+            allPeople: [...people],
+            teams: [...teams],
+          },
+          getCandidateBarrierContext(person.id),
+        ),
     );
 
   // 1. First pass: honour configured ownerRoleKey + strict matter visibility gate.
@@ -195,6 +208,8 @@ export function resolveAssigneeForWorkTypeAutoTask(
 
 export async function instantiateWorkTypeAutoTasksInTx(params: {
   ctx: TenantContext;
+  tx?: TenantSqlClient;
+  activeBarriers?: readonly InformationBarrierRecord[];
   matter: Matter;
   people: readonly Person[];
   teams: readonly Team[];
@@ -224,6 +239,7 @@ export async function instantiateWorkTypeAutoTasksInTx(params: {
 }): Promise<{ createdTasks: Task[]; source: 'work_type' | 'practice_area' | 'firm_default' }> {
   const {
     ctx,
+    tx,
     matter,
     people,
     teams,
@@ -247,6 +263,33 @@ export async function instantiateWorkTypeAutoTasksInTx(params: {
   if (activeTemplates.length === 0) {
     return { createdTasks: [], source: resolved.source };
   }
+
+  const barrierRepo = getInformationBarrierRepository();
+  const activeBarriers =
+    params.activeBarriers ??
+    (tx
+      ? (await barrierRepo.listActiveBarriersForMatterIdsInTx(tx, ctx, [matter.id])).get(
+          matter.id,
+        ) ?? []
+      : (await barrierRepo.listActiveBarriersForMatterIds(ctx, [matter.id])).get(
+          matter.id,
+        ) ?? []);
+  const getCandidateBarrierContext = (
+    candidatePersonId: string,
+  ): ViewerBarrierContext =>
+    createViewerBarrierContextInternal({
+      tenantId: ctx.tenantId,
+      viewerId: candidatePersonId,
+      coveredTargetKeys: [`matter:${matter.id}`],
+      evaluations: [
+        evaluateBarriersListForViewer(
+          'matter',
+          matter.id,
+          candidatePersonId,
+          activeBarriers,
+        ),
+      ],
+    });
 
   const existingKeys = new Set<string>();
   for (const task of existingTasks) {
@@ -275,6 +318,7 @@ export async function instantiateWorkTypeAutoTasksInTx(params: {
       matter,
       people,
       teams,
+      getCandidateBarrierContext,
     );
 
     const taskId = await taskRepo.allocateNextTaskId(ctx);

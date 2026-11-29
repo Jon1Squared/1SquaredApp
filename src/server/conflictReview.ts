@@ -1,3 +1,4 @@
+import type { ViewerBarrierContext } from '@platform/core';
 import { resolveEmployeeRoles } from '@/domain/homeConfig';
 import { isUserTeamLeadFor } from '@/domain/tasks';
 import { canPersonAccessMatter } from './rbacRuntime';
@@ -111,6 +112,7 @@ export function resolveConflictReviewTaskRouting(
   store: ConflictReviewStoreSlice,
   cfg: ConflictReviewConfigInput | undefined | null,
   matter: Matter,
+  getCandidateBarrierContext: (candidatePersonId: string) => ViewerBarrierContext,
 ): { team: Team | undefined; assigneeId: string | null } {
   const team = resolveConflictReviewTeam(store, cfg);
   if (!team) {
@@ -131,10 +133,16 @@ export function resolveConflictReviewTaskRouting(
         : true,
     )
     .filter((p: Person) =>
-      canPersonAccessMatter(matter, p.id, p, {
-        allPeople: store.people,
-        teams: store.teams,
-      }),
+      canPersonAccessMatter(
+        matter,
+        p.id,
+        p,
+        {
+          allPeople: store.people,
+          teams: store.teams,
+        },
+        getCandidateBarrierContext(p.id),
+      ),
     );
 
   teamCandidates.sort((a: Person, b: Person) => {

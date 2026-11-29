@@ -32,6 +32,7 @@ import type {
   TenantContext,
 } from '../../api/index';
 import type { TenantDocumentRepository } from '../../tenancy/documentRepository';
+import type { ViewerBarrierContext } from '../rbac/index';
 import { resolveCatalogueValues } from './fieldCatalogue';
 import { selectDocumentPdfConverter } from './pdfConverter';
 import {
@@ -188,6 +189,7 @@ export async function previewTemplateVersion(params: {
   config: TenantConfiguration;
   versionId: string;
   resolutionContext: FieldResolutionContext;
+  barrierContext: ViewerBarrierContext;
   matterAccessSubject?: MatterAccessSubject | null;
   outputFormat?: DocumentOutputFormat;
 }): Promise<{
@@ -206,6 +208,7 @@ export async function previewTemplateVersion(params: {
     config,
     versionId,
     resolutionContext,
+    barrierContext,
   } = params;
 
   const canPreview =
@@ -220,7 +223,12 @@ export async function previewTemplateVersion(params: {
 
   if (
     params.matterAccessSubject &&
-    !canActorAccessMatterRecord(actor, params.matterAccessSubject, config)
+    !canActorAccessMatterRecord(
+      actor,
+      params.matterAccessSubject,
+      config,
+      barrierContext,
+    )
   ) {
     throw new Error(
       'DOCUMENT_RECORD_ACCESS_DENIED: Actor is not authorised to access the selected matter record.',
@@ -339,6 +347,7 @@ export async function generateDocumentFromTemplate(params: {
   teamId?: string | null;
   outputFormat?: DocumentOutputFormat;
   resolutionContext: FieldResolutionContext;
+  barrierContext: ViewerBarrierContext;
 }): Promise<{
   status: 'generated' | 'blocked_missing_required';
   document?: GeneratedDocumentRecord;
@@ -359,6 +368,7 @@ export async function generateDocumentFromTemplate(params: {
     sourceEntityType,
     matterAccessSubject,
     resolutionContext,
+    barrierContext,
   } = params;
 
   if (!config.documentGeneration.enabled) {
@@ -375,7 +385,12 @@ export async function generateDocumentFromTemplate(params: {
 
   if (
     matterAccessSubject &&
-    !canActorAccessMatterRecord(actor, matterAccessSubject, config)
+    !canActorAccessMatterRecord(
+      actor,
+      matterAccessSubject,
+      config,
+      barrierContext,
+    )
   ) {
     throw new Error(
       'DOCUMENT_RECORD_ACCESS_DENIED: Actor is not authorised to access or generate documents from this restricted matter.',
@@ -655,6 +670,7 @@ export async function listAccessibleDocumentsForEntity(params: {
   config: TenantConfiguration;
   entityType: 'matter' | 'organisation' | 'person';
   entityId: string;
+  barrierContext: ViewerBarrierContext;
   resolveMatterSubject: (matterId: string) => MatterAccessSubject | null | undefined;
 }): Promise<GeneratedDocumentRecord[]> {
   const {
@@ -664,6 +680,7 @@ export async function listAccessibleDocumentsForEntity(params: {
     config,
     entityType,
     entityId,
+    barrierContext,
     resolveMatterSubject,
   } = params;
 
@@ -673,7 +690,10 @@ export async function listAccessibleDocumentsForEntity(params: {
 
   if (entityType === 'matter') {
     const matterSubj = resolveMatterSubject(entityId);
-    if (!matterSubj || !canActorAccessMatterRecord(actor, matterSubj, config)) {
+    if (
+      !matterSubj ||
+      !canActorAccessMatterRecord(actor, matterSubj, config, barrierContext)
+    ) {
       return [];
     }
   }
@@ -682,19 +702,35 @@ export async function listAccessibleDocumentsForEntity(params: {
   const out: GeneratedDocumentRecord[] = [];
   for (const doc of rawDocs) {
     const linkedMatters: MatterAccessSubject[] = [];
+    let missingReferencedMatter = false;
     if (doc.primaryMatterId) {
       const m = resolveMatterSubject(doc.primaryMatterId);
-      if (m) linkedMatters.push(m);
+      if (!m) {
+        missingReferencedMatter = true;
+      } else {
+        linkedMatters.push(m);
+      }
     }
     for (const link of await repo.listLinksForDocument(ctx, doc.id)) {
       if (link.entityType === 'matter') {
         const m = resolveMatterSubject(link.entityId);
-        if (m && !linkedMatters.some((x) => x.id === m.id)) {
+        if (!m) {
+          missingReferencedMatter = true;
+        } else if (!linkedMatters.some((x) => x.id === m.id)) {
           linkedMatters.push(m);
         }
       }
     }
-    if (canActorAccessGeneratedDocument(actor, doc, linkedMatters, config)) {
+    if (
+      !missingReferencedMatter &&
+      canActorAccessGeneratedDocument(
+        actor,
+        doc,
+        linkedMatters,
+        config,
+        barrierContext,
+      )
+    ) {
       out.push(doc);
     }
   }
@@ -712,6 +748,7 @@ export async function deleteGeneratedDocument(params: {
   actor: DocumentPermissionActor;
   config: TenantConfiguration;
   documentId: string;
+  barrierContext: ViewerBarrierContext;
   resolveMatterSubject: (matterId: string) => MatterAccessSubject | null | undefined;
 }): Promise<GeneratedDocumentRecord> {
   const {
@@ -721,6 +758,7 @@ export async function deleteGeneratedDocument(params: {
     actor,
     config,
     documentId,
+    barrierContext,
     resolveMatterSubject,
   } = params;
 
@@ -735,9 +773,21 @@ export async function deleteGeneratedDocument(params: {
     throw new Error('DOCUMENT_NOT_FOUND: Document not found.');
   }
 
-  if (doc.primaryMatterId) {
-    const m = resolveMatterSubject(doc.primaryMatterId);
-    if (m && !canActorAccessMatterRecord(actor, m, config)) {
+  const docLinks = await repo.listLinksForDocument(ctx, doc.id);
+  const referencedMatterIds = Array.from(
+    new Set([
+      ...(doc.primaryMatterId ? [doc.primaryMatterId] : []),
+      ...docLinks
+        .filter((l) => l.entityType === 'matter')
+        .map((l) => l.entityId),
+    ]),
+  );
+  for (const mId of referencedMatterIds) {
+    const m = resolveMatterSubject(mId);
+    if (
+      !m ||
+      !canActorAccessMatterRecord(actor, m, config, barrierContext)
+    ) {
       throw new Error(
         'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a restricted matter they cannot access.',
       );

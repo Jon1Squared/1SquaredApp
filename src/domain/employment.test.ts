@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { createViewerBarrierContextInternal, toBarrierTargetKey } from '@platform/core';
 import {
   applyEffectiveDatedEmploymentHistory,
   applyLeaverEffects,
@@ -510,8 +511,19 @@ describe('Employee section, conversion paths, migration & permissions', () => {
       // Involved partner P-000001 can access; uninvolved fee earner P-000005 cannot browse by default
       const p1 = store.people.find((p) => p.id === 'P-000001')!;
       const p5 = store.people.find((p) => p.id === 'P-000005')!;
-      expect(canUserAccessMatter(matterRes.matter!, 'P-000001', p1)).toBe(true);
-      expect(canUserAccessMatter(matterRes.matter!, 'P-000005', p5)).toBe(false);
+      const mId = matterRes.matter!.id;
+      const p1BarrierCtx = createViewerBarrierContextInternal({
+        tenantId: 'not-a-law-firm',
+        viewerId: 'P-000001',
+        coveredTargetKeys: [toBarrierTargetKey('matter', mId)],
+      });
+      const p5BarrierCtx = createViewerBarrierContextInternal({
+        tenantId: 'not-a-law-firm',
+        viewerId: 'P-000005',
+        coveredTargetKeys: [toBarrierTargetKey('matter', mId)],
+      });
+      expect(canUserAccessMatter(matterRes.matter!, 'P-000001', p1, undefined, p1BarrierCtx)).toBe(true);
+      expect(canUserAccessMatter(matterRes.matter!, 'P-000005', p5, undefined, p5BarrierCtx)).toBe(false);
     });
 
     it('Path D (Employee -> Leaver -> Contact): sets status to Leaver, deactivates firm-issued email/extension, keeps personal contact details & marketing consent, hides from employee selectors, and supports reassigning owned records', async () => {

@@ -43,6 +43,8 @@ import {
   TenantMigrationRunner,
   updateDraftTemplateVersion,
   createDocumentStorageProvider,
+  createViewerBarrierContextInternal,
+  toBarrierTargetKey,
   type DocumentGenerationConfig,
   type DocumentPermission,
   type PlatformExtension,
@@ -824,6 +826,13 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       responsibleSolicitorId: 'P-FE-ASSIGNED',
     };
 
+    const staffBarrierFor = (viewerId: string) =>
+      createViewerBarrierContextInternal({
+        tenantId: ctxA.tenantId,
+        viewerId,
+        coveredTargetKeys: [toBarrierTargetKey('matter', 'MAT-STAFF-01')],
+      });
+
     // Unassigned fee earner is blocked from generating on the restricted staff matter
     await expect(
       generateDocumentFromTemplate({
@@ -833,6 +842,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         engine,
         catalogue,
         actor: feeEarnerUnassigned,
+        barrierContext: staffBarrierFor(feeEarnerUnassigned.id),
         config: baseTenantConfig,
         templateId: created.template.id,
         sourceEntityType: 'matter',
@@ -856,6 +866,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       engine,
       catalogue,
       actor: feeEarnerAssigned,
+      barrierContext: staffBarrierFor(feeEarnerAssigned.id),
       config: baseTenantConfig,
       templateId: created.template.id,
       sourceEntityType: 'matter',
@@ -882,6 +893,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       engine,
       catalogue,
       actor: feeEarnerAssigned,
+      barrierContext: staffBarrierFor(feeEarnerAssigned.id),
       config: baseTenantConfig,
       templateId: created.template.id,
       sourceEntityType: 'matter',
@@ -915,6 +927,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerAssigned,
+        barrierContext: staffBarrierFor(feeEarnerAssigned.id),
         config: baseTenantConfig,
         entityType: 'matter',
         entityId: 'MAT-STAFF-01',
@@ -927,6 +940,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerAssigned,
+        barrierContext: staffBarrierFor(feeEarnerAssigned.id),
         config: baseTenantConfig,
         entityType: 'person',
         entityId: 'CLI-STAFF-01',
@@ -940,6 +954,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerUnassigned,
+        barrierContext: staffBarrierFor(feeEarnerUnassigned.id),
         config: baseTenantConfig,
         entityType: 'matter',
         entityId: 'MAT-STAFF-01',
@@ -952,6 +967,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerUnassigned,
+        barrierContext: staffBarrierFor(feeEarnerUnassigned.id),
         config: baseTenantConfig,
         entityType: 'person',
         entityId: 'CLI-STAFF-01',
@@ -1039,6 +1055,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       repo,
       storage,
       actor: builderA,
+      barrierContext: staffBarrierFor(builderA.id),
       config: baseTenantConfig,
       documentId: generatedRes.document!.id,
       resolveMatterSubject: resolveMatter,
@@ -1396,6 +1413,12 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
     };
     const resolveStaffMatter = (matterId: string) =>
       matterId === 'M-STAFF-CFG-1' ? staffMatterSubject : null;
+    const cfgBarrierFor = (viewerId: string) =>
+      createViewerBarrierContextInternal({
+        tenantId: ctxA.tenantId,
+        viewerId,
+        coveredTargetKeys: [toBarrierTargetKey('matter', 'M-STAFF-CFG-1')],
+      });
 
     // R6: Unnamed partner is refused by previewTemplateVersion and generateDocumentFromTemplate when tenant config removes matter:restricted:access from partner
     await expect(
@@ -1406,6 +1429,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         engine,
         catalogue,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         versionId: created.version.id,
         matterAccessSubject: staffMatterSubject,
@@ -1425,6 +1449,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         engine,
         catalogue,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         templateId: created.template.id,
         sourceEntityType: 'matter',
@@ -1445,6 +1470,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       engine,
       catalogue,
       actor: namedPartner,
+      barrierContext: cfgBarrierFor(namedPartner.id),
       config: customPartnerConfig,
       templateId: created.template.id,
       sourceEntityType: 'matter',
@@ -1463,6 +1489,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         entityType: 'matter',
         entityId: 'M-STAFF-CFG-1',
@@ -1476,6 +1503,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         repo,
         storage,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         documentId: genOk.document!.id,
         resolveMatterSubject: resolveStaffMatter,

@@ -34,6 +34,7 @@ import {
   type ViewerTargetBarrierEvaluation,
 } from '../domain/rbac/barriers';
 import { TenantAuditRepository } from './auditRepository';
+import { emitTenantTelemetryEvent } from '../observability/telemetry';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import {
   TenantScopedRepository,
@@ -443,12 +444,127 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       });
     }
 
+    if (matterIds.length > 0) {
+      const mismatchRes = await tx.query<{ tenant_id: string; id: string }>(
+        `SELECT m.tenant_id, m.id
+           FROM public.matters m
+          WHERE m.tenant_id = $1
+            AND m.id = ANY($2::text[])
+            AND m.has_ethical_wall = TRUE
+            AND NOT EXISTS (
+              SELECT 1
+                FROM public.information_barrier_targets ibt
+                JOIN public.information_barriers ib
+                  ON ib.tenant_id = ibt.tenant_id
+                 AND ib.id = ibt.barrier_id
+               WHERE ibt.tenant_id = m.tenant_id
+                 AND ibt.target_type = 'matter'
+                 AND ibt.target_id = m.id
+                 AND ib.status = 'active'
+            )`,
+        [ctx.tenantId, matterIds],
+      );
+      for (const mRow of mismatchRes.rows) {
+        this.assertRowTenant(ctx, mRow.tenant_id, 'Matter');
+        emitTenantTelemetryEvent({
+          eventName: 'barrier.integrity_mismatch',
+          severity: 'error',
+          tenantId: ctx.tenantId,
+          correlationId: ctx.correlationId,
+          properties: {
+            matterId: mRow.id,
+          },
+        });
+      }
+    }
+
     return createViewerBarrierContextInternal({
       tenantId: ctx.tenantId,
       viewerId: cleanViewerId,
       coveredTargetKeys,
       evaluations,
     });
+  }
+
+  public async listActiveBarriersForMatterIds(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Map<string, InformationBarrierRecord[]>> {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listActiveBarriersForMatterIdsInTx(tx, ctx, matterIds),
+    );
+  }
+
+  public async listActiveBarriersForMatterIdsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Map<string, InformationBarrierRecord[]>> {
+    const cleanIds = normalizeDistinctIds(matterIds);
+    const out = new Map<string, InformationBarrierRecord[]>();
+    if (cleanIds.length === 0) return out;
+    const cleanSet = new Set(cleanIds);
+
+    const res = await tx.query<DbBarrierRow>(
+      `SELECT DISTINCT ib.*
+         FROM public.information_barriers ib
+         JOIN public.information_barrier_targets ibt
+           ON ibt.tenant_id = ib.tenant_id
+          AND ibt.barrier_id = ib.id
+        WHERE ib.tenant_id = $1
+          AND ib.status = 'active'
+          AND ibt.target_type = 'matter'
+          AND ibt.target_id = ANY($2::text[])
+        ORDER BY ib.created_at ASC, ib.id ASC`,
+      [ctx.tenantId, cleanIds],
+    );
+    const barriers = await this.hydrateBarrierChildrenInTx(tx, ctx, res.rows);
+    for (const barrier of barriers) {
+      for (const target of barrier.targets) {
+        if (target.targetType === 'matter' && cleanSet.has(target.targetId)) {
+          const list = out.get(target.targetId) ?? [];
+          list.push(barrier);
+          out.set(target.targetId, list);
+        }
+      }
+    }
+    return out;
+  }
+
+  public async listDeniedBarrierIdsForViewer(
+    ctx: TenantContext,
+    viewerId: string,
+    barrierIds: readonly string[],
+  ): Promise<Set<string>> {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listDeniedBarrierIdsForViewerInTx(tx, ctx, viewerId, barrierIds),
+    );
+  }
+
+  public async listDeniedBarrierIdsForViewerInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    viewerId: string,
+    barrierIds: readonly string[],
+  ): Promise<Set<string>> {
+    const cleanViewerId = viewerId.trim();
+    const cleanBarrierIds = normalizeDistinctIds(barrierIds);
+    const denied = new Set<string>();
+    if (!cleanViewerId || cleanBarrierIds.length === 0) return denied;
+    const res = await tx.query<{ tenant_id: string; barrier_id: string }>(
+      `SELECT DISTINCT ibp.tenant_id, ibp.barrier_id
+         FROM public.information_barrier_principals ibp
+        WHERE ibp.tenant_id = $1
+          AND ibp.person_id = $2::text
+          AND ibp.effect = 'deny'
+          AND ibp.barrier_id = ANY($3::text[])`,
+      [ctx.tenantId, cleanViewerId, cleanBarrierIds],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'InformationBarrierPrincipal');
+      denied.add(row.barrier_id);
+    }
+    return denied;
   }
 
   public async countActiveBarriers(ctx: TenantContext): Promise<number> {
@@ -877,7 +993,13 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
                AND ibt.target_type = 'matter'
                AND ibt.target_id = m.id
                AND ib.status = 'active'
-          )
+          ),
+              opening_record_json = jsonb_set(
+                COALESCE(opening_record_json, '{}'::jsonb),
+                '{hasEthicalWallFlag}',
+                'true'::jsonb,
+                true
+              )
         WHERE m.tenant_id = $1
           AND m.id = ANY($2::text[])`,
       [ctx.tenantId, cleanIds],

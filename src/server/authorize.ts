@@ -23,6 +23,7 @@ import {
   type TenantContext,
   type TenantRegistry,
   type TenantRegistryEntry,
+  type ViewerBarrierContext,
 } from '@platform/core';
 import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
 import {
@@ -584,6 +585,7 @@ export function guardedRoute<
 export function authorizeResource(
   permissions: ResolvedPermissionSet,
   resource: AuthorizableResource | null | undefined,
+  barrierContext: ViewerBarrierContext,
 ): void {
   if (!resource) {
     throw new AuthorisationError({
@@ -598,7 +600,10 @@ export function authorizeResource(
   const matterRecord: MatterAccessRecord | null | undefined =
     'matter' in resource ? resource.matter : resource;
 
-  if (!matterRecord || !canAccessMatter(permissions, matterRecord)) {
+  if (
+    !matterRecord ||
+    !canAccessMatter(permissions, matterRecord, barrierContext)
+  ) {
     throw new AuthorisationError({
       code: 'FORBIDDEN',
       message: 'You do not have permission to access this matter.',

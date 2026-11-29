@@ -4218,7 +4218,9 @@ describe('External Document Store Integration (Sections 1–14)', () => {
         expect(barrierRes.matter?.hasEthicalWall).toBe(true);
 
         // R136 (a2): updateMatterConflictRecord also requires canPersonAccessMatter even when the user holds matter:edit (P-000006 is a fee earner with matter:edit who is outside openMatter's ethical wall)
-        expect(barrierRes.matter?.restrictedAccessUserIds).not.toContain('P-000006');
+        expect(barrierRes.matter?.restrictedAccessUserIds ?? []).not.toContain(
+          'P-000006',
+        );
         const matterEditButNotOnRestrictedMatterRes = await runAsStoreEmployee(
           'P-000006',
           async () =>

@@ -28,6 +28,19 @@ import {
   supersedeConfirmedKeyDate,
   syncReminderForConfirmedKeyDate,
 } from '@/server/rbacRuntime';
+import { createViewerBarrierContextInternal, toBarrierTargetKey } from '@platform/core';
+
+const noBarriersRecipientLookup = (
+  matterIds: readonly string[] = ['MAT-000200', 'MAT-STAFF-1', 'MAT-DELETED-OR-MISSING'],
+) => {
+  const coveredTargetKeys = matterIds.map((id) => toBarrierTargetKey('matter', id));
+  return (recipientPersonId: string) =>
+    createViewerBarrierContextInternal({
+      tenantId: 'tenant-nalf-test',
+      viewerId: recipientPersonId,
+      coveredTargetKeys,
+    });
+};
 
 const config = exampleConfig as unknown as KeyDatesConfig;
 
@@ -141,6 +154,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
         reminderStates: [],
         tasks: [],
         nextTaskId: () => 'TSK-1',
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/refused to run without tenantId/i);
   });
@@ -167,6 +181,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications,
       audit,
       nextTaskId: () => `TSK-REM-${taskSeq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(run90.evaluatedCount).toBe(1);
@@ -198,6 +213,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications,
       audit,
       nextTaskId: () => `TSK-REM-${taskSeq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(run90Repeat.stagesAdvancedCount).toBe(0);
     expect(tasks).toHaveLength(1);
@@ -228,6 +244,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications,
       audit,
       nextTaskId: () => `TSK-REM-${taskSeq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(run60.stagesAdvancedCount).toBe(1);
@@ -261,6 +278,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications,
       audit,
       nextTaskId: () => 'TSK-ESC-1',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(reminderStates[0]!.currentStageDaysBefore).toBe(30);
     expect(reminderStates[0]!.escalationLevel).toBe(0);
@@ -279,6 +297,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications,
       audit,
       nextTaskId: () => 'TSK-ESC-NEVER',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(esc1.escalationsTriggeredCount).toBe(1);
     expect(tasks).toHaveLength(1);
@@ -299,6 +318,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications,
       audit,
       nextTaskId: () => 'TSK-ESC-NEVER',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(esc2.escalationsTriggeredCount).toBe(1);
     expect(tasks).toHaveLength(1);
@@ -322,6 +342,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       teams,
       people,
       nextTaskId: () => 'TSK-PASTDUE',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(tasks).toHaveLength(1);
@@ -374,6 +395,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       nowIso: '2026-06-01T09:00:00Z',
       actorId: feeEarner.id,
       nextTaskId: () => `TSK-HANDOVER-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     const originalTaskId = syncedOrig.task!.id;
     expect(tasks).toHaveLength(1);
@@ -391,6 +413,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       people,
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     // Hand over the task to the replacement key date
@@ -407,6 +430,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       actorId: feeEarner.id,
       nextTaskId: () => `TSK-HANDOVER-${seq++}`,
       transferredFromKeyDateId: original.id,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(tasks).toHaveLength(1);
@@ -487,6 +511,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       people,
       notifications,
       nextTaskId: () => 'TSK-STAFF-REM',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(tasks[0]!.assignedPersonIds).toEqual(['P-LEAD']);
@@ -521,6 +546,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       actorId: 'P-LEAD',
       tenantId: 'tenant-nalf-test',
       nextTaskId: () => 'TSK-SHOULD-NOT-EXIST',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(syncRes?.task).toBeNull();
     expect(zeroTasks).toHaveLength(0);
@@ -541,6 +567,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications: zeroNotifications,
       audit: zeroAudit,
       nextTaskId: () => 'TSK-SHOULD-NOT-EXIST-2',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(zeroTasks).toHaveLength(0);
     expect(zeroNotifications).toHaveLength(0);
@@ -560,6 +587,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
         people,
         audit: zeroAudit,
         nextAuditId: () => 'AU-REASSIGN-DENIED',
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/does not have access to restricted matter/i);
 
@@ -588,6 +616,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       nowIso: '2026-06-02T08:00:00Z',
       actorId: 'P-LEAD',
       nextTaskId: () => 'TSK-MISSING-SHOULD-NOT-EXIST',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(missingSyncRes.task).toBeNull();
     expect(missingTasks).toHaveLength(0);
@@ -615,6 +644,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications: missingNotifications,
       audit: missingJobAudit,
       nextTaskId: () => 'TSK-MISSING-SHOULD-NOT-EXIST-2',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(missingTasks).toHaveLength(0);
     expect(missingNotifications).toHaveLength(0);
@@ -641,6 +671,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       notifications: missingNotifications,
       audit: missingJobAudit,
       nextTaskId: () => 'TSK-MISSING-SHOULD-NOT-EXIST-3',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(missingTasks).toHaveLength(0);
     expect(missingNotifications).toHaveLength(0);
@@ -683,6 +714,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       nowIso: '2026-06-02T08:00:00Z',
       actorId: 'P-LEAD',
       nextTaskId: () => 'TSK-NALF-NEW-001',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(crossTenantSync.task?.id).toBe('TSK-NALF-NEW-001');
     expect(otherTenantTask.title).toBe('Other Tenant Reminder Task');
@@ -721,6 +753,7 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
       people,
       audit: [],
       nextAuditId: () => 'AU-CROSS-REASSIGN',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(otherTenantTask.assignedTeamId).toBe('TM-LIT');
 

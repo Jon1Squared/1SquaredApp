@@ -6,11 +6,13 @@ import {
   BasicMergeEngine,
   canActorAccessGeneratedDocument,
   createDocumentStorageProvider,
+  createViewerBarrierContextInternal,
   expectedBlobContainerName,
   loadAndValidateTenantConfig,
   LocalTenantStorageProvider,
   resolveDocumentPermissions,
   TenantDocumentRepository,
+  toBarrierTargetKey,
 } from '@platform/core';
 import { isActionDenied } from '@/domain/actionResult';
 import {
@@ -337,12 +339,18 @@ describe('Host Document Generation Domain & Server Services', () => {
       isStaffMatter: true,
       restrictedAccessUserIds: ['P-OTHER'],
     };
+    const staffBarrierCovered = [toBarrierTargetKey('matter', 'M-STAFF-1')];
     expect(
       canActorAccessGeneratedDocument(
         { id: 'P-HYBRID-RISK', tenantId: cfg.tenantId, roles: [] },
         staffMatterDoc,
         [staffMatterSubject],
         cfg,
+        createViewerBarrierContextInternal({
+          tenantId: cfg.tenantId,
+          viewerId: 'P-HYBRID-RISK',
+          coveredTargetKeys: staffBarrierCovered,
+        }),
       ),
     ).toBe(false);
     expect(
@@ -351,6 +359,11 @@ describe('Host Document Generation Domain & Server Services', () => {
         staffMatterDoc,
         [staffMatterSubject],
         cfg,
+        createViewerBarrierContextInternal({
+          tenantId: cfg.tenantId,
+          viewerId: hybridActor.id,
+          coveredTargetKeys: staffBarrierCovered,
+        }),
       ),
     ).toBe(true);
 

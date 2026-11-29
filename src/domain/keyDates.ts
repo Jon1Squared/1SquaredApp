@@ -10,7 +10,10 @@
  *   `matter.restrictedAccessUserIds.includes(viewerId)`.
  */
 
-import { ALL_KEY_DATE_PERMISSIONS as CORE_ALL_KEY_DATE_PERMISSIONS } from '@platform/core';
+import {
+  ALL_KEY_DATE_PERMISSIONS as CORE_ALL_KEY_DATE_PERMISSIONS,
+  type ViewerBarrierContext,
+} from '@platform/core';
 import { canUserAccessMatter } from './employment';
 import {
   calculateLimitationDate,
@@ -621,10 +624,12 @@ export function isMatterRestrictedForKeyDates(
     | Pick<Matter, 'isStaffMatter' | 'restrictedAccessUserIds'>
     | null
     | undefined,
+  options?: { readonly hasActiveBarrier?: boolean },
 ): boolean {
   if (!matter) return false;
   return Boolean(
-    matter.isStaffMatter ||
+    options?.hasActiveBarrier ||
+      matter.isStaffMatter ||
       (matter as { hasEthicalWall?: boolean }).hasEthicalWall ||
       (Array.isArray(matter.restrictedAccessUserIds) &&
         matter.restrictedAccessUserIds.length > 0),
@@ -633,7 +638,7 @@ export function isMatterRestrictedForKeyDates(
 
 /**
  * Evaluates whether `viewer` can access a matter's key dates by delegating to
- * `canUserAccessMatter` (`src/domain/employment.ts`, ADR-0014).
+ * `canUserAccessMatter` (`src/domain/employment.ts`, ADR-0014, ADR 0044).
  */
 export function canViewerAccessMatterKeyDates(
   matter:
@@ -641,9 +646,10 @@ export function canViewerAccessMatterKeyDates(
     | null
     | undefined,
   viewerUserId: PersonId | Person | null | undefined,
-  viewerPerson?: Person | null,
-  people?: readonly Person[],
-  rbacOptions?: ResolvePersonPermissionsOptions,
+  viewerPerson: Person | null | undefined,
+  people: readonly Person[] | undefined,
+  rbacOptions: ResolvePersonPermissionsOptions | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   if (!matter || !matter.id) return false;
   if (!viewerUserId) return false;
@@ -661,6 +667,7 @@ export function canViewerAccessMatterKeyDates(
     people && !rbacOptions?.allPeople
       ? { ...rbacOptions, allPeople: people }
       : rbacOptions,
+    barrierContext,
   );
 }
 
@@ -865,6 +872,7 @@ export interface CreateOrProposeKeyDateInput {
   teams: readonly Team[];
   people?: readonly Person[];
   rbacOptions?: ResolvePersonPermissionsOptions;
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext;
   audit: AuditEntry[];
   nextAuditId: () => string;
 }
@@ -888,6 +896,7 @@ export function createOrProposeKeyDate(
     teams,
     people = [],
     rbacOptions,
+    getRecipientBarrierContext,
     audit,
     nextAuditId,
   } = input;
@@ -1074,6 +1083,7 @@ export function createOrProposeKeyDate(
           person,
           people,
           targetPersonRbac(pid),
+          getRecipientBarrierContext(pid),
         )
       ) {
         throw new Error(
@@ -1090,6 +1100,7 @@ export function createOrProposeKeyDate(
           undefined,
           people,
           targetPersonRbac(pid),
+          getRecipientBarrierContext(pid),
         )
       ) {
         throw new Error(
@@ -1429,6 +1440,7 @@ export function supersedeConfirmedKeyDate(params: {
   teams: readonly Team[];
   people?: readonly Person[];
   rbacOptions?: ResolvePersonPermissionsOptions;
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext;
   audit: AuditEntry[];
   nextAuditId: () => string;
 }): { supersededKeyDate: KeyDate; replacementKeyDate: KeyDate } {
@@ -1445,6 +1457,7 @@ export function supersedeConfirmedKeyDate(params: {
     teams,
     people = [],
     rbacOptions,
+    getRecipientBarrierContext,
     audit,
     nextAuditId,
   } = params;
@@ -1528,6 +1541,7 @@ export function supersedeConfirmedKeyDate(params: {
     teams,
     people,
     rbacOptions,
+    getRecipientBarrierContext,
     audit,
     nextAuditId,
   });
@@ -1694,6 +1708,7 @@ export function reassignKeyDateTeamAndOwners(params: {
   teams?: readonly Team[];
   people?: readonly Person[];
   rbacOptions?: ResolvePersonPermissionsOptions;
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext;
   audit: AuditEntry[];
   nextAuditId: () => string;
 }): KeyDate {
@@ -1711,6 +1726,7 @@ export function reassignKeyDateTeamAndOwners(params: {
     teams = [],
     people = [],
     rbacOptions,
+    getRecipientBarrierContext,
     audit,
     nextAuditId,
   } = params;
@@ -1770,6 +1786,7 @@ export function reassignKeyDateTeamAndOwners(params: {
             person,
             people,
             targetPersonRbac(pid),
+            getRecipientBarrierContext(pid),
           )
         ) {
           throw new Error(
@@ -1786,6 +1803,7 @@ export function reassignKeyDateTeamAndOwners(params: {
             undefined,
             people,
             targetPersonRbac(pid),
+            getRecipientBarrierContext(pid),
           )
         ) {
           throw new Error(
@@ -1815,6 +1833,7 @@ export function reassignKeyDateTeamAndOwners(params: {
             person,
             people,
             targetPersonRbac(pid),
+            getRecipientBarrierContext(pid),
           );
         })
       : [...keyDate.responsiblePersonIds];

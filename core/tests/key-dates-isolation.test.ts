@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
+  createViewerBarrierContextInternal,
   KEY_DATES_MIGRATION_0003,
   KEY_DATES_REMINDER_LAST_SKIPPED_REASON_MIGRATION_0004,
   resolveTenantFromVerifiedToken,
@@ -8,6 +9,7 @@ import {
   runTenantBackgroundJob,
   TenantKeyDateRepository,
   TenantMigrationRunner,
+  toBarrierTargetKey,
   validateTenantRegistry,
   type KeyDate,
   type TenantContext,
@@ -618,6 +620,9 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
     expect(orphanResolve.ok).toBe(false);
     expect(orphanResolve.error).toMatch(/Matter not found or restricted/i);
 
+    const coveredKdKeys = store.matters.map((m) =>
+      toBarrierTargetKey('matter', m.id),
+    );
     const diaryEntries = queryTeamDiaryEntries({
       viewer: staffPartner,
       query: {},
@@ -627,6 +632,11 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       matters: store.matters,
       people: store.people,
       teams: store.teams,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: staffCtx.tenantId,
+        viewerId: staffPartner.id,
+        coveredTargetKeys: coveredKdKeys,
+      }),
     });
     expect(diaryEntries.some((e) => e.keyDateId === orphanKd.id)).toBe(false);
 
@@ -638,6 +648,11 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       matters: store.matters,
       people: store.people,
       teams: store.teams,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: staffCtx.tenantId,
+        viewerId: unpermittedPartner.id,
+        coveredTargetKeys: coveredKdKeys,
+      }),
     });
     expect(exceptions.some((e) => e.keyDateId === orphanKd.id)).toBe(false);
 
@@ -649,6 +664,11 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       matters: store.matters,
       people: store.people,
       teams: store.teams,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: staffCtx.tenantId,
+        viewerId: staffPartner.id,
+        coveredTargetKeys: coveredKdKeys,
+      }),
     });
     const adminOrphanMatches = adminExceptions.filter(
       (e) => e.keyDateId === orphanKd.id,

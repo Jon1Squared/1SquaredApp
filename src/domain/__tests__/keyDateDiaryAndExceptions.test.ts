@@ -32,6 +32,17 @@ import {
   testTenantCtx,
 } from '@/server/testSupport/auditTestSupport';
 import { getMatterRepository } from '@/platform/tenantRuntime';
+import { createViewerBarrierContextInternal, toBarrierTargetKey } from '@platform/core';
+
+const unbarrieredCtxFor = (
+  viewerId: string,
+  mattersList: readonly Pick<Matter, 'id'>[],
+) =>
+  createViewerBarrierContextInternal({
+    tenantId: 'tenant-nalf-test',
+    viewerId,
+    coveredTargetKeys: mattersList.map((m) => toBarrierTargetKey('matter', m.id)),
+  });
 
 const config = exampleConfig as unknown as KeyDatesConfig;
 
@@ -157,6 +168,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: mattersForDiary,
       teams,
       people,
+      barrierContext: unbarrieredCtxFor((litFeeEarner).id, mattersForDiary),
     });
     expect(feeEarnerDefault.map((e) => e.keyDateId)).toEqual(['KD-LIT-1']);
 
@@ -169,6 +181,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: mattersForDiary,
       teams,
       people,
+      barrierContext: unbarrieredCtxFor((litFeeEarner).id, mattersForDiary),
     });
     expect(feeEarnerRequestOther).toHaveLength(0);
 
@@ -186,6 +199,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: mattersForDiary,
       teams,
       people,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, mattersForDiary),
     });
     expect(complianceBoth.map((e) => e.keyDateId)).toEqual([
       'KD-LIT-1',
@@ -206,6 +220,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: mattersForDiary,
       teams,
       people,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, mattersForDiary),
     });
     expect(awaitingOnly.map((e) => e.keyDateId)).toEqual(['KD-PROP-1']);
   });
@@ -261,6 +276,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [staffMatter]),
     });
     expect(unlistedResult).toHaveLength(0);
 
@@ -274,6 +290,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people,
+      barrierContext: unbarrieredCtxFor((authorisedStaffViewer).id, [staffMatter]),
     });
     expect(listedResult).toHaveLength(1);
     expect(listedResult[0]!.keyDateId).toBe('KD-STAFF-DIARY');
@@ -471,6 +488,12 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
         ],
         teams,
         people,
+        barrierContext: unbarrieredCtxFor((litFeeEarner).id, [
+          openLitMatterMissingReq,
+          closedMatterWithOpenDate,
+          activeMatter,
+          restrictedMatter,
+        ]),
       }),
     ).toHaveLength(0);
 
@@ -490,6 +513,12 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       ],
       teams,
       people,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [
+        openLitMatterMissingReq,
+        closedMatterWithOpenDate,
+        activeMatter,
+        restrictedMatter,
+      ]),
     });
 
     const allExpectedKinds: KeyDateExceptionKind[] = [
@@ -551,7 +580,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       canUserAccessMatter(
         staffMatter,
         privilegedComplianceUser.id,
-        privilegedComplianceUser,
+        privilegedComplianceUser, undefined, unbarrieredCtxFor(privilegedComplianceUser.id, [staffMatter])
       ),
     ).toBe(true);
     expect(
@@ -559,7 +588,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
         staffMatter,
         privilegedComplianceUser.id,
         privilegedComplianceUser,
-        allTestPeople,
+        allTestPeople, undefined, unbarrieredCtxFor(privilegedComplianceUser.id, [staffMatter])
       ),
     ).toBe(true);
 
@@ -568,7 +597,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       canUserAccessMatter(
         staffMatter,
         riskComplianceUser.id,
-        riskComplianceUser,
+        riskComplianceUser, undefined, unbarrieredCtxFor(riskComplianceUser.id, [staffMatter])
       ),
     ).toBe(false);
     expect(
@@ -576,7 +605,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
         staffMatter,
         riskComplianceUser.id,
         riskComplianceUser,
-        allTestPeople,
+        allTestPeople, undefined, unbarrieredCtxFor(riskComplianceUser.id, [staffMatter])
       ),
     ).toBe(false);
 
@@ -621,6 +650,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people: allTestPeople,
+      barrierContext: unbarrieredCtxFor((privilegedComplianceUser).id, [staffMatter]),
     });
     expect(privDiary.some((e) => e.keyDateId === staffKeyDate.id)).toBe(true);
 
@@ -633,6 +663,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people: allTestPeople,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [staffMatter]),
     });
     expect(unprivDiary.some((e) => e.keyDateId === staffKeyDate.id)).toBe(false);
 
@@ -645,6 +676,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people: allTestPeople,
+      barrierContext: unbarrieredCtxFor((privilegedComplianceUser).id, [staffMatter]),
     });
     expect(privExceptions.some((e) => e.matterId === staffMatter.id)).toBe(true);
     // R99 & R115: restricted_matter_no_permitted_assignee is reported to permitted viewer when reminder was skipped due to no permitted assignees, and NOT duplicated as reminder_escalated_unacknowledged
@@ -695,6 +727,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people: [...allTestPeople, adminViewer],
+      barrierContext: unbarrieredCtxFor((adminViewer).id, [staffMatter]),
     });
     const orphanMatches = adminOrphanExceptions.filter(
       (e) => e.keyDateId === orphanKeyDate.id,
@@ -719,6 +752,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people: allTestPeople,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [staffMatter]),
     });
     expect(
       nonAdminOrphanExceptions.some((e) => e.keyDateId === orphanKeyDate.id),
@@ -733,6 +767,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       matters: [staffMatter],
       teams,
       people: allTestPeople,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [staffMatter]),
     });
     expect(unprivExceptions.some((e) => e.matterId === staffMatter.id)).toBe(false);
 
@@ -778,6 +813,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       teams,
       people: allTestPeople,
       values: valuesBeforeRename as never,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [matterWithCustomStatusId]),
     });
     const exAfter = computeKeyDateExceptions({
       viewer: riskComplianceUser,
@@ -788,6 +824,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       teams,
       people: allTestPeople,
       values: valuesAfterRename as never,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [matterWithCustomStatusId]),
     });
     expect(exAfter).toEqual(exBefore);
     expect(exAfter.some((e) => e.kind === 'matter_missing_required_date')).toBe(
@@ -815,6 +852,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
       teams,
       people: allTestPeople,
       values: valuesBeforeRename as never,
+      barrierContext: unbarrieredCtxFor((riskComplianceUser).id, [matterWithLegacyLabelOnly]),
     });
     expect(
       exLegacyLabel.some(
@@ -1045,7 +1083,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
           unlistedAdmin.id,
           unlistedAdmin,
           [unlistedAdmin, unlistedMp],
-          { config: { rbac: customRbac as never }, tenantId: 'not-a-law-firm' },
+          { config: { rbac: customRbac as never }, tenantId: 'not-a-law-firm' }, unbarrieredCtxFor(unlistedAdmin.id, [staffMatter])
         ),
       ).toBe(false);
       expect(
@@ -1054,7 +1092,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
           unlistedMp.id,
           unlistedMp,
           [unlistedAdmin, unlistedMp],
-          { config: { rbac: customRbac as never }, tenantId: 'not-a-law-firm' },
+          { config: { rbac: customRbac as never }, tenantId: 'not-a-law-firm' }, unbarrieredCtxFor(unlistedMp.id, [staffMatter])
         ),
       ).toBe(false);
 
@@ -1064,7 +1102,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
           staffMatter,
           unlistedAdmin.id,
           unlistedAdmin,
-          [unlistedAdmin],
+          [unlistedAdmin], undefined, unbarrieredCtxFor(unlistedAdmin.id, [staffMatter])
         ),
       ).toThrow(/RBAC_CONFIG_REQUIRED/);
       expect(() =>
@@ -1072,7 +1110,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
           staffMatter,
           unlistedMp.id,
           unlistedMp,
-          [unlistedMp],
+          [unlistedMp], undefined, unbarrieredCtxFor(unlistedMp.id, [staffMatter])
         ),
       ).toThrow(/RBAC_CONFIG_REQUIRED/);
 
@@ -1086,6 +1124,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
         matters: [staffMatter],
         people: [unlistedAdmin, unlistedMp],
         teams,
+        barrierContext: unbarrieredCtxFor((unlistedAdmin).id, [staffMatter]),
       });
       expect(adminDiary).toHaveLength(0);
 
@@ -1097,6 +1136,7 @@ describe('Team Diary & Compliance Exceptions (§5, §6)', () => {
         matters: [staffMatter],
         people: [unlistedAdmin, unlistedMp],
         teams,
+        barrierContext: unbarrieredCtxFor((unlistedMp).id, [staffMatter]),
       });
       expect(mpExceptions).toHaveLength(0);
     } finally {

@@ -23,6 +23,8 @@ import {
   computeAdditiveTemplateDiff,
   computeTenantLibraryScaleStatuses,
   executeUserMatterDocumentOperation,
+  extractEffectiveBarrierAllowedUserIds,
+  isViewerNamedMatterParticipant,
   linkExistingMatterFolderJob,
   loadAndValidateTenantConfig,
   normaliseDocumentStoreError,
@@ -51,12 +53,14 @@ import {
   type DocumentStoreErrorCode,
   type DocumentStoreItem,
   type DocumentStoreListPage,
+  type InformationBarrierRecord,
   type LibraryScopeScaleStatus,
   type MatterDocumentLocationRecord,
   type MatterFolderTemplatesConfig,
   type MatterRoutingSubject,
   type PermissionKey,
   type ProvisioningAccessContext,
+  type RbacConfiguration,
   type ResolvedMatterFolderTemplate,
   type TenantConfiguration,
   type TenantContext,
@@ -66,9 +70,11 @@ import { toMatterAccessSubject } from '@/domain/documentGeneration';
 import { resolveEmployeeRoles } from '@/domain/homeConfig';
 import { personDisplayName } from '@/domain/names';
 import {
+  canPersonAccessMatter,
   getActiveActorSession,
   resolvePersonPermissions,
 } from './rbacRuntime';
+import { loadEffectiveTenantRbacConfig } from './serviceSupport';
 import { buildDefaultOrgStructure } from '@/domain/orgStructure';
 import type {
   ChoiceValue,
@@ -84,6 +90,7 @@ import {
   getActiveTenantRawBaseConfig,
   getCatalogueRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getMatterRepository,
   getPartyRepository,
   isNonLiveDemoEnvironment,
@@ -378,6 +385,10 @@ export function buildMatterRoutingSubject(
   store: DocStoreCatalogueView = EMPTY_DOC_STORE_CATALOGUE_VIEW,
   people: readonly Person[] = [],
   organisations: readonly Organisation[] = [],
+  activeBarriers: readonly Pick<
+    InformationBarrierRecord,
+    'status' | 'principals'
+  >[] = [],
 ): MatterRoutingSubject {
   const orgDept = matter.owningDepartmentId
     ? store.orgStructure.departments.find(
@@ -435,6 +446,12 @@ export function buildMatterRoutingSubject(
     statusLower.includes('archived') ||
     Boolean(matter.closedAt);
 
+  const activeOnly = activeBarriers.filter((b) => b.status === 'active');
+  const hasActiveInformationBarrier = activeOnly.length > 0;
+  const barrierEffectiveAllowedUserIds = hasActiveInformationBarrier
+    ? extractEffectiveBarrierAllowedUserIds(activeOnly)
+    : undefined;
+
   return {
     matterId: matter.id,
     matterNumber: matter.matterNumber || matter.id,
@@ -447,7 +464,15 @@ export function buildMatterRoutingSubject(
     workTypeId: matter.workTypeSubcategoryId || matter.practiceAreaId,
     practiceAreaId: matter.practiceAreaId,
     workTypeCode: matter.typeBadge || 'MAT',
-    isRestricted: Boolean(matter.isStaffMatter || matter.hasEthicalWall),
+    isRestricted: Boolean(
+      matter.isStaffMatter || (matter.restrictedAccessUserIds?.length ?? 0) > 0,
+    ),
+    ...(hasActiveInformationBarrier
+      ? {
+          hasActiveInformationBarrier: true,
+          barrierEffectiveAllowedUserIds,
+        }
+      : {}),
     restrictedAccessUserIds: matter.restrictedAccessUserIds ?? [],
     owningTeamMemberIds,
     matterTeamMemberIds,
@@ -805,8 +830,17 @@ export async function ensureMatterDocumentStoreProvisioned(
     matterId,
   );
 
-  const matterOrgs = await loadOrganisationsForMatters(ctx, [matter]);
-  const subject = buildMatterRoutingSubject(matter, store, people, matterOrgs);
+  const [matterOrgs, activeBarriers] = await Promise.all([
+    loadOrganisationsForMatters(ctx, [matter]),
+    getInformationBarrierRepository().listActiveBarriersForMatter(ctx, matter.id),
+  ]);
+  const subject = buildMatterRoutingSubject(
+    matter,
+    store,
+    people,
+    matterOrgs,
+    activeBarriers,
+  );
   if (existing.length === 0) {
     const provisioned = await provisionMatterDocumentsJob({
       ctx,
@@ -920,10 +954,17 @@ export async function retryMatterDocumentProvisioning(
     throw new Error(`Matter "${matterId}" not found.`);
   }
 
-  const accessCheck = checkMatterAccessForActor(user, matter, teams, config);
+  const accessCheck = await checkMatterAccessForActor(
+    ctx,
+    user,
+    matter,
+    teams,
+    config,
+  );
   const permSet = new Set(grantedPermissions);
   const canRetry =
     accessCheck.canAccess &&
+    !accessCheck.hasActiveInformationBarrier &&
     (!accessCheck.isRestricted ||
       accessCheck.isOnRestrictedAllowlist ||
       permSet.has('matter:restricted:access')) &&
@@ -949,7 +990,13 @@ export async function retryMatterDocumentProvisioning(
   }
 
   const matterOrgs = await loadOrganisationsForMatters(ctx, [matter]);
-  const subject = buildMatterRoutingSubject(matter, store, people, matterOrgs);
+  const subject = buildMatterRoutingSubject(
+    matter,
+    store,
+    people,
+    matterOrgs,
+    accessCheck.activeBarriers,
+  );
   const res = await provisionMatterDocumentsJob({
     ctx,
     deps,
@@ -1005,10 +1052,18 @@ export async function linkExistingMatterDocumentFolder(params: {
     throw new Error(`Matter "${params.matterId}" not found.`);
   }
 
-  const accessCheck = checkMatterAccessForActor(user, matter, teams, config);
+  const accessCheck = await checkMatterAccessForActor(
+    ctx,
+    user,
+    matter,
+    teams,
+    config,
+  );
   const permSet = new Set(grantedPermissions);
   const canLink =
     accessCheck.canAccess &&
+    (!accessCheck.hasActiveInformationBarrier ||
+      accessCheck.isOnRestrictedAllowlist) &&
     (!accessCheck.isRestricted ||
       accessCheck.isOnRestrictedAllowlist ||
       permSet.has('matter:restricted:access')) &&
@@ -1036,7 +1091,13 @@ export async function linkExistingMatterDocumentFolder(params: {
   }
 
   const matterOrgs = await loadOrganisationsForMatters(ctx, [matter]);
-  const subject = buildMatterRoutingSubject(matter, store, people, matterOrgs);
+  const subject = buildMatterRoutingSubject(
+    matter,
+    store,
+    people,
+    matterOrgs,
+    accessCheck.activeBarriers,
+  );
   return linkExistingMatterFolderJob({
     ctx,
     deps,
@@ -1081,8 +1142,17 @@ export async function syncMatterLifecycleToDocumentStore(params: {
     return { locations: [], jobs: [] };
   }
 
-  const matterOrgs = await loadOrganisationsForMatters(ctx, [matter]);
-  const subject = buildMatterRoutingSubject(matter, store, people, matterOrgs);
+  const [matterOrgs, activeBarriers] = await Promise.all([
+    loadOrganisationsForMatters(ctx, [matter]),
+    getInformationBarrierRepository().listActiveBarriersForMatter(ctx, matter.id),
+  ]);
+  const subject = buildMatterRoutingSubject(
+    matter,
+    store,
+    people,
+    matterOrgs,
+    activeBarriers,
+  );
   if (params.event === 'closed') {
     return closeMatterFolderJob({ ctx, deps, subject });
   }
@@ -1182,11 +1252,17 @@ export function syncMatterLifecycleOnSaveSync(params: {
     );
     let event: 'updated' | 'closed' | 'reopened' = 'updated';
     try {
+      const activeBarriers =
+        await getInformationBarrierRepository().listActiveBarriersForMatter(
+          ctx,
+          params.matter.id,
+        );
       const subject = buildMatterRoutingSubject(
         params.matter,
         store,
         people,
         organisations,
+        activeBarriers,
       );
       const prevClosed = params.previousMatter
         ? buildMatterRoutingSubject(
@@ -1194,6 +1270,7 @@ export function syncMatterLifecycleOnSaveSync(params: {
             store,
             people,
             organisations,
+            activeBarriers,
           ).isClosed
         : false;
       event =
@@ -1274,28 +1351,46 @@ export function syncMatterLifecycleOnSaveSync(params: {
   return runPromise;
 }
 
-function checkMatterAccessForActor(
+async function checkMatterAccessForActor(
+  ctx: TenantContext,
   user: Person,
   matter: Matter,
   teams: Team[],
   config: TenantConfiguration,
-): {
+): Promise<{
   canAccess: boolean;
   isRestricted: boolean;
+  hasActiveInformationBarrier: boolean;
   isOnRestrictedAllowlist: boolean;
-} {
+  activeBarriers: InformationBarrierRecord[];
+}> {
   const roles = resolveEmployeeRoles(user, teams);
-  const isRestricted = Boolean(matter.isStaffMatter || matter.hasEthicalWall);
-  const allowlist = new Set(
-    [
-      ...(matter.restrictedAccessUserIds ?? []),
-      matter.responsiblePartnerId,
-      matter.supervisingPartnerId,
-      matter.leadFeeEarnerId,
-      ...(matter.teamMemberIds ?? []),
-    ].filter((x): x is string => Boolean(x)),
+  const barrierRepo = getInformationBarrierRepository();
+  const [activeBarriersMap, barrierContext] = await Promise.all([
+    barrierRepo.listActiveBarriersForMatterIds(ctx, [matter.id]),
+    barrierRepo.listBarrierContextForTargets(ctx, user.id, {
+      matterIds: [matter.id],
+    }),
+  ]);
+  const activeBarriers = activeBarriersMap.get(matter.id) ?? [];
+  const hasActiveInformationBarrier = activeBarriers.length > 0;
+  const isRestricted = Boolean(
+    matter.isStaffMatter || (matter.restrictedAccessUserIds?.length ?? 0) > 0,
   );
-  const isOnRestrictedAllowlist = isRestricted && allowlist.has(user.id);
+  const effectiveBarrierAllowed = hasActiveInformationBarrier
+    ? extractEffectiveBarrierAllowedUserIds(activeBarriers)
+    : [];
+  const hasExplicitMatterAllowList =
+    Array.isArray(matter.restrictedAccessUserIds) &&
+    matter.restrictedAccessUserIds.length > 0;
+  const isOnRestrictedAllowlist = hasActiveInformationBarrier
+    ? effectiveBarrierAllowed.includes(user.id)
+    : isRestricted &&
+      Boolean(
+        hasExplicitMatterAllowList
+          ? matter.restrictedAccessUserIds!.includes(user.id)
+          : isViewerNamedMatterParticipant(matter, user.id),
+      );
   const subject = toMatterAccessSubject(matter);
 
   const activeActorSession = getActiveActorSession();
@@ -1312,18 +1407,18 @@ function checkMatterAccessForActor(
       permissionOverrides: user.permissionOverrides ?? null,
       documentPermissions: user.documentPermissions,
     },
-    subject
-      ? {
-          ...subject,
-          restrictedAccessUserIds: isRestricted
-            ? Array.from(allowlist)
-            : (matter.restrictedAccessUserIds ?? []),
-        }
-      : null,
+    subject,
     config,
+    barrierContext,
   );
 
-  return { canAccess, isRestricted, isOnRestrictedAllowlist };
+  return {
+    canAccess,
+    isRestricted,
+    hasActiveInformationBarrier,
+    isOnRestrictedAllowlist,
+    activeBarriers,
+  };
 }
 
 /**
@@ -1372,18 +1467,26 @@ export async function browseMatterDocumentStoreFolder(params: {
   }
 
   // 1. Check 1Squared RBAC + matter access FIRST before any Entra check, location read, or provisioning/seeding!
-  const accessCheck = checkMatterAccessForActor(user, matter, teams, config);
+  const accessCheck = await checkMatterAccessForActor(
+    ctx,
+    user,
+    matter,
+    teams,
+    config,
+  );
   const permSet = new Set(grantedPermissions);
   const hasViewPerm = permSet.has('document:view');
+  const blockedByBarrier =
+    accessCheck.hasActiveInformationBarrier && !accessCheck.isOnRestrictedAllowlist;
   const blockedByRestricted =
     accessCheck.isRestricted &&
     !accessCheck.isOnRestrictedAllowlist &&
     !permSet.has('matter:restricted:access');
 
-  if (!hasViewPerm || blockedByRestricted || !accessCheck.canAccess) {
+  if (!hasViewPerm || blockedByBarrier || blockedByRestricted || !accessCheck.canAccess) {
     const denyReason = !hasViewPerm
       ? 'rbac_denied'
-      : blockedByRestricted
+      : blockedByBarrier || blockedByRestricted
         ? 'restricted_matter_denied'
         : 'matter_access_denied';
     await deps.repository.appendAuditEvent(
@@ -1420,7 +1523,13 @@ export async function browseMatterDocumentStoreFolder(params: {
   }
 
   const matterOrgs = await loadOrganisationsForMatters(ctx, [matter]);
-  const subject = buildMatterRoutingSubject(matter, store, people, matterOrgs);
+  const subject = buildMatterRoutingSubject(
+    matter,
+    store,
+    people,
+    matterOrgs,
+    accessCheck.activeBarriers,
+  );
 
   if (!ctx.entraObjectId) {
     const [existingLocs, existingJobs] = await Promise.all([
@@ -1629,7 +1738,13 @@ export async function uploadMatterStoreDocument(params: {
     config.documentStores?.[0]?.sharepoint?.libraries?.[0]?.libraryId ??
     'default';
 
-  const accessCheck = checkMatterAccessForActor(user, matter, teams, config);
+  const accessCheck = await checkMatterAccessForActor(
+    ctx,
+    user,
+    matter,
+    teams,
+    config,
+  );
   const provider = deps.getProvider(fallbackStoreId);
 
   return executeUserMatterDocumentOperation(
@@ -1640,6 +1755,7 @@ export async function uploadMatterStoreDocument(params: {
       matterId: matter.id,
       canAccessMatterIn1Squared: accessCheck.canAccess,
       isRestrictedMatter: accessCheck.isRestricted,
+      hasActiveInformationBarrier: accessCheck.hasActiveInformationBarrier,
       isUserOnRestrictedAllowlist: accessCheck.isOnRestrictedAllowlist,
       storeId: fallbackStoreId,
       libraryId: fallbackLibraryId,
@@ -1717,7 +1833,13 @@ export async function downloadMatterStoreDocument(params: {
     config.documentStores?.[0]?.sharepoint?.libraries?.[0]?.libraryId ??
     'default';
 
-  const accessCheck = checkMatterAccessForActor(user, matter, teams, config);
+  const accessCheck = await checkMatterAccessForActor(
+    ctx,
+    user,
+    matter,
+    teams,
+    config,
+  );
   const provider = deps.getProvider(fallbackStoreId);
 
   const dl = await executeUserMatterDocumentOperation(
@@ -1728,6 +1850,7 @@ export async function downloadMatterStoreDocument(params: {
       matterId: matter.id,
       canAccessMatterIn1Squared: accessCheck.canAccess,
       isRestrictedMatter: accessCheck.isRestricted,
+      hasActiveInformationBarrier: accessCheck.hasActiveInformationBarrier,
       isUserOnRestrictedAllowlist: accessCheck.isOnRestrictedAllowlist,
       storeId: fallbackStoreId,
       libraryId: fallbackLibraryId,
@@ -1822,7 +1945,13 @@ export async function mutateMatterStoreItem(params: {
     config.documentStores?.[0]?.sharepoint?.libraries?.[0]?.libraryId ??
     'default';
 
-  const accessCheck = checkMatterAccessForActor(user, matter, teams, config);
+  const accessCheck = await checkMatterAccessForActor(
+    ctx,
+    user,
+    matter,
+    teams,
+    config,
+  );
   const provider = deps.getProvider(fallbackStoreId);
 
   const permMap = {
@@ -1848,6 +1977,7 @@ export async function mutateMatterStoreItem(params: {
       matterId: matter.id,
       canAccessMatterIn1Squared: accessCheck.canAccess,
       isRestrictedMatter: accessCheck.isRestricted,
+      hasActiveInformationBarrier: accessCheck.hasActiveInformationBarrier,
       isUserOnRestrictedAllowlist: accessCheck.isOnRestrictedAllowlist,
       storeId: fallbackStoreId,
       libraryId: fallbackLibraryId,
@@ -1966,10 +2096,69 @@ export interface DocumentStoresAdminDashboardData {
   reconciliationFindings: DocumentReconciliationFindingRecord[];
   recentJobs: DocumentLifecycleJobRecord[];
   recentAuditEvents: DocumentStoreAuditEventRecord[];
+  hiddenRestrictedCount?: number;
   permissions: {
     canConfigureStores: boolean;
     canConfigureTemplates: boolean;
     canReviewAccess: boolean;
+  };
+}
+
+async function buildActorMatterVisibilityPredicate(
+  ctx: TenantContext,
+  actor: Person,
+  people: readonly Person[],
+  teams: readonly Team[],
+  candidateMatterIds: readonly (string | null | undefined)[],
+  preloadedMatters?: readonly Matter[],
+): Promise<(matterId: string | null | undefined) => boolean> {
+  const uniqueIds = Array.from(
+    new Set(
+      candidateMatterIds
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter(Boolean),
+    ),
+  );
+  if (uniqueIds.length === 0) {
+    return () => true;
+  }
+  const activeSession = getActiveActorSession();
+  const tokenRoles =
+    activeSession && activeSession.personId === actor.id
+      ? activeSession.tokenRoles
+      : undefined;
+  const [matters, barrierContext, rbacConfig] = await Promise.all([
+    preloadedMatters
+      ? Promise.resolve(preloadedMatters)
+      : getMatterRepository().listMattersByIds<Matter>(ctx, uniqueIds, {
+          includeRestricted: true,
+        }),
+    getInformationBarrierRepository().listBarrierContextForTargets(
+      ctx,
+      actor.id,
+      { matterIds: uniqueIds },
+    ),
+    loadEffectiveTenantRbacConfig(ctx),
+  ]);
+  const matterById = new Map(matters.map((m) => [m.id, m]));
+  return (rawMatterId) => {
+    const cleanId = typeof rawMatterId === 'string' ? rawMatterId.trim() : '';
+    if (!cleanId) return true;
+    const matter = matterById.get(cleanId);
+    if (!matter) return false;
+    return canPersonAccessMatter(
+      matter,
+      actor.id,
+      actor,
+      {
+        allPeople: people,
+        teams,
+        tokenRoles,
+        tokenRolesActorId: actor.id,
+        config: { rbac: rbacConfig },
+      },
+      barrierContext,
+    );
   };
 }
 
@@ -1978,12 +2167,13 @@ export async function getDocumentStoresAdminDashboard(
   options?: BuildTenantContextOptions,
 ): Promise<DocumentStoresAdminDashboardData> {
   const baseCfg = getActiveTenantConfiguration();
-  const { ctx, store, grantedPermissions } = await buildTenantContextForUser(
-    userId,
-    undefined,
-    baseCfg,
-    options,
-  );
+  const { ctx, store, user, grantedPermissions, people, teams } =
+    await buildTenantContextForUser(
+      userId,
+      undefined,
+      baseCfg,
+      options,
+    );
   assertAdminPermissionAndMfa(ctx, grantedPermissions, [
     'document_store:configure',
     'document_template:configure',
@@ -2017,6 +2207,35 @@ export async function getDocumentStoresAdminDashboard(
     repo.listLifecycleJobs(ctx),
     repo.listAuditEvents(ctx, { limit: 40 }),
   ]);
+
+  const canSeeMatter = await buildActorMatterVisibilityPredicate(
+    ctx,
+    user,
+    people,
+    teams,
+    [
+      ...reconciliationFindings.map((f) => f.matterId),
+      ...allJobs.map((j) => j.matterId),
+      ...recentAuditEvents.map((e) => e.matterId),
+    ],
+  );
+  const visibleFindings = reconciliationFindings.filter((f) =>
+    canSeeMatter(f.matterId),
+  );
+  const visibleJobsAll = allJobs.filter((j) => canSeeMatter(j.matterId));
+  const visibleAuditEvents = recentAuditEvents.filter((e) =>
+    canSeeMatter(e.matterId),
+  );
+  const hiddenMatterIdsSet = new Set<string>();
+  for (const f of reconciliationFindings) {
+    if (f.matterId && !canSeeMatter(f.matterId)) hiddenMatterIdsSet.add(f.matterId);
+  }
+  for (const j of allJobs) {
+    if (j.matterId && !canSeeMatter(j.matterId)) hiddenMatterIdsSet.add(j.matterId);
+  }
+  for (const e of recentAuditEvents) {
+    if (e.matterId && !canSeeMatter(e.matterId)) hiddenMatterIdsSet.add(e.matterId);
+  }
 
   return {
     config: {
@@ -2053,9 +2272,10 @@ export async function getDocumentStoresAdminDashboard(
       workTypes,
     },
     libraryScaleStatuses,
-    reconciliationFindings,
-    recentJobs: allJobs.slice(0, 30),
-    recentAuditEvents,
+    reconciliationFindings: visibleFindings,
+    recentJobs: visibleJobsAll.slice(0, 30),
+    recentAuditEvents: visibleAuditEvents,
+    hiddenRestrictedCount: hiddenMatterIdsSet.size,
     permissions: {
       canConfigureStores: permSet.has('document_store:configure'),
       canConfigureTemplates: permSet.has('document_template:configure'),
@@ -2361,9 +2581,10 @@ export async function applyAdminTemplateAdditionsToOpenMatters(
   job: DocumentLifecycleJobRecord;
   updatedMatterCount: number;
   addedFoldersByMatterId: Record<string, string[]>;
+  hiddenRestrictedCount: number;
 }> {
   const baseCfg = getActiveTenantConfiguration();
-  const { ctx, store, grantedPermissions, people, organisations } =
+  const { ctx, store, user, grantedPermissions, people, organisations, teams } =
     await buildTenantContextForUser(
       userId,
       undefined,
@@ -2378,9 +2599,23 @@ export async function applyAdminTemplateAdditionsToOpenMatters(
 
   const deps = buildLifecycleDependencies(ctx, store, config, people);
   const allMatters = await getMatterRepository().listAllMattersUnfiltered<Matter>(ctx);
-  const matterOrgs = await loadOrganisationsForMatters(ctx, allMatters);
+  const [matterOrgs, activeBarriersByMatterId] = await Promise.all([
+    loadOrganisationsForMatters(ctx, allMatters),
+    getInformationBarrierRepository().listActiveBarriersForMatterIds(
+      ctx,
+      allMatters.map((m) => m.id),
+    ),
+  ]);
   const openSubjects = allMatters
-    .map((m) => buildMatterRoutingSubject(m, store, people, matterOrgs))
+    .map((m) =>
+      buildMatterRoutingSubject(
+        m,
+        store,
+        people,
+        matterOrgs,
+        activeBarriersByMatterId.get(m.id) ?? [],
+      ),
+    )
     .filter((s) => !s.isClosed);
 
   const res = await applyTemplateAdditionsToOpenMattersJob({
@@ -2389,10 +2624,29 @@ export async function applyAdminTemplateAdditionsToOpenMatters(
     openMatterSubjects: openSubjects,
   });
 
+  const canSeeMatter = await buildActorMatterVisibilityPredicate(
+    ctx,
+    user,
+    people,
+    teams,
+    Object.keys(res.addedFoldersByMatterId),
+    allMatters,
+  );
+  const filteredAddedFoldersByMatterId: Record<string, string[]> = {};
+  let hiddenRestrictedCount = 0;
+  for (const [mId, folders] of Object.entries(res.addedFoldersByMatterId)) {
+    if (canSeeMatter(mId)) {
+      filteredAddedFoldersByMatterId[mId] = folders;
+    } else {
+      hiddenRestrictedCount += 1;
+    }
+  }
+
   return {
     job: res.job,
-    updatedMatterCount: Object.keys(res.addedFoldersByMatterId).length,
-    addedFoldersByMatterId: res.addedFoldersByMatterId,
+    updatedMatterCount: Object.keys(filteredAddedFoldersByMatterId).length,
+    addedFoldersByMatterId: filteredAddedFoldersByMatterId,
+    hiddenRestrictedCount,
   };
 }
 
@@ -2406,18 +2660,20 @@ export async function runAdminDocumentReconciliationScan(params: {
 }): Promise<{
   findings: DocumentReconciliationFindingRecord[];
   remediatedCount: number;
+  hiddenRestrictedCount: number;
 }> {
   const baseCfg = getActiveTenantConfiguration();
-  const { ctx, store, grantedPermissions, people } = await buildTenantContextForUser(
-    params.userId ?? '',
-    undefined,
-    baseCfg,
-    {
-      session: params.session,
-      mfaVerified: params.mfaVerified,
-      correlationId: params.correlationId,
-    },
-  );
+  const { ctx, store, user, grantedPermissions, people, teams } =
+    await buildTenantContextForUser(
+      params.userId ?? '',
+      undefined,
+      baseCfg,
+      {
+        session: params.session,
+        mfaVerified: params.mfaVerified,
+        correlationId: params.correlationId,
+      },
+    );
   assertAdminPermissionAndMfa(ctx, grantedPermissions, [
     'document_access:review',
   ]);
@@ -2425,7 +2681,7 @@ export async function runAdminDocumentReconciliationScan(params: {
   const config = await loadActiveDocumentTenantConfig(ctx, repo);
 
   const deps = buildLifecycleDependencies(ctx, store, config, people);
-  return reconcileDocumentStorePermissionsJob({
+  const res = await reconcileDocumentStorePermissionsJob({
     ctx,
     deps: {
       repository: deps.repository,
@@ -2437,6 +2693,29 @@ export async function runAdminDocumentReconciliationScan(params: {
     autoRemediate: params.autoRemediate,
     triggerEvent: 'admin.access_review.manual_scan',
   });
+
+  const canSeeMatter = await buildActorMatterVisibilityPredicate(
+    ctx,
+    user,
+    people,
+    teams,
+    res.findings.map((f) => f.matterId),
+  );
+  const visibleFindings: DocumentReconciliationFindingRecord[] = [];
+  let hiddenRestrictedCount = 0;
+  for (const finding of res.findings) {
+    if (canSeeMatter(finding.matterId)) {
+      visibleFindings.push(finding);
+    } else {
+      hiddenRestrictedCount += 1;
+    }
+  }
+
+  return {
+    findings: visibleFindings,
+    remediatedCount: res.remediatedCount,
+    hiddenRestrictedCount,
+  };
 }
 
 export async function remediateAdminReconciliationFinding(params: {
@@ -2447,20 +2726,39 @@ export async function remediateAdminReconciliationFinding(params: {
   correlationId?: string;
 }): Promise<DocumentReconciliationFindingRecord> {
   const baseCfg = getActiveTenantConfiguration();
-  const { ctx, store, grantedPermissions, people } = await buildTenantContextForUser(
-    params.userId ?? '',
-    undefined,
-    baseCfg,
-    {
-      session: params.session,
-      mfaVerified: params.mfaVerified,
-      correlationId: params.correlationId,
-    },
-  );
+  const { ctx, store, user, grantedPermissions, people, teams } =
+    await buildTenantContextForUser(
+      params.userId ?? '',
+      undefined,
+      baseCfg,
+      {
+        session: params.session,
+        mfaVerified: params.mfaVerified,
+        correlationId: params.correlationId,
+      },
+    );
   assertAdminPermissionAndMfa(ctx, grantedPermissions, [
     'document_access:review',
   ]);
   const repo = getRepositorySingleton();
+  const existingFinding = await repo.getReconciliationFindingById(
+    ctx,
+    params.findingId,
+  );
+  if (existingFinding?.matterId) {
+    const canSeeMatter = await buildActorMatterVisibilityPredicate(
+      ctx,
+      user,
+      people,
+      teams,
+      [existingFinding.matterId],
+    );
+    if (!canSeeMatter(existingFinding.matterId)) {
+      throw createAccessDeniedError(
+        'DOCUMENT_ACCESS_DENIED: You do not have permission to remediate findings for this matter.',
+      );
+    }
+  }
   const config = await loadActiveDocumentTenantConfig(ctx, repo);
 
   const deps = buildLifecycleDependencies(ctx, store, config, people);

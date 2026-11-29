@@ -13,6 +13,7 @@ import {
   type GlobalSearchEntityType,
   type GlobalSearchResponse,
   type IdentityVerificationOutcome,
+  type InformationBarrierStatus,
   type IntakeEvidenceArtifactRef,
   type MatterNumberingConfig,
   type MoneyOnAccountConfiguration,
@@ -224,6 +225,16 @@ import {
   getPmsRepository,
   resolveCurrentTenantContext,
 } from '@/platform/tenantRuntime';
+import {
+  createInformationBarrierRecord,
+  getInformationBarrierDetailForActor,
+  liftInformationBarrierRecord,
+  listInformationBarriersForActor,
+  updateInformationBarrierRecord,
+  type CreateInformationBarrierInput,
+  type LiftInformationBarrierInput,
+  type UpdateInformationBarrierInput,
+} from '@/server/informationBarrierServices';
 import { guardedAction } from '@/server/authorize';
 import { createVerifiedSessionActorFromEntraSession } from '@/server/entraAuth';
 import type { PermissionKey, RbacConfiguration } from '@/domain/rbac';
@@ -2595,6 +2606,68 @@ export async function saveMoneyOnAccountConfigAction(
         tenantCtx: actor.tenantContext,
       },
     );
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function listInformationBarriersAction(options?: {
+  readonly status?: InformationBarrierStatus | 'all';
+  readonly limit?: number;
+}) {
+  return guardedAction('listInformationBarriersAction', async (actor) =>
+    listInformationBarriersForActor(actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+      ...(options?.status !== undefined ? { status: options.status } : {}),
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    }),
+  );
+}
+
+export async function getInformationBarrierDetailAction(barrierId: string) {
+  return guardedAction('getInformationBarrierDetailAction', async (actor) =>
+    getInformationBarrierDetailForActor(barrierId, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    }),
+  );
+}
+
+export async function createInformationBarrierAction(
+  input: CreateInformationBarrierInput,
+) {
+  return guardedAction('createInformationBarrierAction', async (actor) => {
+    const res = await createInformationBarrierRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function updateInformationBarrierAction(
+  input: UpdateInformationBarrierInput,
+) {
+  return guardedAction('updateInformationBarrierAction', async (actor) => {
+    const res = await updateInformationBarrierRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function liftInformationBarrierAction(
+  input: LiftInformationBarrierInput,
+) {
+  return guardedAction('liftInformationBarrierAction', async (actor) => {
+    const res = await liftInformationBarrierRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
     revalidateAll();
     return res;
   });

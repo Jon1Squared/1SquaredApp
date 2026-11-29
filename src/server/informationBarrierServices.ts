@@ -1,0 +1,2890 @@
+import 'server-only';
+
+/**
+ * Host Server Services for Information Barriers (`src/server/informationBarrierServices.ts`, ADR 0044, S1-09a).
+ *
+ * Extracted S1-14 module: must never import `./services` or `@/server/services`.
+ *
+ * Implements:
+ * - Strict `S1-D12` matter barrier creation, editing, lifting, and Decision 8 governance masking.
+ * - Decision 7 strict separation: `admin` is refused (`FORBIDDEN`) on all barrier reads/writes and
+ *   receives only the masked aggregate `{ activeBarrierCount }` on Administration.
+ * - Decision 9 single compliance approver validation (`barrier:manage` active employee, self-approval allowed).
+ * - Explicit `S1-09a` matter-only target gate (`BARRIER_TARGET_TYPE_NOT_ENABLED_YET`).
+ * - `#21` conflict-decision transactional barrier creation/sync.
+ * - `#23` legacy `liftMatterRestriction(..., 'ethical_wall')` delegation + `R898` migrated-wall cleanup.
+ * - `#24` pending internal email/Teams outbox cancellation in-TX, Decision 10 SharePoint lifecycle sync,
+ *   and `#35` immediate post-commit Outlook calendar event removal.
+ */
+
+import {
+  createViewerBarrierContextInternal,
+  evaluateBarriersListForViewer,
+  extractEffectiveBarrierAllowedUserIds,
+  toBarrierTargetKey,
+  type FirmAuditEntryInput,
+  type FirmAuditEntryRecord,
+  type InformationBarrierPrincipalEffect,
+  type InformationBarrierRecord,
+  type InformationBarrierSourceKind,
+  type InformationBarrierStatus,
+  type InformationBarrierTargetRef,
+  type InformationBarrierTargetType,
+  type RbacConfiguration,
+  type ResolvedPermissionSet,
+  type TenantConfiguration,
+  type TenantContext,
+  type TenantSqlClient,
+  type ViewerBarrierContext,
+  type ViewerTargetBarrierEvaluation,
+} from '@platform/core';
+import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
+import { isWorkingAtFirm } from '@/domain/employment';
+import { personDisplayName } from '@/domain/names';
+import type {
+  AuditEntry,
+  ConflictCheckMatch,
+  Enquiry,
+  Matter,
+  Person,
+  Quote,
+  Task,
+  Team,
+} from '@/domain/types';
+import type { GraphCalendarAdapter } from '@/domain/keyDateCalendarSync';
+import {
+  getActiveTenantConfiguration,
+  getAuditRepository,
+  getChasingRepository,
+  getEvidenceArtifactRepository,
+  getHrAndRbacRepository,
+  getInformationBarrierRepository,
+  getIntakeCheckRepository,
+  getIntakeQuoteRepository,
+  getKeyDateRepository,
+  getMatterRepository,
+  getMoneyOnAccountRepository,
+  getOutboxRepository,
+  getRateOverrideRepository,
+  getRegisterRepository,
+  getTaskWorkflowRepository,
+} from '@/platform/tenantRuntime';
+import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
+import {
+  getTestEntraSessionOverride,
+  type VerifiedEntraSessionPayload,
+} from './entraAuth';
+import { syncKeyDateCalendarsForMatterIds } from './keyDateCalendarSyncService';
+import {
+  AuthorisationError,
+  canPersonAccessMatter,
+  getActiveActorSession,
+  hasEmployeePermission,
+  resolvePersonPermissionSet,
+} from './rbacRuntime';
+import {
+  loadEffectiveTenantRbacConfig,
+  loadStaffPeople,
+  resolveDefaultServiceTenantContext,
+} from './serviceSupport';
+
+export const BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE =
+  'BARRIER_TARGET_TYPE_NOT_ENABLED_YET' as const;
+export const BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE =
+  'Client (person or organisation) and document information barriers will be enabled in S1-09b. Place barriers on matters only.';
+export const SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE =
+  'SELF_DENIAL_OVERRIDE_FORBIDDEN' as const;
+export const BARRIER_MASKED_TARGET_LABEL =
+  'Restricted target — outside your allow-list' as const;
+export const MIGRATED_NO_APPROVER_LABEL =
+  'Migrated, no approver recorded' as const;
+
+export interface BarrierServiceCallOptions {
+  readonly tenantCtx?: TenantContext | null;
+  readonly session?: VerifiedEntraSessionPayload | null;
+  readonly mfaVerified?: boolean;
+  readonly correlationId?: string;
+  readonly calendarAdapter?: GraphCalendarAdapter;
+}
+
+export interface InformationBarrierTargetView {
+  readonly targetType: InformationBarrierTargetType;
+  readonly targetId: string;
+  readonly isAccessible: boolean;
+  readonly displayLabel: string;
+  readonly matterNumber: string | null;
+  readonly addedByPersonId: string;
+  readonly addedAt: string;
+}
+
+export interface InformationBarrierPrincipalView {
+  readonly personId: string;
+  readonly displayName: string;
+  readonly effect: InformationBarrierPrincipalEffect;
+  readonly addedByPersonId: string;
+  readonly addedAt: string;
+  readonly note: string | null;
+}
+
+export interface InformationBarrierView {
+  readonly id: string;
+  readonly name: string;
+  readonly reason: string;
+  readonly status: InformationBarrierStatus;
+  readonly sourceKind: InformationBarrierSourceKind;
+  readonly sourceMatterId: string | null;
+  readonly sourceConflictMatchId: string | null;
+  readonly approvedByPersonId: string | null;
+  readonly approvedByDisplayName: string;
+  readonly approvedAt: string | null;
+  readonly createdByPersonId: string;
+  readonly createdAt: string;
+  readonly updatedByPersonId: string;
+  readonly updatedAt: string;
+  readonly liftedByPersonId: string | null;
+  readonly liftedByDisplayName: string | null;
+  readonly liftedAt: string | null;
+  readonly liftReason: string | null;
+  readonly rowVersion: number;
+  readonly targets: readonly InformationBarrierTargetView[];
+  readonly principals: readonly InformationBarrierPrincipalView[];
+  readonly allowCount: number;
+  readonly denyCount: number;
+  readonly targetCount: number;
+}
+
+export interface InformationBarrierPrincipalInput {
+  readonly personId: string;
+  readonly effect: InformationBarrierPrincipalEffect;
+  readonly note?: string | null;
+}
+
+export interface CreateInformationBarrierInput {
+  readonly name: string;
+  readonly reason: string;
+  readonly approvedByPersonId: string;
+  readonly targets: readonly InformationBarrierTargetRef[];
+  readonly principals: readonly InformationBarrierPrincipalInput[];
+  readonly sourceKind?: Exclude<InformationBarrierSourceKind, 'migrated_ethical_wall'>;
+  readonly sourceMatterId?: string | null;
+  readonly sourceConflictMatchId?: string | null;
+}
+
+export interface UpdateInformationBarrierInput {
+  readonly barrierId: string;
+  readonly expectedRowVersion: number;
+  readonly name: string;
+  readonly reason: string;
+  readonly approvedByPersonId?: string | null;
+  readonly targets: readonly InformationBarrierTargetRef[];
+  readonly principals: readonly InformationBarrierPrincipalInput[];
+}
+
+export interface LiftInformationBarrierInput {
+  readonly barrierId: string;
+  readonly expectedRowVersion: number;
+  readonly liftReason: string;
+}
+
+export type BarrierServiceFailure =
+  | ActionDenied
+  | {
+      readonly ok: false;
+      readonly denied?: false;
+      readonly code: string;
+      readonly status?: number;
+      readonly message: string;
+      readonly error: string;
+    };
+
+export interface BarriersManagementBootstrapData {
+  readonly barriers: readonly InformationBarrierView[];
+  readonly activeEmployees: ReadonlyArray<{
+    readonly id: string;
+    readonly displayName: string;
+    readonly jobTitle: string;
+  }>;
+  readonly eligibleApprovers: ReadonlyArray<{
+    readonly id: string;
+    readonly displayName: string;
+    readonly jobTitle: string;
+  }>;
+  readonly accessibleMatters: ReadonlyArray<{
+    readonly id: string;
+    readonly matterNumber: string;
+    readonly title: string;
+    readonly hasEthicalWall: boolean;
+  }>;
+  readonly canManage: boolean;
+  readonly mfaVerified: boolean;
+}
+
+export interface SyncConflictDecisionBarrierTxInput {
+  readonly sourceMatterId: string;
+  readonly sourceConflictMatchId: string;
+  readonly name?: string;
+  readonly reason: string;
+  readonly approvedByPersonId?: string | null;
+  readonly actorId: string;
+  readonly targets?: readonly InformationBarrierTargetRef[];
+  readonly allowPersonIds: readonly string[];
+  readonly denyPersonIds?: readonly string[];
+  readonly people: readonly Person[];
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration;
+  readonly tenantCfg: TenantConfiguration;
+}
+
+function makeCodedBarrierError(
+  code: string,
+  message: string,
+  status?: number,
+): Error & { code: string; status?: number; statusCode?: number } {
+  const err = new Error(`${code}: ${message}`) as Error & {
+    code: string;
+    status?: number;
+    statusCode?: number;
+  };
+  err.code = code;
+  if (status !== undefined) {
+    err.status = status;
+    err.statusCode = status;
+  }
+  return err;
+}
+
+function failBarrierService(
+  code: string,
+  message: string,
+  status?: number,
+): BarrierServiceFailure {
+  if (code === 'MFA_REQUIRED' || code === 'FORBIDDEN' || code === 'UNAUTHENTICATED') {
+    return buildActionDenied(code, message);
+  }
+  return {
+    ok: false,
+    code,
+    ...(status !== undefined ? { status } : {}),
+    message,
+    error: `${code}: ${message}`,
+  };
+}
+
+/**
+ * Target-scoped barrier hydration helper (`R889`) — never loads tenant-wide barriers.
+ */
+export async function hydrateViewerBarrierContext(
+  ctx: TenantContext,
+  viewerId: string,
+  matterIds: readonly string[],
+): Promise<ViewerBarrierContext> {
+  return getInformationBarrierRepository().listBarrierContextForTargets(
+    ctx,
+    viewerId,
+    { matterIds },
+  );
+}
+
+/**
+ * In-transaction target-scoped barrier hydration helper (`R889`).
+ */
+export async function hydrateViewerBarrierContextInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  viewerId: string,
+  matterIds: readonly string[],
+): Promise<ViewerBarrierContext> {
+  return getInformationBarrierRepository().listBarrierContextForTargetsInTx(
+    tx,
+    ctx,
+    viewerId,
+    { matterIds },
+  );
+}
+
+/**
+ * Explicit `S1-09a` scope gate: only `'matter'` targets are permitted in this slice.
+ * Refuses `'person'`, `'organisation'`, `'document'` (or unknown target types) with
+ * `BARRIER_TARGET_TYPE_NOT_ENABLED_YET`.
+ */
+export function validateMatterOnlyBarrierTargets(
+  targets: readonly InformationBarrierTargetRef[],
+): InformationBarrierTargetRef[] {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    throw makeCodedBarrierError(
+      'BARRIER_TARGET_INVALID',
+      'At least one matter target is required for an information barrier.',
+      400,
+    );
+  }
+  const seen = new Set<string>();
+  const cleaned: InformationBarrierTargetRef[] = [];
+  for (const target of targets) {
+    if (!target || target.targetType !== 'matter') {
+      throw makeCodedBarrierError(
+        BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
+        BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE,
+        400,
+      );
+    }
+    const cleanId = typeof target.targetId === 'string' ? target.targetId.trim() : '';
+    if (!cleanId) {
+      throw makeCodedBarrierError(
+        'BARRIER_TARGET_INVALID',
+        'Every matter target must supply a valid matter ID.',
+        400,
+      );
+    }
+    if (!seen.has(cleanId)) {
+      seen.add(cleanId);
+      cleaned.push({ targetType: 'matter', targetId: cleanId });
+    }
+  }
+  return cleaned;
+}
+
+function validateAndNormalisePrincipals(
+  principals: readonly InformationBarrierPrincipalInput[],
+): InformationBarrierPrincipalInput[] {
+  if (!Array.isArray(principals)) {
+    throw makeCodedBarrierError(
+      'BARRIER_PRINCIPAL_INVALID',
+      'Principals must be an array.',
+      400,
+    );
+  }
+  const effectsByPerson = new Map<string, InformationBarrierPrincipalInput>();
+  for (const p of principals) {
+    const cleanPersonId = typeof p?.personId === 'string' ? p.personId.trim() : '';
+    if (!cleanPersonId) {
+      throw makeCodedBarrierError(
+        'BARRIER_PRINCIPAL_INVALID',
+        'Every barrier principal must specify a personId.',
+        400,
+      );
+    }
+    if (p.effect !== 'allow' && p.effect !== 'deny') {
+      throw makeCodedBarrierError(
+        'BARRIER_PRINCIPAL_INVALID',
+        `Invalid principal effect for "${cleanPersonId}".`,
+        400,
+      );
+    }
+    const prev = effectsByPerson.get(cleanPersonId);
+    if (prev && prev.effect !== p.effect) {
+      throw makeCodedBarrierError(
+        'BARRIER_PRINCIPAL_INVALID',
+        `Person "${cleanPersonId}" cannot appear on both the allow and deny lists of the same barrier.`,
+        400,
+      );
+    }
+    if (!prev) {
+      effectsByPerson.set(cleanPersonId, {
+        personId: cleanPersonId,
+        effect: p.effect,
+        note: p.note?.trim() || null,
+      });
+    }
+  }
+  return Array.from(effectsByPerson.values());
+}
+
+async function loadBarrierActorContext(
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+) {
+  const ctx = resolveDefaultServiceTenantContext(null, actorId, {
+    tenantCtx: options?.tenantCtx,
+    session: options?.session,
+    correlationId: options?.correlationId,
+  });
+  const tenantCfg = getActiveTenantConfiguration();
+  const [people, teams, rbacConfig] = await Promise.all([
+    loadStaffPeople(ctx),
+    getHrAndRbacRepository().listAllTeams<Team>(ctx),
+    loadEffectiveTenantRbacConfig(ctx, undefined, tenantCfg),
+  ]);
+  const actor = people.find((p) => p.id === actorId && !p.mergedIntoId) ?? null;
+  if (!actor || !actor.isEmployee) {
+    throw new AuthorisationError({
+      code: 'UNAUTHENTICATED',
+      message: 'Signed-in employee record is required for information barrier operations.',
+      tenantId: ctx.tenantId,
+      correlationId: ctx.correlationId,
+      actorUserId: actorId || 'anonymous',
+    });
+  }
+  const activeSession = getActiveActorSession();
+  const verifiedActorSession = activeSession?.verifiedSession as
+    | VerifiedEntraSessionPayload
+    | undefined;
+  const matchingExplicitCtx =
+    options?.tenantCtx && options.tenantCtx.actorId === actor.id
+      ? options.tenantCtx
+      : null;
+  const effectiveTokenRoles =
+    matchingExplicitCtx?.actorRoles ??
+    (activeSession?.personId === actor.id ? activeSession.tokenRoles : undefined);
+  const effectiveMfa =
+    options?.mfaVerified ??
+    (matchingExplicitCtx
+      ? matchingExplicitCtx.mfaVerified === true
+      : options?.session
+        ? options.session.mfaVerified === true
+        : activeSession?.personId === actor.id
+          ? (activeSession.mfaVerified ??
+              verifiedActorSession?.mfaVerified ??
+              false) === true
+          : ctx.mfaVerified === true);
+
+  const permSet = resolvePersonPermissionSet(actor, {
+    allPeople: people,
+    teams,
+    tokenRoles: effectiveTokenRoles,
+    tokenRolesActorId: actor.id,
+    mfaVerified: effectiveMfa,
+    ...(matchingExplicitCtx ? { context: matchingExplicitCtx } : {}),
+    config: { ...tenantCfg, rbac: rbacConfig },
+  });
+
+  const effectiveCtx: TenantContext =
+    ctx.mfaVerified === effectiveMfa ? ctx : { ...ctx, mfaVerified: effectiveMfa };
+
+  return {
+    ctx: effectiveCtx,
+    tenantCfg,
+    actor,
+    people,
+    teams,
+    rbacConfig,
+    tokenRoles: effectiveTokenRoles,
+    mfaVerified: effectiveMfa,
+    permSet,
+  };
+}
+
+function isEligibleApproverPerson(
+  person: Person,
+  people: readonly Person[],
+  teams: readonly Team[],
+  tenantCfg: TenantConfiguration,
+  rbacConfig: RbacConfiguration,
+): boolean {
+  if (!person.isEmployee || person.mergedIntoId || !isWorkingAtFirm(person)) {
+    return false;
+  }
+  const perms = resolvePersonPermissionSet(person, {
+    allPeople: people,
+    teams,
+    mfaVerified: true,
+    config: { ...tenantCfg, rbac: rbacConfig },
+  });
+  return perms.permissions.has('barrier:manage');
+}
+
+function validateApproverIdOrThrow(
+  approverId: string,
+  people: readonly Person[],
+  teams: readonly Team[],
+  tenantCfg: TenantConfiguration,
+  rbacConfig: RbacConfiguration,
+): string {
+  const cleanId = approverId.trim();
+  const candidate = people.find((p) => p.id === cleanId);
+  if (
+    !candidate ||
+    !isEligibleApproverPerson(candidate, people, teams, tenantCfg, rbacConfig)
+  ) {
+    throw makeCodedBarrierError(
+      'BARRIER_APPROVER_INVALID',
+      'Approver must be an active Risk & Compliance or Managing Partner employee with barrier:manage permission.',
+      400,
+    );
+  }
+  return candidate.id;
+}
+
+function checkActorDeniedOnBarrier(
+  barrier: InformationBarrierRecord,
+  actorId: string,
+): boolean {
+  return barrier.principals.some(
+    (p) => p.personId === actorId && p.effect === 'deny',
+  );
+}
+
+async function buildBarrierViewsForViewer(params: {
+  ctx: TenantContext;
+  actor: Person;
+  people: readonly Person[];
+  teams: readonly Team[];
+  rbacConfig: RbacConfiguration;
+  tokenRoles?: readonly string[];
+  barriers: readonly InformationBarrierRecord[];
+}): Promise<InformationBarrierView[]> {
+  const { ctx, actor, people, teams, rbacConfig, tokenRoles, barriers } = params;
+  if (barriers.length === 0) return [];
+
+  const peopleById = new Map(people.map((p) => [p.id, p]));
+  const referencedMatterIds = Array.from(
+    new Set(
+      barriers.flatMap((b) =>
+        b.targets
+          .filter((t) => t.targetType === 'matter')
+          .map((t) => t.targetId),
+      ),
+    ),
+  );
+
+  const [matters, viewerBarrierCtx] = await Promise.all([
+    referencedMatterIds.length > 0
+      ? getMatterRepository().listMattersByIds<Matter>(ctx, referencedMatterIds, {
+          includeRestricted: true,
+        })
+      : Promise.resolve([] as Matter[]),
+    referencedMatterIds.length > 0
+      ? hydrateViewerBarrierContext(ctx, actor.id, referencedMatterIds)
+      : Promise.resolve(
+          getInformationBarrierRepository().listBarrierContextForTargets(
+            ctx,
+            actor.id,
+            {},
+          ),
+        ),
+  ]);
+  const matterById = new Map(matters.map((m) => [m.id, m]));
+  const formatPerson = (personId: string | null | undefined): string => {
+    if (!personId) return '';
+    const p = peopleById.get(personId);
+    return p ? personDisplayName(p) : personId;
+  };
+
+  return barriers.map((b) => {
+    const targets: InformationBarrierTargetView[] = b.targets.map((t) => {
+      if (t.targetType !== 'matter') {
+        return {
+          targetType: t.targetType,
+          targetId: t.targetId,
+          isAccessible: false,
+          displayLabel: BARRIER_MASKED_TARGET_LABEL,
+          matterNumber: null,
+          addedByPersonId: t.addedByPersonId,
+          addedAt: t.addedAt,
+        };
+      }
+      const m = matterById.get(t.targetId);
+      const isAccessible = Boolean(
+        m &&
+          canPersonAccessMatter(
+            m,
+            actor.id,
+            actor,
+            {
+              allPeople: people,
+              teams,
+              tokenRoles,
+              tokenRolesActorId: actor.id,
+              config: { rbac: rbacConfig },
+            },
+            viewerBarrierCtx,
+          ),
+      );
+      if (!isAccessible || !m) {
+        return {
+          targetType: t.targetType,
+          targetId: t.targetId,
+          isAccessible: false,
+          displayLabel: BARRIER_MASKED_TARGET_LABEL,
+          matterNumber: null,
+          addedByPersonId: t.addedByPersonId,
+          addedAt: t.addedAt,
+        };
+      }
+      return {
+        targetType: t.targetType,
+        targetId: t.targetId,
+        isAccessible: true,
+        displayLabel:
+          [m.matterNumber, m.title].filter(Boolean).join(' — ') || m.id,
+        matterNumber: m.matterNumber ?? null,
+        addedByPersonId: t.addedByPersonId,
+        addedAt: t.addedAt,
+      };
+    });
+
+    const principals: InformationBarrierPrincipalView[] = b.principals.map((p) => ({
+      personId: p.personId,
+      displayName: formatPerson(p.personId),
+      effect: p.effect,
+      addedByPersonId: p.addedByPersonId,
+      addedAt: p.addedAt,
+      note: p.note,
+    }));
+
+    return {
+      id: b.id,
+      name: b.name,
+      reason: b.reason,
+      status: b.status,
+      sourceKind: b.sourceKind,
+      sourceMatterId: b.sourceMatterId,
+      sourceConflictMatchId: b.sourceConflictMatchId,
+      approvedByPersonId: b.approvedByPersonId,
+      approvedByDisplayName: b.approvedByPersonId
+        ? formatPerson(b.approvedByPersonId)
+        : MIGRATED_NO_APPROVER_LABEL,
+      approvedAt: b.approvedAt,
+      createdByPersonId: b.createdByPersonId,
+      createdAt: b.createdAt,
+      updatedByPersonId: b.updatedByPersonId,
+      updatedAt: b.updatedAt,
+      liftedByPersonId: b.liftedByPersonId,
+      liftedByDisplayName: b.liftedByPersonId
+        ? formatPerson(b.liftedByPersonId)
+        : null,
+      liftedAt: b.liftedAt,
+      liftReason: b.liftReason,
+      rowVersion: b.rowVersion,
+      targets,
+      principals,
+      allowCount: principals.filter((p) => p.effect === 'allow').length,
+      denyCount: principals.filter((p) => p.effect === 'deny').length,
+      targetCount: targets.length,
+    };
+  });
+}
+
+async function triggerPostCommitBarrierSideEffects(params: {
+  ctx: TenantContext;
+  actorId: string;
+  affectedMatterIds: readonly string[];
+  previousMattersById?: ReadonlyMap<string, Matter>;
+  options?: BarrierServiceCallOptions;
+}): Promise<{ calendarSyncWarning?: string }> {
+  const { ctx, actorId, affectedMatterIds, previousMattersById, options } = params;
+  const cleanIds = Array.from(
+    new Set(affectedMatterIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (cleanIds.length === 0) return {};
+
+  const session =
+    options?.session ??
+    (getActiveActorSession()?.verifiedSession as VerifiedEntraSessionPayload | undefined) ??
+    getTestEntraSessionOverride() ??
+    undefined;
+
+  if (session) {
+    try {
+      const updatedMatters = await getMatterRepository().listMattersByIds<Matter>(
+        ctx,
+        cleanIds,
+        { includeRestricted: true },
+      );
+      for (const matter of updatedMatters) {
+        const previousMatter = previousMattersById?.get(matter.id) ?? {
+          ...matter,
+          hasEthicalWall: !matter.hasEthicalWall,
+        };
+        try {
+          await syncMatterLifecycleOnSaveSync({
+            matter,
+            previousMatter,
+            userId: actorId,
+            session,
+            correlationId: `${ctx.correlationId}-bar-${matter.id}`,
+          });
+        } catch (err) {
+          const code = (err as { code?: string })?.code ?? 'unavailable';
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'barrier.sharepoint_lifecycle_sync_failed',
+              tenantId: ctx.tenantId,
+              correlationId: ctx.correlationId,
+              matterId: matter.id,
+              code,
+            }),
+          );
+        }
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? 'unavailable';
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'barrier.sharepoint_matter_load_failed',
+          tenantId: ctx.tenantId,
+          correlationId: ctx.correlationId,
+          code,
+        }),
+      );
+    }
+  }
+
+  try {
+    return await syncKeyDateCalendarsForMatterIds(ctx, cleanIds, {
+      ...(options?.calendarAdapter ? { adapter: options.calendarAdapter } : {}),
+    });
+  } catch (err) {
+    const code = (err as { code?: string })?.code ?? 'unavailable';
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'barrier.calendar_sync_failed',
+        tenantId: ctx.tenantId,
+        correlationId: ctx.correlationId,
+        code,
+      }),
+    );
+    return {};
+  }
+}
+
+function mapBarrierWriteErrorToFailure(err: unknown): BarrierServiceFailure {
+  const coded = err as { code?: string; status?: number; message?: string };
+  const code = coded?.code ?? '';
+  if (
+    code === 'TENANT_CONFIG_MISMATCH' ||
+    code === 'TENANCY_FORGERY_DETECTED' ||
+    code === 'TENANCY_ACTOR_MISMATCH'
+  ) {
+    throw err;
+  }
+  if (code === 'MFA_REQUIRED' || code === 'FORBIDDEN' || code === 'UNAUTHENTICATED') {
+    return buildActionDenied(
+      code,
+      coded.message || 'You are not authorised to perform this information barrier action.',
+    );
+  }
+  const knownCodes = new Set([
+    BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
+    SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+    'BARRIER_CONCURRENCY_CONFLICT',
+    'BARRIER_ALREADY_LIFTED',
+    'BARRIER_NOT_FOUND',
+    'BARRIER_TARGET_INVALID',
+    'BARRIER_PRINCIPAL_INVALID',
+    'BARRIER_APPROVER_INVALID',
+    'BARRIER_VALIDATION_ERROR',
+    'VALIDATION_ERROR',
+  ]);
+  if (knownCodes.has(code)) {
+    return failBarrierService(
+      code,
+      coded.message || 'Information barrier operation failed validation.',
+      coded.status ?? 400,
+    );
+  }
+  return failBarrierService(
+    'BARRIER_ERROR',
+    'Unable to complete the requested information barrier operation.',
+    500,
+  );
+}
+
+/**
+ * Lists barriers for `Risk & Compliance` / `Managing Partner` (`barrier:view`).
+ * Strictly omits any barrier where the viewer holds an explicit `'deny'` principal (Decision 8),
+ * masks protected matter targets outside the viewer's allow-list (`Restricted target — outside your allow-list`),
+ * and refuses `admin` without `barrier:view` (Decision 7).
+ */
+export async function listInformationBarriersForActor(
+  actorId: string,
+  options?: BarrierServiceCallOptions & {
+    readonly status?: InformationBarrierStatus | 'all';
+    readonly limit?: number;
+    readonly offset?: number;
+  },
+): Promise<{ readonly ok: true; readonly barriers: readonly InformationBarrierView[] } | BarrierServiceFailure> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    if (!actorCtx.permSet.permissions.has('barrier:view')) {
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You need "barrier:view" permission (Risk & Compliance or Managing Partner) to view information barriers.',
+      );
+    }
+
+    const repo = getInformationBarrierRepository();
+    const rawBarriers = await repo.listBarriers(actorCtx.ctx, {
+      status: options?.status ?? 'all',
+      limit: options?.limit,
+      offset: options?.offset,
+    });
+    const deniedIds = await repo.listDeniedBarrierIdsForViewer(
+      actorCtx.ctx,
+      actorCtx.actor.id,
+      rawBarriers.map((b) => b.id),
+    );
+    const nonDeniedBarriers = rawBarriers.filter((b) => !deniedIds.has(b.id));
+    const views = await buildBarrierViewsForViewer({
+      ctx: actorCtx.ctx,
+      actor: actorCtx.actor,
+      people: actorCtx.people,
+      teams: actorCtx.teams,
+      rbacConfig: actorCtx.rbacConfig,
+      tokenRoles: actorCtx.tokenRoles,
+      barriers: nonDeniedBarriers,
+    });
+    return { ok: true, barriers: views };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * Fetches detail for a single barrier (`barrier:view`).
+ * Refuses `admin` (`FORBIDDEN`) and any actor with `effect = 'deny'` (`SELF_DENIAL_OVERRIDE_FORBIDDEN`).
+ */
+export async function getInformationBarrierDetailForActor(
+  barrierId: string,
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<{ readonly ok: true; readonly barrier: InformationBarrierView } | BarrierServiceFailure> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    if (!actorCtx.permSet.permissions.has('barrier:view')) {
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You need "barrier:view" permission (Risk & Compliance or Managing Partner) to view information barriers.',
+      );
+    }
+    const repo = getInformationBarrierRepository();
+    const barrier = await repo.getBarrierById(actorCtx.ctx, barrierId);
+    if (!barrier) {
+      return failBarrierService(
+        'BARRIER_NOT_FOUND',
+        `Information barrier "${barrierId}" was not found.`,
+        404,
+      );
+    }
+    if (checkActorDeniedOnBarrier(barrier, actorCtx.actor.id)) {
+      return failBarrierService(
+        SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+        'You are explicitly denied by this information barrier and cannot view or administer it.',
+        403,
+      );
+    }
+    const [view] = await buildBarrierViewsForViewer({
+      ctx: actorCtx.ctx,
+      actor: actorCtx.actor,
+      people: actorCtx.people,
+      teams: actorCtx.teams,
+      rbacConfig: actorCtx.rbacConfig,
+      tokenRoles: actorCtx.tokenRoles,
+      barriers: [barrier],
+    });
+    return { ok: true, barrier: view! };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * Decision 7 Admin masked active count only (`Active information barriers: N`).
+ * Returns strictly `{ ok: true, activeBarrierCount }` — zero barrier IDs, names, reasons, targets, or principals.
+ */
+export async function getActiveInformationBarrierCountForAdmin(
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<{ readonly ok: true; readonly activeBarrierCount: number } | BarrierServiceFailure> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    const hasAccess =
+      actorCtx.permSet.permissions.has('admin:access') ||
+      actorCtx.permSet.permissions.has('barrier:view');
+    if (!hasAccess) {
+      if (actorCtx.permSet.mfaPendingPermissions.has('admin:access')) {
+        return buildActionDenied(
+          'MFA_REQUIRED',
+          'Multi-factor authentication (MFA) is required to access Administration.',
+        );
+      }
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You need "admin:access" or "barrier:view" permission to view the active barrier count.',
+      );
+    }
+    const activeBarrierCount = await getInformationBarrierRepository().countActiveBarriers(
+      actorCtx.ctx,
+    );
+    return { ok: true, activeBarrierCount };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * Creates a manual or conflict-decision matter barrier (`barrier:manage` + MFA).
+ */
+export async function createInformationBarrierRecord(
+  input: CreateInformationBarrierInput,
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly barrier: InformationBarrierView;
+      readonly calendarSyncWarning?: string;
+    }
+  | BarrierServiceFailure
+> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    if (!actorCtx.permSet.permissions.has('barrier:manage')) {
+      if (actorCtx.permSet.mfaPendingPermissions.has('barrier:manage')) {
+        return buildActionDenied(
+          'MFA_REQUIRED',
+          'Multi-factor authentication (MFA) is required to create an information barrier.',
+        );
+      }
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You do not have permission (barrier:manage) to create information barriers.',
+      );
+    }
+
+    const targets = validateMatterOnlyBarrierTargets(input.targets);
+    const principals = validateAndNormalisePrincipals(input.principals);
+    const approverId = validateApproverIdOrThrow(
+      input.approvedByPersonId ?? '',
+      actorCtx.people,
+      actorCtx.teams,
+      actorCtx.tenantCfg,
+      actorCtx.rbacConfig,
+    );
+    const cleanName = (input.name ?? '').trim();
+    const cleanReason = (input.reason ?? '').trim();
+    if (!cleanName || !cleanReason) {
+      return failBarrierService(
+        'BARRIER_VALIDATION_ERROR',
+        'Information barrier name and compliance reason are required.',
+        400,
+      );
+    }
+
+    const targetMatterIds = targets.map((t) => t.targetId);
+    const prevMatters = await getMatterRepository().listMattersByIds<Matter>(
+      actorCtx.ctx,
+      targetMatterIds,
+      { includeRestricted: true },
+    );
+    const prevMattersById = new Map(prevMatters.map((m) => [m.id, m]));
+
+    const repo = getInformationBarrierRepository();
+    const created = await repo.withTenantTransaction(actorCtx.ctx, async (tx) => {
+      const record = await repo.createBarrierInTx(tx, actorCtx.ctx, {
+        name: cleanName,
+        reason: cleanReason,
+        sourceKind: input.sourceKind ?? 'manual',
+        sourceMatterId: input.sourceMatterId ?? null,
+        sourceConflictMatchId: input.sourceConflictMatchId ?? null,
+        approvedByPersonId: approverId,
+        createdByPersonId: actorCtx.actor.id,
+        targets,
+        principals,
+      });
+      await repo.dropPendingBlockedInternalOutboxItemsInTx(
+        tx,
+        actorCtx.ctx,
+        targetMatterIds,
+        actorCtx.actor.id,
+      );
+      return record;
+    });
+
+    const sideEffectResult = await triggerPostCommitBarrierSideEffects({
+      ctx: actorCtx.ctx,
+      actorId: actorCtx.actor.id,
+      affectedMatterIds: targetMatterIds,
+      previousMattersById: prevMattersById,
+      options,
+    });
+
+    const [view] = await buildBarrierViewsForViewer({
+      ctx: actorCtx.ctx,
+      actor: actorCtx.actor,
+      people: actorCtx.people,
+      teams: actorCtx.teams,
+      rbacConfig: actorCtx.rbacConfig,
+      tokenRoles: actorCtx.tokenRoles,
+      barriers: [created],
+    });
+    return {
+      ok: true,
+      barrier: view!,
+      ...(sideEffectResult.calendarSyncWarning
+        ? { calendarSyncWarning: sideEffectResult.calendarSyncWarning }
+        : {}),
+    };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * Updates an active matter barrier (`barrier:manage` + MFA), enforcing Decision 8 self-denial,
+ * `row_version` concurrency, and matter-only target validation (`S1-09a`).
+ */
+export async function updateInformationBarrierRecord(
+  input: UpdateInformationBarrierInput,
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly barrier: InformationBarrierView;
+      readonly calendarSyncWarning?: string;
+    }
+  | BarrierServiceFailure
+> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    if (!actorCtx.permSet.permissions.has('barrier:manage')) {
+      if (actorCtx.permSet.mfaPendingPermissions.has('barrier:manage')) {
+        return buildActionDenied(
+          'MFA_REQUIRED',
+          'Multi-factor authentication (MFA) is required to update an information barrier.',
+        );
+      }
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You do not have permission (barrier:manage) to update information barriers.',
+      );
+    }
+
+    const targets = validateMatterOnlyBarrierTargets(input.targets);
+    const principals = validateAndNormalisePrincipals(input.principals);
+    const cleanName = (input.name ?? '').trim();
+    const cleanReason = (input.reason ?? '').trim();
+    if (!cleanName || !cleanReason) {
+      return failBarrierService(
+        'BARRIER_VALIDATION_ERROR',
+        'Information barrier name and compliance reason are required.',
+        400,
+      );
+    }
+    const validatedApproverId =
+      input.approvedByPersonId === undefined
+        ? undefined
+        : input.approvedByPersonId === null || input.approvedByPersonId.trim() === ''
+          ? null
+          : validateApproverIdOrThrow(
+              input.approvedByPersonId,
+              actorCtx.people,
+              actorCtx.teams,
+              actorCtx.tenantCfg,
+              actorCtx.rbacConfig,
+            );
+
+    const repo = getInformationBarrierRepository();
+    const preLoad = await repo.getBarrierById(actorCtx.ctx, input.barrierId);
+    if (!preLoad) {
+      return failBarrierService(
+        'BARRIER_NOT_FOUND',
+        `Information barrier "${input.barrierId}" was not found.`,
+        404,
+      );
+    }
+    if (checkActorDeniedOnBarrier(preLoad, actorCtx.actor.id)) {
+      return failBarrierService(
+        SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+        'You are explicitly denied by this information barrier and cannot update it.',
+        403,
+      );
+    }
+
+    const candidateMatterIds = Array.from(
+      new Set([
+        ...preLoad.targets
+          .filter((t) => t.targetType === 'matter')
+          .map((t) => t.targetId),
+        ...targets.map((t) => t.targetId),
+      ]),
+    );
+    const prevMatters = await getMatterRepository().listMattersByIds<Matter>(
+      actorCtx.ctx,
+      candidateMatterIds,
+      { includeRestricted: true },
+    );
+    const prevMattersById = new Map(prevMatters.map((m) => [m.id, m]));
+
+    const txResult = await repo.withTenantTransaction(actorCtx.ctx, async (tx) => {
+      const currentInTx = await repo.getBarrierByIdInTx(tx, actorCtx.ctx, input.barrierId);
+      if (!currentInTx) {
+        throw makeCodedBarrierError(
+          'BARRIER_NOT_FOUND',
+          `Information barrier "${input.barrierId}" was not found.`,
+          404,
+        );
+      }
+      if (checkActorDeniedOnBarrier(currentInTx, actorCtx.actor.id)) {
+        throw makeCodedBarrierError(
+          SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+          'You are explicitly denied by this information barrier and cannot update it.',
+          403,
+        );
+      }
+
+      const updated = await repo.updateBarrierInTx(tx, actorCtx.ctx, {
+        barrierId: input.barrierId,
+        expectedRowVersion: input.expectedRowVersion,
+        name: cleanName,
+        reason: cleanReason,
+        ...(validatedApproverId !== undefined
+          ? { approvedByPersonId: validatedApproverId }
+          : {}),
+        updatedByPersonId: actorCtx.actor.id,
+        targets,
+        principals,
+      });
+
+      await repo.dropPendingBlockedInternalOutboxItemsInTx(
+        tx,
+        actorCtx.ctx,
+        updated.affectedMatterIds,
+        actorCtx.actor.id,
+      );
+      return updated;
+    });
+
+    const sideEffectResult = await triggerPostCommitBarrierSideEffects({
+      ctx: actorCtx.ctx,
+      actorId: actorCtx.actor.id,
+      affectedMatterIds: txResult.affectedMatterIds,
+      previousMattersById: prevMattersById,
+      options,
+    });
+
+    const [view] = await buildBarrierViewsForViewer({
+      ctx: actorCtx.ctx,
+      actor: actorCtx.actor,
+      people: actorCtx.people,
+      teams: actorCtx.teams,
+      rbacConfig: actorCtx.rbacConfig,
+      tokenRoles: actorCtx.tokenRoles,
+      barriers: [txResult.barrier],
+    });
+    return {
+      ok: true,
+      barrier: view!,
+      ...(sideEffectResult.calendarSyncWarning
+        ? { calendarSyncWarning: sideEffectResult.calendarSyncWarning }
+        : {}),
+    };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * Lifts an active information barrier (`barrier:manage` + MFA), enforcing Decision 8 self-denial,
+ * `R898` migrated-wall legacy allow-list cleanup, and post-commit SharePoint/calendar sync.
+ */
+export async function liftInformationBarrierRecord(
+  input: LiftInformationBarrierInput,
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly barrier: InformationBarrierView;
+      readonly calendarSyncWarning?: string;
+    }
+  | BarrierServiceFailure
+> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    if (!actorCtx.permSet.permissions.has('barrier:manage')) {
+      if (actorCtx.permSet.mfaPendingPermissions.has('barrier:manage')) {
+        return buildActionDenied(
+          'MFA_REQUIRED',
+          'Multi-factor authentication (MFA) is required to lift an information barrier.',
+        );
+      }
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You do not have permission (barrier:manage) to lift information barriers.',
+      );
+    }
+
+    const cleanReason = (input.liftReason ?? '').trim();
+    if (!cleanReason) {
+      return failBarrierService(
+        'BARRIER_VALIDATION_ERROR',
+        'A written compliance reason is required to lift an information barrier.',
+        400,
+      );
+    }
+
+    const repo = getInformationBarrierRepository();
+    const preLoad = await repo.getBarrierById(actorCtx.ctx, input.barrierId);
+    if (!preLoad) {
+      return failBarrierService(
+        'BARRIER_NOT_FOUND',
+        `Information barrier "${input.barrierId}" was not found.`,
+        404,
+      );
+    }
+    if (checkActorDeniedOnBarrier(preLoad, actorCtx.actor.id)) {
+      return failBarrierService(
+        SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+        'You are explicitly denied by this information barrier and cannot lift it.',
+        403,
+      );
+    }
+
+    const candidateMatterIds = preLoad.targets
+      .filter((t) => t.targetType === 'matter')
+      .map((t) => t.targetId);
+    const prevMatters = await getMatterRepository().listMattersByIds<Matter>(
+      actorCtx.ctx,
+      candidateMatterIds,
+      { includeRestricted: true },
+    );
+    const prevMattersById = new Map(prevMatters.map((m) => [m.id, m]));
+
+    const txResult = await repo.withTenantTransaction(actorCtx.ctx, async (tx) => {
+      const currentInTx = await repo.getBarrierByIdInTx(tx, actorCtx.ctx, input.barrierId);
+      if (!currentInTx) {
+        throw makeCodedBarrierError(
+          'BARRIER_NOT_FOUND',
+          `Information barrier "${input.barrierId}" was not found.`,
+          404,
+        );
+      }
+      if (checkActorDeniedOnBarrier(currentInTx, actorCtx.actor.id)) {
+        throw makeCodedBarrierError(
+          SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+          'You are explicitly denied by this information barrier and cannot lift it.',
+          403,
+        );
+      }
+      return repo.liftBarrierInTx(tx, actorCtx.ctx, {
+        barrierId: input.barrierId,
+        expectedRowVersion: input.expectedRowVersion,
+        liftedByPersonId: actorCtx.actor.id,
+        liftReason: cleanReason,
+      });
+    });
+
+    const sideEffectResult = await triggerPostCommitBarrierSideEffects({
+      ctx: actorCtx.ctx,
+      actorId: actorCtx.actor.id,
+      affectedMatterIds: txResult.affectedMatterIds,
+      previousMattersById: prevMattersById,
+      options,
+    });
+
+    const [view] = await buildBarrierViewsForViewer({
+      ctx: actorCtx.ctx,
+      actor: actorCtx.actor,
+      people: actorCtx.people,
+      teams: actorCtx.teams,
+      rbacConfig: actorCtx.rbacConfig,
+      tokenRoles: actorCtx.tokenRoles,
+      barriers: [txResult.barrier],
+    });
+    return {
+      ok: true,
+      barrier: view!,
+      ...(sideEffectResult.calendarSyncWarning
+        ? { calendarSyncWarning: sideEffectResult.calendarSyncWarning }
+        : {}),
+    };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * In-transaction conflict-decision barrier creator/sync helper (`#21`).
+ * Invoked inside `updateMatterConflictRecord`'s transaction so the matter conflict record,
+ * active `'conflict_decision'` barrier, derived `has_ethical_wall`, outbox drop (`#24`),
+ * and zero-PII audit log commit atomically together.
+ */
+export async function createOrSyncConflictInformationBarrierInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  input: SyncConflictDecisionBarrierTxInput,
+): Promise<{
+  readonly barrier: InformationBarrierRecord;
+  readonly affectedMatterIds: readonly string[];
+}> {
+  const targets = validateMatterOnlyBarrierTargets(
+    input.targets && input.targets.length > 0
+      ? input.targets
+      : [{ targetType: 'matter', targetId: input.sourceMatterId }],
+  );
+  const approverId = validateApproverIdOrThrow(
+    input.approvedByPersonId?.trim() || input.actorId,
+    input.people,
+    input.teams,
+    input.tenantCfg,
+    input.rbacConfig,
+  );
+  const cleanReason = input.reason.trim() || 'Conflict decision information barrier';
+  const cleanName =
+    input.name?.trim() ||
+    `Conflict barrier (${input.sourceConflictMatchId.slice(-8)})`;
+
+  const principals = validateAndNormalisePrincipals([
+    ...input.allowPersonIds.map((personId) => ({
+      personId,
+      effect: 'allow' as const,
+      note: 'Conflict decision allow-list',
+    })),
+    ...(input.denyPersonIds ?? []).map((personId) => ({
+      personId,
+      effect: 'deny' as const,
+      note: 'Conflict decision deny-list',
+    })),
+  ]);
+
+  const repo = getInformationBarrierRepository();
+  const existing = await repo.listActiveBarriersForConflictMatchInTx(
+    tx,
+    ctx,
+    input.sourceMatterId,
+    input.sourceConflictMatchId,
+  );
+
+  let barrier: InformationBarrierRecord;
+  let affectedMatterIds: readonly string[];
+  if (existing.length > 0) {
+    const primary = existing[0]!;
+    if (checkActorDeniedOnBarrier(primary, input.actorId)) {
+      throw makeCodedBarrierError(
+        SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+        'You are explicitly denied by this information barrier and cannot modify it.',
+        403,
+      );
+    }
+    const updated = await repo.updateBarrierInTx(tx, ctx, {
+      barrierId: primary.id,
+      expectedRowVersion: primary.rowVersion,
+      name: cleanName,
+      reason: cleanReason,
+      approvedByPersonId: approverId,
+      updatedByPersonId: input.actorId,
+      targets,
+      principals,
+    });
+    barrier = updated.barrier;
+    affectedMatterIds = updated.affectedMatterIds;
+  } else {
+    barrier = await repo.createBarrierInTx(tx, ctx, {
+      name: cleanName,
+      reason: cleanReason,
+      sourceKind: 'conflict_decision',
+      sourceMatterId: input.sourceMatterId,
+      sourceConflictMatchId: input.sourceConflictMatchId,
+      approvedByPersonId: approverId,
+      createdByPersonId: input.actorId,
+      targets,
+      principals,
+    });
+    affectedMatterIds = targets.map((t) => t.targetId);
+  }
+
+  await repo.dropPendingBlockedInternalOutboxItemsInTx(
+    tx,
+    ctx,
+    affectedMatterIds,
+    input.actorId,
+  );
+
+  return { barrier, affectedMatterIds };
+}
+
+/**
+ * Shared transaction helper synchronizing unlifted `information_barrier` conflict matches
+ * (`#21`) from both `saveMatterRecord` and `updateMatterConflictRecord`.
+ */
+export async function syncConflictBarrierMatchesInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly matter: Matter;
+  readonly barrierMatches: readonly ConflictCheckMatch[];
+  readonly actorId: string;
+  readonly people: readonly Person[];
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration;
+  readonly tenantCfg: TenantConfiguration;
+  readonly fallbackReason: string;
+}): Promise<Set<string>> {
+  const affectedMatterIds = new Set<string>();
+  const { tx, ctx, matter, barrierMatches } = params;
+  if (barrierMatches.length === 0) {
+    return affectedMatterIds;
+  }
+  const defaultAllowIds = Array.from(
+    new Set(
+      [
+        matter.responsiblePartnerId,
+        matter.supervisingPartnerId,
+        matter.leadFeeEarnerId,
+        ...(matter.teamMemberIds ?? []),
+      ].filter((id): id is string => Boolean(id)),
+    ),
+  );
+  for (const bm of barrierMatches) {
+    const syncRes = await createOrSyncConflictInformationBarrierInTx(tx, ctx, {
+      sourceMatterId: matter.id,
+      sourceConflictMatchId: bm.id,
+      ...(bm.barrierName ? { name: bm.barrierName } : {}),
+      reason: bm.reviewerNote?.trim() || params.fallbackReason,
+      approvedByPersonId:
+        bm.barrierApprovedByPersonId ?? bm.reviewedById ?? params.actorId,
+      actorId: params.actorId,
+      ...(bm.barrierTargets && bm.barrierTargets.length > 0
+        ? { targets: bm.barrierTargets }
+        : {}),
+      allowPersonIds:
+        bm.barrierAllowPersonIds && bm.barrierAllowPersonIds.length > 0
+          ? bm.barrierAllowPersonIds
+          : defaultAllowIds,
+      ...(bm.barrierDenyPersonIds && bm.barrierDenyPersonIds.length > 0
+        ? { denyPersonIds: bm.barrierDenyPersonIds }
+        : {}),
+      people: params.people,
+      teams: params.teams,
+      rbacConfig: params.rbacConfig,
+      tenantCfg: params.tenantCfg,
+    });
+    for (const mId of syncRes.affectedMatterIds) {
+      affectedMatterIds.add(mId);
+    }
+  }
+  return affectedMatterIds;
+}
+
+/**
+ * Delegates `liftMatterRestriction(matterId, 'ethical_wall', reason, byId)` (`#23`)
+ * into the `information_barriers` repository (`barrier:manage` + MFA required).
+ * Note: denial message preserves `matter:restriction:lift` for backward compatibility
+ * alongside `barrier:manage`.
+ */
+export async function liftInformationBarrierForMatterRecord(
+  matterId: string,
+  reason: string,
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<{
+  readonly matter: Matter | null;
+  readonly errors?: Record<string, string>;
+}> {
+  let actorCtx: Awaited<ReturnType<typeof loadBarrierActorContext>>;
+  try {
+    actorCtx = await loadBarrierActorContext(actorId, options);
+  } catch (err) {
+    const coded = err as { code?: string };
+    if (coded?.code === 'UNAUTHENTICATED') {
+      return {
+        matter: null,
+        errors: {
+          access: 'Matter not found or restricted.',
+          permission: 'Matter not found or restricted.',
+        },
+      };
+    }
+    return {
+      matter: null,
+      errors: {
+        access: 'Matter not found or restricted.',
+        permission: 'Matter not found or restricted.',
+      },
+    };
+  }
+
+  const matterRepo = getMatterRepository();
+  const barrierRepo = getInformationBarrierRepository();
+  const [matter, activeBarriers] = await Promise.all([
+    matterRepo.getMatterById<Matter>(actorCtx.ctx, matterId, {
+      includeRestricted: true,
+    }),
+    barrierRepo.listActiveBarriersForMatter(actorCtx.ctx, matterId),
+  ]);
+
+  if (!matter) {
+    return {
+      matter: null,
+      errors: {
+        access: 'Matter not found or restricted.',
+        permission: 'Matter not found or restricted.',
+      },
+    };
+  }
+
+  const hasPermissionWithoutMfa =
+    actorCtx.permSet.permissions.has('barrier:manage') ||
+    actorCtx.permSet.mfaPendingPermissions.has('barrier:manage');
+  if (!hasPermissionWithoutMfa) {
+    return {
+      matter: null,
+      errors: {
+        permission:
+          'You do not have permission (barrier:manage / matter:restriction:lift) to lift information barriers.',
+      },
+    };
+  }
+
+  if (!actorCtx.permSet.permissions.has('barrier:manage') || !actorCtx.mfaVerified) {
+    return {
+      matter: null,
+      errors: {
+        mfa: 'MFA_REQUIRED: Multi-factor authentication is required to lift a staff matter or information barrier restriction.',
+      },
+    };
+  }
+
+  const cleanReason = (reason ?? '').trim();
+  if (!cleanReason) {
+    return {
+      matter: null,
+      errors: {
+        reason: 'A written reason is required to lift a matter restriction.',
+      },
+    };
+  }
+
+  if (
+    activeBarriers.some((b) => checkActorDeniedOnBarrier(b, actorCtx.actor.id))
+  ) {
+    return {
+      matter: null,
+      errors: {
+        permission: `${SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE}: You are explicitly denied by an active information barrier covering this matter and cannot lift it.`,
+      },
+    };
+  }
+
+  if (activeBarriers.length === 0) {
+    const viewerBarrierCtx = await hydrateViewerBarrierContext(
+      actorCtx.ctx,
+      actorCtx.actor.id,
+      [matterId],
+    );
+    if (
+      !canPersonAccessMatter(
+        matter,
+        actorCtx.actor.id,
+        actorCtx.actor,
+        {
+          allPeople: actorCtx.people,
+          teams: actorCtx.teams,
+          tokenRoles: actorCtx.tokenRoles,
+          tokenRolesActorId: actorCtx.actor.id,
+          config: { rbac: actorCtx.rbacConfig },
+        },
+        viewerBarrierCtx,
+      )
+    ) {
+      return {
+        matter: null,
+        errors: {
+          access: 'Matter not found or restricted.',
+          permission: 'Matter not found or restricted.',
+        },
+      };
+    }
+    return { matter };
+  }
+
+  const prevMatter = structuredClone(matter);
+  const nowIso = new Date().toISOString();
+
+  const savedMatterInTx = await barrierRepo.withTenantTransaction(
+    actorCtx.ctx,
+    async (tx) => {
+      await tx.query(
+        'SELECT id FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
+        [actorCtx.ctx.tenantId, matterId],
+      );
+      const freshBarriers = await barrierRepo.listActiveBarriersForTargetInTx(
+        tx,
+        actorCtx.ctx,
+        'matter',
+        matterId,
+      );
+      const liftedMatchIds = new Set<string>(
+        matter.restrictionLift?.ethicalWall?.liftedBarrierMatchIds ?? [],
+      );
+      for (const m of matter.conflictCheckRecord?.matches ?? []) {
+        if (m.reviewerConditionType === 'information_barrier') {
+          liftedMatchIds.add(m.id);
+        }
+      }
+      for (const b of freshBarriers) {
+        if (checkActorDeniedOnBarrier(b, actorCtx.actor.id)) {
+          throw makeCodedBarrierError(
+            SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+            'You are explicitly denied by an active information barrier covering this matter and cannot lift it.',
+            403,
+          );
+        }
+        if (b.sourceConflictMatchId) {
+          liftedMatchIds.add(b.sourceConflictMatchId);
+        }
+        const remainingTargets = b.targets.filter(
+          (t) => !(t.targetType === 'matter' && t.targetId === matterId),
+        );
+        if (remainingTargets.length === 0) {
+          await barrierRepo.liftBarrierInTx(tx, actorCtx.ctx, {
+            barrierId: b.id,
+            expectedRowVersion: b.rowVersion,
+            liftedByPersonId: actorCtx.actor.id,
+            liftReason: cleanReason,
+            liftedAtIso: nowIso,
+          });
+        } else {
+          await barrierRepo.updateBarrierInTx(tx, actorCtx.ctx, {
+            barrierId: b.id,
+            expectedRowVersion: b.rowVersion,
+            name: b.name,
+            reason: b.reason,
+            approvedByPersonId: b.approvedByPersonId,
+            updatedByPersonId: actorCtx.actor.id,
+            targets: remainingTargets.map((t) => ({
+              targetType: t.targetType,
+              targetId: t.targetId,
+            })),
+            principals: b.principals.map((p) => ({
+              personId: p.personId,
+              effect: p.effect,
+              note: p.note,
+            })),
+          });
+        }
+      }
+
+      const freshMatter = await matterRepo.getMatterById<Matter>(
+        actorCtx.ctx,
+        matterId,
+        { includeRestricted: true },
+      );
+      let updatedMatter = freshMatter;
+      if (freshMatter) {
+        freshMatter.hasEthicalWall = false;
+        freshMatter.restrictionLift = {
+          ...(freshMatter.restrictionLift ?? {}),
+          ethicalWall: {
+            liftedAt: nowIso,
+            byId: actorCtx.actor.id,
+            liftedBarrierMatchIds: Array.from(liftedMatchIds),
+          },
+        };
+        freshMatter.updatedAt = nowIso;
+        freshMatter.updatedById = actorCtx.actor.id;
+        updatedMatter = await matterRepo.putMatter(actorCtx.ctx, freshMatter, {
+          expectedRowVersion: freshMatter.rowVersion ?? null,
+          ...(freshMatter.restrictedAccessUserIds !== undefined
+            ? { sqlRestrictedAccessUserIds: freshMatter.restrictedAccessUserIds }
+            : {}),
+        });
+      }
+
+      await getAuditRepository().appendAuditEntryInTx(tx, actorCtx.ctx, {
+        recordType: 'matter',
+        recordId: matterId,
+        action: 'matter-restriction-lift',
+        field: 'Information barrier',
+        oldValue: String(Boolean(prevMatter.hasEthicalWall)),
+        newValue: 'false',
+        reason: cleanReason,
+        byId: actorCtx.actor.id,
+        at: nowIso,
+      });
+
+      return updatedMatter;
+    },
+  );
+
+  await triggerPostCommitBarrierSideEffects({
+    ctx: actorCtx.ctx,
+    actorId: actorCtx.actor.id,
+    affectedMatterIds: [matterId],
+    previousMattersById: new Map([[matterId, prevMatter]]),
+    options,
+  });
+
+  return { matter: savedMatterInTx ?? matter };
+}
+
+/**
+ * Loads `/barriers` management workspace data (`barrier:view` required; `admin` refused).
+ * Lists accessible matters only (`canPersonAccessMatter(..., barrierContext)`) plus active employees
+ * and eligible approvers (`barrier:manage`).
+ */
+export async function getBarriersManagementBootstrapForActor(
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<
+  | ({ readonly ok: true } & BarriersManagementBootstrapData)
+  | BarrierServiceFailure
+> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    if (!actorCtx.permSet.permissions.has('barrier:view')) {
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You need "barrier:view" permission (Risk & Compliance or Managing Partner) to view information barriers.',
+      );
+    }
+
+    const repo = getInformationBarrierRepository();
+    const matterRepo = getMatterRepository();
+    const [rawBarriers, visibleMatters] = await Promise.all([
+      repo.listBarriers(actorCtx.ctx, { status: 'all' }),
+      matterRepo.listVisibleMatters<Matter>(actorCtx.ctx, {
+        viewerId: actorCtx.actor.id,
+        hasRestrictedMatterAccess: actorCtx.permSet.permissions.has(
+          'matter:restricted:access',
+        ),
+        limit: 250,
+      }),
+    ]);
+
+    const deniedIds = await repo.listDeniedBarrierIdsForViewer(
+      actorCtx.ctx,
+      actorCtx.actor.id,
+      rawBarriers.map((b) => b.id),
+    );
+    const nonDeniedBarriers = rawBarriers.filter((b) => !deniedIds.has(b.id));
+
+    const barrierViews = await buildBarrierViewsForViewer({
+      ctx: actorCtx.ctx,
+      actor: actorCtx.actor,
+      people: actorCtx.people,
+      teams: actorCtx.teams,
+      rbacConfig: actorCtx.rbacConfig,
+      tokenRoles: actorCtx.tokenRoles,
+      barriers: nonDeniedBarriers,
+    });
+
+    const activeEmployees = actorCtx.people
+      .filter((p) => p.isEmployee && !p.mergedIntoId && isWorkingAtFirm(p))
+      .map((p) => ({
+        id: p.id,
+        displayName: personDisplayName(p),
+        jobTitle: p.employment?.jobTitle ?? p.jobTitle ?? '',
+      }))
+      .sort((a, b) => a.displayName.localeCompare(b.displayName));
+
+    const eligibleApprovers = actorCtx.people
+      .filter((p) =>
+        isEligibleApproverPerson(
+          p,
+          actorCtx.people,
+          actorCtx.teams,
+          actorCtx.tenantCfg,
+          actorCtx.rbacConfig,
+        ),
+      )
+      .map((p) => ({
+        id: p.id,
+        displayName: personDisplayName(p),
+        jobTitle: p.employment?.jobTitle ?? p.jobTitle ?? '',
+      }))
+      .sort((a, b) => a.displayName.localeCompare(b.displayName));
+
+    const accessibleMatters = visibleMatters
+      .map((m) => ({
+        id: m.id,
+        matterNumber: m.matterNumber || m.id,
+        title: m.title || m.shortDescription || m.id,
+        hasEthicalWall: Boolean(m.hasEthicalWall),
+      }))
+      .sort((a, b) => a.matterNumber.localeCompare(b.matterNumber));
+
+    return {
+      ok: true,
+      barriers: barrierViews,
+      activeEmployees,
+      eligibleApprovers,
+      accessibleMatters,
+      canManage:
+        actorCtx.permSet.permissions.has('barrier:manage') ||
+        actorCtx.permSet.mfaPendingPermissions.has('barrier:manage'),
+      mfaVerified: actorCtx.mfaVerified,
+    };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * Builds an empty `ViewerBarrierContext` when zero matter IDs are in scope or no actor exists.
+ */
+export function createEmptyViewerBarrierContext(
+  viewerId: string,
+  tenantId = '',
+): ViewerBarrierContext {
+  return createViewerBarrierContextInternal({
+    tenantId,
+    viewerId: viewerId.trim(),
+    coveredTargetKeys: [],
+    evaluations: [],
+  });
+}
+
+/**
+ * Builds a memoized per-person `ViewerBarrierContext` lookup over preloaded active barriers
+ * for a bounded set of matter IDs (used by schedulers and notification/task routing loops).
+ */
+export function buildPerPersonBarrierContextLookup(
+  tenantId: string,
+  activeBarriers:
+    | ReadonlyMap<string, readonly InformationBarrierRecord[]>
+    | readonly InformationBarrierRecord[],
+  matterIds: readonly string[],
+): (personId: string) => ViewerBarrierContext {
+  const cleanMatterIds = Array.from(
+    new Set(matterIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  const barriersByMatterId = new Map<string, InformationBarrierRecord[]>();
+  if (activeBarriers instanceof Map) {
+    for (const [mId, list] of activeBarriers.entries()) {
+      const cleanMId = mId.trim();
+      if (cleanMId && list.length > 0) {
+        barriersByMatterId.set(cleanMId, [...list]);
+      }
+    }
+  } else {
+    for (const barrier of activeBarriers as readonly InformationBarrierRecord[]) {
+      for (const target of barrier.targets) {
+        if (target.targetType !== 'matter') continue;
+        const cleanMId = target.targetId.trim();
+        if (!cleanMId) continue;
+        const bucket = barriersByMatterId.get(cleanMId) ?? [];
+        if (!bucket.some((b) => b.id === barrier.id)) {
+          bucket.push(barrier);
+        }
+        barriersByMatterId.set(cleanMId, bucket);
+      }
+    }
+  }
+  const coveredTargetKeys = cleanMatterIds.map((id) =>
+    toBarrierTargetKey('matter', id),
+  );
+
+  const cache = new Map<string, ViewerBarrierContext>();
+  return (personId: string): ViewerBarrierContext => {
+    const cleanId = personId.trim();
+    const existing = cache.get(cleanId);
+    if (existing) {
+      return existing;
+    }
+    const evaluations: ViewerTargetBarrierEvaluation[] = [];
+    if (cleanId && coveredTargetKeys.length > 0) {
+      for (const mId of cleanMatterIds) {
+        const forMatter = barriersByMatterId.get(mId);
+        if (forMatter && forMatter.length > 0) {
+          evaluations.push(
+            evaluateBarriersListForViewer('matter', mId, cleanId, forMatter),
+          );
+        }
+      }
+    }
+    const built = createViewerBarrierContextInternal({
+      tenantId,
+      viewerId: cleanId,
+      coveredTargetKeys,
+      evaluations,
+    });
+    cache.set(cleanId, built);
+    return built;
+  };
+}
+
+/**
+ * Loads active matter barriers once for a bounded set of matter IDs and builds
+ * a memoized per-person `ViewerBarrierContext` lookup plus active-barrier ID set.
+ */
+export async function loadActiveBarrierLookupForMatters(
+  ctx: TenantContext,
+  matterIds: readonly string[],
+): Promise<{
+  readonly activeBarriers: readonly InformationBarrierRecord[];
+  readonly activeBarriersByMatterId: ReadonlyMap<
+    string,
+    readonly InformationBarrierRecord[]
+  >;
+  readonly activeBarrierMatterIds: ReadonlySet<string>;
+  readonly getRecipientBarrierContext: (personId: string) => ViewerBarrierContext;
+}> {
+  const cleanIds = Array.from(
+    new Set(matterIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  const barriersMap =
+    cleanIds.length > 0
+      ? await getInformationBarrierRepository().listActiveBarriersForMatterIds(
+          ctx,
+          cleanIds,
+        )
+      : new Map<string, InformationBarrierRecord[]>();
+  const dedupedBarriers = new Map<string, InformationBarrierRecord>();
+  const activeBarrierMatterIds = new Set<string>();
+  for (const [mId, list] of barriersMap.entries()) {
+    if (list.length > 0) {
+      activeBarrierMatterIds.add(mId);
+      for (const b of list) {
+        if (!dedupedBarriers.has(b.id)) {
+          dedupedBarriers.set(b.id, b);
+        }
+      }
+    }
+  }
+  const activeBarriers = Array.from(dedupedBarriers.values());
+  return {
+    activeBarriers,
+    activeBarriersByMatterId: barriersMap,
+    activeBarrierMatterIds,
+    getRecipientBarrierContext: buildPerPersonBarrierContextLookup(
+      ctx.tenantId,
+      barriersMap,
+      cleanIds,
+    ),
+  };
+}
+
+export function buildAuditRowKey(recordType: string, recordId: string): string {
+  return `${recordType}::${recordId}`;
+}
+
+/**
+ * Resolves hidden audit row keys across barriered/restricted matters, enquiries, quotes,
+ * information barriers (Decision 7/8), and outbox items in batch (`#25` / `#36`).
+ */
+export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
+  ctx: TenantContext;
+  viewer: Person;
+  people: readonly Person[];
+  teams: readonly Team[];
+  rbacConfig: RbacConfiguration;
+  effectiveTokenRoles: readonly string[] | undefined;
+  permSet: ResolvedPermissionSet;
+  hiddenMatterIds: ReadonlySet<string>;
+  hiddenEnquiryIds: ReadonlySet<string>;
+  hiddenQuoteIds: ReadonlySet<string>;
+  rows: ReadonlyArray<{ recordType: string; recordId: string }>;
+}): Promise<Set<string>> {
+  const {
+    ctx,
+    viewer,
+    people,
+    teams,
+    rbacConfig,
+    effectiveTokenRoles,
+    permSet,
+    hiddenMatterIds,
+    hiddenEnquiryIds,
+    hiddenQuoteIds,
+    rows,
+  } = params;
+  const hiddenKeys = new Set<string>();
+  const canViewBarriers = permSet.permissions.has('barrier:view');
+  const hasRestrictedAccess = permSet.permissions.has('matter:restricted:access');
+
+  const uniqIds = (type: string): string[] =>
+    Array.from(
+      new Set(
+        rows
+          .filter((r) => r.recordType === type && r.recordId)
+          .map((r) => r.recordId),
+      ),
+    );
+
+  const barrierIds = uniqIds('information_barrier');
+  if (barrierIds.length > 0) {
+    if (!canViewBarriers) {
+      for (const id of barrierIds) {
+        hiddenKeys.add(buildAuditRowKey('information_barrier', id));
+      }
+    } else {
+      const deniedSet =
+        await getInformationBarrierRepository().listDeniedBarrierIdsForViewer(
+          ctx,
+          viewer.id,
+          barrierIds,
+        );
+      for (const id of deniedSet) {
+        hiddenKeys.add(buildAuditRowKey('information_barrier', id));
+      }
+    }
+  }
+
+  const registerIds = uniqIds('register_record');
+  const chaseIds = uniqIds('communication_chase').filter(
+    (id) => id !== 'FIRM-CHASING-JOB',
+  );
+  const moaReqIds = uniqIds('money_on_account_request');
+  const moaRecIds = uniqIds('money_on_account_receipt');
+  const overrideIds = uniqIds('matter_rate_override');
+  const evidenceIds = uniqIds('evidence_artifact');
+  const outboxIds = uniqIds('email_outbox');
+  const outboxAttachmentIds = uniqIds('email_outbox_attachment');
+  const teamsOutboxIds = uniqIds('teams_activity_outbox');
+  const intakeCheckIds = uniqIds('intake_check');
+
+  const registerRepo = getRegisterRepository();
+  const chasingRepo = getChasingRepository();
+  const moaRepo = getMoneyOnAccountRepository();
+  const rateRepo = getRateOverrideRepository();
+  const evidenceRepo = getEvidenceArtifactRepository();
+  const outboxRepo = getOutboxRepository();
+  const intakeCheckRepo = getIntakeCheckRepository();
+
+  const attachmentOutboxIdByKey = new Map<string, string>();
+  const neededOutboxIds = new Set<string>(outboxIds);
+  for (const attId of outboxAttachmentIds) {
+    const emailId = attId.split(':')[0]?.trim() || '';
+    attachmentOutboxIdByKey.set(attId, emailId);
+    if (emailId) neededOutboxIds.add(emailId);
+  }
+
+  const [
+    registerRecs,
+    chaseRecs,
+    moaReqRecs,
+    moaRecRecs,
+    overrideRecs,
+    evidenceRecs,
+    outboxRecs,
+    teamsOutboxRecs,
+    intakeCheckRecs,
+  ] = await Promise.all([
+    Promise.all(registerIds.map((id) => registerRepo.getRegisterRecordById(ctx, id))),
+    Promise.all(chaseIds.map((id) => chasingRepo.getChaseById(ctx, id))),
+    Promise.all(moaReqIds.map((id) => moaRepo.getRequestById(ctx, id))),
+    Promise.all(moaRecIds.map((id) => moaRepo.getReceiptById(ctx, id))),
+    Promise.all(
+      overrideIds.map((id) => rateRepo.getMatterRateOverrideById(ctx, id)),
+    ),
+    Promise.all(evidenceIds.map((id) => evidenceRepo.getArtifactById(ctx, id))),
+    Promise.all(
+      Array.from(neededOutboxIds).map((id) =>
+        outboxRepo.getOutboxRecordById(ctx, id),
+      ),
+    ),
+    Promise.all(teamsOutboxIds.map((id) => outboxRepo.getTeamsOutboxRecordById(ctx, id))),
+    Promise.all(
+      intakeCheckIds.map((id) => intakeCheckRepo.getCheckById(ctx, id)),
+    ),
+  ]);
+
+  const moaChaseRequestIds = chaseRecs
+    .filter((c) => c?.entityKind === 'money_on_account' && !c.matterId && c.entityId)
+    .map((c) => c!.entityId);
+  const extraMoaReqs =
+    moaChaseRequestIds.length > 0
+      ? await Promise.all(moaChaseRequestIds.map((id) => moaRepo.getRequestById(ctx, id)))
+      : [];
+  const moaReqById = new Map<string, { matterId?: string | null }>();
+  for (const r of [...moaReqRecs, ...extraMoaReqs]) {
+    if (r?.id) moaReqById.set(r.id, r);
+  }
+
+  const outboxById = new Map<string, (typeof outboxRecs)[number]>();
+  for (const r of outboxRecs) {
+    if (r?.id) outboxById.set(r.id, r);
+  }
+
+  type RecordLinks = {
+    key: string;
+    matterIds: string[];
+    enquiryIds: string[];
+    quoteIds: string[];
+  };
+  const evaluated: RecordLinks[] = [];
+
+  registerIds.forEach((id, idx) => {
+    const rec = registerRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('register_record', id),
+      matterIds: rec?.matterId ? [rec.matterId] : [],
+      enquiryIds: [],
+      quoteIds: [],
+    });
+  });
+
+  chaseIds.forEach((id, idx) => {
+    const c = chaseRecs[idx];
+    const matterIds: string[] = [];
+    const quoteIds: string[] = [];
+    if (c?.matterId) matterIds.push(c.matterId);
+    if (c?.entityKind === 'engagement_letter' && c.entityId) {
+      matterIds.push(c.entityId);
+    } else if (c?.entityKind === 'money_on_account' && c.entityId) {
+      const req = moaReqById.get(c.entityId);
+      if (req?.matterId) matterIds.push(req.matterId);
+    } else if (c?.entityKind === 'quote' && (c.quoteId || c.entityId)) {
+      quoteIds.push((c.quoteId || c.entityId)!);
+    }
+    evaluated.push({
+      key: buildAuditRowKey('communication_chase', id),
+      matterIds,
+      enquiryIds: [],
+      quoteIds,
+    });
+  });
+
+  moaReqIds.forEach((id, idx) => {
+    const req = moaReqRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('money_on_account_request', id),
+      matterIds: req?.matterId ? [req.matterId] : [],
+      enquiryIds: [],
+      quoteIds: req?.quoteId ? [req.quoteId] : [],
+    });
+  });
+
+  moaRecIds.forEach((id, idx) => {
+    const rec = moaRecRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('money_on_account_receipt', id),
+      matterIds: rec?.matterId ? [rec.matterId] : [],
+      enquiryIds: [],
+      quoteIds: [],
+    });
+  });
+
+  overrideIds.forEach((id, idx) => {
+    const ov = overrideRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('matter_rate_override', id),
+      matterIds: ov?.matterId ? [ov.matterId] : [],
+      enquiryIds: [],
+      quoteIds: [],
+    });
+  });
+
+  evidenceIds.forEach((id, idx) => {
+    const art = evidenceRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('evidence_artifact', id),
+      matterIds: art?.subjectType === 'matter' && art.subjectId ? [art.subjectId] : [],
+      enquiryIds: [],
+      quoteIds: [],
+    });
+  });
+
+  const pushOutboxEval = (
+    auditKey: string,
+    o: (typeof outboxRecs)[number] | null | undefined,
+  ) => {
+    if (!o) {
+      evaluated.push({ key: auditKey, matterIds: [], enquiryIds: [], quoteIds: [] });
+      return;
+    }
+    evaluated.push({
+      key: auditKey,
+      matterIds: Array.from(
+        new Set([
+          ...(o.matterId ? [o.matterId] : []),
+          ...((o as { relatedMatterIds?: readonly string[] }).relatedMatterIds ?? []),
+        ]),
+      ),
+      enquiryIds: o.enquiryId ? [o.enquiryId] : [],
+      quoteIds: o.quoteId ? [o.quoteId] : [],
+    });
+  };
+  for (const id of outboxIds) {
+    pushOutboxEval(buildAuditRowKey('email_outbox', id), outboxById.get(id));
+  }
+  for (const attId of outboxAttachmentIds) {
+    const emailId = attachmentOutboxIdByKey.get(attId) ?? '';
+    pushOutboxEval(
+      buildAuditRowKey('email_outbox_attachment', attId),
+      emailId ? outboxById.get(emailId) : null,
+    );
+  }
+
+  teamsOutboxIds.forEach((id, idx) => {
+    const t = teamsOutboxRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('teams_activity_outbox', id),
+      matterIds: t?.matterId ? [t.matterId] : [],
+      enquiryIds: t?.enquiryId ? [t.enquiryId] : [],
+      quoteIds: t?.quoteId ? [t.quoteId] : [],
+    });
+  });
+
+  intakeCheckIds.forEach((id, idx) => {
+    const ic = intakeCheckRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('intake_check', id),
+      matterIds: ic?.subjectType === 'matter' && ic.subjectId ? [ic.subjectId] : [],
+      enquiryIds: [],
+      quoteIds: ic?.subjectType === 'quote' && ic.subjectId ? [ic.subjectId] : [],
+    });
+  });
+
+  const allMatterIds = Array.from(
+    new Set(evaluated.flatMap((e) => e.matterIds).filter(Boolean)),
+  );
+  const needDirectMatterCheck = allMatterIds.filter((id) => !hiddenMatterIds.has(id));
+  const [loadedMatters, barrierCtx] =
+    needDirectMatterCheck.length > 0
+      ? await Promise.all([
+          getMatterRepository().listMattersByIds<Matter>(ctx, needDirectMatterCheck, {
+            includeRestricted: true,
+          }),
+          hydrateViewerBarrierContext(ctx, viewer.id, needDirectMatterCheck),
+        ])
+      : [[] as Matter[], null];
+  const matterById = new Map(loadedMatters.map((m) => [m.id, m]));
+
+  const intakeRepo = getIntakeQuoteRepository();
+  const extraHiddenQuoteIds = new Set(hiddenQuoteIds);
+  const extraHiddenEnquiryIds = new Set(hiddenEnquiryIds);
+  for (const e of evaluated) {
+    for (const qId of e.quoteIds) {
+      if (!extraHiddenQuoteIds.has(qId)) {
+        const qHidden = await intakeRepo.isQuoteHiddenFromViewer(
+          ctx,
+          qId,
+          viewer.id,
+          { hasRestrictedMatterAccess: hasRestrictedAccess },
+        );
+        if (qHidden) extraHiddenQuoteIds.add(qId);
+      }
+    }
+    for (const enqId of e.enquiryIds) {
+      if (!extraHiddenEnquiryIds.has(enqId)) {
+        const eHidden = await intakeRepo.isEnquiryHiddenFromViewer(
+          ctx,
+          enqId,
+          viewer.id,
+          { hasRestrictedMatterAccess: hasRestrictedAccess },
+        );
+        if (eHidden) extraHiddenEnquiryIds.add(enqId);
+      }
+    }
+  }
+
+  for (const e of evaluated) {
+    const blockedByMatter = e.matterIds.some((mId) => {
+      if (hiddenMatterIds.has(mId)) return true;
+      const m = matterById.get(mId);
+      if (!m || !barrierCtx) return true;
+      return !canPersonAccessMatter(
+        m,
+        viewer.id,
+        viewer,
+        {
+          allPeople: people,
+          teams,
+          tokenRoles: effectiveTokenRoles,
+          tokenRolesActorId: viewer.id,
+          config: { rbac: rbacConfig },
+        },
+        barrierCtx,
+      );
+    });
+    const blockedByQuote = e.quoteIds.some((qId) => extraHiddenQuoteIds.has(qId));
+    const blockedByEnquiry = e.enquiryIds.some((enqId) =>
+      extraHiddenEnquiryIds.has(enqId),
+    );
+    if (blockedByMatter || blockedByQuote || blockedByEnquiry) {
+      hiddenKeys.add(e.key);
+    }
+  }
+
+  return hiddenKeys;
+}
+
+export function redactRestrictedAuditEntryForViewer(
+  entry: AuditEntry,
+  matters: readonly Matter[],
+  canViewMatter: (matter: Matter) => boolean,
+): AuditEntry {
+  if (entry.recordType !== 'person') return entry;
+  const isConflictOnHire =
+    entry.field?.startsWith('Conflict check on hire') ||
+    (entry.snapshot &&
+      typeof entry.snapshot === 'object' &&
+      (entry.snapshot as { kind?: unknown }).kind === 'conflict_check_on_hire');
+  if (!isConflictOnHire) return entry;
+
+  const matterById = new Map(matters.map((m) => [m.id, m]));
+  const hiddenMatters = matters.filter((m) => !canViewMatter(m));
+  const sanitizeString = (val: string | null): string | null => {
+    if (!val) return val;
+    let out = val;
+    for (const hm of hiddenMatters) {
+      if (hm.matterNumber && out.includes(hm.matterNumber)) {
+        out = out.split(hm.matterNumber).join('[restricted matter redacted]');
+      }
+      if (hm.id && out.includes(hm.id)) {
+        out = out.split(hm.id).join('[restricted matter redacted]');
+      }
+      if (hm.title && out.includes(hm.title)) {
+        out = out.split(hm.title).join('[restricted matter redacted]');
+      }
+    }
+    return out;
+  };
+
+  let nextNewValue = sanitizeString(entry.newValue);
+  let nextSnapshot = entry.snapshot;
+  if (
+    entry.snapshot &&
+    typeof entry.snapshot === 'object' &&
+    (entry.snapshot as { kind?: unknown }).kind === 'conflict_check_on_hire'
+  ) {
+    const snapObj = entry.snapshot as {
+      kind?: string;
+      openMatterIds?: unknown;
+    };
+    const rawIds = Array.isArray(snapObj.openMatterIds)
+      ? snapObj.openMatterIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const visibleMatters = rawIds
+      .map((id) => matterById.get(id))
+      .filter((m): m is Matter => Boolean(m && canViewMatter(m)));
+    const hiddenCount = rawIds.length - visibleMatters.length;
+    if (hiddenCount > 0) {
+      const summaryParts = [
+        ...visibleMatters.map((m) => m.matterNumber),
+        `${hiddenCount} restricted matter(s) redacted`,
+      ];
+      nextNewValue =
+        visibleMatters.length > 0
+          ? `Person is a party on ${rawIds.length} open matter(s) (${summaryParts.join(', ')}). Flagged to Risk & Compliance to consider an information barrier.`
+          : `Person is a party on ${hiddenCount} restricted open matter(s) (details hidden under ethical wall / staff-matter restriction). Flagged to Risk & Compliance to consider an information barrier.`;
+      nextSnapshot = {
+        kind: 'conflict_check_on_hire',
+        openMatterIds: visibleMatters.map((m) => m.id),
+      };
+    } else if (rawIds.length > 0) {
+      const refs = rawIds
+        .map((id) => matterById.get(id)?.matterNumber ?? id)
+        .join(', ');
+      nextNewValue = `Person is a party on ${rawIds.length} open matter(s) (${refs}). Flagged to Risk & Compliance to consider an information barrier.`;
+    }
+  }
+
+  return {
+    ...entry,
+    oldValue: sanitizeString(entry.oldValue),
+    newValue: nextNewValue,
+    ...(nextSnapshot !== undefined ? { snapshot: nextSnapshot } : {}),
+  };
+}
+
+export function mapFirmAuditRecordToAuditEntry(rec: FirmAuditEntryRecord): AuditEntry {
+  return {
+    id: rec.id,
+    recordType: rec.recordType as AuditEntry['recordType'],
+    recordId: rec.recordId,
+    action: rec.action as AuditEntry['action'],
+    field: rec.field,
+    oldValue: rec.oldValue,
+    newValue: rec.newValue,
+    byId: rec.byId,
+    at: rec.at,
+    ...(rec.reason !== undefined ? { reason: rec.reason } : {}),
+    ...(rec.snapshot !== undefined ? { snapshot: rec.snapshot } : {}),
+  };
+}
+
+/**
+ * Record-scoped audit query for profile pages (R413), hitting idx_audit_entries_tenant_record
+ * and enforcing restricted-matter, task/enquiry/quote visibility, and HR payroll/sensitive permissions.
+ */
+export async function listAuditEntriesForRecord(
+  recordType: AuditEntry['recordType'],
+  recordId: string,
+  viewerId: string,
+  options?: { limit?: number; tokenRoles?: readonly string[] },
+): Promise<AuditEntry[]> {
+  let ctx: TenantContext;
+  try {
+    ctx = resolveDefaultServiceTenantContext(null, viewerId);
+  } catch {
+    return [];
+  }
+  const matterRepo = getMatterRepository();
+  const intakeRepo = getIntakeQuoteRepository();
+  const taskRepo = getTaskWorkflowRepository();
+  const [people, teams, rbacConfig] = await Promise.all([
+    loadStaffPeople(ctx),
+    getHrAndRbacRepository().listAllTeams<Team>(ctx),
+    loadEffectiveTenantRbacConfig(ctx),
+  ]);
+  const viewer = people.find(
+    (p) => p.id === viewerId && !p.mergedIntoId,
+  );
+  if (!viewer) {
+    return [];
+  }
+  const activeSession = getActiveActorSession();
+  const effectiveTokenRoles =
+    options?.tokenRoles ??
+    (activeSession?.personId === viewer.id ? activeSession.tokenRoles : undefined);
+  const permSet = resolvePersonPermissionSet(viewer, {
+    allPeople: people,
+    teams,
+    tokenRoles: effectiveTokenRoles,
+    tokenRolesActorId: viewer.id,
+    config: { ...getActiveTenantConfiguration(), rbac: rbacConfig },
+    context: ctx,
+    mfaVerified: ctx.mfaVerified,
+  });
+  const hasRestrictedAccess = permSet.permissions.has('matter:restricted:access');
+
+  if (recordType === 'matter') {
+    const [[m], matterBarrierCtx] = await Promise.all([
+      matterRepo.listMattersByIds<Matter>(ctx, [recordId], {
+        includeRestricted: true,
+      }),
+      hydrateViewerBarrierContext(ctx, viewer.id, [recordId]),
+    ]);
+    if (
+      !m ||
+      !canPersonAccessMatter(
+        m,
+        viewer.id,
+        viewer,
+        {
+          allPeople: people,
+          teams,
+          tokenRoles: effectiveTokenRoles,
+          tokenRolesActorId: viewer.id,
+          config: { rbac: rbacConfig },
+        },
+        matterBarrierCtx,
+      )
+    ) {
+      return [];
+    }
+  } else if (recordType === 'enquiry') {
+    const e = await intakeRepo.getEnquiryById<Enquiry>(ctx, recordId, {
+      includeRestricted: true,
+    });
+    const isHidden = e
+      ? await intakeRepo.isEnquiryHiddenFromViewer(ctx, e.id, viewer.id, {
+          hasRestrictedMatterAccess: hasRestrictedAccess,
+        })
+      : false;
+    if (!e || isHidden) {
+      return [];
+    }
+  } else if (recordType === 'quote') {
+    const q = await intakeRepo.getQuoteByIdOrReference<Quote>(ctx, recordId, {
+      includeRestricted: true,
+    });
+    const isHidden = q
+      ? await intakeRepo.isQuoteHiddenFromViewer(ctx, q.id, viewer.id, {
+          hasRestrictedMatterAccess: hasRestrictedAccess,
+        })
+      : false;
+    if (!q || isHidden) {
+      return [];
+    }
+  } else if (recordType === 'task') {
+    const [t, hiddenTaskIds] = await Promise.all([
+      taskRepo.getTaskById<Task>(ctx, recordId, { includeRestricted: true }),
+      taskRepo.listHiddenTaskIds(ctx, viewer.id, {
+        hasRestrictedMatterAccess: hasRestrictedAccess,
+      }),
+    ]);
+    if (!t || hiddenTaskIds.includes(t.id)) {
+      return [];
+    }
+    const hiddenMatterIds = new Set(
+      await matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
+        hasRestrictedMatterAccess: hasRestrictedAccess,
+      }),
+    );
+    const hiddenKdIds = await getKeyDateRepository().listHiddenKeyDateIdsForMatters(
+      ctx,
+      hiddenMatterIds,
+    );
+    if (
+      (t.linkedKeyDateId && hiddenKdIds.has(t.linkedKeyDateId)) ||
+      t.linkedRecords.some(
+        (lr) =>
+          (lr as { recordType: string }).recordType === 'key_date' &&
+          hiddenKdIds.has(lr.recordId),
+      )
+    ) {
+      return [];
+    }
+  } else if (recordType === 'key_date') {
+    const hiddenMatterIds = new Set(
+      await matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
+        hasRestrictedMatterAccess: hasRestrictedAccess,
+      }),
+    );
+    const hiddenMatterKeyDateIds =
+      await getKeyDateRepository().listHiddenKeyDateIdsForMatters(
+        ctx,
+        hiddenMatterIds,
+      );
+    if (hiddenMatterKeyDateIds.has(recordId)) {
+      return [];
+    }
+    const prefix = recordId.split(':')[0];
+    if (prefix && hiddenMatterIds.has(prefix)) {
+      return [];
+    }
+  } else if (recordType === 'employee_payroll') {
+    if (!hasEmployeePermission(viewer, 'employee:payroll', people, teams, { config: { rbac: rbacConfig } })) {
+      return [];
+    }
+  } else if (recordType === 'employee_sensitive') {
+    if (!hasEmployeePermission(viewer, 'employee:sensitive', people, teams, { config: { rbac: rbacConfig } })) {
+      return [];
+    }
+  } else {
+    const hiddenKeys = await resolveHiddenMatterLinkedAuditKeysInBatch({
+      ctx,
+      viewer,
+      people,
+      teams,
+      rbacConfig,
+      effectiveTokenRoles,
+      permSet,
+      hiddenMatterIds: new Set(),
+      hiddenEnquiryIds: new Set(),
+      hiddenQuoteIds: new Set(),
+      rows: [{ recordType, recordId }],
+    });
+    if (hiddenKeys.has(buildAuditRowKey(recordType, recordId))) {
+      return [];
+    }
+  }
+
+  const rows = await getAuditRepository().listAuditEntriesForRecord(
+    ctx,
+    recordType,
+    recordId,
+    { limit: options?.limit ?? 200 },
+  );
+  const openMatterIds = Array.from(
+    new Set(
+      rows.flatMap((row) => {
+        const snap = row.snapshot as { kind?: unknown; openMatterIds?: unknown } | undefined;
+        return snap?.kind === 'conflict_check_on_hire' && Array.isArray(snap.openMatterIds)
+          ? snap.openMatterIds.filter((id): id is string => typeof id === 'string')
+          : [];
+      }),
+    ),
+  );
+  const [referencedMatters, openMatterBarrierCtx] =
+    openMatterIds.length > 0
+      ? await Promise.all([
+          matterRepo.listMattersByIds<Matter>(ctx, openMatterIds, {
+            includeRestricted: true,
+          }),
+          hydrateViewerBarrierContext(ctx, viewer.id, openMatterIds),
+        ])
+      : [[] as Matter[], await hydrateViewerBarrierContext(ctx, viewer.id, [])];
+  const canViewReferencedMatter = (m: Matter): boolean =>
+    canPersonAccessMatter(
+      m,
+      viewer.id,
+      viewer,
+      {
+        allPeople: people,
+        teams,
+        tokenRoles: effectiveTokenRoles,
+        tokenRolesActorId: viewer.id,
+        config: { rbac: rbacConfig },
+      },
+      openMatterBarrierCtx,
+    );
+  return rows.map((row) =>
+    redactRestrictedAuditEntryForViewer(
+      mapFirmAuditRecordToAuditEntry(row),
+      referencedMatters,
+      canViewReferencedMatter,
+    ),
+  );
+}
+
+/**
+ * Paginated firm-wide audit query for Admin (R413, R451, R452, R457), hitting idx_audit_entries_tenant_seq,
+ * enforcing admin:access, and filling each page with visible entries after redacting restricted matters,
+ * hidden tasks/enquiries/quotes/key-dates, and unpermitted HR audit rows.
+ */
+export async function listFirmAuditEntriesPage(
+  viewerId: string,
+  options?: {
+    limit?: number;
+    beforeSeq?: number;
+    tokenRoles?: readonly string[];
+  },
+): Promise<
+  { entries: AuditEntry[]; nextBeforeSeq: number | null } & Partial<ActionDenied>
+> {
+  let ctx: TenantContext;
+  try {
+    ctx = resolveDefaultServiceTenantContext(null, viewerId);
+  } catch {
+    return {
+      ...buildActionDenied(
+        'FORBIDDEN',
+        'You need "admin:access" permission to view the firm audit log.',
+      ),
+      entries: [],
+      nextBeforeSeq: null,
+    };
+  }
+  const matterRepo = getMatterRepository();
+  const intakeRepo = getIntakeQuoteRepository();
+  const taskRepo = getTaskWorkflowRepository();
+  const [people, teams, rbacConfig] = await Promise.all([
+    loadStaffPeople(ctx),
+    getHrAndRbacRepository().listAllTeams<Team>(ctx),
+    loadEffectiveTenantRbacConfig(ctx),
+  ]);
+  const viewer = people.find(
+    (p) => p.id === viewerId && !p.mergedIntoId,
+  );
+  const activeSession = getActiveActorSession();
+  const effectiveTokenRoles =
+    options?.tokenRoles ??
+    (viewer && activeSession?.personId === viewer.id
+      ? activeSession.tokenRoles
+      : undefined);
+  const permSet = resolvePersonPermissionSet(viewer ?? null, {
+    allPeople: people,
+    teams,
+    tokenRoles: effectiveTokenRoles,
+    tokenRolesActorId: viewer?.id,
+    config: { ...getActiveTenantConfiguration(), rbac: rbacConfig },
+    context: ctx,
+    mfaVerified: ctx.mfaVerified,
+  });
+  if (!viewer || !permSet.permissions.has('admin:access')) {
+    return {
+      ...buildActionDenied(
+        'FORBIDDEN',
+        'You need "admin:access" permission to view the firm audit log.',
+      ),
+      entries: [],
+      nextBeforeSeq: null,
+    };
+  }
+  if (permSet.mfaPendingPermissions.has('admin:access')) {
+    return {
+      ...buildActionDenied(
+        'MFA_REQUIRED',
+        'Multi-factor authentication (MFA) is required to view the firm audit log.',
+      ),
+      entries: [],
+      nextBeforeSeq: null,
+    };
+  }
+
+  const hasRestrictedAccess = permSet.permissions.has('matter:restricted:access');
+  const [
+    hiddenMatterIdList,
+    hiddenEnquiryIdList,
+    hiddenQuoteIdList,
+    hiddenTaskIdList,
+  ] = await Promise.all([
+    matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
+      hasRestrictedMatterAccess: hasRestrictedAccess,
+    }),
+    intakeRepo.listHiddenEnquiryIds(ctx, viewer.id, {
+      hasRestrictedMatterAccess: hasRestrictedAccess,
+    }),
+    intakeRepo.listHiddenQuoteIds(ctx, viewer.id, {
+      hasRestrictedMatterAccess: hasRestrictedAccess,
+    }),
+    taskRepo.listHiddenTaskIds(ctx, viewer.id, {
+      hasRestrictedMatterAccess: hasRestrictedAccess,
+    }),
+  ]);
+  const hiddenMatterIds = new Set(hiddenMatterIdList);
+  const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
+  const hiddenQuoteIds = new Set(hiddenQuoteIdList);
+  const hiddenTaskIds = new Set(hiddenTaskIdList);
+  const hiddenMatterKeyDateIds =
+    await getKeyDateRepository().listHiddenKeyDateIdsForMatters(
+      ctx,
+      hiddenMatterIds,
+    );
+  const canPayroll = hasEmployeePermission(
+    viewer,
+    'employee:payroll',
+    people,
+    teams,
+    { config: { rbac: rbacConfig } },
+  );
+  const canSensitive = hasEmployeePermission(
+    viewer,
+    'employee:sensitive',
+    people,
+    teams,
+    { config: { rbac: rbacConfig } },
+  );
+
+  const isVisibleBaseAuditRow = (
+    a: FirmAuditEntryRecord,
+    pageHiddenLinkedKeys: ReadonlySet<string>,
+  ): boolean => {
+    if (a.recordType === 'matter' && hiddenMatterIds.has(a.recordId)) {
+      return false;
+    }
+    if (a.recordType === 'task' && hiddenTaskIds.has(a.recordId)) {
+      return false;
+    }
+    if (a.recordType === 'enquiry' && hiddenEnquiryIds.has(a.recordId)) {
+      return false;
+    }
+    if (a.recordType === 'quote' && hiddenQuoteIds.has(a.recordId)) {
+      return false;
+    }
+    if (a.recordType === 'key_date') {
+      if (hiddenMatterKeyDateIds.has(a.recordId)) return false;
+      const prefix = a.recordId.split(':')[0];
+      if (prefix && hiddenMatterIds.has(prefix)) return false;
+    }
+    if (a.recordType === 'employee_payroll' && !canPayroll) {
+      return false;
+    }
+    if (a.recordType === 'employee_sensitive' && !canSensitive) {
+      return false;
+    }
+    if (pageHiddenLinkedKeys.has(buildAuditRowKey(a.recordType, a.recordId))) {
+      return false;
+    }
+    return true;
+  };
+
+  const resolvedHiddenKeyCache = new Map<string, boolean>();
+  const targetLimit = Math.min(
+    2000,
+    Math.max(1, Math.floor(options?.limit ?? 250)),
+  );
+  const collected: FirmAuditEntryRecord[] = [];
+  let cursor = options?.beforeSeq;
+  let hasMoreAfterCollected = false;
+
+  while (collected.length < targetLimit) {
+    const page = await getAuditRepository().listFirmAuditEntriesPage(ctx, {
+      limit: Math.max(targetLimit, 250),
+      beforeSeq: cursor,
+    });
+    if (page.entries.length === 0) {
+      hasMoreAfterCollected = false;
+      break;
+    }
+
+    const uncachedLinkedRows = page.entries.filter(
+      (a) =>
+        !resolvedHiddenKeyCache.has(buildAuditRowKey(a.recordType, a.recordId)),
+    );
+    const newlyHiddenKeys =
+      uncachedLinkedRows.length > 0
+        ? await resolveHiddenMatterLinkedAuditKeysInBatch({
+            ctx,
+            viewer,
+            people,
+            teams,
+            rbacConfig,
+            effectiveTokenRoles,
+            permSet,
+            hiddenMatterIds,
+            hiddenEnquiryIds,
+            hiddenQuoteIds,
+            rows: uncachedLinkedRows,
+          })
+        : new Set<string>();
+    for (const r of uncachedLinkedRows) {
+      const k = buildAuditRowKey(r.recordType, r.recordId);
+      resolvedHiddenKeyCache.set(k, newlyHiddenKeys.has(k));
+    }
+    const pageHiddenLinkedKeys = new Set<string>();
+    for (const r of page.entries) {
+      const k = buildAuditRowKey(r.recordType, r.recordId);
+      if (resolvedHiddenKeyCache.get(k)) pageHiddenLinkedKeys.add(k);
+    }
+
+    let stoppedMidBatch = false;
+    for (let i = 0; i < page.entries.length; i++) {
+      const a = page.entries[i]!;
+      if (!isVisibleBaseAuditRow(a, pageHiddenLinkedKeys)) continue;
+      if (collected.length < targetLimit) {
+        collected.push(a);
+      } else {
+        hasMoreAfterCollected = true;
+        stoppedMidBatch = true;
+        break;
+      }
+    }
+    if (stoppedMidBatch) {
+      break;
+    }
+    if (page.nextBeforeSeq === null) {
+      hasMoreAfterCollected = false;
+      break;
+    }
+    if (collected.length >= targetLimit) {
+      hasMoreAfterCollected = true;
+      break;
+    }
+    cursor = page.nextBeforeSeq;
+  }
+
+  const lastVisible = collected.at(-1);
+  const nextBeforeSeq =
+    hasMoreAfterCollected && lastVisible?.seq !== undefined
+      ? lastVisible.seq
+      : null;
+
+  const openMatterIds = Array.from(
+    new Set(
+      collected.flatMap((row) => {
+        const snap = row.snapshot as { kind?: unknown; openMatterIds?: unknown } | undefined;
+        return snap?.kind === 'conflict_check_on_hire' && Array.isArray(snap.openMatterIds)
+          ? snap.openMatterIds.filter((id): id is string => typeof id === 'string')
+          : [];
+      }),
+    ),
+  );
+  const [referencedMatters, openMatterBarrierCtx] =
+    openMatterIds.length > 0
+      ? await Promise.all([
+          matterRepo.listMattersByIds<Matter>(ctx, openMatterIds, {
+            includeRestricted: true,
+          }),
+          hydrateViewerBarrierContext(ctx, viewer.id, openMatterIds),
+        ])
+      : [[] as Matter[], await hydrateViewerBarrierContext(ctx, viewer.id, [])];
+  const canViewMatterDirect = (m: Matter): boolean =>
+    canPersonAccessMatter(
+      m,
+      viewer.id,
+      viewer,
+      {
+        allPeople: people,
+        teams,
+        tokenRoles: effectiveTokenRoles,
+        tokenRolesActorId: viewer.id,
+        config: { rbac: rbacConfig },
+      },
+      openMatterBarrierCtx,
+    );
+
+  return {
+    entries: collected.map((row) =>
+      redactRestrictedAuditEntryForViewer(
+        mapFirmAuditRecordToAuditEntry(row),
+        referencedMatters,
+        canViewMatterDirect,
+      ),
+    ),
+    nextBeforeSeq,
+  };
+}
+
+export {
+  extractEffectiveBarrierAllowedUserIds,
+  type FirmAuditEntryInput,
+};

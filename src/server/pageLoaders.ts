@@ -168,6 +168,7 @@ import {
   getChasingRepository,
   getEngagementRepository,
   getEvidenceArtifactRepository,
+  getInformationBarrierRepository,
   getMoneyOnAccountRepository,
   getOutboxRepository,
   isNonLiveDemoEnvironment,
@@ -2700,6 +2701,13 @@ export async function loadMatterDetailPageData(
       toClientPriorMatterSummary(m, { canViewCdd: canViewClientCdd }),
     );
 
+    const draftBarrierCtx =
+      await getInformationBarrierRepository().listBarrierContextForTargets(
+        ctx,
+        currentUserId,
+        { matterIds: [matter.id] },
+      );
+
     return {
       kind: 'form',
       shell,
@@ -2722,11 +2730,17 @@ export async function loadMatterDetailPageData(
       clientMatters,
       canSignOffCosts:
         shell.currentUserPermissions.includes('matter:costs:sign_off') &&
-        canPersonAccessMatter(matter, currentUserId, shell.currentUser, {
-          allPeople: shell.staffPeopleRaw,
-          teams: shell.teams,
-          config: { rbac: shell.rbacConfig },
-        }),
+        canPersonAccessMatter(
+          matter,
+          currentUserId,
+          shell.currentUser,
+          {
+            allPeople: shell.staffPeopleRaw,
+            teams: shell.teams,
+            config: { rbac: shell.rbacConfig },
+          },
+          draftBarrierCtx,
+        ),
       canViewClientCdd,
       canManageMatterRateOverrides: shell.currentUserPermissions.some((p) =>
         ['matter:costs:sign_off', 'finance:credit_control', 'admin:access'].includes(p),
@@ -3244,14 +3258,28 @@ export async function loadMatterFormPageData(
         e.employeeRoleId === 'employee_role.practice_manager',
     ) ?? null;
 
-  const canSignOffCosts = existingMatter
-    ? shell.currentUserPermissions.includes('matter:costs:sign_off') &&
-      canPersonAccessMatter(existingMatter, currentUserId, shell.currentUser, {
-        allPeople: shell.staffPeopleRaw,
-        teams: shell.teams,
-        config: { rbac: shell.rbacConfig },
-      })
-    : false;
+  const existingBarrierCtx = existingMatter
+    ? await getInformationBarrierRepository().listBarrierContextForTargets(
+        ctx,
+        currentUserId,
+        { matterIds: [existingMatter.id] },
+      )
+    : null;
+  const canSignOffCosts =
+    existingMatter && existingBarrierCtx
+      ? shell.currentUserPermissions.includes('matter:costs:sign_off') &&
+        canPersonAccessMatter(
+          existingMatter,
+          currentUserId,
+          shell.currentUser,
+          {
+            allPeople: shell.staffPeopleRaw,
+            teams: shell.teams,
+            config: { rbac: shell.rbacConfig },
+          },
+          existingBarrierCtx,
+        )
+      : false;
   const initialSignOffEstimateGbp = existingMatter
     ? resolveMatterSignOffEstimateGbp(shell.store, shell.activeTenantCfg, existingMatter)
         .estimatedFeeGbp

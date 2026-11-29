@@ -51,6 +51,7 @@ import {
   type TenantConfiguration,
   type TenantContext,
   type VerifiedOidcTokenClaims,
+  type ViewerBarrierContext,
 } from '@platform/core';
 import type { Matter, Person, Team } from './types';
 
@@ -551,8 +552,9 @@ export function canPersonAccessMatter(
     | 'teamMemberIds'
   > | null | undefined,
   userId: string,
-  user?: Person | null,
-  options: ResolvePersonPermissionsOptions = {},
+  user: Person | null | undefined,
+  options: ResolvePersonPermissionsOptions | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   if (!matter) return false;
   if (!userId) return false;
@@ -611,17 +613,21 @@ export function canPersonAccessMatter(
   };
 
   const permSet = resolvePersonPermissionSet(effectiveUser, options);
-  return canAccessMatter(permSet, {
-    id: matter.id,
-    clientId: matter.clientId,
-    isStaffMatter: matter.isStaffMatter,
-    hasEthicalWall: matter.hasEthicalWall,
-    restrictedAccessUserIds: matter.restrictedAccessUserIds,
-    responsiblePartnerId: matter.responsiblePartnerId,
-    supervisingPartnerId: matter.supervisingPartnerId,
-    leadFeeEarnerId: matter.leadFeeEarnerId,
-    teamMemberIds: matter.teamMemberIds,
-  });
+  return canAccessMatter(
+    permSet,
+    {
+      id: matter.id,
+      clientId: matter.clientId,
+      isStaffMatter: matter.isStaffMatter,
+      hasEthicalWall: matter.hasEthicalWall,
+      restrictedAccessUserIds: matter.restrictedAccessUserIds,
+      responsiblePartnerId: matter.responsiblePartnerId,
+      supervisingPartnerId: matter.supervisingPartnerId,
+      leadFeeEarnerId: matter.leadFeeEarnerId,
+      teamMemberIds: matter.teamMemberIds,
+    },
+    barrierContext,
+  );
 }
 
 export function isPrivilegedPersonForEmailLinking(

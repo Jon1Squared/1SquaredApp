@@ -897,6 +897,14 @@ export interface ConflictCheckMatch {
   reviewedById?: string | null;
   reviewedByName?: string | null;
   reviewedAt?: string | null;
+  barrierName?: string | null;
+  barrierApprovedByPersonId?: string | null;
+  barrierAllowPersonIds?: string[];
+  barrierDenyPersonIds?: string[];
+  barrierTargets?: Array<{
+    targetType: 'matter' | 'person' | 'organisation' | 'document';
+    targetId: string;
+  }>;
 }
 
 export interface ConflictCheckRunAudit {
@@ -1088,7 +1096,13 @@ export interface Team {
 // ------------------------------------------------------------------ Tasks
 export type TaskStatus = 'To do' | 'In progress' | 'Waiting' | 'Done' | 'Cancelled';
 
-export type TaskLinkedRecordType = 'enquiry' | 'quote' | 'matter' | 'person' | 'organisation';
+export type TaskLinkedRecordType =
+  | 'enquiry'
+  | 'quote'
+  | 'matter'
+  | 'person'
+  | 'organisation'
+  | 'information_barrier';
 
 export interface TaskLinkedRecord {
   recordType: TaskLinkedRecordType;
@@ -1112,7 +1126,8 @@ export type TaskAutoTrigger =
   | AutoTaskTrigger
   | 'conflict_check_review'
   | 'work_type_auto_task'
-  | 'communication_chase_escalation';
+  | 'communication_chase_escalation'
+  | 'barrier_leaver_reassignment';
 
 export interface Task {
   id: string; // TSK-000001

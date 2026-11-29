@@ -30,7 +30,11 @@ import {
   isRegisteredPermissionKey,
   isUserAssignablePermissionKey,
 } from './registry';
-import { isViewerNamedMatterParticipant } from './barriers';
+import {
+  evaluateMatterBarrierAccess,
+  isViewerNamedMatterParticipant,
+  type ViewerBarrierContext,
+} from './barriers';
 
 export interface MatterAccessRecord {
   readonly id: string;
@@ -620,16 +624,19 @@ export function requirePermission(
 }
 
 /**
- * Evaluates whether an actor can access a matter record (`ADR-0014`, `B12`, `R546`, `R570`).
+ * Evaluates whether an actor can access a matter record (`ADR 0044 §3.1`, `ADR-0014`, `R884`, `R885`, `R899`).
  *
- * When a matter is restricted (`isStaffMatter`, `hasEthicalWall`, or non-empty `restrictedAccessUserIds`),
- * `matter:restricted:access` grants oversight access; otherwise, a non-empty `restrictedAccessUserIds`
- * allow-list is decisive (falling back to named matter participants and `teamMemberIds` only when
- * `restrictedAccessUserIds` is empty).
+ * Precedence:
+ * 1. Active information barriers (`ViewerBarrierContext`, strict `S1-D12`, zero bypass).
+ * 2. HR staff matters (`isStaffMatter`) or explicit `restrictedAccessUserIds`:
+ *    `matter:restricted:access` grants oversight access; otherwise a non-empty `restrictedAccessUserIds`
+ *    allow-list is decisive (falling back to canonical named participants only when empty).
+ *    Note: `hasEthicalWall` alone never triggers a fallback (`R885`).
  */
 export function canAccessMatter(
   resolvedOrInput: ResolvedPermissionSet | ResolvePermissionsInput,
   matter: MatterAccessRecord | null | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   const resolved =
     'permissions' in resolvedOrInput
@@ -640,33 +647,42 @@ export function canAccessMatter(
     return false;
   }
 
+  // 1. Active Information Barriers (`S1-D12`, zero bypass)
+  const barrierEval = evaluateMatterBarrierAccess(
+    barrierContext,
+    matter.id,
+    resolved.actorUserId,
+  );
+  if (barrierEval.hasActiveBarrier && !barrierEval.allowed) {
+    return false;
+  }
+
+  // 2. HR Staff Matter / explicit allow-list (`ADR 0014`; zero runtime `hasEthicalWall` fallback, `R885`)
   const hasExplicitAllowList =
     Array.isArray(matter.restrictedAccessUserIds) &&
     matter.restrictedAccessUserIds.length > 0;
-  const isRestricted =
-    Boolean(matter.isStaffMatter) ||
-    Boolean(matter.hasEthicalWall) ||
-    hasExplicitAllowList;
+  const isStaffOrExplicitRestricted =
+    Boolean(matter.isStaffMatter) || hasExplicitAllowList;
 
-  if (!isRestricted) {
+  if (!isStaffOrExplicitRestricted) {
     return true;
   }
 
-  // 1. Dynamic oversight permission (`matter:restricted:access`)
+  // 2a. Dynamic oversight permission (`matter:restricted:access`, staff matters only)
   if (resolved.permissions.has('matter:restricted:access')) {
     return true;
   }
 
   const userId = resolved.actorUserId;
 
-  // 2. Explicit per-matter participant allowlist (`restrictedAccessUserIds`):
-  //    When populated, `restrictedAccessUserIds` is authoritative (matching SQL repositories)
-  //    so excluded team members / participants cannot bypass the restriction.
+  // 2b. Explicit per-matter participant allowlist (`restrictedAccessUserIds`):
+  //     When populated, `restrictedAccessUserIds` is authoritative (matching SQL repositories)
+  //     so excluded team members / participants cannot bypass the restriction.
   if (hasExplicitAllowList) {
     return matter.restrictedAccessUserIds!.includes(userId);
   }
 
-  // 3. Empty-allowlist fallback (`B12`, `R899`, Decision 17): canonical named participants only
+  // 2c. Empty-allowlist fallback (`R899`, Decision 17): canonical named participants only
   return isViewerNamedMatterParticipant(matter, userId);
 }
 

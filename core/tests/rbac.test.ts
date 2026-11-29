@@ -34,6 +34,7 @@ import {
   resolveTenantFromVerifiedToken,
   TenantConfigurationSchema,
   TenantDocumentRepository,
+  toBarrierTargetKey,
   validateTenantConfigWithWarnings,
   validateUserOverrideOrRoleMutation,
   type InformationBarrierRecord,
@@ -1148,10 +1149,22 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         isStaffMatter: status.isStaffMatter,
         restrictedAccessUserIds: status.restrictedAccessUserIds,
       };
+      const staffBarrierCtx = (viewerId: string) =>
+        createViewerBarrierContextInternal({
+          tenantId: 'not-a-law-firm',
+          viewerId,
+          coveredTargetKeys: [toBarrierTargetKey('matter', restrictedMatter.id)],
+        });
 
       // Named participant (responsible partner) has access
       expect(
-        canUserAccessMatter(restrictedMatter, respPartner.id, respPartner),
+        canUserAccessMatter(
+          restrictedMatter,
+          respPartner.id,
+          respPartner,
+          undefined,
+          staffBarrierCtx(respPartner.id),
+        ),
       ).toBe(true);
       // Uninvolved partner does NOT have access
       expect(
@@ -1159,11 +1172,19 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           restrictedMatter,
           uninvolvedPartner.id,
           uninvolvedPartner,
+          undefined,
+          staffBarrierCtx(uninvolvedPartner.id),
         ),
       ).toBe(false);
       // Risk officer dynamically has access via matter:restricted:access
       expect(
-        canUserAccessMatter(restrictedMatter, riskOfficer.id, riskOfficer),
+        canUserAccessMatter(
+          restrictedMatter,
+          riskOfficer.id,
+          riskOfficer,
+          undefined,
+          staffBarrierCtx(riskOfficer.id),
+        ),
       ).toBe(true);
 
       // When riskOfficer leaves the risk_compliance role, access is immediately lost without mutating the matter
@@ -1173,6 +1194,8 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           restrictedMatter,
           formerRiskOfficer.id,
           formerRiskOfficer,
+          undefined,
+          staffBarrierCtx(formerRiskOfficer.id),
         ),
       ).toBe(false);
 
@@ -1234,6 +1257,11 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           doc,
           [matterSubject],
           config,
+          createViewerBarrierContextInternal({
+            tenantId: config.tenantId,
+            viewerId: 'P-OTHER-PARTNER',
+            coveredTargetKeys: [toBarrierTargetKey('matter', restrictedMatter.id)],
+          }),
         ),
       ).toBe(false);
 
@@ -1243,6 +1271,11 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           doc,
           [matterSubject],
           config,
+          createViewerBarrierContextInternal({
+            tenantId: config.tenantId,
+            viewerId: 'P-RISK-OFFICER',
+            coveredTargetKeys: [toBarrierTargetKey('matter', restrictedMatter.id)],
+          }),
         ),
       ).toBe(true);
     });
@@ -1817,10 +1850,20 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
       } as unknown as Matter;
       const personY = riskPeople.people.find((p) => p.id === 'P-000002')!;
       expect(
-        canPersonAccessMatter(restrictedNonStaffMatter, personY.id, personY, {
-          allPeople: riskShell.filteredStaffPeople,
-          teams: riskShell.teams,
-        }),
+        canPersonAccessMatter(
+          restrictedNonStaffMatter,
+          personY.id,
+          personY,
+          {
+            allPeople: riskShell.filteredStaffPeople,
+            teams: riskShell.teams,
+          },
+          createViewerBarrierContextInternal({
+            tenantId: 'not-a-law-firm',
+            viewerId: personY.id,
+            coveredTargetKeys: [toBarrierTargetKey('matter', restrictedNonStaffMatter.id)],
+          }),
+        ),
       ).toBe(false);
 
       // R75: A fee earner calling saveHomePagesConfigAction({ firmSettings: { demoMode: true } }) is rejected and demoMode remains off;
@@ -3086,7 +3129,7 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
       }
     });
 
-    it('1f (B12). ethical walls fail closed in canAccessMatter and all wrappers even when restrictedAccessUserIds is empty', () => {
+    it('1f (B12). ethical-wall barriers fail closed in canAccessMatter and all wrappers under S1-D12 without matter:restricted:access bypass', () => {
       const store = loadCommittedSeedStore();
       const emptyWallMatter: Matter = {
         ...store.matters.find((m) => m.id === 'M-000001')!,
@@ -3099,26 +3142,90 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         leadFeeEarnerId: 'P-000005',
         teamMemberIds: [],
       };
+      const emptyWallBarrier: InformationBarrierRecord = {
+        id: 'IB-EMPTY-WALL',
+        tenantId: 'not-a-law-firm',
+        name: 'Empty Wall Test Barrier',
+        sourceKind: 'migrated_ethical_wall',
+        status: 'active',
+        reason: 'Migrated ethical wall',
+        approvedByPersonId: 'P-000003',
+        approvedAt: '2026-11-01T00:00:00Z',
+        sourceMatterId: emptyWallMatter.id,
+        sourceConflictMatchId: null,
+        targets: [
+          {
+            tenantId: 'not-a-law-firm',
+            barrierId: 'IB-EMPTY-WALL',
+            targetType: 'matter',
+            targetId: emptyWallMatter.id,
+            addedByPersonId: 'P-000003',
+            addedAt: '2026-11-01T00:00:00Z',
+          },
+        ],
+        principals: [
+          {
+            tenantId: 'not-a-law-firm',
+            barrierId: 'IB-EMPTY-WALL',
+            personId: 'P-000005',
+            effect: 'allow',
+            addedByPersonId: 'P-000003',
+            addedAt: '2026-11-01T00:00:00Z',
+            note: null,
+          },
+        ],
+        liftedByPersonId: null,
+        liftedAt: null,
+        liftReason: null,
+        createdByPersonId: 'P-000003',
+        createdAt: '2026-11-01T00:00:00Z',
+        updatedByPersonId: 'P-000003',
+        updatedAt: '2026-11-01T00:00:00Z',
+        rowVersion: 1,
+      };
+      const wallBarrierCtxFor = (viewerId: string) =>
+        createViewerBarrierContextInternal({
+          tenantId: 'not-a-law-firm',
+          viewerId,
+          coveredTargetKeys: [toBarrierTargetKey('matter', emptyWallMatter.id)],
+          evaluations: [
+            evaluateBarriersListForViewer('matter', emptyWallMatter.id, viewerId, [
+              emptyWallBarrier,
+            ]),
+          ],
+        });
 
-      // Unnamed partner (P-000001) lacks matter:restricted:access -> denied
+      // Unnamed partner (P-000001) lacks allow -> denied
       const partner = store.people.find((p) => p.id === 'P-000001')!;
       expect(
-        canPersonAccessMatter(emptyWallMatter, partner.id, partner, {
-          allPeople: store.people,
-          teams: store.teams,
-        }),
+        canPersonAccessMatter(
+          emptyWallMatter,
+          partner.id,
+          partner,
+          {
+            allPeople: store.people,
+            teams: store.teams,
+          },
+          wallBarrierCtxFor(partner.id),
+        ),
       ).toBe(false);
 
       // Unnamed fee earner (P-000002) -> denied
       const feeEarner = store.people.find((p) => p.id === 'P-000002')!;
       expect(
-        canPersonAccessMatter(emptyWallMatter, feeEarner.id, feeEarner, {
-          allPeople: store.people,
-          teams: store.teams,
-        }),
+        canPersonAccessMatter(
+          emptyWallMatter,
+          feeEarner.id,
+          feeEarner,
+          {
+            allPeople: store.people,
+            teams: store.teams,
+          },
+          wallBarrierCtxFor(feeEarner.id),
+        ),
       ).toBe(false);
 
-      // Admin with matter:restricted:access explicitly revoked -> denied
+      // Admin without oversight -> denied
       const adminWithoutOversight: Person = {
         ...store.people.find((p) => p.id === 'P-000004')!,
         permissionOverrides: {
@@ -3135,10 +3242,11 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
             allPeople: store.people,
             teams: store.teams,
           },
+          wallBarrierCtxFor(adminWithoutOversight.id),
         ),
       ).toBe(false);
 
-      // Document generation wrapper also fails closed on empty-allowlist ethical wall
+      // Document generation wrapper also fails closed on active ethical-wall barrier
       expect(
         canActorAccessMatterRecord(
           {
@@ -3154,24 +3262,37 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
             responsiblePartnerId: 'P-000005',
           },
           getActiveTenantConfiguration(),
+          wallBarrierCtxFor(partner.id),
         ),
       ).toBe(false);
 
-      // Named participant (P-000005) and Risk & Compliance (P-000003, has matter:restricted:access) are allowed
+      // Named/allowed participant (P-000005) is allowed, while Risk & Compliance (P-000003) has NO S1-D12 bypass (R885)
       const namedPartner = store.people.find((p) => p.id === 'P-000005')!;
       const riskOfficer = store.people.find((p) => p.id === 'P-000003')!;
       expect(
-        canPersonAccessMatter(emptyWallMatter, namedPartner.id, namedPartner, {
-          allPeople: store.people,
-          teams: store.teams,
-        }),
+        canPersonAccessMatter(
+          emptyWallMatter,
+          namedPartner.id,
+          namedPartner,
+          {
+            allPeople: store.people,
+            teams: store.teams,
+          },
+          wallBarrierCtxFor(namedPartner.id),
+        ),
       ).toBe(true);
       expect(
-        canPersonAccessMatter(emptyWallMatter, riskOfficer.id, riskOfficer, {
-          allPeople: store.people,
-          teams: store.teams,
-        }),
-      ).toBe(true);
+        canPersonAccessMatter(
+          emptyWallMatter,
+          riskOfficer.id,
+          riskOfficer,
+          {
+            allPeople: store.people,
+            teams: store.teams,
+          },
+          wallBarrierCtxFor(riskOfficer.id),
+        ),
+      ).toBe(false);
     });
   });
 

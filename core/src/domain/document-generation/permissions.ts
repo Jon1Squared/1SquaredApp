@@ -27,6 +27,7 @@ import {
   resolveAuthoritativeRoles,
   resolvePermissions,
   createDefaultRbacConfig,
+  type ViewerBarrierContext,
 } from '../rbac/index';
 
 export { ALL_DOCUMENT_PERMISSIONS };
@@ -224,6 +225,7 @@ export function canActorAccessMatterRecord(
   actor: DocumentPermissionActor | null | undefined,
   matter: MatterAccessSubject | null | undefined,
   config: DocumentRbacConfigInput,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   if (!actor) {
     return false;
@@ -251,33 +253,38 @@ export function canActorAccessMatterRecord(
     },
   });
 
-  return canAccessMatter(resolved, {
-    id: matter.id,
-    clientId: matter.clientId,
-    isStaffMatter: matter.isStaffMatter,
-    hasEthicalWall: matter.hasEthicalWall,
-    restrictedAccessUserIds: matter.restrictedAccessUserIds,
-    responsiblePartnerId: matter.responsiblePartnerId,
-    responsibleSolicitorId: matter.responsibleSolicitorId,
-    originatingSolicitorId: matter.originatingSolicitorId,
-    supervisingPartnerId: matter.supervisingPartnerId,
-    leadFeeEarnerId: matter.leadFeeEarnerId,
-    teamMemberIds: matter.teamMemberIds,
-  });
+  return canAccessMatter(
+    resolved,
+    {
+      id: matter.id,
+      clientId: matter.clientId,
+      isStaffMatter: matter.isStaffMatter,
+      hasEthicalWall: matter.hasEthicalWall,
+      restrictedAccessUserIds: matter.restrictedAccessUserIds,
+      responsiblePartnerId: matter.responsiblePartnerId,
+      responsibleSolicitorId: matter.responsibleSolicitorId,
+      originatingSolicitorId: matter.originatingSolicitorId,
+      supervisingPartnerId: matter.supervisingPartnerId,
+      leadFeeEarnerId: matter.leadFeeEarnerId,
+      teamMemberIds: matter.teamMemberIds,
+    },
+    barrierContext,
+  );
 }
 
 /**
  * Evaluates whether an actor can view a generated document.
  *
- * Crucial Rule (ADR-0004 & ADR-0014):
- * A document linked to a restricted matter inherits that matter's restriction,
+ * Crucial Rule (ADR-0004 & ADR-0014 & ADR 0044):
+ * A document linked to a restricted or barriered matter inherits that matter's restriction,
  * including where the document is also linked to and shown on the Client screen.
  */
 export function canActorAccessGeneratedDocument(
   actor: DocumentPermissionActor | null | undefined,
   document: Pick<GeneratedDocumentRecord, 'primaryMatterId' | 'isDeleted'>,
   linkedMatters: readonly MatterAccessSubject[],
-  config?: DocumentRbacConfigInput,
+  config: DocumentRbacConfigInput | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   if (!actor?.id || document.isDeleted) {
     return false;
@@ -287,8 +294,15 @@ export function canActorAccessGeneratedDocument(
     return false;
   }
 
+  if (
+    document.primaryMatterId &&
+    !linkedMatters.some((m) => m.id === document.primaryMatterId)
+  ) {
+    return false;
+  }
+
   for (const matter of linkedMatters) {
-    if (!canActorAccessMatterRecord(actor, matter, config)) {
+    if (!canActorAccessMatterRecord(actor, matter, config, barrierContext)) {
       return false;
     }
   }

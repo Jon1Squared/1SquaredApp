@@ -25,9 +25,11 @@ import {
   TenantEngagementRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
   TenantIntakeQuoteRepository,
   TenantJobRunRepository,
+  TenantKeyDateRepository,
   TenantMatterRepository,
   TenantMoneyOnAccountRepository,
   TenantOutboxRepository,
@@ -974,6 +976,8 @@ const matterRepositoryInstance = new TenantMatterRepository();
 const intakeQuoteRepositoryInstance = new TenantIntakeQuoteRepository();
 const taskWorkflowRepositoryInstance = new TenantTaskWorkflowRepository();
 const hrAndRbacRepositoryInstance = new TenantHrAndRbacRepository();
+const informationBarrierRepositoryInstance = new TenantInformationBarrierRepository();
+const keyDateRepositoryInstance = new TenantKeyDateRepository();
 const catalogueRepositoryInstance = new TenantCatalogueRepository();
 const pmsRepositoryInstance = new TenantPmsRepository();
 const rateOverrideRepositoryInstance = new TenantRateOverrideRepository();
@@ -1008,6 +1012,14 @@ export function getTaskWorkflowRepository(): TenantTaskWorkflowRepository {
 
 export function getHrAndRbacRepository(): TenantHrAndRbacRepository {
   return hrAndRbacRepositoryInstance;
+}
+
+export function getInformationBarrierRepository(): TenantInformationBarrierRepository {
+  return informationBarrierRepositoryInstance;
+}
+
+export function getKeyDateRepository(): TenantKeyDateRepository {
+  return keyDateRepositoryInstance;
 }
 
 export function getCatalogueRepository(): TenantCatalogueRepository {
@@ -1320,9 +1332,11 @@ export {
   TenantEngagementRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
   TenantIntakeQuoteRepository,
   TenantJobRunRepository,
+  TenantKeyDateRepository,
   TenantMatterRepository,
   TenantMoneyOnAccountRepository,
   TenantOutboxRepository,

@@ -26,6 +26,7 @@ import type {
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
 import { EntitySearchSelect } from './useEntityPicker';
+import type { EntityPickerType } from '@/domain/intakePreviewTypes';
 
 interface Props {
   task: Task;
@@ -69,7 +70,7 @@ export function TaskDetailClient({
   const [assignedPersonId, setAssignedPersonId] = useState(task.assignedPersonId ?? '');
   const [status, setStatus] = useState<TaskStatus>(task.status);
   const [linkedRecords, setLinkedRecords] = useState<TaskLinkedRecord[]>(task.linkedRecords);
-  const [linkRecordType, setLinkRecordType] = useState<TaskLinkedRecordType>('enquiry');
+  const [linkRecordType, setLinkRecordType] = useState<EntityPickerType>('enquiry');
   const [linkRecordId, setLinkRecordId] = useState('');
   const [pickedLinkedTitles, setPickedLinkedTitles] = useState<Record<string, string>>({});
 
@@ -112,6 +113,7 @@ export function TaskDetailClient({
         matter: 'Matter',
         person: 'Person',
         organisation: 'Organisation',
+        information_barrier: 'Information barrier',
       };
       return `${prefixMap[lr.recordType]}: ${picked}`;
     }
@@ -134,6 +136,9 @@ export function TaskDetailClient({
     if (lr.recordType === 'person') {
       const p = people.find((x) => x.id === lr.recordId);
       return p ? `Person: ${personDisplayName(p)} (${p.id})` : `Person: ${lr.recordId}`;
+    }
+    if (lr.recordType === 'information_barrier') {
+      return `Information barrier: ${lr.recordId}`;
     }
     const o = organisations.find((x) => x.id === lr.recordId);
     return o ? `Organisation: ${o.legalName} (${o.id})` : `Organisation: ${lr.recordId}`;
@@ -513,7 +518,7 @@ export function TaskDetailClient({
                   style={{ maxWidth: 160 }}
                   value={linkRecordType}
                   onChange={(e) => {
-                    setLinkRecordType(e.target.value as TaskLinkedRecordType);
+                    setLinkRecordType(e.target.value as EntityPickerType);
                     setLinkRecordId('');
                   }}
                 >

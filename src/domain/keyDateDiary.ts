@@ -8,6 +8,7 @@
  * - Computes all 8 `KeyDateExceptionKind` compliance exceptions without leaking client personal data.
  */
 
+import type { ViewerBarrierContext } from '@platform/core';
 import {
   canViewerAccessMatterKeyDates,
   evaluateMatterKeyDateOpeningGate,
@@ -163,6 +164,7 @@ export interface QueryTeamDiaryParams {
   teams: readonly Team[];
   people?: readonly Person[];
   rbacOptions?: ResolvePersonPermissionsOptions;
+  barrierContext: ViewerBarrierContext;
 }
 
 /**
@@ -186,6 +188,7 @@ export function queryTeamDiaryEntries(
     teams,
     people = [],
     rbacOptions,
+    barrierContext,
   } = params;
 
   if (!config?.enabled || !viewer) {
@@ -242,7 +245,15 @@ export function queryTeamDiaryEntries(
     // Data-layer staff matter & missing matter exclusion: omit completely with no placeholder (R82)
     if (
       kd.matterId &&
-      (!matter || !canViewerAccessMatterKeyDates(matter, viewer.id, viewer, people, rbacOptions))
+      (!matter ||
+        !canViewerAccessMatterKeyDates(
+          matter,
+          viewer.id,
+          viewer,
+          people,
+          rbacOptions,
+          barrierContext,
+        ))
     ) {
       continue;
     }
@@ -315,6 +326,7 @@ export interface ComputeKeyDateExceptionsParams {
   filterTeamIds?: readonly TeamId[];
   filterKinds?: readonly KeyDateExceptionKind[];
   rbacOptions?: ResolvePersonPermissionsOptions;
+  barrierContext: ViewerBarrierContext;
 }
 
 /**
@@ -340,6 +352,7 @@ export function computeKeyDateExceptions(
     filterTeamIds,
     filterKinds,
     rbacOptions,
+    barrierContext,
   } = params;
 
   if (!config?.enabled || !viewer) {
@@ -396,7 +409,16 @@ export function computeKeyDateExceptions(
   // 1 & 4. Matter-level checks: `matter_missing_required_date` and `closed_matter_open_dates`
   for (const matter of matters) {
     // Enforce restricted (staff) matter omission in the data layer
-    if (!canViewerAccessMatterKeyDates(matter, viewer.id, viewer, people, rbacOptions)) {
+    if (
+      !canViewerAccessMatterKeyDates(
+        matter,
+        viewer.id,
+        viewer,
+        people,
+        rbacOptions,
+        barrierContext,
+      )
+    ) {
       continue;
     }
 
@@ -480,7 +502,14 @@ export function computeKeyDateExceptions(
     if (
       kd.matterId &&
       matter &&
-      !canViewerAccessMatterKeyDates(matter, viewer.id, viewer, people, rbacOptions)
+      !canViewerAccessMatterKeyDates(
+        matter,
+        viewer.id,
+        viewer,
+        people,
+        rbacOptions,
+        barrierContext,
+      )
     ) {
       continue;
     }

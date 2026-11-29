@@ -12,24 +12,32 @@ import {
   assertValidPostgresTenantContext,
   type PermissionKey,
   type TenantContext,
+  type ViewerBarrierContext,
 } from '@platform/core';
-import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
+import { buildActionDenied, isActionDenied, type ActionDenied } from '@/domain/actionResult';
 import { createDefaultHomePagesConfig, resolveEmployeeRoles } from '@/domain/homeConfig';
 import { resolveMatterDefaultResponsiblePersonIds } from '@/domain/keyDates';
+import { personDisplayName, primaryEmail } from '@/domain/names';
 import {
   buildFeeEarnerWeeklyTime,
   buildFirmFinanceRollups,
   findPmsCodeForRecord,
   isValidPmsAsAtDate,
   PMS_AS_AT_UNAVAILABLE_LABEL,
+  suggestMatterMatches,
+  type PmsAdminSnapshot,
+  type PmsLinkedRecordSummary,
+  type PmsLinksAdminPageData,
+  type PmsLinksSubTab,
 } from '@/domain/pms';
 import { getActiveActorSession } from '@/domain/rbac';
-import type { HomePagesConfig, Matter, Person, PmsLink, Team } from '@/domain/types';
+import type { HomePagesConfig, Matter, Organisation, Person, PmsLink, Team } from '@/domain/types';
 import {
   createVerifiedTenantContext,
   getActiveTenantConfiguration,
   getCatalogueRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getMatterRepository,
   getPartyRepository,
   getPmsRepository,
@@ -38,15 +46,18 @@ import {
 } from '@/platform/tenantRuntime';
 import type {
   PmsCashReceivedSummary,
+  PmsClient,
   PmsClientAccountEntry,
   PmsClientFinancials,
   PmsDepartmentFinancials,
   PmsDisbursement,
   PmsExtractInfo,
+  PmsFeeEarner,
   PmsFeeEarnerPerformance,
   PmsFeeEarnerWeeklyTime,
   PmsInvoiceBalance,
   PmsInvoiceDetail,
+  PmsMatter,
   PmsMatterFinancials,
   PmsMonthlyFeesBilled,
 } from '@/pms/types';
@@ -55,6 +66,7 @@ import {
   type VerifiedEntraSessionPayload,
 } from './entraAuth';
 import { canPersonAccessMatter, resolvePersonPermissionSet } from './rbacRuntime';
+import { loadTenantCatalogueStoreView } from './serviceSupport';
 import { buildRecordVisibility, EMPTY_HIDDEN_KEY_DATE_IDS } from './visibility';
 
 export type FinanceActorInput =
@@ -146,6 +158,7 @@ export async function verifyFinanceActorAndPermission(
       effectiveWorkPerson: Person;
       permSet: ReturnType<typeof resolvePersonPermissionSet>;
       tokenRoles: readonly string[] | undefined;
+      barrierContext: ViewerBarrierContext;
       hiddenMatterIds: ReadonlySet<string>;
       hiddenPmsMatterCodes: Set<string>;
       accessibleLinkedPmsMatterCodes: Set<string>;
@@ -289,12 +302,20 @@ export async function verifyFinanceActorAndPermission(
       tenantCfg,
     );
 
+  const barrierContext =
+    await getInformationBarrierRepository().listBarrierContextForTargets(
+      tenantContext,
+      actor.id,
+      { matterIds: matters.map((m) => m.id) },
+    );
+
   const visibility = buildRecordVisibility(null, actor, {
     people,
     matters,
     teams,
     tokenRoles,
     hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+    barrierContext,
   });
   const hiddenMatterIds = visibility.hiddenMatterIds;
   const hiddenPmsMatterCodes = new Set(
@@ -333,6 +354,7 @@ export async function verifyFinanceActorAndPermission(
     effectiveWorkPerson,
     permSet,
     tokenRoles,
+    barrierContext,
     hiddenMatterIds,
     hiddenPmsMatterCodes,
     accessibleLinkedPmsMatterCodes,
@@ -365,6 +387,7 @@ export async function getMatterFinanceRows(
     effectiveWorkPerson,
     permSet,
     tokenRoles,
+    barrierContext,
     hiddenMatterIds,
     accessibleLinkedPmsMatterCodes,
     visiblePmsLinks,
@@ -416,12 +439,18 @@ export async function getMatterFinanceRows(
       const matter = matters.find((m) => m.id === matterId && !m.mergedIntoId);
       if (
         !matter ||
-        !canPersonAccessMatter(matter, actor.id, actor, {
-          allPeople: people,
-          teams,
-          tokenRoles,
-          tokenRolesActorId: actor.id,
-        }) ||
+        !canPersonAccessMatter(
+          matter,
+          actor.id,
+          actor,
+          {
+            allPeople: people,
+            teams,
+            tokenRoles,
+            tokenRolesActorId: actor.id,
+          },
+          barrierContext,
+        ) ||
         !isOwnMatterForFinance(matter)
       ) {
         return buildActionDenied(
@@ -772,4 +801,411 @@ export async function getFirmFinance(
     allClientFins: rollups.allClientFins,
     pmsSummaryByClientId,
   };
+}
+
+export type { PmsAdminSnapshot } from '@/domain/pms';
+
+function buildPmsAdminSnapshotFromVerifiedAuth(
+  auth: Extract<Awaited<ReturnType<typeof verifyFinanceActorAndPermission>>, { ok: true }>,
+  storeValues: Awaited<ReturnType<typeof loadTenantCatalogueStoreView>>['values'],
+  pmsSnap: Awaited<ReturnType<ReturnType<typeof getPmsRepository>['getPmsAdminSummarySnapshot']>>,
+): PmsAdminSnapshot {
+  const { isCleanDeployment, people, matters, teams, actor, tokenRoles, tenantPmsLinks, barrierContext } =
+    auth;
+  if (isCleanDeployment && tenantPmsLinks.length === 0) {
+    return {
+      extractInfo: {
+        asAtDate: '',
+        sourceFile: 'No PMS linked (Clean Client Deployment)',
+        importedAt: new Date().toISOString(),
+      },
+      pmsLinks: [],
+      pmsFeeEarners: [],
+      pmsClients: [],
+      pmsMatters: [],
+      suggestedMatterMatches: [],
+    };
+  }
+  const visibleMatters = matters.filter((m) =>
+    canPersonAccessMatter(
+      m,
+      actor.id,
+      actor,
+      {
+        allPeople: people,
+        teams,
+        tokenRoles,
+        tokenRolesActorId: actor.id,
+      },
+      barrierContext,
+    ),
+  );
+  const visibleMatterIdSet = new Set(visibleMatters.map((m) => m.id));
+  const hiddenPmsCodes = new Set(
+    tenantPmsLinks
+      .filter((l) => l.entityType === 'matter' && !visibleMatterIdSet.has(l.onesquaredId))
+      .map((l) => l.pmsCode),
+  );
+  const visiblePmsLinks = tenantPmsLinks.filter(
+    (l) => !(l.entityType === 'matter' && !visibleMatterIdSet.has(l.onesquaredId)),
+  );
+  const extractInfo = pmsSnap.extractInfo as unknown as PmsExtractInfo;
+  const pmsFeeEarners = pmsSnap.feeEarners as unknown as PmsFeeEarner[];
+  const pmsClients = pmsSnap.clients as unknown as PmsClient[];
+  const pmsMatters = (pmsSnap.matters as unknown as PmsMatter[]).filter(
+    (pm) => !hiddenPmsCodes.has(pm.matter_code),
+  );
+  const suggestedMatterMatches = suggestMatterMatches(
+    visiblePmsLinks,
+    visibleMatters,
+    pmsMatters,
+    storeValues,
+  );
+  return {
+    extractInfo,
+    pmsLinks: visiblePmsLinks,
+    pmsFeeEarners,
+    pmsClients,
+    pmsMatters,
+    suggestedMatterMatches,
+  };
+}
+
+export async function getPmsAdminSnapshot(
+  byId?: FinanceActorInput,
+): Promise<PmsAdminSnapshot | ActionDenied> {
+  const auth = await verifyFinanceActorAndPermission(byId, 'finance:manage_links');
+  if (!auth.ok) return auth;
+
+  const { ctx, isCleanDeployment, tenantPmsLinks } = auth;
+  if (isCleanDeployment && tenantPmsLinks.length === 0) {
+    return {
+      extractInfo: {
+        asAtDate: '',
+        sourceFile: 'No PMS linked (Clean Client Deployment)',
+        importedAt: new Date().toISOString(),
+      },
+      pmsLinks: [],
+      pmsFeeEarners: [],
+      pmsClients: [],
+      pmsMatters: [],
+      suggestedMatterMatches: [],
+    };
+  }
+  const store = await loadTenantCatalogueStoreView(ctx);
+  const pmsSnap = await getPmsRepository().getPmsAdminSummarySnapshot(ctx);
+  return buildPmsAdminSnapshotFromVerifiedAuth(auth, store.values, pmsSnap);
+}
+
+const VALID_PMS_LINKS_SUBTABS = new Set<PmsLinksSubTab>([
+  'organisations',
+  'people',
+  'employees',
+  'matters',
+]);
+
+/**
+ * Resolves linked display labels and a paged, searched SQL page of unlinked
+ * 1Squared records from a validated `PmsAdminSnapshot` (`R700`), eliminating
+ * client-side reliance on full-tenant directory arrays.
+ */
+export async function buildPmsLinksAdminDataFromSnapshot(
+  ctx: TenantContext,
+  actorId: string,
+  hasRestrictedMatterAccess: boolean,
+  pmsAdmin: PmsAdminSnapshot,
+  input?: {
+    readonly subTab?: PmsLinksSubTab;
+    readonly query?: string;
+    readonly page?: number;
+    readonly pageSize?: number;
+  },
+): Promise<PmsLinksAdminPageData | ActionDenied> {
+  const subTab = input?.subTab ?? 'organisations';
+  if (!VALID_PMS_LINKS_SUBTABS.has(subTab)) {
+    return buildActionDenied(
+      'VALIDATION_ERROR',
+      'subTab must be organisations, people, employees, or matters.',
+    );
+  }
+  const rawQuery = input?.query ?? '';
+  if (typeof rawQuery !== 'string' || rawQuery.length > 200) {
+    return buildActionDenied(
+      'VALIDATION_ERROR',
+      'query must be a string of 200 characters or fewer.',
+    );
+  }
+  const pageRaw = input?.page ?? 1;
+  if (
+    typeof pageRaw !== 'number' ||
+    !Number.isInteger(pageRaw) ||
+    pageRaw < 1
+  ) {
+    return buildActionDenied(
+      'VALIDATION_ERROR',
+      'page must be a positive integer.',
+    );
+  }
+  const pageSizeRaw = input?.pageSize ?? 50;
+  if (
+    typeof pageSizeRaw !== 'number' ||
+    !Number.isInteger(pageSizeRaw) ||
+    pageSizeRaw < 1 ||
+    pageSizeRaw > 100
+  ) {
+    return buildActionDenied(
+      'VALIDATION_ERROR',
+      'pageSize must be an integer between 1 and 100.',
+    );
+  }
+
+  const query = rawQuery.trim();
+  const page = pageRaw;
+  const pageSize = pageSizeRaw;
+  const offset = (page - 1) * pageSize;
+
+  const partyRepo = getPartyRepository();
+  const matterRepo = getMatterRepository();
+  const allPmsLinks = await getPmsRepository().listPmsLinks<PmsLink>(ctx);
+
+  const linkedOrgIds = Array.from(
+    new Set(
+      pmsAdmin.pmsLinks
+        .filter((l) => l.entityType === 'organisation')
+        .map((l) => l.onesquaredId),
+    ),
+  );
+  const linkedPersonIds = Array.from(
+    new Set(
+      pmsAdmin.pmsLinks
+        .filter((l) => l.entityType === 'person')
+        .map((l) => l.onesquaredId),
+    ),
+  );
+  const linkedEmployeeIds = Array.from(
+    new Set(
+      pmsAdmin.pmsLinks
+        .filter((l) => l.entityType === 'employee')
+        .map((l) => l.onesquaredId),
+    ),
+  );
+  const allMatterPmsLinks = allPmsLinks.filter((l) => l.entityType === 'matter');
+  const snapshotMatterLinks = pmsAdmin.pmsLinks.filter(
+    (l) => l.entityType === 'matter',
+  );
+  const effectiveMatterLinks =
+    allMatterPmsLinks.length >= snapshotMatterLinks.length
+      ? allMatterPmsLinks
+      : snapshotMatterLinks;
+  const allMatterLinkIds = Array.from(
+    new Set(effectiveMatterLinks.map((l) => l.onesquaredId)),
+  );
+  const linkedMatterIds = allMatterLinkIds;
+
+  const [linkedOrgs, linkedPeople, linkedMatters] = await Promise.all([
+    linkedOrgIds.length > 0
+      ? partyRepo.listOrganisationsByIds<Organisation>(ctx, linkedOrgIds)
+      : Promise.resolve<Organisation[]>([]),
+    linkedPersonIds.length > 0 || linkedEmployeeIds.length > 0
+      ? partyRepo.listPeopleByIds<Person>(ctx, [
+          ...linkedPersonIds,
+          ...linkedEmployeeIds,
+        ])
+      : Promise.resolve<Person[]>([]),
+    allMatterLinkIds.length > 0
+      ? matterRepo.listMattersByIds<Matter>(ctx, allMatterLinkIds, {
+          viewerId: actorId,
+          hasRestrictedMatterAccess,
+        })
+      : Promise.resolve<Matter[]>([]),
+  ]);
+  const visibleMatterIdSet = new Set(linkedMatters.map((m) => m.id));
+  const hiddenMatterLinks = effectiveMatterLinks.filter(
+    (l) => !visibleMatterIdSet.has(l.onesquaredId),
+  );
+  const hiddenRestrictedMatterLinksCount = hiddenMatterLinks.length;
+  const hiddenMatterPmsCodes = new Set(hiddenMatterLinks.map((l) => l.pmsCode));
+  const visiblePmsLinks = pmsAdmin.pmsLinks.filter(
+    (l) => l.entityType !== 'matter' || visibleMatterIdSet.has(l.onesquaredId),
+  );
+  const visiblePmsMatters = pmsAdmin.pmsMatters.filter(
+    (pm) => !hiddenMatterPmsCodes.has(pm.matter_code),
+  );
+  const filteredPmsAdmin: PmsAdminSnapshot =
+    visiblePmsLinks.length !== pmsAdmin.pmsLinks.length ||
+    visiblePmsMatters.length !== pmsAdmin.pmsMatters.length
+      ? {
+          ...pmsAdmin,
+          pmsLinks: visiblePmsLinks,
+          pmsMatters: visiblePmsMatters,
+        }
+      : pmsAdmin;
+
+  const linkedRecordTitles: Record<string, PmsLinkedRecordSummary> = {};
+  for (const o of linkedOrgs) {
+    linkedRecordTitles[o.id] = {
+      id: o.id,
+      entityType: 'organisation',
+      label: o.legalName,
+      href: `/organisations/${o.id}`,
+      companyNumber: o.companyNumber || undefined,
+    };
+  }
+  for (const p of linkedPeople) {
+    linkedRecordTitles[p.id] = {
+      id: p.id,
+      entityType: p.isEmployee ? 'employee' : 'person',
+      label: personDisplayName(p),
+      href: `/people/${p.id}`,
+      primaryEmail: primaryEmail(p) || undefined,
+    };
+  }
+  for (const m of linkedMatters) {
+    linkedRecordTitles[m.id] = {
+      id: m.id,
+      entityType: 'matter',
+      label: `${m.matterNumber} — ${m.title}`,
+      href: `/matters/${m.id}`,
+      matterNumber: m.matterNumber,
+      title: m.title,
+      openedAt: m.openedAt,
+    };
+  }
+
+  let unlinkedOrganisationsPage: PmsLinksAdminPageData['unlinkedOrganisationsPage'] =
+    { items: [], totalCount: 0 };
+  let unlinkedPeoplePage: PmsLinksAdminPageData['unlinkedPeoplePage'] = {
+    items: [],
+    totalCount: 0,
+  };
+  let unlinkedEmployeesPage: PmsLinksAdminPageData['unlinkedEmployeesPage'] = {
+    items: [],
+    totalCount: 0,
+  };
+  let unlinkedMattersPage: PmsLinksAdminPageData['unlinkedMattersPage'] = {
+    items: [],
+    totalCount: 0,
+  };
+
+  if (subTab === 'organisations') {
+    const res = await partyRepo.listOrganisationsPageWithCount<Organisation>(
+      ctx,
+      {
+        includeMerged: false,
+        excludeIds: linkedOrgIds,
+        query,
+        limit: pageSize,
+        offset,
+      },
+    );
+    unlinkedOrganisationsPage = {
+      items: res.items.map((o) => ({
+        id: o.id,
+        legalName: o.legalName,
+        companyNumber: o.companyNumber ?? '',
+        generalEmail: o.generalEmail ?? '',
+      })),
+      totalCount: res.totalCount,
+    };
+  } else if (subTab === 'people') {
+    const res = await partyRepo.listPeoplePageWithCount<Person>(ctx, {
+      includeMerged: false,
+      nonEmployeesOnly: true,
+      excludeIds: linkedPersonIds,
+      query,
+      limit: pageSize,
+      offset,
+    });
+    unlinkedPeoplePage = {
+      items: res.items.map((p) => ({
+        id: p.id,
+        displayName: personDisplayName(p),
+        primaryEmail: primaryEmail(p) || '',
+      })),
+      totalCount: res.totalCount,
+    };
+  } else if (subTab === 'employees') {
+    const res = await partyRepo.listPeoplePageWithCount<Person>(ctx, {
+      includeMerged: false,
+      employeesOnly: true,
+      excludeIds: linkedEmployeeIds,
+      query,
+      limit: pageSize,
+      offset,
+    });
+    unlinkedEmployeesPage = {
+      items: res.items.map((p) => ({
+        id: p.id,
+        displayName: personDisplayName(p),
+        jobTitle: p.jobTitle ?? '',
+        primaryEmail: primaryEmail(p) || '',
+      })),
+      totalCount: res.totalCount,
+    };
+  } else {
+    const res = await matterRepo.listVisibleMattersPageWithCount<Matter>(ctx, {
+      viewerId: actorId,
+      hasRestrictedMatterAccess,
+      includeMerged: false,
+      excludeIds: linkedMatterIds,
+      query,
+      limit: pageSize,
+      offset,
+    });
+    unlinkedMattersPage = {
+      items: res.items.map((m) => ({
+        id: m.id,
+        matterNumber: m.matterNumber,
+        title: m.title,
+        openedAt: m.openedAt,
+      })),
+      totalCount: res.totalCount,
+    };
+  }
+
+  return {
+    pmsAdmin: filteredPmsAdmin,
+    subTab,
+    query,
+    page,
+    pageSize,
+    linkedRecordTitles,
+    hiddenRestrictedMatterLinksCount,
+    unlinkedOrganisationsPage,
+    unlinkedPeoplePage,
+    unlinkedEmployeesPage,
+    unlinkedMattersPage,
+  };
+}
+
+/**
+ * Guarded service loader for `/admin/pms-links` (`R700`): enforces
+ * `finance:manage_links` and fetches server-paged, searched unlinked records.
+ */
+export async function loadPmsLinksAdminDataRecord(
+  input: {
+    readonly subTab?: PmsLinksSubTab;
+    readonly query?: string;
+    readonly page?: number;
+    readonly pageSize?: number;
+  },
+  byId?: string,
+  options?: { tenantCtx?: TenantContext | null },
+): Promise<PmsLinksAdminPageData | ActionDenied> {
+  const auth = await verifyFinanceActorAndPermission(
+    options?.tenantCtx ?? byId ?? null,
+    'finance:manage_links',
+  );
+  if (!auth.ok) return auth;
+
+  const snap = await getPmsAdminSnapshot(auth.ctx);
+  if (isActionDenied(snap)) return snap;
+
+  return buildPmsLinksAdminDataFromSnapshot(
+    auth.ctx,
+    auth.actor.id,
+    auth.permSet.permissions.has('matter:restricted:access'),
+    snap,
+    input,
+  );
 }

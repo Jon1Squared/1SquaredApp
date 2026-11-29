@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createViewerBarrierContextInternal } from '@platform/core';
 import {
   clearMatterExtractionCacheForTesting,
   POST as matterExtractPost,
@@ -487,6 +488,11 @@ describe('S0-06: POST /api/matters/extract permissions, tenant settings, B10, an
     const visibility = buildRecordVisibility(store, feeEarner, {
       enquiries: [hiddenEnq, visibleEnq],
       hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: 'not-a-law-firm',
+        viewerId: feeEarner.id,
+        coveredTargetKeys: [],
+      }),
     });
     expect(visibility.canViewEnquiry(hiddenEnq)).toBe(false);
     expect(visibility.canViewEnquiry(visibleEnq)).toBe(true);

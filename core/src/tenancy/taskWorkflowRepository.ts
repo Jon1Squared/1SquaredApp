@@ -40,7 +40,13 @@ import {
 } from './visibilitySql';
 import { TenantRegisterRepository } from './registerRepository';
 export interface TenantTaskLinkedRecord {
-  recordType: 'matter' | 'person' | 'organisation' | 'enquiry' | 'quote';
+  recordType:
+    | 'matter'
+    | 'person'
+    | 'organisation'
+    | 'enquiry'
+    | 'quote'
+    | 'information_barrier';
   recordId: string;
 }
 
@@ -89,6 +95,7 @@ export interface TenantTaskRecord {
     | 'conflict_check_review'
     | 'work_type_auto_task'
     | 'communication_chase_escalation'
+    | 'barrier_leaver_reassignment'
     | null;
   linkedKeyDateId?: string | null;
   idempotencyKey?: string | null;
