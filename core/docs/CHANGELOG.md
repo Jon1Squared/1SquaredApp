@@ -2,6 +2,16 @@
 
 All notable changes to `@platform/core` and `@platform/core-api` are documented in this file.
 
+## 2026-11-29 — Extension API v2.7.0 (`S1-09a` Core Information Barriers, RBAC & Outbox Attribution Contracts, ADR 0044)
+
+### Added (Backward Compatible within `^2.0.0`)
+- **`CORE_API_VERSION` bumped from `'2.6.0'` to `'2.7.0'` (`@platform/core-api`, `core/src/api/index.ts`, [ADR 0044](../../docs/decisions/0044-information-barriers.md)):**
+  - Added `'barrier:view'` (`requiresMfa: false`) and `'barrier:manage'` (`requiresMfa: true`) to `PermissionKey` and `PERMISSION_REGISTRY` (`87` total / `76` user / `11` job-only; granted strictly to `risk_compliance` and `managing_partner` only, excluded from `admin`).
+  - Added `'information_barrier'` to `FirmAuditRecordType`.
+  - Added `'dropped_barrier'` to `EmailOutboxStatus` and `TeamsActivityOutboxStatus`, and optional outbox attribution fields (`recipientPersonId?`, `targetPersonId?`, `targetOrganisationId?`, `relatedMatterIds?` on `EmailOutboxRecord`; `matterId?`, `quoteId?`, `enquiryId?`, `targetPersonId?`, `targetOrganisationId?` on `TeamsActivityOutboxRecord`).
+  - Added `InformationBarrierStatus`, `InformationBarrierSourceKind`, `InformationBarrierTargetType`, `InformationBarrierPrincipalEffect`, `InformationBarrierTargetRef`, `InformationBarrierTargetRecord`, `InformationBarrierPrincipalRecord`, and `InformationBarrierRecord`.
+  - Added migration `0031_information_barriers_expand` (`CORE_REQUIRED_SCHEMA_VERSION = '0031'`), `TenantInformationBarrierRepository`, `ViewerBarrierContext` (`NO_BARRIERS_SYSTEM_CONTEXT`), unified SQL visibility helpers, and `ADR 0019 §5` SharePoint folder barrier compilation.
+
 ## 2026-11-27 — Extension API v2.6.0 (`S1-08` Money on Account Configuration, RBAC & Payment Request Contracts, ADR 0043)
 
 ### Added (Backward Compatible within `^2.0.0`)

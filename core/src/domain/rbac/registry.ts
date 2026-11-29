@@ -371,6 +371,24 @@ export const PERMISSION_REGISTRY: Readonly<
     requiresMfa: true,
     sinceVersion: '1.1.0',
   },
+  'barrier:view': {
+    key: 'barrier:view',
+    domain: 'matter',
+    description:
+      'View information barrier metadata, approver records, and principal rosters (risk_compliance and managing_partner only; protected target titles remain masked when outside allow-list).',
+    sensitivity: 'confidential',
+    requiresMfa: false,
+    sinceVersion: '1.2.0',
+  },
+  'barrier:manage': {
+    key: 'barrier:manage',
+    domain: 'matter',
+    description:
+      'Create, amend, approve, and lift information barriers, requiring MFA and non-denied standing (risk_compliance and managing_partner only).',
+    sensitivity: 'critical',
+    requiresMfa: true,
+    sinceVersion: '1.2.0',
+  },
   'matter:costs:sign_off': {
     key: 'matter:costs:sign_off',
     domain: 'matter',
@@ -928,7 +946,9 @@ export const DEFAULT_RBAC_ROLES: Readonly<
           key !== 'cdd:view' &&
           key !== 'cdd:record' &&
           key !== 'matter:opening_gate:override' &&
-          key !== 'money_on_account:record_receipt',
+          key !== 'money_on_account:record_receipt' &&
+          key !== 'barrier:view' &&
+          key !== 'barrier:manage',
       ),
     ],
   },
@@ -972,6 +992,8 @@ export const DEFAULT_RBAC_ROLES: Readonly<
       'matter:reassign_ownership',
       'matter:restricted:access',
       'matter:restriction:lift',
+      'barrier:view',
+      'barrier:manage',
       'matter:costs:sign_off',
       'matter:opening_gate:override',
       'task:claim_any',
@@ -1102,6 +1124,8 @@ export const DEFAULT_RBAC_ROLES: Readonly<
       'matter:edit',
       'matter:restricted:access',
       'matter:restriction:lift',
+      'barrier:view',
+      'barrier:manage',
       'task:edit',
       'task:comment',
       'enquiry:edit',

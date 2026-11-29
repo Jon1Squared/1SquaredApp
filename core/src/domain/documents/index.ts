@@ -36,6 +36,7 @@ export interface UserMatterDocumentGuardInput {
   matterId: string;
   canAccessMatterIn1Squared: boolean;
   isRestrictedMatter?: boolean;
+  hasActiveInformationBarrier?: boolean;
   isUserOnRestrictedAllowlist?: boolean;
   storeId: string;
   libraryId: string;
@@ -70,6 +71,7 @@ export async function executeUserMatterDocumentOperation<TResult>(
     matterId,
     canAccessMatterIn1Squared,
     isRestrictedMatter = false,
+    hasActiveInformationBarrier = false,
     isUserOnRestrictedAllowlist = false,
     storeId,
     libraryId,
@@ -108,11 +110,13 @@ export async function executeUserMatterDocumentOperation<TResult>(
     throw err;
   }
 
-  // 2. Check restricted matter access in 1Squared
+  // 2. Check restricted / barriered matter access in 1Squared (Decision 10:
+  // `matter:restricted:access` never bypasses an active information barrier).
   if (
-    isRestrictedMatter &&
-    !isUserOnRestrictedAllowlist &&
-    !permSet.has('matter:restricted:access')
+    (hasActiveInformationBarrier && !isUserOnRestrictedAllowlist) ||
+    (isRestrictedMatter &&
+      !isUserOnRestrictedAllowlist &&
+      !permSet.has('matter:restricted:access'))
   ) {
     await repository.appendAuditEvent(
       ctx,

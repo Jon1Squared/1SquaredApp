@@ -691,6 +691,43 @@ describe('External Document Store Integration (Sections 1–14)', () => {
         ),
       ).toBe(true);
 
+      // 3b. ADR 0044 Rule D -> Rule A: restricted matter omits team members excluded from non-empty restrictedAccessUserIds
+      const restrictedTeamSubsetPlan = compileMatterFolderPermissions({
+        accessConfig,
+        storeId,
+        subject: makeMatterSubject({
+          isRestricted: true,
+          restrictedAccessUserIds: ['user-1'],
+          matterTeamMemberIds: ['user-1', 'user-2'],
+        }),
+        resolveUserEntraObjectId: resolveUser,
+      });
+      expect(restrictedTeamSubsetPlan.grants.some((g) => g.principal.entraObjectId === 'oid-user-1')).toBe(true);
+      expect(restrictedTeamSubsetPlan.grants.some((g) => g.principal.entraObjectId === 'oid-user-2')).toBe(false);
+
+      // 3c. ADR 0019 §5 / Decision 10: active information barrier omits grp-risk-oversight AND unallowed team members
+      const barrierPlan = compileMatterFolderPermissions({
+        accessConfig,
+        storeId,
+        subject: makeMatterSubject({
+          hasActiveInformationBarrier: true,
+          barrierEffectiveAllowedUserIds: ['user-1'],
+          matterTeamMemberIds: ['user-1', 'user-2'],
+        }),
+        resolveUserEntraObjectId: resolveUser,
+      });
+      expect(barrierPlan.inherit).toBe(false);
+      expect(barrierPlan.reason).toBe('information_barrier');
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'grp-dept-prop')).toBe(false);
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'grp-team-res')).toBe(false);
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'grp-risk-oversight')).toBe(false);
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'oid-user-2')).toBe(false);
+      expect(
+        barrierPlan.grants.some(
+          (g) => g.principal.entraObjectId === 'oid-user-1' && g.level === 'edit',
+        ),
+      ).toBe(true);
+
       // 4. Closed matter -> downgrades write access to 'read'
       const closedPlan = compileMatterFolderPermissions({
         accessConfig,
@@ -1116,6 +1153,62 @@ describe('External Document Store Integration (Sections 1–14)', () => {
         ),
       ).rejects.toMatchObject({ code: 'access_denied' });
 
+      expect(registry.getMockBackend().getCallLog()).toHaveLength(0);
+
+      // Decision 10: matter:restricted:access does NOT bypass an active information barrier
+      registry.getMockBackend().clearCallLog();
+      await expect(
+        executeUserMatterDocumentOperation(
+          {
+            ctx,
+            requiredPermission: 'document:view',
+            grantedPermissions: ['document:view', 'matter:restricted:access'],
+            matterId: 'M-1001',
+            canAccessMatterIn1Squared: true,
+            hasActiveInformationBarrier: true,
+            isUserOnRestrictedAllowlist: false,
+            storeId: 'alpha-sp-primary',
+            libraryId: 'lib-matters',
+            location: {
+              id: 'loc-m1001',
+              tenantId: 'firm-alpha',
+              matterId: 'M-1001',
+              storeId: 'alpha-sp-primary',
+              libraryId: 'lib-matters',
+              providerSiteId: 'site-alpha-001',
+              providerDriveId: 'drive-alpha-matters',
+              providerFolderItemId: 'root',
+              relativePath: 'PROP/RES/NALF-2026-1001',
+              webUrl: 'https://contoso.sharepoint.com',
+              provisioningStatus: 'provisioned',
+              linkMode: 'provisioned',
+              routingMismatchNote: null,
+              hasUniquePermissions: false,
+              uniqueScopeCount: 0,
+              intendedGrants: [],
+              folderItemMap: {},
+              templateId: 'default',
+              templateVersion: 1,
+              lastJobId: null,
+              lastErrorCode: null,
+              lastErrorMessage: null,
+              provisionedAt: '2026-11-01T00:00:00Z',
+              updatedAt: '2026-11-01T00:00:00Z',
+            } satisfies MatterDocumentLocationRecord,
+            verifyItemInMatterTree: async () => true,
+            auditAction: 'document:listed',
+            repository: repo,
+          },
+          async (userCtx) =>
+            provider.listItems(userCtx, {
+              storeId: 'alpha-sp-primary',
+              libraryId: 'lib-matters',
+              siteId: 'site-alpha-001',
+              driveId: 'drive-alpha-matters',
+              folderItemId: 'root',
+            }),
+        ),
+      ).rejects.toMatchObject({ code: 'access_denied' });
       expect(registry.getMockBackend().getCallLog()).toHaveLength(0);
     });
 

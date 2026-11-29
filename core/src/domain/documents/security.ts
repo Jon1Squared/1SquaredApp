@@ -260,36 +260,66 @@ export function compileMatterFolderPermissions(params: {
     subject.matterTeamMemberIds,
   );
 
-  // Case 1: Restricted matter (highest precedence — ethical wall or staff matter)
-  if (subject.isRestricted) {
-    const restrictedGrants: DocumentPermissionGrant[] = [];
+  const resolveUserPermissionGrants = (
+    userIds: Iterable<string>,
+    allowedUserLevel: DocumentPermissionGrant['level'],
+  ): DocumentPermissionGrant[] => {
+    if (allowedUserLevel === 'none') return [];
+    const grants: DocumentPermissionGrant[] = [];
+    for (const userId of new Set(userIds)) {
+      const resolved = resolveUserEntraObjectId(userId);
+      if (!resolved) continue;
+      grants.push({
+        principal: {
+          principalType: 'user',
+          entraObjectId: resolved.entraObjectId,
+          internalId: userId,
+          upn: resolved.upn,
+          displayName: resolved.displayName ?? userId,
+        },
+        level: allowedUserLevel,
+      });
+    }
+    return grants;
+  };
+
+  // Case 0: Active Information Barrier (ADR 0019 §5 amendment, Decision 10 / S1-D12):
+  // omits department/team groups AND oversight restrictedMatter.groups, granting ONLY
+  // barrierEffectiveAllowedUserIds (`intersection(allow) \\ union(deny)`).
+  if (subject.hasActiveInformationBarrier) {
     const allowedUserLevel = downgradeToReadIfClosed(
       policy.restrictedMatter.allowedUserLevel,
       subject.isClosed,
       policy.closedMatter,
     );
+    const barrierGrants = resolveUserPermissionGrants(
+      subject.barrierEffectiveAllowedUserIds ?? [],
+      allowedUserLevel,
+    );
+    return {
+      inherit: false,
+      reason: 'information_barrier',
+      grants: deduplicatePermissionGrants(barrierGrants),
+      outsiderUserIds,
+      consumesUniqueScope: true,
+    };
+  }
 
-    const allowedUsers = new Set<string>([
-      ...subject.restrictedAccessUserIds,
-      ...subject.matterTeamMemberIds,
-    ]);
-
-    if (allowedUserLevel !== 'none') {
-      for (const userId of allowedUsers) {
-        const resolved = resolveUserEntraObjectId(userId);
-        if (!resolved) continue;
-        restrictedGrants.push({
-          principal: {
-            principalType: 'user',
-            entraObjectId: resolved.entraObjectId,
-            internalId: userId,
-            upn: resolved.upn,
-            displayName: resolved.displayName ?? userId,
-          },
-          level: allowedUserLevel,
-        });
-      }
-    }
+  // Case 1: Restricted HR staff / explicit-allow matter without an active barrier
+  // (ADR 0014 / Rule D -> Rule A convergence: non-empty restrictedAccessUserIds is decisive;
+  // omitted team members never bypass onto SharePoint, while oversight groups keep access).
+  if (subject.isRestricted) {
+    const allowedUserLevel = downgradeToReadIfClosed(
+      policy.restrictedMatter.allowedUserLevel,
+      subject.isClosed,
+      policy.closedMatter,
+    );
+    const effectiveStaffUsers =
+      subject.restrictedAccessUserIds.length > 0
+        ? subject.restrictedAccessUserIds
+        : subject.matterTeamMemberIds;
+    const restrictedGrants: DocumentPermissionGrant[] =
+      resolveUserPermissionGrants(effectiveStaffUsers, allowedUserLevel);
 
     for (const groupRule of policy.restrictedMatter.groups ?? []) {
       if (groupRule.level === 'none') continue;

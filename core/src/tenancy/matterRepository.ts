@@ -3958,6 +3958,21 @@ export class TenantMatterRepository extends TenantScopedRepository {
     options?: { resetMatterNumberSequences?: boolean },
   ): Promise<void> {
     await this.withTenantTransaction(ctx, async (tx) => {
+      const barrierTargetTblRes = await tx.query<{ reg: string | null; bar_reg: string | null }>(
+        "SELECT to_regclass('public.information_barrier_targets')::text AS reg, to_regclass('public.information_barriers')::text AS bar_reg",
+      );
+      if (barrierTargetTblRes.rows[0]?.reg) {
+        await tx.query(
+          "DELETE FROM public.information_barrier_targets WHERE tenant_id = $1 AND target_type = 'matter'",
+          [ctx.tenantId],
+        );
+      }
+      if (barrierTargetTblRes.rows[0]?.bar_reg) {
+        await tx.query(
+          'UPDATE public.information_barriers SET source_matter_id = NULL WHERE tenant_id = $1 AND source_matter_id IS NOT NULL',
+          [ctx.tenantId],
+        );
+      }
       await tx.query(
         'DELETE FROM public.money_on_account_receipts WHERE tenant_id = $1',
         [ctx.tenantId],

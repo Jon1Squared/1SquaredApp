@@ -19,6 +19,7 @@ import {
   TenantEngagementRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
@@ -268,6 +269,9 @@ export async function clearMigratedPostgresModulesForTenant(options: {
       includeMatterOverrides:
         modules.includes('matters') || modules.includes('rate-overrides'),
     });
+  }
+  if (modules.includes('matters') || modules.includes('parties')) {
+    await new TenantInformationBarrierRepository().clearTenantData(ctx);
   }
   if (modules.includes('matters')) {
     await new TenantMoneyOnAccountRepository().clearTenantData(ctx);

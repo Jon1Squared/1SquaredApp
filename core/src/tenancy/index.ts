@@ -52,6 +52,7 @@ export * from './evidenceRepository';
 export * from './chasingRepository';
 export * from './engagementRepository';
 export * from './moneyOnAccountRepository';
+export * from './informationBarrierRepository';
 
 export {
   isEntraMfaVerified,

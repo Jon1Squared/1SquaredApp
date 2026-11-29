@@ -10,10 +10,13 @@
 import crypto from 'node:crypto';
 import type * as PgTypes from 'pg';
 import type { TenantContext } from '../../api/index';
+import { buildMatterNamedParticipantIdsSubquerySql } from '../../domain/rbac/barriers';
+import { emitTenantTelemetryEvent } from '../../observability/telemetry';
 import {
   computeOrganisationLookupKeys,
   computePersonLookupKeys,
 } from '../candidateKeys';
+import { buildMatterExplicitAllowJsonSql } from '../intakeQuoteRepository';
 import {
   assertValidPostgresTenantContext,
   createDirectMigrationClient,
@@ -4379,6 +4382,432 @@ DROP SEQUENCE IF EXISTS public.tenant_moa_request_id_seq;
 `.trim(),
 };
 
+export const INFORMATION_BARRIERS_MIGRATION_0031: TenantMigrationDefinition = {
+  version: '0031',
+  name: '0031_information_barriers_expand',
+  description:
+    'Expand-phase migration creating public.information_barriers, public.information_barrier_targets, public.information_barrier_principals, BAR sequence, outbox recipient/target attribution columns + dropped_barrier status, and idempotent backfill of legacy has_ethical_wall matters (ADR 0044, S1-09a, R885, R887, R888, R899, R902).',
+  dependsOn: ['0009', '0010', '0013', '0014', '0019', '0020', '0028'],
+  backfillSignature: 's1-09a-0031-v1',
+  tablesChanged: [
+    'information_barriers',
+    'information_barrier_targets',
+    'information_barrier_principals',
+    'email_outbox',
+    'teams_activity_outbox',
+    'tenant_record_sequences',
+  ],
+  upSql: `
+CREATE SEQUENCE IF NOT EXISTS public.tenant_information_barrier_id_seq START WITH 1 INCREMENT BY 1;
+
+CREATE TABLE IF NOT EXISTS public.information_barriers (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+  reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'lifted')),
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('manual', 'conflict_decision', 'migrated_ethical_wall')),
+  source_matter_id TEXT NULL,
+  source_conflict_match_id TEXT NULL,
+  approved_by_person_id TEXT NULL,
+  approved_at TIMESTAMPTZ NULL,
+  created_by_person_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_by_person_id TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  lifted_by_person_id TEXT NULL,
+  lifted_at TIMESTAMPTZ NULL,
+  lift_reason TEXT NULL,
+  row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, source_matter_id)
+    REFERENCES public.matters (tenant_id, id)
+    ON DELETE SET NULL (source_matter_id),
+  FOREIGN KEY (tenant_id, approved_by_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, created_by_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, updated_by_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, lifted_by_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  CONSTRAINT chk_info_barriers_approver_consistency CHECK (
+    ((approved_by_person_id IS NULL) = (approved_at IS NULL))
+    AND (
+      source_kind = 'migrated_ethical_wall'
+      OR (approved_by_person_id IS NOT NULL AND approved_at IS NOT NULL)
+    )
+  ),
+  CONSTRAINT chk_info_barriers_lift_consistency CHECK (
+    (status = 'active' AND lifted_at IS NULL AND lifted_by_person_id IS NULL AND lift_reason IS NULL)
+    OR (
+      status = 'lifted'
+      AND lifted_at IS NOT NULL
+      AND lifted_by_person_id IS NOT NULL
+      AND length(trim(COALESCE(lift_reason, ''))) > 0
+    )
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_info_barriers_tenant_status_updated
+  ON public.information_barriers (tenant_id, status, updated_at DESC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_info_barriers_tenant_source_matter
+  ON public.information_barriers (tenant_id, source_matter_id)
+  WHERE source_matter_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_info_barriers_active_conflict_match
+  ON public.information_barriers (tenant_id, source_matter_id, source_conflict_match_id)
+  WHERE status = 'active'
+    AND source_matter_id IS NOT NULL
+    AND source_conflict_match_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.information_barrier_targets (
+  tenant_id TEXT NOT NULL,
+  barrier_id TEXT NOT NULL,
+  target_type TEXT NOT NULL CHECK (target_type IN ('matter', 'person', 'organisation', 'document')),
+  target_id TEXT NOT NULL,
+  added_by_person_id TEXT NOT NULL,
+  added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, barrier_id, target_type, target_id),
+  FOREIGN KEY (tenant_id, barrier_id)
+    REFERENCES public.information_barriers (tenant_id, id)
+    ON DELETE CASCADE,
+  FOREIGN KEY (tenant_id, added_by_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_info_barrier_targets_lookup
+  ON public.information_barrier_targets (tenant_id, target_type, target_id, barrier_id);
+
+CREATE TABLE IF NOT EXISTS public.information_barrier_principals (
+  tenant_id TEXT NOT NULL,
+  barrier_id TEXT NOT NULL,
+  person_id TEXT NOT NULL,
+  effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
+  added_by_person_id TEXT NOT NULL,
+  added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  note TEXT NULL,
+  PRIMARY KEY (tenant_id, barrier_id, person_id, effect),
+  FOREIGN KEY (tenant_id, barrier_id)
+    REFERENCES public.information_barriers (tenant_id, id)
+    ON DELETE CASCADE,
+  FOREIGN KEY (tenant_id, person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, added_by_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_info_barrier_principals_person
+  ON public.information_barrier_principals (tenant_id, person_id, effect, barrier_id);
+
+CREATE INDEX IF NOT EXISTS idx_info_barrier_principals_barrier_effect
+  ON public.information_barrier_principals (tenant_id, barrier_id, effect, person_id);
+
+ALTER TABLE public.email_outbox
+  ADD COLUMN IF NOT EXISTS recipient_person_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS target_person_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS target_organisation_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS related_matter_ids_json JSONB NULL;
+
+DO $$
+DECLARE
+  v_con RECORD;
+BEGIN
+  FOR v_con IN
+    SELECT c.conname
+      FROM pg_constraint c
+     WHERE c.conrelid = 'public.email_outbox'::regclass
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_allowlist%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.email_outbox DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+  ALTER TABLE public.email_outbox
+    ADD CONSTRAINT chk_email_outbox_status_0031
+    CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'failed_permanent'));
+END $$;
+
+DROP INDEX IF EXISTS public.idx_email_outbox_scrub;
+CREATE INDEX IF NOT EXISTS idx_email_outbox_scrub
+  ON public.email_outbox (tenant_id, updated_at)
+  WHERE content_scrubbed_at IS NULL
+    AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'failed_permanent');
+
+CREATE INDEX IF NOT EXISTS idx_email_outbox_pending_recipient
+  ON public.email_outbox (tenant_id, status, recipient_person_id)
+  WHERE status IN ('pending', 'sending') AND recipient_person_id IS NOT NULL;
+
+ALTER TABLE public.teams_activity_outbox
+  ADD COLUMN IF NOT EXISTS matter_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS quote_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS enquiry_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS target_person_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS target_organisation_id TEXT NULL;
+
+DO $$
+DECLARE
+  v_con RECORD;
+BEGIN
+  FOR v_con IN
+    SELECT c.conname
+      FROM pg_constraint c
+     WHERE c.conrelid = 'public.teams_activity_outbox'::regclass
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_unbound%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.teams_activity_outbox DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+  ALTER TABLE public.teams_activity_outbox
+    ADD CONSTRAINT chk_teams_activity_outbox_status_0031
+    CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_unbound', 'failed_permanent'));
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_teams_activity_outbox_pending_matter
+  ON public.teams_activity_outbox (tenant_id, status, recipient_person_id, matter_id)
+  WHERE status IN ('pending', 'sending');
+
+DO $$
+DECLARE
+  v_m RECORD;
+  v_actor_id TEXT;
+  v_allow_json JSONB;
+  v_high_seq BIGINT;
+  v_seq_val BIGINT;
+  v_barrier_id TEXT;
+BEGIN
+  FOR v_m IN
+    SELECT m.tenant_id,
+           m.id,
+           m.matter_number,
+           m.conflict_cleared_by_id,
+           m.responsible_partner_id,
+           m.supervisor_id,
+           m.responsible_fee_earner_id,
+           ${buildMatterExplicitAllowJsonSql('m')} AS allow_json
+      FROM public.matters m
+     WHERE m.has_ethical_wall = TRUE
+       AND m.client_id <> 'O-KEYDATE-STUB'
+       AND NOT EXISTS (
+         SELECT 1
+           FROM public.information_barrier_targets ibt
+           JOIN public.information_barriers ib
+             ON ib.tenant_id = ibt.tenant_id
+            AND ib.id = ibt.barrier_id
+          WHERE ibt.tenant_id = m.tenant_id
+            AND ibt.target_type = 'matter'
+            AND ibt.target_id = m.id
+            AND ib.status = 'active'
+       )
+     ORDER BY m.tenant_id ASC, m.id ASC
+  LOOP
+    v_allow_json := COALESCE(v_m.allow_json, '[]'::jsonb);
+
+    v_actor_id := COALESCE(
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.conflict_cleared_by_id LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.responsible_partner_id LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.supervisor_id LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.responsible_fee_earner_id LIMIT 1),
+      (SELECT p.id
+         FROM jsonb_array_elements_text(v_allow_json) AS _el(person_id)
+         JOIN public.people p ON p.tenant_id = v_m.tenant_id AND p.id = _el.person_id
+        LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id ORDER BY p.is_employee DESC, p.id ASC LIMIT 1)
+    );
+
+    IF v_actor_id IS NULL THEN
+      CONTINUE;
+    END IF;
+
+    SELECT GREATEST(
+      COALESCE((SELECT MAX(CASE WHEN id ~ '^BAR-[0-9]+$' THEN SUBSTRING(id FROM 5)::bigint ELSE 0 END)
+                  FROM public.information_barriers
+                 WHERE tenant_id = v_m.tenant_id), 0),
+      COALESCE((SELECT last_value
+                  FROM public.tenant_record_sequences
+                 WHERE tenant_id = v_m.tenant_id AND counter_key = 'BAR'), 0)
+    ) INTO v_high_seq;
+
+    v_seq_val := nextval('public.tenant_information_barrier_id_seq');
+    IF v_seq_val <= v_high_seq THEN
+      v_seq_val := v_high_seq + 1;
+    END IF;
+
+    INSERT INTO public.tenant_record_sequences (tenant_id, counter_key, last_value)
+    VALUES (v_m.tenant_id, 'BAR', v_seq_val)
+    ON CONFLICT (tenant_id, counter_key) DO UPDATE SET
+      last_value = GREATEST(public.tenant_record_sequences.last_value, EXCLUDED.last_value);
+
+    v_barrier_id := 'BAR-' || LPAD(v_seq_val::text, 6, '0');
+
+    INSERT INTO public.information_barriers (
+      tenant_id, id, name, reason, status, source_kind,
+      source_matter_id, source_conflict_match_id,
+      approved_by_person_id, approved_at,
+      created_by_person_id, created_at, updated_by_person_id, updated_at,
+      row_version
+    ) VALUES (
+      v_m.tenant_id,
+      v_barrier_id,
+      'Migrated ethical wall (' || COALESCE(NULLIF(trim(v_m.matter_number), ''), v_m.id) || ')',
+      'Migrated from legacy ethical wall flag by migration 0031.',
+      'active',
+      'migrated_ethical_wall',
+      v_m.id,
+      NULL,
+      NULL,
+      NULL,
+      v_actor_id,
+      NOW(),
+      v_actor_id,
+      NOW(),
+      1
+    );
+
+    INSERT INTO public.information_barrier_targets (
+      tenant_id, barrier_id, target_type, target_id, added_by_person_id, added_at
+    ) VALUES (
+      v_m.tenant_id, v_barrier_id, 'matter', v_m.id, v_actor_id, NOW()
+    );
+
+    IF jsonb_array_length(v_allow_json) > 0 THEN
+      INSERT INTO public.information_barrier_principals (
+        tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
+      )
+      SELECT DISTINCT v_m.tenant_id, v_barrier_id, p.id, 'allow', v_actor_id, NOW(),
+             'Migrated explicit legacy allow-list principal'
+        FROM jsonb_array_elements_text(v_allow_json) AS elem(person_id)
+        JOIN public.people p
+          ON p.tenant_id = v_m.tenant_id
+         AND p.id = elem.person_id
+      ON CONFLICT DO NOTHING;
+    ELSE
+      INSERT INTO public.information_barrier_principals (
+        tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
+      )
+      SELECT DISTINCT m2.tenant_id, v_barrier_id, p.id, 'allow', v_actor_id, NOW(),
+             'Migrated named participant (empty allow-list fallback)'
+        FROM public.matters m2
+        CROSS JOIN LATERAL ${buildMatterNamedParticipantIdsSubquerySql('m2')} AS np
+        JOIN public.people p
+          ON p.tenant_id = m2.tenant_id
+         AND p.id = np.person_id
+       WHERE m2.tenant_id = v_m.tenant_id
+         AND m2.id = v_m.id
+      ON CONFLICT DO NOTHING;
+    END IF;
+  END LOOP;
+END $$;
+`.trim(),
+  afterUpSql: async (client, ctx) => {
+    const countRes = await client.query<{ cnt: string | number }>(
+      `SELECT COUNT(*)::int AS cnt
+         FROM public.information_barriers
+        WHERE tenant_id = $1
+          AND source_kind = 'migrated_ethical_wall'`,
+      [ctx.tenantId],
+    );
+    const migratedEthicalWallCount = Number(countRes.rows[0]?.cnt ?? 0);
+    emitTenantTelemetryEvent({
+      eventName: 'job.migrate.ethical_walls_migrated',
+      tenantId: ctx.tenantId,
+      correlationId: ctx.correlationId,
+      properties: {
+        migratedEthicalWallCount,
+      },
+    });
+    return { migratedEthicalWallCount };
+  },
+  downSql: `
+UPDATE public.email_outbox
+   SET status = 'dropped_allowlist'
+ WHERE status = 'dropped_barrier';
+
+UPDATE public.teams_activity_outbox
+   SET status = 'dropped_allowlist'
+ WHERE status = 'dropped_barrier';
+
+DO $$
+DECLARE
+  v_con RECORD;
+BEGIN
+  FOR v_con IN
+    SELECT c.conname
+      FROM pg_constraint c
+     WHERE c.conrelid = 'public.email_outbox'::regclass
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_barrier%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.email_outbox DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+  ALTER TABLE public.email_outbox
+    ADD CONSTRAINT email_outbox_status_check
+    CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'failed_permanent'));
+
+  FOR v_con IN
+    SELECT c.conname
+      FROM pg_constraint c
+     WHERE c.conrelid = 'public.teams_activity_outbox'::regclass
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_barrier%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.teams_activity_outbox DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+  ALTER TABLE public.teams_activity_outbox
+    ADD CONSTRAINT teams_activity_outbox_status_check
+    CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_unbound', 'failed_permanent'));
+END $$;
+
+DROP INDEX IF EXISTS public.idx_email_outbox_pending_recipient;
+DROP INDEX IF EXISTS public.idx_email_outbox_scrub;
+CREATE INDEX IF NOT EXISTS idx_email_outbox_scrub
+  ON public.email_outbox (tenant_id, updated_at)
+  WHERE content_scrubbed_at IS NULL
+    AND status IN ('sent', 'dropped_allowlist', 'failed_permanent');
+
+DROP INDEX IF EXISTS public.idx_teams_activity_outbox_pending_matter;
+
+ALTER TABLE public.email_outbox
+  DROP COLUMN IF EXISTS related_matter_ids_json,
+  DROP COLUMN IF EXISTS target_organisation_id,
+  DROP COLUMN IF EXISTS target_person_id,
+  DROP COLUMN IF EXISTS recipient_person_id;
+
+ALTER TABLE public.teams_activity_outbox
+  DROP COLUMN IF EXISTS target_organisation_id,
+  DROP COLUMN IF EXISTS target_person_id,
+  DROP COLUMN IF EXISTS enquiry_id,
+  DROP COLUMN IF EXISTS quote_id,
+  DROP COLUMN IF EXISTS matter_id;
+
+DROP INDEX IF EXISTS public.idx_info_barrier_principals_barrier_effect;
+DROP INDEX IF EXISTS public.idx_info_barrier_principals_person;
+DROP TABLE IF EXISTS public.information_barrier_principals;
+
+DROP INDEX IF EXISTS public.idx_info_barrier_targets_lookup;
+DROP TABLE IF EXISTS public.information_barrier_targets;
+
+DROP INDEX IF EXISTS public.uq_info_barriers_active_conflict_match;
+DROP INDEX IF EXISTS public.idx_info_barriers_tenant_source_matter;
+DROP INDEX IF EXISTS public.idx_info_barriers_tenant_status_updated;
+DROP TABLE IF EXISTS public.information_barriers;
+
+DROP SEQUENCE IF EXISTS public.tenant_information_barrier_id_seq;
+DELETE FROM public.tenant_record_sequences WHERE counter_key = 'BAR';
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -4410,6 +4839,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   ENGAGEMENT_AND_CHASING_MIGRATION_0028,
   QUOTES_POA_AND_DISPATCH_MIGRATION_0029,
   MONEY_ON_ACCOUNT_MIGRATION_0030,
+  INFORMATION_BARRIERS_MIGRATION_0031,
 ];
 
 export function validateMigrationCatalogueOrder(

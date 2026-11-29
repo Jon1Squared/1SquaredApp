@@ -15,7 +15,12 @@ import {
   collectConfigDeprecationWarnings,
   CORE_FIELD_CATALOGUE,
   createDefaultRbacConfig,
+  createViewerBarrierContextInternal,
   DEFAULT_RBAC_ROLES,
+  evaluateBarriersListForViewer,
+  evaluateMatterBarrierAccess,
+  evaluateTargetBarrierAccess,
+  extractMatterNamedParticipantIds,
   hasPermission,
   isEntraMfaVerified,
   isRegisteredPermissionKey,
@@ -31,6 +36,7 @@ import {
   TenantDocumentRepository,
   validateTenantConfigWithWarnings,
   validateUserOverrideOrRoleMutation,
+  type InformationBarrierRecord,
   type PermissionKey,
   type RbacConfiguration,
   type TenantConfiguration,
@@ -325,9 +331,9 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
   });
 
   describe('1. Permission Registry & Field Catalogue Contract (ADR-0010)', () => {
-    it('defines all 74 canonical user permissions plus 11 job-only permissions with metadata and MFA flags', () => {
-      expect(ALL_PERMISSION_KEYS.length).toBe(85);
-      expect(ALL_USER_PERMISSION_KEYS.length).toBe(74);
+    it('defines all 76 canonical user permissions plus 11 job-only permissions with metadata and MFA flags', () => {
+      expect(ALL_PERMISSION_KEYS.length).toBe(87);
+      expect(ALL_USER_PERMISSION_KEYS.length).toBe(76);
       expect(ALL_JOB_ONLY_PERMISSION_KEYS).toEqual([
         'tenant:provision',
         'tenant:migrate',
@@ -360,6 +366,8 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
       expect(PERMISSION_REGISTRY['rbac:manage_config'].requiresMfa).toBe(true);
       expect(PERMISSION_REGISTRY['rbac:manage_user_overrides'].requiresMfa).toBe(true);
       expect(PERMISSION_REGISTRY['matter:restriction:lift'].requiresMfa).toBe(true);
+      expect(PERMISSION_REGISTRY['barrier:view'].requiresMfa).toBe(false);
+      expect(PERMISSION_REGISTRY['barrier:manage'].requiresMfa).toBe(true);
       expect(PERMISSION_REGISTRY['admin:data_reset'].requiresMfa).toBe(true);
 
       // S0-19: No role (admin included) holds any jobOnly permission
@@ -416,14 +424,16 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         }),
       ).toThrow(/RBAC_TENANT_REQUIRED/);
 
-      // Admin holds all user permissions except undertaking:manage (ADR 0032), cdd:view, cdd:record (R748), matter:opening_gate:override (ADR 0040), and money_on_account:record_receipt (ADR 0043) and zero job-only permissions
+      // Admin holds all user permissions except undertaking:manage (ADR 0032), cdd:view, cdd:record (R748), matter:opening_gate:override (ADR 0040), money_on_account:record_receipt (ADR 0043), barrier:view, and barrier:manage (ADR 0044 Decision 7) and zero job-only permissions
       const adminPerms = resolveForRole('admin');
-      expect(adminPerms.permissionList.length).toBe(ALL_USER_PERMISSION_KEYS.length - 5);
+      expect(adminPerms.permissionList.length).toBe(ALL_USER_PERMISSION_KEYS.length - 7);
       expect(adminPerms.has('undertaking:manage')).toBe(false);
       expect(adminPerms.has('cdd:view')).toBe(false);
       expect(adminPerms.has('cdd:record')).toBe(false);
       expect(adminPerms.has('matter:opening_gate:override')).toBe(false);
       expect(adminPerms.has('money_on_account:record_receipt')).toBe(false);
+      expect(adminPerms.has('barrier:view')).toBe(false);
+      expect(adminPerms.has('barrier:manage')).toBe(false);
       expect(adminPerms.has('money_on_account:view')).toBe(true);
       expect(adminPerms.has('money_on_account:request')).toBe(true);
       expect(adminPerms.has('register:configure')).toBe(true);
@@ -496,6 +506,110 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
       expect(riskPerms.has('money_on_account:record_receipt')).toBe(false);
       expect(ecPerms.has('money_on_account:view')).toBe(false);
       expect(resolveForRole('intake').has('money_on_account:view')).toBe(false);
+
+      // ADR 0044 Decision 7: barrier:view & barrier:manage granted strictly to managing_partner & risk_compliance only (never admin)
+      expect(mpPerms.has('barrier:view')).toBe(true);
+      expect(mpPerms.has('barrier:manage')).toBe(true);
+      expect(riskPerms.has('barrier:view')).toBe(true);
+      expect(riskPerms.has('barrier:manage')).toBe(true);
+      expect(adminPerms.has('barrier:view')).toBe(false);
+      expect(adminPerms.has('barrier:manage')).toBe(false);
+      for (const excludedRole of [
+        'partner',
+        'finance',
+        'supervisor',
+        'fee_earner',
+        'legal_secretary',
+        'enquiries_coordinator',
+        'intake',
+      ] as const) {
+        const perms = resolveForRole(excludedRole);
+        expect(perms.has('barrier:view')).toBe(false);
+        expect(perms.has('barrier:manage')).toBe(false);
+      }
+    });
+
+    it('enforces ADR 0044 Decision 17 single participant rule and S1-D12 / fail-closed barrier evaluation', () => {
+      // R899 / Decision 17: only responsiblePartnerId, supervisingPartnerId, leadFeeEarnerId, teamMemberIds
+      const participants = extractMatterNamedParticipantIds({
+        responsiblePartnerId: ' P-RESP ',
+        supervisingPartnerId: 'P-SUP',
+        leadFeeEarnerId: 'P-LEAD',
+        teamMemberIds: ['P-TEAM-1', 'P-SUP', '  '],
+        relationshipPartnerId: 'P-REL-EXCLUDED',
+        originatingSolicitorId: 'P-ORIG-EXCLUDED',
+        responsibleSolicitorId: 'P-SOL-EXCLUDED',
+      } as Parameters<typeof extractMatterNamedParticipantIds>[0]);
+      expect(participants).toEqual(['P-RESP', 'P-SUP', 'P-LEAD', 'P-TEAM-1']);
+      expect(participants).not.toContain('P-REL-EXCLUDED');
+      expect(participants).not.toContain('P-ORIG-EXCLUDED');
+      expect(participants).not.toContain('P-SOL-EXCLUDED');
+
+      // S1-D12: deny beats allow on the same barrier and across overlapping active barriers
+      const makeBarrier = (
+        id: string,
+        status: InformationBarrierRecord['status'],
+        sourceKind: InformationBarrierRecord['sourceKind'],
+        principals: Array<{ personId: string; effect: 'allow' | 'deny' }>,
+      ): Pick<InformationBarrierRecord, 'id' | 'status' | 'sourceKind' | 'principals'> => ({
+        id,
+        status,
+        sourceKind,
+        principals: principals.map((p) => ({
+          tenantId: 'tenant-alpha',
+          barrierId: id,
+          personId: p.personId,
+          effect: p.effect,
+          addedByPersonId: 'P-ADMIN',
+          addedAt: '2026-11-29T00:00:00Z',
+          note: null,
+        })),
+      });
+
+      const b1 = makeBarrier('bar-1', 'active', 'manual', [
+        { personId: 'P-1', effect: 'allow' },
+        { personId: 'P-1', effect: 'deny' },
+        { personId: 'P-2', effect: 'allow' },
+      ]);
+      const b2 = makeBarrier('bar-2', 'active', 'conflict_decision', [
+        { personId: 'P-2', effect: 'allow' },
+        { personId: 'P-3', effect: 'allow' },
+      ]);
+      const liftedDeny = makeBarrier('bar-lifted', 'lifted', 'conflict_decision', [
+        { personId: 'P-2', effect: 'deny' },
+      ]);
+
+      // P-1 has both allow and deny on bar-1 -> deny wins
+      const evalP1 = evaluateBarriersListForViewer('matter', 'M-1', 'P-1', [b1]);
+      expect(evalP1.hasActiveBarrier).toBe(true);
+      expect(evalP1.allowed).toBe(false);
+      expect(evalP1.explicitlyDenied).toBe(true);
+      expect(evalP1.blockingBarrierIds).toEqual(['bar-1']);
+
+      // P-2 is allowed on BOTH active barriers (lifted deny ignored) -> allowed
+      const evalP2 = evaluateBarriersListForViewer('matter', 'M-1', 'P-2', [b1, b2, liftedDeny]);
+      expect(evalP2.hasActiveBarrier).toBe(true);
+      expect(evalP2.allowed).toBe(true);
+      expect(evalP2.explicitlyDenied).toBe(false);
+
+      // P-3 is only allowed on bar-2, missing allow on bar-1 -> blocked
+      const evalP3 = evaluateBarriersListForViewer('matter', 'M-1', 'P-3', [b1, b2]);
+      expect(evalP3.hasActiveBarrier).toBe(true);
+      expect(evalP3.allowed).toBe(false);
+      expect(evalP3.explicitlyDenied).toBe(false);
+      expect(evalP3.blockingBarrierIds).toEqual(['bar-1']);
+
+      // Fail-closed guards: null context, un-hydrated target, wrong viewerId
+      expect(evaluateMatterBarrierAccess(null, 'M-1').allowed).toBe(false);
+      const hydratedOnlyM1 = createViewerBarrierContextInternal({
+        tenantId: 'tenant-alpha',
+        viewerId: 'P-2',
+        coveredTargetKeys: ['matter:M-1'],
+        evaluations: [evalP2],
+      });
+      expect(evaluateMatterBarrierAccess(hydratedOnlyM1, 'M-1', 'P-2').allowed).toBe(true);
+      expect(evaluateMatterBarrierAccess(hydratedOnlyM1, 'M-UNHYDRATED', 'P-2').allowed).toBe(false);
+      expect(evaluateTargetBarrierAccess(hydratedOnlyM1, 'matter', 'M-1', 'P-OTHER').allowed).toBe(false);
     });
 
     it('applies tenant-configured departmentGrants (DEPT-HR, DEPT-FIN, DEPT-RISK) and relationshipGrants', () => {

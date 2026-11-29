@@ -344,6 +344,8 @@ export type PermissionKey =
   | 'matter:reassign_ownership'
   | 'matter:restricted:access'
   | 'matter:restriction:lift'
+  | 'barrier:view'
+  | 'barrier:manage'
   | 'task:claim_any'
   | 'task:reassign_any'
   | 'task:edit'
