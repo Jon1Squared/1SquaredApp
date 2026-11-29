@@ -851,6 +851,7 @@ export interface LeftRailVisibility {
   contacts: boolean;
   finance: boolean;
   risk: boolean;
+  barriers: boolean;
   admin: boolean;
 }
 
@@ -914,6 +915,7 @@ export function getLeftRailVisibility(
     userPerms.has('register:view') || userPerms.has('undertaking:manage');
   const canSeeFinance = userPerms.has('finance:view') && activeRolePerms.has('finance:view');
   const canSeeRisk = userPerms.has('risk:view') && activeRolePerms.has('risk:view');
+  const canSeeBarriers = userPerms.has('barrier:view');
   const canSeeAdmin = userPerms.has('admin:access');
 
   return {
@@ -926,6 +928,7 @@ export function getLeftRailVisibility(
     contacts: true,
     finance: canSeeFinance,
     risk: canSeeRisk,
+    barriers: canSeeBarriers,
     admin: canSeeAdmin,
   };
 }

@@ -226,6 +226,7 @@ interface Props {
     entries: import('@/domain/types').AuditEntry[];
     nextBeforeSeq: number | null;
   };
+  activeBarrierCount?: number;
   authError?: string;
   authSuccess?: boolean;
   firmName?: string;
@@ -263,6 +264,7 @@ export function AdminClient({
   rolesByPersonId = {},
   permissionsByPersonId = {},
   rbacConfig,
+  activeBarrierCount = 0,
   keyDatesConfig,
   registersConfig,
   registerTypes = [],
@@ -1410,8 +1412,37 @@ export function AdminClient({
 
   return (
     <div className="page-wide">
-      <div className="page-header">
+      <div
+        className="page-header"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+        }}
+      >
         <h1>Administration</h1>
+        <div
+          className="subcard"
+          data-testid="admin-active-barriers-summary"
+          style={{
+            padding: '8px 14px',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 10,
+            fontSize: 13,
+          }}
+        >
+          <span>
+            Active information barriers: <strong>{activeBarrierCount}</strong>
+          </span>
+          {currentUserPermissions?.includes('barrier:view') ? (
+            <Link href="/barriers" className="btn btn--secondary btn--sm">
+              Manage barriers
+            </Link>
+          ) : null}
+        </div>
       </div>
 
       <div className="tabs-bar" role="tablist" aria-label="Administration sections">

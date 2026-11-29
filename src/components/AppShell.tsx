@@ -13,6 +13,7 @@ import {
   ClipboardCheck,
   FileText,
   Home,
+  Lock,
   Moon,
   PhoneIncoming,
   Plus,
@@ -311,6 +312,14 @@ export function AppShell({
         icon: ShieldAlert,
         match: () => false,
         visible: leftRailVisibility.risk,
+      },
+      {
+        key: 'barriers',
+        href: '/barriers',
+        label: 'Information barriers',
+        icon: Lock,
+        match: (p) => p.startsWith('/barriers'),
+        visible: leftRailVisibility.barriers,
       },
       {
         key: 'admin',

@@ -54,6 +54,7 @@ export default async function EditMatterPage({
         )}
         initialSignOffEstimateGbp={data.initialSignOffEstimateGbp}
         suggestedMatterGovernanceAssignees={data.suggestedMatterGovernanceAssignees}
+        eligibleBarrierApprovers={data.eligibleBarrierApprovers}
         enableAiMatterExtraction={shell.enableAiMatterExtraction}
         aiProviderChoice={shell.aiProviderChoice}
         enableMatterCostsGovernance={shell.enableMatterCostsGovernance}

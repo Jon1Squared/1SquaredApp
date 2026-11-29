@@ -43,6 +43,7 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: false,
     risk: false,
+    barriers: false,
     admin: false,
   },
   partner: {
@@ -55,6 +56,7 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: true,
     risk: false,
+    barriers: false,
     admin: true,
   },
   legal_secretary: {
@@ -67,6 +69,7 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: false,
     risk: false,
+    barriers: false,
     admin: false,
   },
   enquiries_coordinator: {
@@ -79,6 +82,7 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: false,
     risk: false,
+    barriers: false,
     admin: false,
   },
   finance: {
@@ -91,6 +95,7 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: true,
     risk: false,
+    barriers: false,
     admin: false,
   },
   risk_compliance: {
@@ -103,6 +108,7 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: false,
     risk: true,
+    barriers: true,
     admin: true,
   },
   managing_partner: {
@@ -115,6 +121,7 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: true,
     risk: true,
+    barriers: true,
     admin: true,
   },
   admin: {
@@ -127,6 +134,9 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: true,
     risk: true,
+    // Seed P-000004 holds `risk_compliance` + `managing_partner` in e2e/global-setup.ts `mappedRoles`;
+    // pure `['admin']` receives `barriers: false` per Decision 7 (verified in home.test.ts and Commit 5 E2E).
+    barriers: true,
     admin: true,
   },
 };
@@ -157,6 +167,11 @@ const RAIL_LINK_SPECS: readonly {
     href: '/?view=risk_compliance',
     label: 'Risk and compliance',
     visibilityKey: 'risk',
+  },
+  {
+    href: '/barriers',
+    label: 'Information barriers',
+    visibilityKey: 'barriers',
   },
   { href: '/admin/lists', label: 'Admin', visibilityKey: 'admin' },
   { href: '/docs', label: 'Help & documentation', visibilityKey: 'docs' },

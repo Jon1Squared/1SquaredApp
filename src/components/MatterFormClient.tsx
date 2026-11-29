@@ -223,6 +223,11 @@ interface MatterFormClientProps {
     riskReviewerId: string | null;
     practiceManagerId: string | null;
   };
+  eligibleBarrierApprovers?: ReadonlyArray<{
+    readonly id: string;
+    readonly displayName: string;
+    readonly jobTitle: string;
+  }>;
   enableAiMatterExtraction?: boolean;
   aiProviderChoice?: 'azure_openai_uk' | 'anthropic' | 'disabled';
   enableMatterCostsGovernance?: boolean;
@@ -333,6 +338,7 @@ export function MatterFormClient({
   canManageMatterRateOverrides = false,
   initialSignOffEstimateGbp = null,
   suggestedMatterGovernanceAssignees,
+  eligibleBarrierApprovers,
   enableAiMatterExtraction = false,
   aiProviderChoice = 'disabled',
   enableMatterCostsGovernance = false,
@@ -828,6 +834,70 @@ export function MatterFormClient({
   const [teamEmployeeSearchQuery, setTeamEmployeeSearchQuery] = useState<string>('');
   const [showTeamEmployeeSuggestions, setShowTeamEmployeeSuggestions] =
     useState<boolean>(false);
+
+  const employeeNameById = useMemo(
+    () => new Map(employees.map((emp) => [emp.id, personDisplayName(emp)])),
+    [employees],
+  );
+  const barrierEmployeeOptions = useMemo(
+    () =>
+      employees
+        .filter((emp) => !emp.mergedIntoId)
+        .slice()
+        .sort((a, b) => personDisplayName(a).localeCompare(personDisplayName(b))),
+    [employees],
+  );
+  const barrierApproverOptions = useMemo(() => {
+    if (eligibleBarrierApprovers && eligibleBarrierApprovers.length > 0) {
+      return eligibleBarrierApprovers;
+    }
+    return employees
+      .filter(
+        (emp) =>
+          !emp.mergedIntoId &&
+          emp.isEmployee &&
+          (emp.employeeRoleId === 'employee_role.risk_and_compliance' ||
+            emp.employeeRoleId === 'employee_role.practice_manager' ||
+            emp.roles?.includes('risk_compliance') ||
+            emp.roles?.includes('managing_partner')),
+      )
+      .map((emp) => ({
+        id: emp.id,
+        displayName: personDisplayName(emp),
+        jobTitle: emp.employment?.jobTitle || emp.jobTitle || '',
+      }))
+      .sort((a, b) => a.displayName.localeCompare(b.displayName));
+  }, [eligibleBarrierApprovers, employees]);
+  const defaultBarrierApproverId = useMemo(() => {
+    if (barrierApproverOptions.some((a) => a.id === currentUser.id)) {
+      return currentUser.id;
+    }
+    return barrierApproverOptions[0]?.id ?? currentUser.id;
+  }, [barrierApproverOptions, currentUser.id]);
+  const defaultBarrierAllowIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (responsiblePartnerId) ids.add(responsiblePartnerId);
+    if (supervisingPartnerId) ids.add(supervisingPartnerId);
+    if (leadFeeEarnerId) ids.add(leadFeeEarnerId);
+    for (const row of additionalTeamRoles) {
+      if (!row.personId) continue;
+      if (
+        row.personId === relationshipPartnerId &&
+        !(existing?.teamMemberIds ?? []).includes(row.personId)
+      ) {
+        continue;
+      }
+      ids.add(row.personId);
+    }
+    return Array.from(ids);
+  }, [
+    responsiblePartnerId,
+    supervisingPartnerId,
+    leadFeeEarnerId,
+    relationshipPartnerId,
+    additionalTeamRoles,
+    existing?.teamMemberIds,
+  ]);
 
   const teamEmployeeSearchResults = useMemo(() => {
     const q = teamEmployeeSearchQuery.trim().toLowerCase();
@@ -5367,16 +5437,39 @@ export function MatterFormClient({
         : 'Declined by Risk & Compliance';
 
     const snapshot = buildConflictRecordSnapshot(nextStatus, nextOutcome);
-    setWorkflowState(decision === 'approve' ? 'approved' : 'declined');
 
     let warningMsg: string | undefined;
     if (existing?.id) {
       const res = await updateMatterConflictRecordAction(existing.id, snapshot);
-      if (res?.matter?.rowVersion != null) {
+      if (!res || isActionDenied(res)) {
+        const errMsg =
+          res?.message || 'You are not authorised to record this conflict decision.';
+        setServerSaveErrors({ conflict: errMsg });
+        setSaving(false);
+        showToast(errMsg);
+        return;
+      }
+      if (res.code || (res.errors && Object.keys(res.errors).length > 0) || !res.matter) {
+        const errMsg =
+          res.message ||
+          (res.errors ? Object.values(res.errors)[0] : undefined) ||
+          'Could not save conflict decision.';
+        setServerSaveErrors(
+          res.errors && Object.keys(res.errors).length > 0
+            ? res.errors
+            : { conflict: errMsg },
+        );
+        setSaving(false);
+        showToast(errMsg);
+        return;
+      }
+      if (res.matter.rowVersion != null) {
         setSavedMatterRowVersion(res.matter.rowVersion);
       }
-      warningMsg = res?.warnings?.[0];
+      warningMsg = res.warnings?.[0];
     }
+    setServerSaveErrors({});
+    setWorkflowState(decision === 'approve' ? 'approved' : 'declined');
     setSaving(false);
     showToast(
       warningMsg ??
@@ -11417,34 +11510,326 @@ export function MatterFormClient({
                                     >
                                       Consent obtained
                                     </button>
-                                    <button
-                                      type="button"
-                                      className={`conflict-demo-pill ${
-                                        m.reviewerConditionType ===
-                                        'information_barrier'
-                                          ? 'conflict-demo-pill--active'
-                                          : ''
-                                      }`}
-                                      onClick={() =>
-                                        updateMatch(m.id, {
-                                          reviewerConditionType:
-                                            'information_barrier' as ConflictConditionType,
-                                        })
-                                      }
-                                    >
-                                      Information barrier
-                                    </button>
-                                  </div>
-                                ) : null}
+                                      <button
+                                        type="button"
+                                        className={`conflict-demo-pill ${
+                                          m.reviewerConditionType ===
+                                          'information_barrier'
+                                            ? 'conflict-demo-pill--active'
+                                            : ''
+                                        }`}
+                                        onClick={() =>
+                                          updateMatch(m.id, {
+                                            reviewerConditionType:
+                                              'information_barrier' as ConflictConditionType,
+                                            barrierApprovedByPersonId:
+                                              m.barrierApprovedByPersonId ??
+                                              defaultBarrierApproverId,
+                                            barrierAllowPersonIds:
+                                              m.barrierAllowPersonIds ??
+                                              defaultBarrierAllowIds,
+                                            barrierDenyPersonIds:
+                                              m.barrierDenyPersonIds ?? [],
+                                          })
+                                        }
+                                      >
+                                        Information barrier
+                                      </button>
+                                    </div>
+                                  ) : null}
 
-                                <div style={{ marginTop: 10 }}>
-                                  <label
-                                    className="field-label"
-                                    style={{ fontSize: 12 }}
-                                  >
-                                    Reviewer condition / decision note{' '}
-                                    <span className="field-required">*</span>
-                                  </label>
+                                  {m.reviewerDecision ===
+                                    'approve_with_conditions' &&
+                                  m.reviewerConditionType ===
+                                    'information_barrier' ? (
+                                    <div
+                                      className="subcard"
+                                      data-testid={`conflict-barrier-config-${m.id}`}
+                                      style={{
+                                        marginTop: 10,
+                                        background: 'var(--bg-subtle)',
+                                        padding: 12,
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          fontSize: 12,
+                                          fontWeight: 700,
+                                          marginBottom: 6,
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          gap: 6,
+                                        }}
+                                      >
+                                        <Lock size={13} aria-hidden="true" />
+                                        <span>Information barrier settings (matter target)</span>
+                                      </div>
+                                      <p
+                                        className="muted"
+                                        style={{ fontSize: 12, marginTop: 0, marginBottom: 8 }}
+                                      >
+                                        Do not include confidential client or party names in the
+                                        barrier name or reason. This barrier applies to this matter
+                                        only; client and document barriers are not enabled yet.
+                                      </p>
+
+                                      <div
+                                        style={{
+                                          display: 'grid',
+                                          gridTemplateColumns:
+                                            'repeat(auto-fit, minmax(220px, 1fr))',
+                                          gap: 10,
+                                          marginBottom: 10,
+                                        }}
+                                      >
+                                        <div>
+                                          <label
+                                            className="field-label"
+                                            htmlFor={`conflict-barrier-approver-${m.id}`}
+                                            style={{ fontSize: 12 }}
+                                          >
+                                            Approver <span className="field-required">*</span>
+                                          </label>
+                                          <select
+                                            id={`conflict-barrier-approver-${m.id}`}
+                                            className="field-select"
+                                            value={
+                                              m.barrierApprovedByPersonId ??
+                                              defaultBarrierApproverId
+                                            }
+                                            onChange={(e) =>
+                                              updateMatch(m.id, {
+                                                barrierApprovedByPersonId: e.target.value,
+                                              })
+                                            }
+                                          >
+                                            {barrierApproverOptions.map((app) => (
+                                              <option key={app.id} value={app.id}>
+                                                {app.displayName}
+                                                {app.jobTitle ? ` (${app.jobTitle})` : ''}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+
+                                        <div>
+                                          <label
+                                            className="field-label"
+                                            htmlFor={`conflict-barrier-name-${m.id}`}
+                                            style={{ fontSize: 12 }}
+                                          >
+                                            Barrier name (non-confidential)
+                                          </label>
+                                          <input
+                                            id={`conflict-barrier-name-${m.id}`}
+                                            type="text"
+                                            className="field-input"
+                                            placeholder="e.g. Project Harbour conflict screen"
+                                            value={m.barrierName ?? ''}
+                                            onChange={(e) =>
+                                              updateMatch(m.id, {
+                                                barrierName: e.target.value,
+                                              })
+                                            }
+                                          />
+                                        </div>
+                                      </div>
+
+                                      {(() => {
+                                        const currentAllow =
+                                          m.barrierAllowPersonIds ?? defaultBarrierAllowIds;
+                                        const currentDeny = m.barrierDenyPersonIds ?? [];
+                                        const assignedSet = new Set([
+                                          ...currentAllow,
+                                          ...currentDeny,
+                                        ]);
+                                        const availableEmployees =
+                                          barrierEmployeeOptions.filter(
+                                            (emp) => !assignedSet.has(emp.id),
+                                          );
+                                        return (
+                                          <div
+                                            style={{
+                                              display: 'grid',
+                                              gridTemplateColumns:
+                                                'repeat(auto-fit, minmax(220px, 1fr))',
+                                              gap: 10,
+                                            }}
+                                          >
+                                            <div>
+                                              <label
+                                                className="field-label"
+                                                htmlFor={`conflict-barrier-allow-${m.id}`}
+                                                style={{ fontSize: 12 }}
+                                              >
+                                                Allow-list ({currentAllow.length})
+                                              </label>
+                                              <div
+                                                style={{
+                                                  display: 'flex',
+                                                  flexWrap: 'wrap',
+                                                  gap: 4,
+                                                  marginBottom: 6,
+                                                }}
+                                              >
+                                                {currentAllow.map((pid) => (
+                                                  <span
+                                                    key={pid}
+                                                    className="pill"
+                                                    style={{
+                                                      display: 'inline-flex',
+                                                      alignItems: 'center',
+                                                      gap: 4,
+                                                      padding: '2px 7px',
+                                                      borderRadius: 999,
+                                                      background: 'var(--bg-surface, #fff)',
+                                                      border: '1px solid var(--border-subtle)',
+                                                      fontSize: 11.5,
+                                                    }}
+                                                  >
+                                                    <span>{employeeNameById.get(pid) ?? pid}</span>
+                                                    <button
+                                                      type="button"
+                                                      className="btn btn--ghost btn--sm"
+                                                      aria-label={`Remove ${employeeNameById.get(pid) ?? pid} from allow-list`}
+                                                      style={{ padding: '0 3px' }}
+                                                      onClick={() =>
+                                                        updateMatch(m.id, {
+                                                          barrierAllowPersonIds: currentAllow.filter(
+                                                            (id) => id !== pid,
+                                                          ),
+                                                        })
+                                                      }
+                                                    >
+                                                      ×
+                                                    </button>
+                                                  </span>
+                                                ))}
+                                              </div>
+                                              <select
+                                                id={`conflict-barrier-allow-${m.id}`}
+                                                aria-label="Add colleague to conflict barrier allow-list"
+                                                className="field-select"
+                                                value=""
+                                                onChange={(e) => {
+                                                  const pid = e.target.value;
+                                                  if (!pid) return;
+                                                  updateMatch(m.id, {
+                                                    barrierAllowPersonIds: [
+                                                      ...currentAllow,
+                                                      pid,
+                                                    ],
+                                                    barrierDenyPersonIds: currentDeny.filter(
+                                                      (id) => id !== pid,
+                                                    ),
+                                                  });
+                                                }}
+                                              >
+                                                <option value="">+ Add to allow-list…</option>
+                                                {availableEmployees.map((emp) => (
+                                                  <option key={emp.id} value={emp.id}>
+                                                    {personDisplayName(emp)}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                            </div>
+
+                                            <div>
+                                              <label
+                                                className="field-label"
+                                                htmlFor={`conflict-barrier-deny-${m.id}`}
+                                                style={{ fontSize: 12 }}
+                                              >
+                                                Explicit deny-list ({currentDeny.length})
+                                              </label>
+                                              <div
+                                                style={{
+                                                  display: 'flex',
+                                                  flexWrap: 'wrap',
+                                                  gap: 4,
+                                                  marginBottom: 6,
+                                                }}
+                                              >
+                                                {currentDeny.map((pid) => (
+                                                  <span
+                                                    key={pid}
+                                                    className="pill"
+                                                    style={{
+                                                      display: 'inline-flex',
+                                                      alignItems: 'center',
+                                                      gap: 4,
+                                                      padding: '2px 7px',
+                                                      borderRadius: 999,
+                                                      background: 'rgba(220, 38, 38, 0.08)',
+                                                      border: '1px solid rgba(220, 38, 38, 0.35)',
+                                                      fontSize: 11.5,
+                                                    }}
+                                                  >
+                                                    <span>{employeeNameById.get(pid) ?? pid}</span>
+                                                    <button
+                                                      type="button"
+                                                      className="btn btn--ghost btn--sm"
+                                                      aria-label={`Remove ${employeeNameById.get(pid) ?? pid} from deny-list`}
+                                                      style={{ padding: '0 3px' }}
+                                                      onClick={() =>
+                                                        updateMatch(m.id, {
+                                                          barrierDenyPersonIds: currentDeny.filter(
+                                                            (id) => id !== pid,
+                                                          ),
+                                                        })
+                                                      }
+                                                    >
+                                                      ×
+                                                    </button>
+                                                  </span>
+                                                ))}
+                                              </div>
+                                              <select
+                                                id={`conflict-barrier-deny-${m.id}`}
+                                                aria-label="Add colleague to conflict barrier deny-list"
+                                                className="field-select"
+                                                value=""
+                                                onChange={(e) => {
+                                                  const pid = e.target.value;
+                                                  if (!pid) return;
+                                                  updateMatch(m.id, {
+                                                    barrierDenyPersonIds: [
+                                                      ...currentDeny,
+                                                      pid,
+                                                    ],
+                                                    barrierAllowPersonIds: currentAllow.filter(
+                                                      (id) => id !== pid,
+                                                    ),
+                                                  });
+                                                }}
+                                              >
+                                                <option value="">+ Add to deny-list…</option>
+                                                {availableEmployees.map((emp) => (
+                                                  <option key={emp.id} value={emp.id}>
+                                                    {personDisplayName(emp)}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                            </div>
+                                          </div>
+                                        );
+                                      })()}
+                                    </div>
+                                  ) : null}
+
+                                  <div style={{ marginTop: 10 }}>
+                                    <label
+                                      className="field-label"
+                                      style={{ fontSize: 12 }}
+                                    >
+                                      {m.reviewerDecision ===
+                                        'approve_with_conditions' &&
+                                      m.reviewerConditionType ===
+                                        'information_barrier'
+                                        ? 'Barrier reason / reviewer condition note'
+                                        : 'Reviewer condition / decision note'}{' '}
+                                      <span className="field-required">*</span>
+                                    </label>
                                   <input
                                     type="text"
                                     className="field-input"

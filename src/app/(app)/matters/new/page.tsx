@@ -73,6 +73,7 @@ export default async function NewMatterPage({
         )}
         initialSignOffEstimateGbp={data.initialSignOffEstimateGbp}
         suggestedMatterGovernanceAssignees={data.suggestedMatterGovernanceAssignees}
+        eligibleBarrierApprovers={data.eligibleBarrierApprovers}
         enableAiMatterExtraction={shell.enableAiMatterExtraction}
         aiProviderChoice={shell.aiProviderChoice}
         enableMatterCostsGovernance={shell.enableMatterCostsGovernance}

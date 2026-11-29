@@ -346,6 +346,7 @@ export function PmsLinksAdminSection({
 
   const unlinkedMatters = pageData?.unlinkedMattersPage.items ?? [];
   const unlinkedMattersTotal = pageData?.unlinkedMattersPage.totalCount ?? 0;
+  const hiddenRestrictedMatterLinksCount = pageData?.hiddenRestrictedMatterLinksCount ?? 0;
 
   return (
     <div>
@@ -1038,6 +1039,25 @@ export function PmsLinksAdminSection({
             <div className="section-label" style={{ marginBottom: 10 }}>
               Linked matters ({linksByType.matter.length})
             </div>
+            {hiddenRestrictedMatterLinksCount > 0 ? (
+              <div
+                role="status"
+                data-testid="pms-links-hidden-matters-note"
+                className="muted"
+                style={{
+                  marginBottom: 10,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: 12.5,
+                }}
+              >
+                {hiddenRestrictedMatterLinksCount}{' '}
+                {hiddenRestrictedMatterLinksCount === 1 ? 'record' : 'records'} linked to
+                matters you can&apos;t see
+              </div>
+            ) : null}
             {linksByType.matter.length === 0 ? (
               <p className="muted">No matters linked yet.</p>
             ) : (

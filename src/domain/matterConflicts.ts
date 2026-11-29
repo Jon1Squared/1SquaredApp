@@ -296,6 +296,7 @@ export function searchMatterConflicts(
               reviewedById: input.reviewerUserId ?? prev.reviewedById ?? null,
               reviewedByName: input.reviewerDisplayName ?? prev.reviewedByName ?? null,
               reviewedAt: input.reviewedAtIso ?? prev.reviewedAt ?? null,
+              ...extractBarrierConditionFields(prev),
             }
           : {}),
       };
@@ -316,6 +317,7 @@ export function searchMatterConflicts(
             reviewedById: input.reviewerUserId ?? prev.reviewedById ?? null,
             reviewedByName: input.reviewerDisplayName ?? prev.reviewedByName ?? null,
             reviewedAt: input.reviewedAtIso ?? prev.reviewedAt ?? null,
+            ...extractBarrierConditionFields(prev),
           }
         : {}),
     };
@@ -1455,13 +1457,49 @@ export function searchMatterConflicts(
   return generated;
 }
 
+function extractBarrierConditionFields(
+  match: ConflictCheckMatch | undefined,
+): Partial<
+  Pick<
+    ConflictCheckMatch,
+    | 'barrierName'
+    | 'barrierApprovedByPersonId'
+    | 'barrierAllowPersonIds'
+    | 'barrierDenyPersonIds'
+    | 'barrierTargets'
+  >
+> {
+  if (
+    !match ||
+    match.reviewerDecision !== 'approve_with_conditions' ||
+    match.reviewerConditionType !== 'information_barrier'
+  ) {
+    return {};
+  }
+  return {
+    ...(match.barrierName !== undefined ? { barrierName: match.barrierName } : {}),
+    ...(match.barrierApprovedByPersonId !== undefined
+      ? { barrierApprovedByPersonId: match.barrierApprovedByPersonId }
+      : {}),
+    ...(Array.isArray(match.barrierAllowPersonIds)
+      ? { barrierAllowPersonIds: [...match.barrierAllowPersonIds] }
+      : {}),
+    ...(Array.isArray(match.barrierDenyPersonIds)
+      ? { barrierDenyPersonIds: [...match.barrierDenyPersonIds] }
+      : {}),
+    ...(Array.isArray(match.barrierTargets)
+      ? { barrierTargets: match.barrierTargets.map((t) => ({ ...t })) }
+      : {}),
+  };
+}
+
 /**
  * Reconciles server-computed conflict matches with client-submitted and previously stored matches:
  * - Server-computed matches are authoritative and cannot be omitted by the client.
  * - Restricted matches (`restricted: true`) always keep `disposition: 'potential_conflict'` and redacted fields.
- * - Reviewer fields (`reviewerDecision`, `reviewerConditionType`, `reviewerNote`) are accepted from
- *   `submittedMatches` only when `canReviewConditions` (`risk:view`) is true; otherwise only pre-existing
- *   reviewer decisions from `existingStoredMatches` are preserved.
+ * - Reviewer fields (`reviewerDecision`, `reviewerConditionType`, `reviewerNote`, and `barrier*` metadata)
+ *   are accepted from `submittedMatches` only when `canReviewConditions` (`risk:view`) is true; otherwise only
+ *   pre-existing reviewer decisions from `existingStoredMatches` are preserved.
  */
 export function reconcileServerConflictMatches(params: {
   serverMatches: ConflictCheckMatch[];
@@ -1476,6 +1514,14 @@ export function reconcileServerConflictMatches(params: {
   for (const sm of params.existingStoredMatches ?? []) {
     storedById.set(sm.id, sm);
   }
+
+  const clearBarrierConditionFields = (match: ConflictCheckMatch) => {
+    delete match.barrierName;
+    delete match.barrierApprovedByPersonId;
+    delete match.barrierAllowPersonIds;
+    delete match.barrierDenyPersonIds;
+    delete match.barrierTargets;
+  };
 
   const reconciled: ConflictCheckMatch[] = params.serverMatches.map((m) => {
     const fixed: ConflictCheckMatch = m.restricted
@@ -1498,6 +1544,7 @@ export function reconcileServerConflictMatches(params: {
 
     if (!params.canReviewConditions) {
       const prior = storedById.get(fixed.id);
+      clearBarrierConditionFields(fixed);
       if (prior?.reviewerDecision) {
         fixed.reviewerDecision = prior.reviewerDecision;
         fixed.reviewerConditionType = prior.reviewerConditionType ?? null;
@@ -1505,6 +1552,7 @@ export function reconcileServerConflictMatches(params: {
         fixed.reviewedById = prior.reviewedById ?? null;
         fixed.reviewedByName = prior.reviewedByName ?? null;
         fixed.reviewedAt = prior.reviewedAt ?? null;
+        Object.assign(fixed, extractBarrierConditionFields(prior));
       } else {
         delete fixed.reviewerDecision;
         delete fixed.reviewerConditionType;
@@ -1527,6 +1575,11 @@ export function reconcileServerConflictMatches(params: {
     seenIds.add(sub.id);
     const extra: ConflictCheckMatch = {
       ...sub,
+      barrierName: undefined,
+      barrierApprovedByPersonId: undefined,
+      barrierAllowPersonIds: undefined,
+      barrierDenyPersonIds: undefined,
+      barrierTargets: undefined,
       ...(params.canReviewConditions && sub.reviewerDecision
         ? {
             reviewerDecision: sub.reviewerDecision,
@@ -1538,6 +1591,7 @@ export function reconcileServerConflictMatches(params: {
             reviewedById: params.reviewerUserId ?? sub.reviewedById ?? null,
             reviewedByName: params.reviewerDisplayName ?? sub.reviewedByName ?? null,
             reviewedAt: params.reviewedAtIso ?? sub.reviewedAt ?? null,
+            ...extractBarrierConditionFields(sub),
           }
         : prior?.reviewerDecision
           ? {
@@ -1547,6 +1601,7 @@ export function reconcileServerConflictMatches(params: {
               reviewedById: prior.reviewedById ?? null,
               reviewedByName: prior.reviewedByName ?? null,
               reviewedAt: prior.reviewedAt ?? null,
+              ...extractBarrierConditionFields(prior),
             }
           : {
               reviewerDecision: undefined,

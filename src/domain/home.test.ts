@@ -135,31 +135,35 @@ describe('Role-based Home pages & configuration', () => {
   });
 
   it('computes left-rail visibility accurately per role', async () => {
-    // Fee earner: no Finance, no Risk
+    // Fee earner: no Finance, no Risk, no Barriers
     const feRail = getLeftRailVisibility('fee_earner', ['fee_earner']);
     expect(feRail.finance).toBe(false);
     expect(feRail.risk).toBe(false);
+    expect(feRail.barriers).toBe(false);
     expect(feRail.enquiries).toBe(true);
     expect(feRail.matters).toBe(true);
 
-    // Partner: Finance visible, Risk hidden
+    // Partner: Finance visible, Risk and Barriers hidden
     const ptRail = getLeftRailVisibility('partner', ['partner', 'fee_earner']);
     expect(ptRail.finance).toBe(true);
     expect(ptRail.risk).toBe(false);
+    expect(ptRail.barriers).toBe(false);
 
-    // Enquiries coordinator: Matters hidden, Finance/Risk hidden
+    // Enquiries coordinator: Matters hidden, Finance/Risk/Barriers hidden
     const ecRail = getLeftRailVisibility('enquiries_coordinator', ['enquiries_coordinator']);
     expect(ecRail.matters).toBe(false);
     expect(ecRail.enquiries).toBe(true);
     expect(ecRail.finance).toBe(false);
     expect(ecRail.risk).toBe(false);
+    expect(ecRail.barriers).toBe(false);
 
-    // Finance: Enquiries and Key Dates hidden, Finance visible
+    // Finance: Enquiries and Key Dates hidden, Finance visible, Barriers hidden
     const finRail = getLeftRailVisibility('finance', ['finance']);
     expect(finRail.enquiries).toBe(false);
     expect(finRail.keyDates).toBe(false);
     expect(finRail.finance).toBe(true);
     expect(finRail.risk).toBe(false);
+    expect(finRail.barriers).toBe(false);
 
     // R244: loadShellContext keeps leftRailVisibility.keyDates false when the Home role hides key dates
     // even if the employee (P-000009, Finance, team lead of Accounts) holds keydate:view via team-lead grant
@@ -168,22 +172,31 @@ describe('Role-based Home pages & configuration', () => {
     );
     expect(financeShell.activeViewingRole).toBe('finance');
     expect(financeShell.leftRailVisibility?.keyDates).toBe(false);
+    expect(financeShell.leftRailVisibility?.barriers).toBe(false);
 
     const feeEarnerShell = await runAsTestActor('P-000002', () =>
       loadShellContext('P-000002'),
     );
     expect(feeEarnerShell.activeViewingRole).toBe('fee_earner');
     expect(feeEarnerShell.leftRailVisibility?.keyDates).toBe(true);
+    expect(feeEarnerShell.leftRailVisibility?.barriers).toBe(false);
 
-    // Risk & compliance: Risk visible, Finance hidden
+    // Risk & compliance: Risk and Barriers visible, Finance hidden
     const riskRail = getLeftRailVisibility('risk_compliance', ['risk_compliance']);
     expect(riskRail.risk).toBe(true);
+    expect(riskRail.barriers).toBe(true);
     expect(riskRail.finance).toBe(false);
 
-    // Managing partner: Finance and Risk both visible
+    // Managing partner: Finance, Risk and Barriers visible
     const mpRail = getLeftRailVisibility('managing_partner', ['managing_partner', 'partner']);
     expect(mpRail.finance).toBe(true);
     expect(mpRail.risk).toBe(true);
+    expect(mpRail.barriers).toBe(true);
+
+    // Decision 7: System Admin holds neither barrier:view nor barrier:manage
+    const adminRail = getLeftRailVisibility('admin', ['admin']);
+    expect(adminRail.admin).toBe(true);
+    expect(adminRail.barriers).toBe(false);
   });
 
   it('remembers Viewing As selection per user and validates against user roles', async () => {
