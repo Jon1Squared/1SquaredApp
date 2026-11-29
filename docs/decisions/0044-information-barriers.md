@@ -1,43 +1,53 @@
-# ADR 0044: Core Information Barriers, Strict Allow/Deny Precedence, and Unified Visibility Enforcement (`S1-09`)
+# ADR 0044: Core Information Barriers, Strict Allow/Deny Precedence, and Unified Visibility Enforcement (`S1-09a`, `S1-09b`)
 
 - **Date:** 2026-11-29
-- **Status:** Proposed — Awaiting Claude Code plan review and product owner approval before `S1-09` build
-- **Roadmap:** Stage 1 Work Package 4, slice `S1-09` ([docs/roadmap/slices/s1-09-information-barriers.md](../roadmap/slices/s1-09-information-barriers.md)); Stage 1 decisions `S1-D9` and `S1-D12`; backlog item `33` (superseding legacy `hasEthicalWall` storage from `B12`)
-- **Builds on / amends:** Builds on [ADR 0014](./0014-staff-matter-access-by-permission.md) (HR staff-matter oversight), [ADR 0028](./0028-tenant-database-and-repositories.md) (per-tenant PostgreSQL & repositories), [ADR 0029](./0029-finance-data-delivery.md) (finance data delivery & PMS roll-ups), [ADR 0032](./0032-configurable-registers-engine.md) (registers engine), [ADR 0039](./0039-client-due-diligence-cdd-workflow.md) (`cdd` & client register visibility), [ADR 0042](./0042-generic-communication-chasing-mechanism.md) (chasing & Admin Email Outbox), and [ADR 0043](./0043-money-on-account-requests-and-receipts.md) (Money on Account). **Amends [ADR 0019](./0019-inheritance-based-document-permission-model.md) §5** for information-barrier SharePoint folders (see §4.4).
+- **Status:** Proposed — Revised for `R884`–`R897` and Owner Decisions `5–13`; awaiting Claude Code approval
+- **Roadmap:** Stage 1 Work Package 4, slices `S1-09a` ([docs/roadmap/slices/s1-09a-barrier-core-and-matter-barriers.md](../roadmap/slices/s1-09a-barrier-core-and-matter-barriers.md)) and `S1-09b` ([docs/roadmap/slices/s1-09b-client-and-document-barriers.md](../roadmap/slices/s1-09b-client-and-document-barriers.md)); Stage 1 decisions `S1-D9`, `S1-D12`, and WP4 decisions `5–13` (`29 Nov 2026`); backlog item `33` (superseding legacy `hasEthicalWall` storage from `B12`)
+- **Builds on / amends:** Builds on [ADR 0014](./0014-staff-matter-access-by-permission.md) (HR staff-matter oversight), [ADR 0028](./0028-tenant-database-and-repositories.md) (per-tenant PostgreSQL & repositories), [ADR 0029](./0029-finance-data-delivery.md) (finance data delivery & PMS roll-ups), [ADR 0032](./0032-configurable-registers-engine.md) (registers engine), [ADR 0039](./0039-client-due-diligence-cdd-workflow.md) (`cdd` & client register visibility), [ADR 0042](./0042-generic-communication-chasing-mechanism.md) (chasing & Admin Email Outbox), and [ADR 0043](./0043-money-on-account-requests-and-receipts.md) (Money on Account). **Amends [ADR 0019](./0019-inheritance-based-document-permission-model.md) §5** for information-barrier SharePoint folders (see §4.4). *(Note: `ADR 0019` governs SharePoint folder permissions; `ADR 0029` governs finance and PMS data delivery.)*
 
 ---
 
 ## 1. Context
 
-Across Stage 0 and Stage 1 (`S0-03`, `S0-10`, `S0-16`–`S0-18`, `S0-24`, `S0-25`, `S1-02a`, `S1-04`–`S1-08`), ethical walls were represented only by a boolean column `public.matters.has_ethical_wall` and a JSONB cache array `public.matters.restricted_access_user_ids_json` (`core/src/tenancy/migrations/index.ts:946–1010`). That design fails Stage 1's exit requirements (Stage 1 plan §2 item `33`, `S1-D9`, `S1-D12`) for four verified reasons at `develop` (`cd64a46`):
+Across Stage 0 and Stage 1 (`S0-03`, `S0-10`, `S0-16`–`S0-18`, `S0-24`, `S0-25`, `S1-02a`, `S1-04`–`S1-08`), ethical walls were represented only by a boolean column `public.matters.has_ethical_wall` and a JSONB array `public.matters.restricted_access_user_ids_json` (`core/src/tenancy/migrations/index.ts:946–1010`). That design fails Stage 1's exit requirements (`stage-1-plan.md` §2 item `33`, `S1-D9`, `S1-D12`) for four verified reasons at `develop` (`cd64a46`):
 
 1. **No first-class barrier entity or target diversity:** Legacy columns apply solely to `matters`. There is no table representing an information barrier with its own name, reason, recorded approver (`approved_by_person_id`, `approved_at`), explicit deny list, lifecycle history (`active` / `lifted`), or targets spanning **`matter`**, **`person`**, **`organisation`**, and **`document`**.
 2. **`matter:restricted:access` currently bypasses ethical walls (`S1-D12` breach / `B4` note):**
    - `canAccessMatter` (`core/src/domain/rbac/resolver.ts:654–657`) returns `true` for any holder of `matter:restricted:access` as soon as `isRestricted` is true — before checking whether the matter is an ethical wall or whether the actor is excluded from `restrictedAccessUserIds`.
-   - Every SQL repository mirrors that bypass via top-level `if (hasRestrictedMatterAccess)` branches that skip `buildMatterHiddenFromViewerSql` or inline restriction clauses (`matterRepository.ts:2058–2063, 3473`, `intakeQuoteRepository.ts:1452, 1532, 2281, 2320, 2391, 3107, 3423, 3455, 3479, 3511`, `taskWorkflowRepository.ts:988, 1092, 1708, 2208, 2535`, `keyDateRepository.ts:1225, 1586, 1894`, `registerRepository.ts:702, 813`, `searchRepository.ts:160`).
-3. **Cache-column SQL predicates have not yet fully converged onto `buildMatterHiddenFromViewerSql`:**
-   While `registerRepository.ts:40–48` converged onto `buildMatterHiddenFromViewerSql` (`intakeQuoteRepository.ts:908–939`) in `S1-04`, four repository families still inline raw checks against `restricted_access_user_ids_json`:
-   - `matterRepository.ts:2237–2241, 2399–2403, 2589–2593, 2872–2876, 3094–3098, 3483–3487`
-   - `taskWorkflowRepository.ts:505–525, 572–577, 634–638, 1753–1793, 2553–2558` (linked key dates, direct `task_linked_records` matter links, sign-offs / `SIGN_OFF_VISIBLE_SQL_PREDICATE`, notifications, and `recently_viewed`)
-   - `keyDateRepository.ts:378, 884–888, 1044–1048, 1241–1245, 1276–1280, 1521–1525`
-   - `searchRepository.ts:152–170` (which additionally ORs named participants/team members alongside `explicitAllowJson`, allowing an excluded participant through if another branch matched)
+   - Every SQL repository mirrors that bypass via top-level `if (hasRestrictedMatterAccess)` branches that skip `buildMatterHiddenFromViewerSql` or inline restriction clauses (`matterRepository.ts:2058–2063, 3091, 3473`, `intakeQuoteRepository.ts:1452, 1532, 2281, 2320, 2391, 3107, 3423, 3455, 3479, 3511`, `taskWorkflowRepository.ts:988, 1092, 1708, 2208, 2535`, `keyDateRepository.ts:1225, 1586, 1894`, `registerRepository.ts:702, 813`, `searchRepository.ts:160`).
+3. **Four divergent restriction rules across TypeScript and SQL today (`R886`):**
+   Instead of a single rule, `develop` (`cd64a46`) enforces four inconsistent rules across surfaces (`Rule A` TypeScript `canAccessMatter` with participant fallback; `Rule B` `intakeQuoteRepository.ts` / `registerRepository.ts` SQL with participant fallback and `hasRestrictedMatterAccess` skip; `Rule C` allow-list-only SQL with zero participant fallback in `matterRepository.ts:1946–1957`, `keyDateRepository.ts:370–395`, `taskWorkflowRepository.ts:505–640, 1753–1793, 2553–2558`, plus a search OR leak in `searchRepository.ts:161–168` (`R891`); and `Rule D` in `documentStoreServices.ts:450, 1288–1324`, which ignores matters restricted solely by an allow-list and unions omitted participants back into SharePoint allow-lists).
 4. **ADR 0019 §5 SharePoint folder conflict with `S1-D12`:**
-   Note that `feature-list.md` row `33` cites `ADR 0014, ADR 0029` (the finance delivery ADR excluding restricted matters from PMS roll-ups), while SharePoint folder permission compilation is governed by **`ADR 0019`** (`docs/decisions/0019-inheritance-based-document-permission-model.md`). Today, `compileMatterFolderPermissions` (`core/src/domain/documents/security.ts:264–318`) adds both `subject.matterTeamMemberIds` and `policy.restrictedMatter.groups` (oversight Entra groups) whenever `subject.isRestricted` is true, and `executeUserMatterDocumentOperation` (`core/src/domain/documents/index.ts:112–116`) lets `matter:restricted:access` through. Under `S1-D12`, oversight groups and `matter:restricted:access` holders must remain permitted on pure HR staff matters (`ADR 0014`), but must **never** gain SharePoint folder access on an information barrier unless explicitly allow-listed (and never when denied).
+   SharePoint folder permission compilation is governed by **`ADR 0019`** (`docs/decisions/0019-inheritance-based-document-permission-model.md`). Today, `compileMatterFolderPermissions` (`core/src/domain/documents/security.ts:264–318`) adds both `subject.matterTeamMemberIds` and `policy.restrictedMatter.groups` (oversight Entra groups) whenever `subject.isRestricted` is true, and `executeUserMatterDocumentOperation` (`core/src/domain/documents/index.ts:112–116`) lets `matter:restricted:access` through. Under `S1-D12` and Decision 10, oversight groups and `matter:restricted:access` holders retain SharePoint folder access on pure HR staff matters (`ADR 0014`), but are **omitted** on information-barrier SharePoint folders unless explicitly allow-listed (and never when denied).
 
-Because this defines new core database tables with composite foreign keys, a security-critical precedence rule across SQL and TypeScript, migration of existing walls, and an amendment to ADR 0019 §5, it requires an Architecture Decision Record before implementation begins.
+Because this introduces new core database tables with composite foreign keys, a mandatory compile-time barrier context parameter across core and host functions, migration of existing ethical walls, and an amendment to ADR 0019 §5, it requires an Architecture Decision Record before implementation begins.
+
+### 1.1 Delivery Split (`S1-09a` and `S1-09b`)
+
+Per WP4 plan decision `12` (`29 Nov 2026`), implementation is split across two sequential branches targeting `develop` so each pull request stays reviewable while delivering the complete design:
+
+| Component in ADR 0044 | Delivered in **`S1-09a`** (Core & Matter Barriers) | Delivered in **`S1-09b`** (Client & Document Barriers) |
+|---|---|---|
+| **Database migration `0031`** | Runs `0031_information_barriers_expand` in full: creates barrier tables (full 4-value `target_type` CHECK), outbox link/`recipient_person_id`/`'dropped_barrier'` columns, and migrates pre-existing `has_ethical_wall = TRUE` matters (`R885`, `R887`, `R888`). | **No migration** required (all schema structures already exist from `0031`). |
+| **Target types enabled** | **`matter` only.** Services, `/barriers`, and conflict-decision creation explicitly refuse `'person'`, `'organisation'`, and `'document'` with named error `BARRIER_TARGET_TYPE_NOT_ENABLED_YET` (covered by an automated test). | Lifts the `S1-09a` refusal; enables **`person`**, **`organisation`**, and **`document`**, plus Decision 5 client cascade via `client_id` & `additional_client_ids_json` and Decision 6 employee-person refusal (`BARRIER_EMPLOYEE_TARGET_FORBIDDEN`). |
+| **TypeScript `ViewerBarrierContext` (`R884`) & `R889`** | Required `ViewerBarrierContext` across all `6` core/host access functions; `listBarrierContextForTargets`; `NO_BARRIERS_SYSTEM_CONTEXT` AST guard test. | Extends `listBarrierContextForTargets` and `ViewerBarrierContext` checks to `person`, `organisation`, and `document` targets + client cascades. |
+| **Single rule convergence & legacy columns (`R885`, `R886`)** | `visibilitySql.ts` created; removes `if (hasRestrictedMatterAccess)` bypasses; converges Rules B/C/D onto Rule A; derives `has_ethical_wall` without touching `restricted_access_user_ids_json`; fixes `#26` download `matters: []` fail-open bug, `R891` search leak, `#25` audit log, `#34` child lists, `#35` calendar sync, Decision 13 leaver task. | Applies unified barrier SQL (`buildPersonVisibleSql`, `buildOrganisationVisibleSql`, `buildDocumentVisibleSql`) and client cascades across party profiles/notes/links/merges (`#28`, `#40`–`#42`), pickers (`#29`), rate overrides (`#33`), client CDD (`#43`), per-document downloads/deletes (`#44`), and client-cascaded enquiries/quotes/PMS/tasks/outbox (`#45`). |
+| **`JOB_PERMISSIONS` recipient check (`R894`) & drain (`#24`)** | Establishes job recipient rule; wires recipient `ViewerBarrierContext` and outbox drain `'dropped_barrier'` re-check for matter targets across all 11 jobs & in-app outbox callers. | Extends job recipient checks and outbox `'dropped_barrier'` drain re-checks to `target_person_id`, `target_organisation_id`, and client-cascaded matters. |
+| **`ADR 0019 §5` SharePoint & generated docs** | Implements `ADR 0019 §5` amendment (Decision 10) for SharePoint matter folders (`documentStoreServices.ts` & `core/src/domain/documents/*`); enforces generated-doc inheritance from barriered matters (`#19`, `#26`). | Enforces per-`document` barriers across `public.documents`, `/api/documents/download`, `deleteGeneratedDocumentService`, and search; states generated-docs-only limit (`R896`). |
+| **SQL vs TS parity proof (`R890`) & UI** | Proves matter-level & 4-rules-to-1 SQL/TS parity; delivers `/barriers` (matter targets, `"Migrated, no approver recorded"`, conflict-decision creation, Admin masked active count) and Help article (matter scope). | Extends parity test (`R890`) to people, organisations, documents, both client columns, and linked enquiries/quotes; enables full `/barriers` UI with `R897` pre-filled allow-list & cascade counts; completes Help & row `33`. |
 
 ---
 
 ## 2. Data Model (`0031_information_barriers_expand`)
 
-All barrier state is stored per-tenant in three relational tables plus a monotonic sequence, managed solely through `TenantInformationBarrierRepository` and shared SQL visibility helpers inside `@platform/core`:
+All barrier state is stored per-tenant in three relational tables plus a monotonic sequence, managed solely through `TenantInformationBarrierRepository` and shared SQL visibility helpers inside `@platform/core`. Additionally, `0031` adds outbox recipient/target attribution columns so `#24` (`outbox-drain`) can enforce recipient access without parsing HTML bodies and `S1-09b` requires no follow-on migration.
 
 ### 2.1 Sequence
 - `CREATE SEQUENCE IF NOT EXISTS public.tenant_information_barrier_id_seq START WITH 1 INCREMENT BY 1;`
 - Sequence key `'BAR'` registered in `public.tenant_record_sequences` (`BAR-000001`), following the `R460` non-`setval` allocation pattern (`migrations/index.ts:758–770`).
 
 ### 2.2 `public.information_barriers`
-One header row per barrier instance (manual or conflict-triggered), carrying governance, approval, and lifecycle columns:
+One header row per barrier instance (manual, conflict-triggered, or migrated legacy ethical wall), carrying governance, approval, and lifecycle columns:
 
 | Column | Type & Constraints | Purpose |
 |---|---|---|
@@ -45,12 +55,12 @@ One header row per barrier instance (manual or conflict-triggered), carrying gov
 | `id` | `TEXT NOT NULL` | `BAR-000001` monotonic ID |
 | `name` | `TEXT NOT NULL CHECK (length(trim(name)) > 0)` | Short non-confidential governance title (e.g. `Project Harbour conflict screen`) |
 | `reason` | `TEXT NOT NULL CHECK (length(trim(reason)) > 0)` | Recorded compliance rationale |
-| `status` | `TEXT NOT NULL CHECK (status IN ('active', 'lifted'))` | Only `'active'` barriers restrict access; `'lifted'` rows stay immutable for audit |
+| `status` | `TEXT NOT NULL CHECK (status IN ('active', 'lifted'))` | Only `'active'` barriers restrict access; `'lifted'` rows remain immutable for audit |
 | `source_kind` | `TEXT NOT NULL CHECK (source_kind IN ('manual', 'conflict_decision', 'migrated_ethical_wall'))` | Origin of the barrier |
 | `source_matter_id` | `TEXT NULL` | FK `(tenant_id, source_matter_id) REFERENCES public.matters (tenant_id, id) ON DELETE SET NULL` when created from a conflict decision or migrated wall |
 | `source_conflict_match_id` | `TEXT NULL` | Conflict hit ID on `source_matter_id` when `source_kind = 'conflict_decision'` |
-| `approved_by_person_id` | `TEXT NOT NULL` | Recorded approver (`people.id` in the same tenant, FK `(tenant_id, approved_by_person_id) REFERENCES public.people (tenant_id, id) ON DELETE RESTRICT`) |
-| `approved_at` | `TIMESTAMPTZ NOT NULL` | Server-recorded UTC timestamp of approval |
+| `approved_by_person_id` | `TEXT NULL` | Recorded approver (`people.id` in the same tenant, FK `(tenant_id, approved_by_person_id) REFERENCES public.people (tenant_id, id) ON DELETE RESTRICT`); **`NULL` permitted ONLY when `source_kind = 'migrated_ethical_wall'`** (`R887`) |
+| `approved_at` | `TIMESTAMPTZ NULL` | Server-recorded UTC timestamp of approval; **`NULL` when unrecorded on migrated walls** (`R887`) |
 | `created_by_person_id` | `TEXT NOT NULL` | FK `(tenant_id, created_by_person_id) REFERENCES public.people (tenant_id, id) ON DELETE RESTRICT` |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | Server creation timestamp |
 | `updated_by_person_id` | `TEXT NOT NULL` | FK `(tenant_id, updated_by_person_id) REFERENCES public.people (tenant_id, id) ON DELETE RESTRICT` |
@@ -62,6 +72,9 @@ One header row per barrier instance (manual or conflict-triggered), carrying gov
 
 - **Primary Key:** `PRIMARY KEY (tenant_id, id)`
 - **Check Constraints:**
+  - `chk_info_barriers_approver_consistency` (`R887`):
+    `((approved_by_person_id IS NULL) = (approved_at IS NULL)) AND (source_kind = 'migrated_ethical_wall' OR (approved_by_person_id IS NOT NULL AND approved_at IS NOT NULL))`
+    *(Non-migrated barriers MUST have a real server-recorded approver and timestamp; migrated barriers start with `NULL`/`NULL` so no approver or date is invented, and may later have an approver recorded cleanly via `/barriers`.)*
   - `chk_info_barriers_lift_consistency`: `(status = 'active' AND lifted_at IS NULL AND lifted_by_person_id IS NULL AND lift_reason IS NULL) OR (status = 'lifted' AND lifted_at IS NOT NULL AND lifted_by_person_id IS NOT NULL AND length(trim(COALESCE(lift_reason, ''))) > 0)`
 - **Indexes:**
   - `idx_info_barriers_tenant_status_updated ON public.information_barriers (tenant_id, status, updated_at DESC, id ASC)`
@@ -86,7 +99,11 @@ Associates a barrier with one or more protected records across the four target k
   - `FOREIGN KEY (tenant_id, added_by_person_id) REFERENCES public.people (tenant_id, id) ON DELETE RESTRICT`
 - **Indexes:**
   - `idx_info_barrier_targets_lookup ON public.information_barrier_targets (tenant_id, target_type, target_id, barrier_id)` *(hot-path index for SQL `EXISTS` visibility checks across matters, people, organisations, and documents)*
-- **Polymorphic target integrity & merge safety:** Every repository write adding a target locks the referenced target row (`public.matters`, `public.people`, `public.organisations`, or non-deleted `public.documents`) with `tenant_id = $1 AND id = $2 FOR SHARE` inside the same `withTenantTransaction`, refusing cross-tenant, missing, merged (`merged_into_id IS NOT NULL`), or employee-person targets (`is_employee = TRUE`). During person/organisation merge (`partyRepository.executeMergeInTransaction`, `core/src/tenancy/partyRepository.ts:2485`), any `information_barrier_targets` referencing the merged source record are moved idempotently (`ON CONFLICT DO NOTHING` + `DELETE`) onto the surviving master record inside the merge transaction.
+- **Polymorphic target integrity, employee guard & merge safety:**
+  - Every repository write adding a target locks the referenced target row (`public.matters`, `public.people`, `public.organisations`, or non-deleted `public.documents`) with `tenant_id = $1 AND id = $2 FOR SHARE` inside the same `withTenantTransaction`, refusing cross-tenant, missing, or merged (`merged_into_id IS NOT NULL`) targets.
+  - **Employee-person refusal (Decision 6):** Writes adding `'person'` reject active and former firm employees (`people.is_employee = TRUE OR employment records present`) with named error `BARRIER_EMPLOYEE_TARGET_FORBIDDEN`. Staff confidentiality uses HR staff matters (`ADR 0014`) with an optional explicit barrier targeting the matter.
+  - **S1-09a target-kind gate:** Until `S1-09b` enables client and document enforcement, application services, `/barriers`, and conflict-decision creation refuse `'person'`, `'organisation'`, and `'document'` with named error `BARRIER_TARGET_TYPE_NOT_ENABLED_YET`, ensuring no unenforceable barrier target can be created in `S1-09a`.
+  - **Merge repointing:** During person/organisation merge (`partyRepository.executeMergeInTransaction`, `core/src/tenancy/partyRepository.ts:2485`), any `information_barrier_targets` referencing the merged source record are moved idempotently (`ON CONFLICT DO NOTHING` + `DELETE`) onto the surviving master record inside the merge transaction.
 
 ### 2.4 `public.information_barrier_principals`
 Stores explicit allow-list and deny-list principals per barrier:
@@ -101,7 +118,7 @@ Stores explicit allow-list and deny-list principals per barrier:
 | `added_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | Audit timestamp |
 | `note` | `TEXT NULL` | Optional rationale (e.g. conflicted role / side) |
 
-- **Primary Key:** `PRIMARY KEY (tenant_id, barrier_id, person_id, effect)` *(keying on `(effect)` lets a barrier reject self-contradiction cleanly or represent explicit `deny` overriding an `allow` — including across two barriers targeting the same record, or even if both rows exist)*
+- **Primary Key:** `PRIMARY KEY (tenant_id, barrier_id, person_id, effect)`
 - **Foreign Keys:**
   - `FOREIGN KEY (tenant_id, barrier_id) REFERENCES public.information_barriers (tenant_id, id) ON DELETE CASCADE`
   - `FOREIGN KEY (tenant_id, person_id) REFERENCES public.people (tenant_id, id) ON DELETE RESTRICT`
@@ -110,136 +127,199 @@ Stores explicit allow-list and deny-list principals per barrier:
   - `idx_info_barrier_principals_person ON public.information_barrier_principals (tenant_id, person_id, effect, barrier_id)`
   - `idx_info_barrier_principals_barrier_effect ON public.information_barrier_principals (tenant_id, barrier_id, effect, person_id)`
 
-### 2.5 Audit Trail & Setting a Barrier from a Conflict Decision
-- **Immutable audit log (`public.audit_entries`):** Every barrier creation, update (name/reason/approver change, target added/removed, principal allow/deny added/removed), and lift writes an immutable, zero-PII audit entry (`record_type = 'information_barrier'`, `record_id = barrier.id`, action `'barrier-create'`, `'barrier-update'`, or `'barrier-lift'`, with `approvedByPersonId` / target counts / principal delta IDs only — never confidential client names or matter titles) inside the same `withTenantTransaction`.
+### 2.5 Outbox Attribution Columns in `0031` (`#24` / `R894`)
+Today at `cd64a46`, `enqueueNotificationEmailIfImmediate` (`src/server/services.ts:13731`) and `executeNotificationDigestsForTenant` (`services.ts:36429`) insert rows into `public.email_outbox` without setting `matter_id`, `quote_id`, `enquiry_id`, or `recipient_person_id`, and `public.teams_activity_outbox` (`core/src/tenancy/migrations/index.ts:2672`) stores `recipient_person_id` and `deep_link_path` without `matter_id`, `quote_id`, or `enquiry_id`. So that `outbox-drain` (`#24`) can re-check every internal message's live barrier access reliably and `S1-09b` adds no migration, `0031` additively alters:
+- **`public.email_outbox`:** adds nullable `recipient_person_id TEXT NULL`, `target_person_id TEXT NULL`, `target_organisation_id TEXT NULL`, `related_matter_ids_json JSONB NULL` (for multi-item digests), and extends `status CHECK` to include `'dropped_barrier'`.
+- **`public.teams_activity_outbox`:** adds nullable `matter_id TEXT NULL`, `quote_id TEXT NULL`, `enquiry_id TEXT NULL`, `target_person_id TEXT NULL`, `target_organisation_id TEXT NULL`, and extends `status CHECK` to include `'dropped_barrier'`.
+
+### 2.6 Audit Trail, Conflict-Decision Creation & Derived Legacy Column (`R885`, Decision 9)
+- **Immutable audit log (`public.audit_entries`):** Every barrier creation, update (name/reason/approver change, target added/removed, principal allow/deny added/removed), and lift writes an immutable, zero-PII audit entry (`record_type = 'information_barrier'`, `record_id = barrier.id`, action `'barrier-create'`, `'barrier-update'`, or `'barrier-lift'`, with `approvedByPersonId`, target IDs/counts, and principal delta IDs only — never confidential client names or matter titles) inside the same `withTenantTransaction`.
 - **Conflict-decision creation (`src/server/services.ts:10810–10834`):** When `updateMatterConflictRecord` saves a reviewed conflict match with `reviewerDecision === 'approved_with_conditions'` and `reviewerConditionType === 'information_barrier'`:
-  1. Inside the same `withTenantTransaction`, if no active barrier already exists for `(tenant_id, matter.id, match.id)` (`uq_info_barriers_active_conflict_match`), it inserts an `active` row into `information_barriers` (`source_kind = 'conflict_decision'`, `source_matter_id = matter.id`, `source_conflict_match_id = match.id`, `approved_by_person_id = approverId`, `approved_at = approvedAtIso`, `reason` from conflict note / condition), adds `('matter', matter.id)` into `information_barrier_targets`, inserts `allow` principals from the designated matter team/explicit barrier allow-list (requiring non-empty valid `approvedByPersonId` resolved server-side — defaulting to the `risk_compliance`/`managing_partner` reviewer if holding approval rights, or explicit barrier approver selected in the review modal), and inserts any conflicting person/team principals explicitly marked `'deny'`.
-  2. When a conflict match carries a conflicting party/matter reference, the reviewer may optionally extend the barrier targets (or create a paired barrier) on the client or document from `/barriers`.
-  3. During the expand phase, `matters.has_ethical_wall` and `matters.restricted_access_user_ids_json` are kept synchronised via a transactional helper so legacy readers not yet migrated in external extensions still see a fail-closed flag; **runtime PostgreSQL and TS checks read the barrier tables authoritatively**.
-  4. Post-commit, `recalculateMatterPermissionsJob` (`documentStoreServices.ts:1092`) syncs broken SharePoint folder permissions.
+  1. Inside the same `withTenantTransaction`, if no active barrier already exists for `(tenant_id, matter.id, match.id)` (`uq_info_barriers_active_conflict_match`), it inserts an `'active'` row into `information_barriers` (`source_kind = 'conflict_decision'`, `source_matter_id = matter.id`, `source_conflict_match_id = match.id`, `approved_by_person_id = approverId`, `approved_at = approvedAtIso`, `reason` from conflict note/condition). Per **Decision 9**, the recording `risk_compliance` or `managing_partner` user may record themselves as `approved_by_person_id` (single compliance approver) or select another eligible approver (`barrier:manage` holder).
+  2. It inserts `('matter', matter.id)` into `information_barrier_targets`, inserts `'allow'` principals from the designated barrier allow-list, and inserts any conflicted principals marked `'deny'`.
+  3. **One source of truth & derived `has_ethical_wall` (`R885`):** Inside the same transaction, a single core helper updates `public.matters.has_ethical_wall = EXISTS (active barrier targeting ('matter', m.id))`. **Barrier code NEVER writes `public.matters.restricted_access_user_ids_json`**, leaving that column strictly for HR staff-matter allow-lists (`ADR 0014`).
+  4. **Pending internal outbox cancellation & calendar sync (`#24`, `#35`):** Within the same transaction, pending `'pending'` internal `email_outbox` and `teams_activity_outbox` items linked to affected target(s) whose recipient is no longer allowed under the new/updated barrier are marked `'dropped_barrier'` with zero-PII audit entries. Post-commit, `recalculateMatterPermissionsJob` (`documentStoreServices.ts:1092`) updates broken SharePoint folder permissions (`Decision 10`) and `runPostCommitKeyDateCalendarSync` (`services.ts:26118`) removes any previously synced Outlook events on affected key dates (`#35`).
 
 ---
 
-## 3. Access Rule (`S1-D12` + `ADR 0014` Composition)
+## 3. Settled Access, Governance & Reassignment Rules (`S1-D12`, `ADR 0014`, Decisions 5–10 & 13)
 
-For any viewer `V` (`viewerId` string) and protected entity `(targetType, targetId)`, evaluation executes in this exact precedence order across SQL and TypeScript:
+### 3.1 Record Visibility Precedence (One Rule Across SQL and TypeScript)
 
-1. **Step 1 — Explicit active Information Barriers (strict `S1-D12`, zero bypass):**
-   Gather the active barrier IDs covering `target` (for a `matter`, that means any `'active'` barrier with `('matter', matter.id)` **plus** any `'active'` barrier cascading from a client/person/organisation — see Step 2).
+For any viewer `V` (`viewerId` string) and entity `(targetType, targetId)`, evaluation runs in this exact order across SQL and TypeScript:
+
+1. **Step 1 — Active Information Barriers (strict `S1-D12`, zero bypass):**
+   Collect every `'active'` barrier in `information_barriers` covering `(targetType, targetId)` directly (for `matter`, `person`, `organisation`, `document`) OR by cascade (Step 2).
    - If **at least one** active barrier covers the target:
-     - **Deny beats everything:** If `V` appears in `information_barrier_principals` with `effect = 'deny'` on **any** covering active barrier -> **DENY (`false`)**, even if `V` is on another barrier's `allow` list, even if `V` is named partner/fee-earner on the matter, and even if `V` holds `matter:restricted:access`, `admin:access`, or `barrier:manage`.
-     - **Everyone not on the allow-list is excluded (`S1-D12`):** For **every** covering active barrier `B`, `V` **must** appear in `information_barrier_principals` with `(barrier_id = B.id, person_id = V, effect = 'allow')`. If `V` lacks an `allow` row on even one covering barrier (including when a barrier's allow-list is empty) -> **DENY (`false`)**. Holders of `matter:restricted:access` and COLP/Managing Partner roles **do NOT bypass Step 1**.
-2. **Step 2 — Client (`person` / `organisation`) barrier cascade & employee-person guard:**
-   - A barrier targeting `('person', P)` or `('organisation', O)` hides `P`/`O` across People/Organisations lists, detail/edit profiles, search (`S0-25`), pickers, PMS client bundles, client documents, and `cdd`/register rows (`buildClientRegisterVisibleSql`), **and cascades** to hide every matter where `(client_id = target_id OR additional_client_ids_json ? target_id)` (plus by inheritance every enquiry, quote, task, sign-off, key date, email outbox item, chase, MoA request, and generated document linked to those matters or directly to that client).
-   - **Employee guard:** Active/leaver firm employees (`people.is_employee = TRUE`) cannot be selected as `target_type = 'person'` barrier subjects (so a firm lawyer cannot accidentally lock themselves out of employee directory / team operations; restrict their matter or external client instead).
-   - A barrier targeting `('document', D)` hides generated document `D` across `documents`, document lists, downloads (`GET /api/documents/download`), and global search without hiding its parent matter or SharePoint matter folder.
-3. **Step 3 — Defensive legacy `has_ethical_wall` fail-closed fallback (expand phase):**
-   - If `matters.has_ethical_wall = TRUE` despite zero active `'active'` rows in `information_barrier_targets` (belt-and-braces defensive check for partial/unmigrated fixtures during tests), `matter:restricted:access` still **does NOT** bypass; `V` passes only if `restricted_access_user_ids_json` (explicit allow-list) is non-empty and contains `V` (`B12` fail-closed).
-4. **Step 4 — Pure HR Staff Matters (`is_staff_matter = TRUE`, `ADR 0014` preserved):**
-   - If the matter is `is_staff_matter = TRUE` and **no active information barrier blocks `V`** (note: if an active information barrier *is* placed on a staff matter, Step 1 already excluded `V` unless `allow`-listed and not `deny`-listed!):
-     - If `V` holds `matter:restricted:access` -> **ALLOW (`true`)** (`ADR 0014` HR/COLP oversight preserved).
-     - Otherwise, evaluate explicit allow-list (`restrictedAccessUserIds`), or empty-allow-list fallback to named matter participants (`canAccessMatter`, `core/src/domain/rbac/resolver.ts:661–686`).
-5. **Step 5 — Unrestricted records:** Accessible (subject to functional RBAC permissions and existing personal `Draft` enquiry / employee-client CDD / own-matter finance rules).
+     - **Deny beats everything:** If `V` has `effect = 'deny'` in `information_barrier_principals` on **any** covering active barrier -> **DENY (`false`)**, even if `V` is on another barrier's `allow` list, is named responsible partner/fee-earner, or holds `matter:restricted:access`, `admin:access`, or `barrier:manage`.
+     - **Everyone outside the allow-list is excluded (`S1-D12`):** For **every** covering active barrier `B`, `V` **must** hold `effect = 'allow'` on `B`. Missing an `allow` entry on any single covering barrier (including an empty allow-list) -> **DENY (`false`)**. Holders of `matter:restricted:access`, `admin:access`, `risk_compliance`, and `managing_partner` do **NOT** bypass Step 1.
+2. **Step 2 — Client (`person` / `organisation`) Cascade (`S1-09b`, Decision 5):**
+   - An active barrier targeting `('person', P)` or `('organisation', O)` hides `P`/`O` across People/Organisations lists, detail/edit profiles, notes/links/merge history, duplicate scans, pickers, client rate overrides (`#33`), client CDD/registers, client documents, and PMS client summaries, **and cascades** to cover every matter where `(client_id = target_id OR additional_client_ids_json ? target_id)` (plus every enquiry, quote, task, sign-off, register, key date, calendar sync, chase, MOA request, notification, outbox item, and generated document linked to those matters or directly to `P`/`O`).
+   - An active barrier targeting `('document', D)` (`S1-09b`) hides generated document `D` (`public.documents`) across document lists, downloads (`GET /api/documents/download`), deletions, audit logs, and global search without hiding its parent matter or SharePoint matter folder.
+3. **Step 3 — HR Staff Matters (`is_staff_matter = TRUE`, `ADR 0014` preserved — NO legacy fallback):**
+   - The former runtime `has_ethical_wall` legacy fallback is **removed** (`R885`): after `0031`, active information barrier tables are the sole runtime authority for ethical walls.
+     - *Definitive integrity check only (`R885`):* If any runtime query observes `matters.has_ethical_wall = TRUE` with **zero rows at all (neither `'active'` nor `'lifted'`)** in `information_barrier_targets`, it emits a structured zero-PII error telemetry event `barrier.integrity_mismatch` (`{ tenantId, correlationId, matterId }`) rather than maintaining a parallel access rule.
+   - If the matter is `is_staff_matter = TRUE` (or carries a non-empty `restricted_access_user_ids_json`) and **no active barrier blocks `V`** (note: if an active barrier *does* also cover that staff matter and excludes/denies `V`, Step 1 already returned `false`):
+     - If `V` holds `matter:restricted:access` -> **ALLOW (`true`)** (`ADR 0014`).
+     - Else if `restricted_access_user_ids` is **non-empty** -> **ALLOW iff `V` is in `restricted_access_user_ids`** (named participants left off a non-empty staff-matter allow-list remain excluded).
+     - Else (`restricted_access_user_ids` is empty) -> **ALLOW iff `V` is a named participant** (`responsiblePartnerId`, `responsibleSolicitorId`, `supervisingPartnerId`, `leadFeeEarnerId`, `originatingSolicitorId`, or in `teamMemberIds`) — unified **`Rule A`** everywhere across SQL, SharePoint document store, search, notifications, key dates, and TypeScript (`R886`).
+4. **Step 4 — Unrestricted Records:** Accessible, subject to functional RBAC permissions and existing personal `Draft` enquiry / employee-client CDD / own-matter finance rules.
+
+### 3.2 Barrier Administration, Role Separation & Self-Denial Guard (Decisions 7, 8 & 9)
+
+- **Decision 7 (Strict Role Matrix):** Only **`risk_compliance`** and **`managing_partner`** hold `'barrier:view'` (`requiresMfa: false`) and `'barrier:manage'` (`requiresMfa: true`). The **`admin`** role holds **neither** permission. The Administration page may display only an aggregate masked count (`Active information barriers: N`), returning zero barrier names, target IDs, or principals.
+- **Decision 8 (Non-Denied Governance Separation vs Self-Denial Prohibition):**
+  1. A holder of `barrier:view` / `barrier:manage` (with MFA verified for mutations) who is **NOT** on a barrier's allow-list and **NOT** on its `deny` list may view and administer that barrier's governance record (`BAR-...`, non-confidential name, compliance reason, source kind, approver, and principal lists) and update targets/principals/approver or lift it. All protected targets (`matter`, `person`, `organisation`, `document`) for which that manager fails §3.1 have their confidential titles/numbers/names replaced by **`Restricted target — outside your allow-list`**.
+  2. **Anyone listed with `effect = 'deny'` on a barrier CANNOT view, change, or lift that barrier under any circumstance, regardless of holding `barrier:view`, `barrier:manage`, `admin:access`, or `matter:restricted:access` (`SELF_DENIAL_OVERRIDE_FORBIDDEN`).**
+- **Decision 9 (Approver Rule):** The `risk_compliance` or `managing_partner` user recording a manual or conflict-decision barrier may name **themselves** as `approved_by_person_id` (single compliance approver) or select another eligible `barrier:manage` employee.
+
+### 3.3 Leaver Reassignment Rule (Decision 13, `#27`)
+
+When `reassignLeaverOwnedRecords` (`src/server/services.ts:2936–3085`) transfers a leaver's matters to `toEmployeeId`:
+1. **No automatic barrier widening:** Reassignment **NEVER** inserts `toEmployeeId` into (or removes `fromLeaverId` from) `information_barrier_principals` or any barrier allow-list. Adding someone to a barrier is an audited compliance approval decision.
+2. **Existing non-barriered staff matters unchanged:** For matters where `isStaffMatter = TRUE` (or non-empty `restrictedAccessUserIds`) and **no active barrier covers the matter**, `services.ts:2961–2970` retains its exact existing behaviour (replacing `fromLeaverId` with `toEmployeeId` in `restricted_access_user_ids_json`).
+3. **Risk & Compliance review task on barriered matters:** Whenever ownership (`responsiblePartnerId`, `supervisingPartnerId`, or `leadFeeEarnerId`) of a matter covered by one or more active barriers moves to `toEmployeeId` and `toEmployeeId` fails §3.1 access for that matter, `reassignLeaverOwnedRecords` updates the matter ownership column inside the same transaction without granting barrier access (`toEmployeeId` cannot view the matter), and idempotently raises a Risk & Compliance review task (`task_type` `systemKey: 'review'`, `autoTrigger: 'barrier_leaver_reassignment'`, linked to `('information_barrier', barrier.id)`, assigned to active non-denied `barrier:manage` holders, using strictly non-confidential wording naming the barrier ID `BAR-...` only and never confidential client/matter titles).
 
 ---
 
-## 4. Enforcement Architecture, Convergence & `ADR 0019` Amendment
+## 4. Enforcement Architecture, Required Barrier Context & `ADR 0019` Amendment
 
 ### 4.1 One Shared SQL Module (`core/src/tenancy/visibilitySql.ts`)
-Move and unify all entity visibility SQL builders into **`core/src/tenancy/visibilitySql.ts`** (re-exported via existing symbols in `intakeQuoteRepository.ts` / `registerRepository.ts` / `taskWorkflowRepository.ts` so external signatures remain additive):
 
-- **`buildTargetBarrierHiddenSql(targetType, targetIdExpr, viewerParamIndex)`**:
-  Returns SQL `TRUE` when `(targetType, targetIdExpr)` has at least one active barrier blocking `$viewerParamIndex`:
+Move and unify all entity visibility SQL builders into **`core/src/tenancy/visibilitySql.ts`** (re-exported via existing symbols in `intakeQuoteRepository.ts` / `registerRepository.ts` / `taskWorkflowRepository.ts` so internal repository imports remain additive):
+
+- **`buildTargetBarrierHiddenSql(targetType, targetIdExpr, viewerParamIndex)`:**
   ```sql
-  (
-    EXISTS (
-      SELECT 1
-      FROM public.information_barrier_targets ibt
-      JOIN public.information_barriers ib
-        ON ib.tenant_id = ibt.tenant_id
-       AND ib.id = ibt.barrier_id
-      WHERE ibt.tenant_id = $1
-        AND ib.status = 'active'
-        AND ibt.target_type = '<targetType>'
-        AND ibt.target_id = <targetIdExpr>
-        AND (
-          EXISTS (
-            SELECT 1
-            FROM public.information_barrier_principals ibp_d
-            WHERE ibp_d.tenant_id = ib.tenant_id
-              AND ibp_d.barrier_id = ib.id
-              AND ibp_d.person_id = $<viewer>::text
-              AND ibp_d.effect = 'deny'
-          )
-          OR NOT EXISTS (
-            SELECT 1
-            FROM public.information_barrier_principals ibp_a
-            WHERE ibp_a.tenant_id = ib.tenant_id
-              AND ibp_a.barrier_id = ib.id
-              AND ibp_a.person_id = $<viewer>::text
-              AND ibp_a.effect = 'allow'
-          )
+  EXISTS (
+    SELECT 1
+    FROM public.information_barrier_targets ibt
+    JOIN public.information_barriers ib
+      ON ib.tenant_id = ibt.tenant_id
+     AND ib.id = ibt.barrier_id
+    WHERE ibt.tenant_id = $1
+      AND ib.status = 'active'
+      AND ibt.target_type = '<targetType>'
+      AND ibt.target_id = <targetIdExpr>
+      AND (
+        EXISTS (
+          SELECT 1
+          FROM public.information_barrier_principals ibp_d
+          WHERE ibp_d.tenant_id = ib.tenant_id
+            AND ibp_d.barrier_id = ib.id
+            AND ibp_d.person_id = $<viewer>::text
+            AND ibp_d.effect = 'deny'
         )
-    )
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.information_barrier_principals ibp_a
+          WHERE ibp_a.tenant_id = ib.tenant_id
+            AND ibp_a.barrier_id = ib.id
+            AND ibp_a.person_id = $<viewer>::text
+            AND ibp_a.effect = 'allow'
+        )
+      )
   )
   ```
-- **`buildMatterHiddenFromViewerSql(alias, viewerParamIndex, hasRestrictedAccessParamIndex)`** (or bool literal `'FALSE'` for outbox/diary where `matter:restricted:access` is never exempt):
-  Enforces in exact SQL order matching §3:
-  1. Direct matter barrier hidden (`buildTargetBarrierHiddenSql('matter', `${alias}.id`, viewerParamIndex)`) -> `TRUE` (unbypassable)
-  2. Client barrier cascade (`person` / `organisation` via `${alias}.client_id` or `additional_client_ids_json`) -> `TRUE` (unbypassable)
-  3. Defensive legacy `has_ethical_wall = TRUE` without `hasRestrictedAccess` bypass -> `TRUE` unless explicit allow-list matches `$viewerParamIndex`
-  4. HR staff matter (`is_staff_matter = TRUE`) or non-wall `restricted_access_user_ids_json`: hidden iff `NOT ($<hasRestricted>::boolean = TRUE)` AND allow/participant check fails.
-- **`buildPersonVisibleSql`**, **`buildOrganisationVisibleSql`**, **`buildDocumentVisibleSql`**, **`buildEnquiryVisibleSqlPredicate`**, **`buildQuoteVisibleSqlPredicate`**, **`buildTaskVisibleSqlPredicate`**, **`buildSignOffVisibleSqlPredicate`**, **`buildRegisterRecordVisibleSqlPredicate`**, **`buildKeyDateVisibleSqlPredicate`**, **`buildAdminOutboxVisibleWhereSql`**: all compose exclusively from `buildTargetBarrierHiddenSql` and `buildMatterHiddenFromViewerSql`.
+- **`buildMatterHiddenFromViewerSql(alias, viewerParamIndex, hasRestrictedAccessParamIndex)`** (or boolean `'FALSE'` for outbox/diary where `matter:restricted:access` is never exempt):
+  Enforces in exact SQL order matching §3.1:
+  1. Direct matter barrier hidden (`buildTargetBarrierHiddenSql('matter', `${alias}.id`, viewerParamIndex)`) -> `TRUE` (unbypassable).
+  2. Client barrier cascade (`person` / `organisation` via `${alias}.client_id` and `${alias}.additional_client_ids_json`, active in `S1-09b` — tables queried safely via `'person'`/`'organisation'` targets which are empty in `S1-09a`) -> `TRUE` (unbypassable).
+  3. Unified **`Rule A`** HR staff-matter / explicit-allow-list check (`is_staff_matter = TRUE OR jsonb_array_length(explicitAllow) > 0`): hidden iff `NOT ($<hasRestricted>::boolean = TRUE)` AND (when explicitAllow non-empty: NOT `explicitAllow ? $<viewer>`; when explicitAllow empty: NOT named participant/teamMember). *(Zero `has_ethical_wall` runtime bypass or fallback!)*
+- **`buildPersonVisibleSql`**, **`buildOrganisationVisibleSql`**, **`buildDocumentVisibleSql`**, **`buildEnquiryVisibleSqlPredicate`**, **`buildQuoteVisibleSqlPredicate`**, **`buildTaskVisibleSqlPredicate`**, **`buildSignOffVisibleSqlPredicate`**, **`buildRegisterRecordVisibleSqlPredicate`**, **`buildKeyDateVisibleSqlPredicate`**, **`buildAdminOutboxVisibleWhereSql`**: compose exclusively from `buildTargetBarrierHiddenSql` and `buildMatterHiddenFromViewerSql`.
 
 **Eliminating repository `if (hasRestrictedMatterAccess)` bypasses:**
-No repository method may branch to skip matter visibility SQL when `options.hasRestrictedMatterAccess` is `true`! Instead, all repository queries (`listVisibleMatters`, `getMatterById`, `listVisibleEnquiries`, `listVisibleQuotes`, `listVisibleTasks`, `listVisibleSignOffs`, `listVisibleRegisterRecords`, `listVisibleKeyDates`, `queryKeyDatesForDiary`, `listNotificationsForUser`, `getRecentlyViewedForUser`, `searchRecords`) pass `$hasRestrictedAccess` (`$3::boolean` / named param) into the SQL predicate so `matter:restricted:access` applies **solely** inside Step 4 (pure HR staff matters), while Steps 1–3 hold unconditionally. `includeRestricted: true` remains restricted exclusively to trusted internal background/system paths (`guardedJob` sweeps, migration/import, in-service pre-check followed immediately by `canPersonAccessMatter` — verified and gated).
+No repository method may branch to skip matter visibility SQL when `options.hasRestrictedMatterAccess` is `true`! All scoped queries pass `$hasRestrictedAccess` into `buildMatterHiddenFromViewerSql`, where `matter:restricted:access` applies **solely** inside Step 3 (non-barriered HR staff matters).
 
-### 4.2 Converging Remaining Cache-Column Predicates
-As required by Stage 1 §5 (`S1-09`), all four remaining inline cache-column predicate sites converge onto `visibilitySql.ts`:
-1. **`core/src/tenancy/matterRepository.ts`** (`:2237, 2399, 2589, 2872, 3094, 3483, 3509`) -> calls `buildMatterHiddenFromViewerSql`.
-2. **`core/src/tenancy/taskWorkflowRepository.ts`** (`:505–525, 572–577, 634–638, 1753–1793, 2553–2558`, covering direct `matter` links in `TASK_VISIBLE_SQL_PREDICATE`, linked key dates, `SIGN_OFF_VISIBLE_SQL_PREDICATE`, `listNotificationsForUser`, and `getRecentlyViewedForUser`) -> calls `buildMatterHiddenFromViewerSql` (and converges `SIGN_OFF_VISIBLE_SQL_PREDICATE` + `REGISTER_RECORD_VISIBLE_SQL_PREDICATE` cleanly).
-3. **`core/src/tenancy/keyDateRepository.ts`** (`:378, 884–888, 1044–1048, 1241–1245, 1276–1280, 1521–1525`) -> calls `buildMatterHiddenFromViewerSql` (and stops reading raw `is_staff_matter` / `has_ethical_wall` / `restricted_access_user_ids_json` cache assumptions).
-4. **`core/src/tenancy/searchRepository.ts`** (`:139–382`, including `buildMatterAccessibleSql`, `person_hits`, `organisation_hits`, `document_hits`) -> converges onto `buildMatterHiddenFromViewerSql`, `buildPersonVisibleSql`, `buildOrganisationVisibleSql`, and `buildDocumentVisibleSql`.
+### 4.2 Converging All Cache-Column Predicates & Four Rules (`R886`, `R891`)
 
-### 4.3 Exact In-Memory / TypeScript Parity & Proving Test
-- **`core/src/domain/rbac/barriers.ts`** exports pure evaluation helpers (`isViewerBlockedByBarriers`, `resolveEffectiveBarrierAccess`, `ActiveInformationBarrierSnapshot`), exported additively via `@platform/core-api` (`CORE_API_VERSION = '2.7.0'`, Rule 7).
-- **`canAccessMatter`** (`core/src/domain/rbac/resolver.ts:629–687`) accepts optional `activeBarriers` (and client barrier snapshots) on `MatterAccessRecord` and executes the exact 4-step precedence in §3.
-- **Boundary enforcement:** On every interactive server path (`canPersonAccessMatter` in `src/server/rbacRuntime.ts`, `buildRecordVisibility` in `src/server/visibility.ts`, `documentGenerationServices.ts`, `documentStoreServices.ts`, `financeServices.ts`, and `services.ts`), the host hydrates active barriers from `TenantInformationBarrierRepository.listActiveBarrierSnapshots(ctx)` (scoped/per-request, `O(1)` fast query) — never trusting stale in-memory flags — and passes them into `canAccessMatter`. `canAccessMatter` throws/fails closed if `activeBarriers` indicates `hasEthicalWall` mismatch or empty barrier allow-list.
-- **Cartesian parity proof test (`core/tests/information-barriers-s109.test.ts`):** Evaluates **every combination** of `{ isStaffMatter ∈ {T,F} × hasEthicalWall ∈ {T,F} × activeBarrier ∈ {none, singleAllow, singleDeny, singleAllowAndDeny, twoOverlappingAllowAndNotAllow} × hasRestrictedAccessPerm ∈ {T,F} × onLegacyAllowList ∈ {T,F} × clientBarrier ∈ {none, block} }` against **both** PostgreSQL `buildMatterHiddenFromViewerSql` and TypeScript `canAccessMatter` / `canPersonAccessMatter`, asserting **100% boolean equality** across every matrix cell.
+`S1-09a` converges every inline predicate onto `core/src/tenancy/visibilitySql.ts`:
+1. **`core/src/tenancy/matterRepository.ts`** (`:1946–1957, 2237, 2399, 2589, 2872, 3051–3100, 3483, 3509`) -> calls `buildMatterHiddenFromViewerSql` everywhere (including `countVisibleActiveMattersByOrgIds`).
+2. **`core/src/tenancy/taskWorkflowRepository.ts`** (`:505–525, 572–577, 627–640, 1753–1793, 2553–2558`) -> direct matter links, linked key dates, `SIGN_OFF_VISIBLE_SQL_PREDICATE`, `listNotificationsForUser`, and `getRecentlyViewedForUser` call `buildMatterHiddenFromViewerSql` (+ `S1-09b` client links).
+3. **`core/src/tenancy/keyDateRepository.ts`** (`:370–395, 884, 1044, 1241, 1276, 1521`) -> calls `buildMatterHiddenFromViewerSql`.
+4. **`core/src/tenancy/searchRepository.ts`** (`:139–382`, including **`R891`** leak at `:161–168` where participants are ORed alongside `explicitAllowJson`) -> converges onto `buildMatterHiddenFromViewerSql`, `buildPersonVisibleSql`, `buildOrganisationVisibleSql`, and `buildDocumentVisibleSql`.
 
-### 4.4 Amending ADR 0019 §5 for Information-Barrier SharePoint Folders
-Today `core/src/domain/documents/security.ts:264–318` treats `isStaffMatter` and `hasEthicalWall` identically via a single `subject.isRestricted` boolean, granting `policy.restrictedMatter.groups` (and all `matterTeamMemberIds`) onto broken-inheritance folders. Under `S1-D12`, this ADR amends `ADR 0019 §5`:
+### 4.3 Mandatory In-Memory `ViewerBarrierContext`, Repository Scoping & Parity (`R884`, `R889`, `R890`)
+
+1. **Required `ViewerBarrierContext` parameter (`R884` — Blocking):**
+   Every in-memory matter/document/visibility access helper takes a **required** parameter of nominal branded type **`ViewerBarrierContext`** (e.g. `barrierContext: ViewerBarrierContext`):
+   - `canAccessMatter` (`core/src/domain/rbac/resolver.ts:629`)
+   - `canPersonAccessMatter` (`src/domain/rbac.ts:540` & `src/server/rbacRuntime.ts:210`)
+   - `canActorAccessMatterRecord` (`core/src/domain/document-generation/permissions.ts:223`)
+   - `canActorAccessGeneratedDocument` (`core/src/domain/document-generation/permissions.ts:276`)
+   - `canUserAccessMatter` (`src/domain/employment.ts:879` & `src/server/rbacRuntime.ts:378`)
+   - `buildRecordVisibility` (`src/server/visibility.ts:19`)
+   - **Rule 7 verified unaffected (`cd64a46`):** `core/src/api/index.ts` (2,931 lines) exports **none** of these six functions (`0` matches in `core/src/api/index.ts`), so making `ViewerBarrierContext` required breaks zero client extensions under Rule 7. (Pure barrier types / snapshot interfaces added to `@platform/core-api` v`2.7.0` remain strictly additive.)
+   - **Closed construction (`R884`):** Only `TenantInformationBarrierRepository` (in `core/src/tenancy/informationBarrierRepository.ts`) constructs a live `ViewerBarrierContext` for a tenant/viewer/target set, plus one explicit constant **`NO_BARRIERS_SYSTEM_CONTEXT`** exported from `@platform/core` for non-user-facing system operations only.
+   - **Hard prohibition:** **`NO_BARRIERS_SYSTEM_CONTEXT` is NEVER allowed on a path that returns data to a user or sends a message to a person.**
+   - **Compile-time + AST Guard verification:** `tsc --noEmit` rejects any un-updated call site out of the **`102`** verified non-test call sites (`S1-09a §2.2b`). In addition, a new AST guard test **`src/server/__tests__/noBarriersSystemContextGuard.test.ts`** scans every TypeScript file in `core/src/` and `src/` for any reference to `NO_BARRIERS_SYSTEM_CONTEXT` and asserts every occurrence belongs to a small, named allow-list that can only shrink (currently at most `3` system paths: `storePostgresImport.ts:201` seed/import helper, `documentStoreServices.ts:2380/2428` background SharePoint sync/reconciliation worker prior to response filtering, and `services.ts:18890` `rerunAutomaticPmsMatching` which returns `{ totalLinks }` only).
+   - *(Note: The earlier draft note that "`canAccessMatter` throws/fails closed if `activeBarriers` indicates a `hasEthicalWall` mismatch" is removed because mandatory `ViewerBarrierContext` covers all barrier types at compile time and `R885` eliminates dual sources of truth.)*
+
+2. **Target-scoped hydration — zero whole-tenant barrier load (`R889`):**
+   - `TenantInformationBarrierRepository` exposes **`listBarrierContextForTargets(ctx, viewerId, targets)`** where `targets` specifies the exact `{ matterIds?, personIds?, organisationIds?, documentIds? }` (plus automatic `client_id` / `additional_client_ids_json` lookup for matters in `S1-09b`). It queries `information_barrier_targets`, `information_barriers`, and `information_barrier_principals` strictly filtered by `target_id = ANY(...)` — never loading all tenant barriers onto a request path.
+   - Multi-row lists use `visibilitySql.ts` SQL predicates directly. `src/server/__tests__/noWholeTenantLoadInRequestPaths.test.ts` remains green with **zero** new allow-list entries.
+
+3. **Extended Cartesian SQL-vs-TS Parity Test (`R890`):**
+   - **`S1-09a` (`core/tests/information-barriers-s109a.test.ts`):** Proves 100% boolean equality between SQL `buildMatterHiddenFromViewerSql` and TS `canAccessMatter` / `canPersonAccessMatter` across `{ isStaffMatter ∈ {T,F} × hasEthicalWall ∈ {T,F} × activeBarrier ∈ {none, singleAllow, singleDeny, singleAllowAndDeny, twoOverlappingAllowAndNotAllow} × hasRestrictedAccessPerm ∈ {T,F} × restrictedAllowList ∈ {empty, includesViewer, excludesViewer} × namedParticipant ∈ {T,F} }`.
+   - **`S1-09b` (`core/tests/information-barriers-s109b.test.ts`):** Extends the parity matrix across `person`, `organisation`, and `document` targets, client-to-matter cascades via **both** `matters.client_id` and `matters.additional_client_ids_json`, and enquiries & quotes linked to a barriered client (`linked_person_id`, `linked_organisation_id`, `converted_matter_id`, `source_enquiry_id`).
+
+### 4.4 Mandatory Rule for All Background Jobs & Outbound Senders (`R894`, `#24`, `#35`)
+
+> **Rule (`R894`):** A background job may read across the tenant, **but everything it sends or shows to a person MUST be checked against that recipient's `ViewerBarrierContext`** (`listBarrierContextForTargets` covering all referenced matters, clients, and documents).
+
+Verification across **every job in `JOB_PERMISSIONS`** (`src/server/actionPermissions.ts:1061–1157`) plus in-app sending paths at `cd64a46`:
+
+| Job / Sending Path | `JOB_PERMISSIONS` / Source `file:line` (`cd64a46`) | Sends to People? | Recipient `ViewerBarrierContext` Check (`S1-09a` + `S1-09b`) |
+|---|---|---|---|
+| **`provision`** (`tenant:provision`) | `actionPermissions.ts:1062–1069` | No (infra DB provisioning only) | N/A — emits zero user data or messages. |
+| **`migrate`** (`tenant:migrate`) | `actionPermissions.ts:1070–1077` | No (schema migration only) | N/A — `0031` logs `{ count }` of migrated walls only (`R887`), zero names. |
+| **`seed-demo`** (`tenant:seed_demo`) | `actionPermissions.ts:1078–1085` | No (non-live seeding only) | N/A — synthetic fixture seeding only. |
+| **`key-date-reminders`** (`keydate:run_reminders`) | `actionPermissions.ts:1086–1094`; `services.ts:28344–28580`; `src/domain/keyDateReminders.ts:165–222`; `src/domain/keyDates.ts:638–665` | **Yes** (reminders, tasks, notifications) | Hydrates per-recipient `ViewerBarrierContext` for candidate recipients on due matter (`S1-09a`) + matter's primary/additional clients (`S1-09b`); blocked recipients receive zero reminders/tasks/notifications. |
+| **`usage-retention-purge`** (`document_generation:purge_usage`) | `actionPermissions.ts:1095–1102` | No (retention delete + count log) | N/A — sends nothing to people. |
+| **`enquiry-retention-anonymise`** (`enquiry:run_retention_anonymise`) | `actionPermissions.ts:1103–1112` | No (PII anonymisation + count log) | N/A — sends nothing to people. |
+| **`register-reminders`** (`register:run_reminders`) | `actionPermissions.ts:1113–1121`; `services.ts:35110, 35231, 35291` | **Yes** (overdue review notifications/emails/Teams) | Passes recipient's `ViewerBarrierContext` into `canPersonAccessMatter` (`S1-09a`) and client barrier check for `personId`/`organisationId` registers (`S1-09b`); suppresses blocked recipients cleanly. |
+| **`outbox-drain`** (`notification:drain_outbox`) | `actionPermissions.ts:1122–1129`; `services.ts:35889`; `core/src/integrations/email/outboxDrain.ts:175`; `core/src/integrations/teams/outboxDrain.ts:128` | **Yes (`#24`)** (email & Teams delivery) | **Before** `sender.send` / `notifier.sendActivity`: for internal messages (`email_outbox.recipient_person_id IS NOT NULL` or any `teams_activity_outbox` row) linked to `matter_id`, `quote_id`, `enquiry_id`, `related_matter_ids_json`, `target_person_id`, or `target_organisation_id`, re-checks recipient's live `ViewerBarrierContext`; blocked messages transition to **`'dropped_barrier'`** with zero-PII audit/telemetry. Wait-window barrier creation also cancels pending internal outbox rows in-TX. |
+| **`notification-digests`** (`notification:send_digests`) | `actionPermissions.ts:1130–1138`; `services.ts:36180, 36329, 36429` | **Yes** (daily/weekly digest emails) | Re-verifies every undigested notification item against recipient's `ViewerBarrierContext` (`S1-09a` matter + `S1-09b` client/doc) via `canPersonAccessMatter`; excludes blocked items (incrementing `suppressedRevokedCount`); stamps `recipient_person_id` & `related_matter_ids_json` on queued digest row for `#24` drain re-check. |
+| **`quote-expiry`** (`quote:run_expiry`) | `actionPermissions.ts:1139–1147`; `services.ts:35665–35803` | No (transitions overdue quotes to `Expired`, stops chases, writes zero-PII audit only) | N/A — sends zero user messages or notifications (`cd64a46` verified). |
+| **`communication-chases`** (`communication:run_chases`) | `actionPermissions.ts:1148–1157`; `services.ts:42398, 42788, 43230` | **Yes** (day-7/14 external chase emails + day-21 internal escalation tasks & notifications) | Day-21 escalation checks each candidate fee-earner/partner/team-lead with recipient's `ViewerBarrierContext` (`S1-09a` matter + `S1-09b` client cascade); outbound client emails address external client contacts only. |
+| **In-app notification enqueue** (`pushNotification` & immediate email/Teams) | `services.ts:13307–13963` (`:13636, 13657, 13767, 13889`) | **Yes** | `canRecipientReceiveNotification` checks recipient `ViewerBarrierContext` (`matterId` in `S1-09a`; client/document links in `S1-09b`) before inserting `notifications` / `email_outbox` / `teams_activity_outbox`, and stamps attribution columns (`recipient_person_id`, `matter_id`/`quote_id`/`enquiry_id`, target client IDs) onto outbox rows. |
+| **Post-commit Key-Date Outlook Calendar Sync** | `services.ts:26118–26165`; `src/domain/keyDateCalendarSync.ts:211–246` | **Yes (`#35`)** (syncs key dates to Entra calendars) | Treats active matter (`S1-09a`) or cascading client (`S1-09b`) barrier as restricted (`isRestricted = true`): never creates Outlook events and deletes existing `externalEvents`. Creating/updating a barrier triggers `runPostCommitKeyDateCalendarSync` post-commit so existing synced events are removed immediately. |
+
+### 4.5 Amending `ADR 0019 §5` for Information-Barrier SharePoint Folders (Decision 10 & `R896`)
+
+Today `core/src/domain/documents/security.ts:264–318` merges `isStaffMatter` and `hasEthicalWall` into a single `subject.isRestricted` boolean, granting `policy.restrictedMatter.groups` (and all `matterTeamMemberIds`) onto broken-inheritance SharePoint folders. Under `S1-D12` and Decision 10, this ADR amends **`ADR 0019 §5`**:
 1. Extend `MatterRoutingSubject` (`core/src/domain/documents/types.ts:195–198`) additively with `hasActiveInformationBarrier?: boolean` and `barrierEffectiveAllowedUserIds?: readonly string[]` (`allow \ deny`).
-2. When `hasActiveInformationBarrier === true`, `compileMatterFolderPermissions` breaks inheritance (`inherit: false`, `reason: 'information_barrier'`), removes department and team groups, grants **ONLY** `barrierEffectiveAllowedUserIds`, and **omits** `policy.restrictedMatter.groups` and non-allow-listed `matterTeamMemberIds`. If `isStaffMatter === true` and `hasActiveInformationBarrier === false`, existing ADR 0019 behaviour (`restrictedAccessUserIds` + `matterTeamMemberIds` + `policy.restrictedMatter.groups`) is preserved unchanged.
-3. `executeUserMatterDocumentOperation` (`core/src/domain/documents/index.ts:112–116`) and `checkMatterAccessForActor` / `browseMatterDocumentStoreFolder` (`src/server/documentStoreServices.ts:1280–1388`) enforce `canActorAccessMatterRecord` with active barrier allow/deny rules and remove the `matter:restricted:access` bypass when an active information barrier is present.
-4. Any barrier create, principal change, or lift targeting a `'matter'` enqueues `recalculateMatterPermissionsJob` cleanly after transaction commit.
-5. `document`-target barriers govern 1Squared generated documents (`public.documents`) via SQL and `canActorAccessGeneratedDocument` without fragmenting per-file ACLs on SharePoint matter folders (preserving ADR 0019's 5,000 unique-scope threshold).
+2. **Decision 10:** When `hasActiveInformationBarrier === true`, `compileMatterFolderPermissions` breaks inheritance (`inherit: false`, `reason: 'information_barrier'`), removes department and team groups, grants **ONLY** `barrierEffectiveAllowedUserIds`, and **omits `policy.restrictedMatter.groups` and unallowed `matterTeamMemberIds`**. When `isStaffMatter === true` (or non-empty `restrictedAccessUserIds` for Rule D convergence) and `hasActiveInformationBarrier === false`, existing ADR 0014 / ADR 0019 oversight groups (`policy.restrictedMatter.groups`) and staff-matter allow-list rules are preserved unchanged.
+3. `executeUserMatterDocumentOperation` (`core/src/domain/documents/index.ts:112–116`) and `checkMatterAccessForActor` / `browseMatterDocumentStoreFolder` (`src/server/documentStoreServices.ts:1277–1388`) take required `ViewerBarrierContext` into `canActorAccessMatterRecord` and remove the Rule D participant-union and `matter:restricted:access` bypasses.
+4. Any barrier create, target change, principal change, or lift affecting a `'matter'` (or client-cascading matter in `S1-09b`) enqueues `recalculateMatterPermissionsJob` cleanly after commit.
+5. **Generated-documents-only scope (`R896`):** `document`-target barriers govern 1Squared generated documents (`public.documents`) in `S1-09b` via SQL and `canActorAccessGeneratedDocument` without creating per-file SharePoint ACLs on individual uploaded files (preserving ADR 0019's 5,000 unique-scope ceiling). Restricting a single file uploaded straight into SharePoint requires putting a barrier on its matter.
 
 ---
 
-## 5. Migrating Existing `hasEthicalWall` Matters & Zero-Drift Guarantee
+## 5. Migrating Existing `hasEthicalWall` Matters & Zero-Drift Rule (`R887`, `R888`)
 
-Migration `0031_information_barriers_expand` migrates all pre-existing rows in `public.matters` where `has_ethical_wall = TRUE` inside the same per-tenant migration transaction:
-1. Inserts one `'active'` barrier into `public.information_barriers` (`source_kind = 'migrated_ethical_wall'`, `source_matter_id = m.id`, `name = 'Migrated ethical wall (' || COALESCE(NULLIF(m.matter_number, ''), m.id) || ')'`, `reason = 'Migrated from legacy ethical wall flag by migration 0031.'`, `approved_at = COALESCE(m.updated_at, NOW())`).
-2. Resolves `approved_by_person_id` deterministically from existing valid tenant employee rows using fallback order:
-   `m.conflict_cleared_by_id` (if valid in `public.people`) -> `m.responsible_partner_id` -> `m.supervisor_id` -> `m.responsible_fee_earner_id` -> first non-merged employee in `public.people` (setting `status = 'active'` cleanly; note if a completely empty test DB creates a dummy matter without any person, migration requires a valid approver FK or uses an explicit deterministic test-safe lookup only when rows with `has_ethical_wall = TRUE` exist).
+Migration `0031_information_barriers_expand` migrates every pre-existing row in `public.matters` where `has_ethical_wall = TRUE` inside the same per-tenant migration transaction:
+1. Inserts one `'active'` row into `public.information_barriers` (`source_kind = 'migrated_ethical_wall'`, `source_matter_id = m.id`, `name = 'Migrated ethical wall (' || COALESCE(NULLIF(m.matter_number, ''), m.id) || ')'`, `reason = 'Migrated from legacy ethical wall flag by migration 0031.'`).
+2. **No invented approver (`R887`):** Sets **`approved_by_person_id = NULL`** and **`approved_at = NULL`** unconditionally on every migrated barrier (`chk_info_barriers_approver_consistency` enforces `NULL` approvers only for `source_kind = 'migrated_ethical_wall'`). The `/barriers` list renders `"Migrated, no approver recorded"`, and `job.migrate` logs only `{ migratedEthicalWallCount: N }` (`correlationId` + `tenantId`, zero matter/client names) so the firm can review migrated walls.
 3. Inserts `('matter', m.id)` into `public.information_barrier_targets`.
-4. Populates `'allow'` rows into `public.information_barrier_principals` from `buildMatterExplicitAllowJsonSql('m')` where non-empty (validated against existing `public.people.id` rows); if the explicit allow-list JSONB is empty, falls back to `[m.responsible_partner_id, m.supervisor_id, m.responsible_fee_earner_id, ...m.opening_record_json->'teamMemberIds']` **only if** `restricted_access_user_ids_json` was null/empty per `B12` fail-closed semantics (Wait: on matters where `has_ethical_wall = TRUE` and `opening_record_json->>'hasRestrictedAccessUserIds' = 'true'` with `[]`, keep the principal list empty so it continues to fail closed as before!).
-5. **Access invariance guarantee & proof:**
-   - Every user who was on the legacy ethical-wall allow-list (or named fallback where allow-list was unset) receives an `'allow'` row and keeps exact access on migration day (`0` unintended lockouts).
-   - No excluded user gains access (`0` unintended leaks).
-   - By design under `S1-D12` (Stage 1 §4 & §7 Risk `R5`), holders of `matter:restricted:access` who are **not** named on the migrated allow-list cease to bypass ethical walls upon cut-over and must be added by name on `/barriers` where the firm requires oversight access — whereas pure HR staff matters (`is_staff_matter = TRUE`, `has_ethical_wall = FALSE`) retain full `ADR 0014` `matter:restricted:access` visibility untouched.
-   - Note that `data/seed-not-a-law-firm.json` currently has `0` `hasEthicalWall = TRUE` matters, so `core/tests/information-barriers-s109.test.ts` (and `core/tests/migrations-postgres.test.ts`) explicitly seeds pre-`0031` legacy `has_ethical_wall = TRUE` (populated allow-list + empty fail-closed allow-list) and `is_staff_matter = TRUE` matters in both tenants at schema `0030`, captures pre-migration access vectors (except the intentional `S1-D12` `matter:restricted:access` removal on walls), runs `0031`, and asserts identical access for every non-oversight user, participant, allow-listed senior user, and HR staff-matter oversight holder.
+4. **One settled rule for legacy allow-lists (`R888`):**
+   - If `buildMatterExplicitAllowJsonSql('m')` contains one or more valid employee `people.id` rows in `public.people`, migrate those exact IDs as `'allow'` principals in `information_barrier_principals`.
+   - If `buildMatterExplicitAllowJsonSql('m')` is empty (`[]` or `NULL`), migrate the matter's named participants (`m.responsible_partner_id`, `m.supervisor_id`, `m.responsible_fee_earner_id`, and `m.opening_record_json->'teamMemberIds'`) validated against `public.people` as `'allow'` principals. This matches TypeScript **Rule A** (`core/src/domain/rbac/resolver.ts:669–684`) and what users see on `/matters/[id]` today, and **SQL now uses this exact same Rule A logic**.
+5. **Access invariance guarantee & proof (`R888`):**
+   - The zero-drift invariance test (`core/tests/information-barriers-s109a.test.ts` + `migrations-postgres.test.ts`) seeds pre-`0031` matters (`has_ethical_wall = TRUE` with explicit allow-list, `has_ethical_wall = TRUE` with empty allow-list under Rule A, pure `is_staff_matter = TRUE`, and unrestricted open) and verifies after `0031`:
+     - Every user permitted by Rule A before `0031` retains exact access (`0` unintended lockouts);
+     - Excluded standard users gain `0` access;
+     - Holders of `matter:restricted:access` outside the allow-list lose their pre-`S1-D12` bypass on walled matters by design while keeping `ADR 0014` access on pure HR staff matters (`is_staff_matter = TRUE, has_ethical_wall = FALSE`).
+   - **Documented intended convergence change (Rule C -> Rule A):** Before `0031`, pre-migration Rule C queries (`matterRepository.canViewerAccessMatterRow`, key-date SQL, `SIGN_OFF_VISIBLE_SQL_PREDICATE`, notifications, recently viewed) hid `has_ethical_wall = TRUE` (and `is_staff_matter = TRUE`) matters with empty allow-lists even from named participants who *could* open them under Rule A on `/matters/[id]`. Converging Rule C onto Rule A makes list/calendar/sign-off/notification visibility agree consistently with Rule A across all surfaces.
 
 ---
 
-## 6. Reversible Expand Migration `0031` & Rollback Policy
+## 6. Reversible Expand Migration `0031` & Rollback Policy (`R885`)
 
-- **Version & tracking:** `0031_information_barriers_expand`, `CORE_REQUIRED_SCHEMA_VERSION = '0031'`, `dependsOn: ['0009', '0010', '0013', '0014', '0030']`, tracked per tenant in `public.schema_migrations` (`core/src/tenancy/migrations/index.ts`).
-- **Expand/contract discipline (Rule 8):** Migration `0031` is purely additive (`CREATE SEQUENCE`, `CREATE TABLE` × 3, indexes, constraints, idempotent backfill of `has_ethical_wall = TRUE` matters). Legacy `matters.has_ethical_wall` and `matters.restricted_access_user_ids_json` columns are retained and dual-synced during `S1-09`; dropping `matters.has_ethical_wall` is deferred to a future Release N+1 contract migration once `S1-09` has soaked in production.
-- **Reversible `downSql`:** Drops indexes, `public.information_barrier_principals`, `public.information_barrier_targets`, `public.information_barriers`, `public.tenant_information_barrier_id_seq`, and deletes `counter_key = 'BAR'` from `public.tenant_record_sequences`. Verified in `core/tests/migrations-postgres.test.ts` and `migrations-down-cli.test.ts` (`up -> down -> up`).
-- **Rollback Data-Loss Statement (matching `docs/runbooks/demo-deployment.md:265` / PR `#87` style):**
-  > **Rolling back deletes data.** Undoing `0031` deletes every information barrier record, target link (matter, person, organisation, and document), principal allow/deny entry, and recorded barrier approver metadata. Pre-existing `has_ethical_wall` and `restricted_access_user_ids_json` columns on `public.matters` remain untouched, so matter-level legacy walls continue to apply on `0030` (under pre-`S1-D12` rules), **but** every explicit deny entry, non-matter barrier (person, organisation, or document), named approver record, and barrier lift history recorded after upgrading to `S1-09` is permanently deleted. Follow the mandatory newest-first rollback rule (execute `0031 -> 0030` using the `S1-09` container image before rolling back containers). Only roll back `0031` before a tenant goes live, or on the demo tenant; after go-live, take a full database export first and agree the rollback with the firm's COLP/MLRO because information barriers are regulatory compliance records — a forward fix is normally the safer choice.
+- **Version & tracking:** `0031_information_barriers_expand`, `CORE_REQUIRED_SCHEMA_VERSION = '0031'`, `dependsOn: ['0009', '0010', '0013', '0014', '0019', '0020', '0028']`, tracked per tenant in `public.schema_migrations` (`core/src/tenancy/migrations/index.ts`).
+- **Expand/contract discipline (Rule 8):** Migration `0031` is purely additive (`CREATE SEQUENCE`, `CREATE TABLE` × 3, indexes, constraints, additive nullable columns + widened status CHECK on `email_outbox` and `teams_activity_outbox`, idempotent backfill of `has_ethical_wall = TRUE` matters). Legacy `matters.has_ethical_wall` and `matters.restricted_access_user_ids_json` columns remain in place (`has_ethical_wall` maintained as a derived transaction-synced boolean; `restricted_access_user_ids_json` never touched by barrier writes).
+- **Reversible `downSql`:** Drops added `email_outbox` / `teams_activity_outbox` columns and restores their prior `status` CHECKs (`'dropped_barrier'` rows deleted/mapped to `'dropped_allowlist'` before constraint restoration), drops barrier indexes, `public.information_barrier_principals`, `public.information_barrier_targets`, `public.information_barriers`, `public.tenant_information_barrier_id_seq`, and deletes `counter_key = 'BAR'` from `public.tenant_record_sequences`. Verified in `core/tests/migrations-postgres.test.ts` and `migrations-down-cli.test.ts` (`up -> down -> up`).
+- **Rollback Data-Loss Statement (`0030` runbook style — `R885`):**
+  > **Rolling back deletes barrier data and narrows `0030` allow-list enforcement on newly walled matters.** Running `0031 -> 0030` deletes every `information_barriers`, `information_barrier_targets`, and `information_barrier_principals` row: all explicit `'deny'` entries, non-matter barriers (`person`, `organisation`, `document`), approver records, and lift history recorded since `0031` are permanently lost. Pre-existing `has_ethical_wall` and `restricted_access_user_ids_json` columns on `public.matters` remain untouched (so existing HR staff matters retain their exact `restricted_access_user_ids_json`). **However, because `0031` barrier code never writes allow principals into `restricted_access_user_ids_json`, any matter that first received an information barrier after upgrading to `0031` retains `has_ethical_wall = TRUE` with an empty `restricted_access_user_ids_json` — under `0030` TypeScript Rule A (`canAccessMatter`), named participants on that matter (and holders of `matter:restricted:access`) can see it again after rolling back to `0030`.** Follow the mandatory newest-first rollback rule (run `0031 -> 0030` using the `S1-09a` migrate container before deploying old app containers). Never roll back `0031` on a live client database without taking a backup and consulting the COLP/MLRO — a forward fix is normally safer.
 
 ---
 
@@ -247,7 +327,7 @@ Migration `0031_information_barriers_expand` migrates all pre-existing rows in `
 
 The exact same build runs in both single-tenant (dedicated client Azure deployment) and multi-tenant (hosted database-per-tenant SaaS) modes with zero code branches:
 - **Database per tenant:** Every tenant database runs `0031_information_barriers_expand` via `caj-migrate-<env>`, maintaining per-tenant sequence counters (`BAR-`) and composite `(tenant_id, ...)` foreign keys enforced inside `SET LOCAL ROLE`.
-- **Context sourcing:** Barrier queries, approvals, lifts, and visibility filters take `tenantId` and `actorId` exclusively from `TenantContext` built out of `VerifiedOidcTokenClaims` (`src/platform/tenantRuntime.ts`).
+- **Context sourcing:** Barrier queries, approvals, lifts, and `ViewerBarrierContext` checks take `tenantId` and `actorId` exclusively from `TenantContext` built out of `VerifiedOidcTokenClaims` (`src/platform/tenantRuntime.ts`).
 - **Zero infrastructure changes:** Uses existing PostgreSQL 16 Flexible Server, existing App Configuration / TenantConfiguration JSON schema, and existing scheduled jobs; no new Bicep resources or environment variables are needed.
 
 ---
@@ -255,28 +335,28 @@ The exact same build runs in both single-tenant (dedicated client Azure deployme
 ## 8. Performance Analysis, Indexes, and Measurement Plan
 
 ### 8.1 Scale Context & Index Strategy
-At verified demo scale (`data/seed-not-a-law-firm.json`: `16` matters, `52` people, `16` organisations, `12` enquiries, `6` quotes, `29` tasks), barrier tables contain `0–5` active rows and fit inside a single 8 KB heap page. At mid-tier hosted firm scale (`10,000` matters, `25,000` people/organisations, `50–200` active barriers, `20` principals per barrier), the hot-path query is the correlated `NOT EXISTS` visibility filter on `information_barrier_targets`:
+At verified demo scale (`data/seed-not-a-law-firm.json`: `16` matters, `52` people, `16` organisations, `12` enquiries, `6` quotes, `29` tasks), barrier tables contain `0–5` active rows and fit inside a single 8 KB heap page. At mid-tier hosted firm scale (`10,000` matters, `25,000` people/organisations, `50–200` active barriers, `20` principals per barrier), the hot-path query is the correlated `EXISTS` visibility probe on `information_barrier_targets`:
 1. **`idx_info_barrier_targets_lookup (tenant_id, target_type, target_id, barrier_id)`** makes `EXISTS (SELECT 1 FROM information_barrier_targets ibt ... WHERE ibt.tenant_id = $1 AND ibt.target_type = 'matter' AND ibt.target_id = m.id)` an **`Index Only Scan` on `(tenant_id, target_type, target_id)`**: for the ~98–99% of rows with **no** barrier target, PostgreSQL stops immediately at the leaf index probe in `< 2 µs` without touching heap pages or joining `information_barriers` / `information_barrier_principals`.
 2. For the `~1%` of rows that *are* barriered, `PRIMARY KEY (tenant_id, barrier_id)` on `information_barriers` checks `status = 'active'` in `O(1)`, and `PRIMARY KEY (tenant_id, barrier_id, person_id, effect)` on `information_barrier_principals` resolves `deny` and `allow` via two exact B-tree index lookups.
 
 ### 8.2 Expected Per-Surface Overhead
 | Surface | Expected Extra Cost (Demo Scale) | Expected Extra Cost (`10k` Matters / `25k` Parties / `50` Barriers) | Why It Stays Cheap |
 |---|---|---|---|
-| **Matter lists & detail** (`matterRepository.listVisibleMattersPageWithCount`) | `< 0.05 ms` | `< 3–5 ms` | Paginated `LIMIT/OFFSET`; index-only probe on `idx_info_barrier_targets_lookup` skips unbarriered rows and only checks client cascade via `additional_client_ids_json` GIN / scalar `client_id` lookup. |
-| **Global Search (`S0-25`)** (`searchRepository.searchRecords`) | `< 1–2 ms` | `< 8 ms` | `0018` GIN / trigram indexes match search terms first (`~5–50` candidate rows per CTE), so `buildTargetBarrierHiddenSql` runs only on text-matched candidates rather than full tables. *(Also add partial expression index if `EXPLAIN` shows client cascade probing > 10 ms at 10k rows.)* |
+| **Matter lists & detail** (`matterRepository.listVisibleMattersPageWithCount`) | `< 0.05 ms` | `< 3–5 ms` | Paginated `LIMIT/OFFSET`; index-only probe on `idx_info_barrier_targets_lookup` skips unbarriered rows and only checks client cascade via `client_id` / `additional_client_ids_json`. |
+| **Global Search (`S0-25`)** (`searchRepository.searchRecords`) | `< 1–2 ms` | `< 8 ms` | `0018` GIN / trigram indexes match search terms first (`~5–50` candidate rows per CTE), so `buildTargetBarrierHiddenSql` runs only on text-matched candidates rather than full tables. |
 | **PMS Roll-ups (`S0-10`)** (`financeServices.ts` + `pmsRepository.getFirmFinanceRollupsSql`) | `< 1 ms` | `< 2–4 ms` | `verifyFinanceActorAndPermission` resolves the viewer's hidden `pms_links` matter codes + barriered client codes **once** per request (via SQL `listHiddenMatterAndClientPmsCodes`) and passes small exclusion arrays into `getFirmFinanceRollupsSql` (`!= ANY`), costing **zero** `EXISTS` checks across millions of `pms_time_entries` / `pms_invoices` rows. |
 
 ### 8.3 Measurement Plan
-Before opening the `S1-09` PR, run a deterministic `EXPLAIN (ANALYZE, BUFFERS)` verification script (as a temporary measurement test / diagnostic in PG16 — removed before commit or kept as an optional non-flaky benchmark assertion on `EXPLAIN` plan node types) against:
+Before opening the `S1-09a` PR (and re-verified on `S1-09b` for client cascades), run a deterministic `EXPLAIN (ANALYZE, BUFFERS)` diagnostic against:
 1. Seeded demo database (`16` matters / `52` people); and
 2. Synthetic scale database (`2,000` matters, `5,000` people/organisations, `50` active barriers across matters/clients/documents, `500` principals).
-Verify zero `Seq Scan` nodes on `information_barrier_targets` or `information_barrier_principals` (`Index Only Scan` / `Index Scan` only) and `< 15 ms` p95 delta on `searchGlobalRecords`, `listVisibleMattersPageWithCount`, and `getFirmFinanceRollupsSql`, recording the measured timings in the `S1-09` PR description.
+Verify zero `Seq Scan` nodes on `information_barrier_targets` or `information_barrier_principals` (`Index Only Scan` / `Index Scan` only) and `< 15 ms` p95 delta on `searchGlobalRecords`, `listVisibleMattersPageWithCount`, and `getFirmFinanceRollupsSql`, recording the measured timings in the `S1-09a` and `S1-09b` PR descriptions.
 
 ---
 
 ## 9. Consequences & Alternatives Considered
 
-- **Chosen (`information_barriers` + `_targets` + `_principals`, indexed `EXISTS`/`NOT EXISTS`):** Clean relational model supporting all 4 target types, explicit allow & deny lists, approvers, lifecycle audit, zero stale allow-list copies, and exact parity between SQL and TypeScript (`S1-D9`, `S1-D12`).
-- **Rejected Alternative A (Extending JSONB arrays on `matters`, `people`, `organisations`, `documents`):** Cannot share approver/reason metadata cleanly across multi-target barriers, cannot track lift history or explicit deny precedence cleanly without duplicating logic across four schemas, and risks drift between cache columns (`R546`, `R676`).
-- **Rejected Alternative B (PostgreSQL Row-Level Security policies using GUC session variables):** Ties barrier visibility to custom GUCs over PgBouncer transaction pooling rather than explicit parameterized `$1`/`$2` predicates that compose with personal `Draft` enquiries, `cdd` employee-client rules, and ADR 0028's explicit `WHERE tenant_id = $1` standard.
-- **Rejected Alternative C (Dropping `matters.has_ethical_wall` immediately in `0031`):** Violates Rule 8 expand/contract safety; retaining and dual-syncing the legacy flag during Stage 1 guarantees a clean reversible rollback path.
+- **Chosen (`information_barriers` + `_targets` + `_principals`, indexed `EXISTS`/`NOT EXISTS`, required `ViewerBarrierContext`):** Clean relational model supporting all 4 target types, explicit allow & deny lists, nullable approvers solely for legacy migrated walls (`R887`), single Rule A convergence (`R886`), compile-time impossible-to-forget barrier context (`R884`), zero stale allow-list copies (`R885`), and exact SQL-vs-TS parity (`R890`).
+- **Rejected Alternative A (Extending JSONB arrays on `matters`, `people`, `organisations`, `documents`):** Cannot share approver/reason metadata cleanly across multi-target barriers, cannot track lift history or explicit deny precedence without duplicating logic across four schemas, and risks cache-column drift (`R885`).
+- **Rejected Alternative B (Optional `activeBarriers` parameter on `canAccessMatter`):** Fails silently whenever a new or existing call site omits hydration (`R884` Blocking). Required `ViewerBarrierContext` turns missing enforcement into a compile error.
+- **Rejected Alternative C (Dropping `matters.has_ethical_wall` immediately in `0031`):** Violates Rule 8 expand/contract safety; retaining `has_ethical_wall` as a purely derived write-only column keeps `0030` rollback safe while preventing runtime dual truth (`R885`).
