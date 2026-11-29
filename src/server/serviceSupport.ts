@@ -52,9 +52,10 @@ import {
   getTestEntraSessionOverride,
   type VerifiedEntraSessionPayload,
 } from './entraAuth';
-import { REGISTER_DOMAIN_ERROR_CODES, resolveChasingConfiguration } from '@platform/core';
+import {
+  REGISTER_DOMAIN_ERROR_CODES,
+} from '@platform/core';
 import type {
-  ChasingConfiguration,
   TenantConfiguration,
   TenantContext,
   WorkTypesConfiguration,
@@ -557,25 +558,4 @@ export function mapRegisterErrorToDenial(err: unknown): RegisterServiceDenialOrE
     'INTERNAL_ERROR',
     'The requested register operation could not be completed.',
   );
-}
-
-export async function resolveEffectiveChasingConfig(
-  ctx: TenantContext,
-  tenantConfig: TenantConfiguration = getActiveTenantConfiguration(),
-): Promise<ChasingConfiguration> {
-  const override = await getCatalogueRepository().getModuleConfig<
-    Partial<ChasingConfiguration>
-  >(ctx, 'communication_chasing');
-  const merged = override
-    ? {
-        engagementLetter:
-          override.engagementLetter ?? tenantConfig.chasing?.engagementLetter,
-        quote: override.quote ?? tenantConfig.chasing?.quote,
-        moneyOnAccount:
-          override.moneyOnAccount ?? tenantConfig.chasing?.moneyOnAccount,
-      }
-    : tenantConfig.chasing;
-  return resolveChasingConfiguration({
-    chasing: merged as ChasingConfiguration | undefined,
-  });
 }

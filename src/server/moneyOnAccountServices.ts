@@ -74,9 +74,9 @@ import {
   nextMonotonicIsoTimestamp,
   type RegisterServiceDenialOrError,
   registerServiceFailure,
-  resolveEffectiveChasingConfig,
   resolveRegisterActorAndConfig,
 } from './serviceSupport';
+import { resolveEffectiveChasingConfig } from './communicationChaseServices';
 
 // ==================================================================
 // S1-08: Money on Account Configuration, Requests, Receipts & PMS Matching
