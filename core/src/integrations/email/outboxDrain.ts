@@ -53,6 +53,7 @@ export interface OutboxDrainResult {
   readonly claimedCount: number;
   readonly sentCount: number;
   readonly droppedAllowlistCount: number;
+  readonly droppedBarrierCount: number;
   readonly retriedCount: number;
   readonly failedPermanentCount: number;
   readonly scrubbedCount: number;
@@ -88,6 +89,7 @@ export async function drainEmailOutboxForTenant(
   let claimedCount = 0;
   let sentCount = 0;
   let droppedAllowlistCount = 0;
+  let droppedBarrierCount = 0;
   let retriedCount = 0;
   let failedPermanentCount = 0;
   let skippedDisabled = false;
@@ -131,6 +133,46 @@ export async function drainEmailOutboxForTenant(
         (row.recipients.bcc?.length ?? 0);
 
       try {
+        const barrierCheck = await outboxRepo.checkEmailOutboxBarrierAccess(
+          ctx,
+          { outboxId: row.id },
+        );
+        if (barrierCheck.blocked) {
+          const dropRes = await outboxRepo.markOutboxDroppedBarrier(ctx, {
+            id: row.id,
+            claimToken: row.claimToken,
+            reasonCode: 'BARRIER_RECIPIENT_BLOCKED',
+            droppedAt: now,
+            auditEntries: [
+              {
+                recordType: 'email_outbox',
+                recordId: row.id,
+                action: 'email-dropped-barrier',
+                field: 'status',
+                oldValue: 'sending',
+                newValue: 'dropped_barrier',
+                byId: actorId,
+                at: now.toISOString(),
+                reason: `Blocked email outbox delivery ${row.id} at drain time because recipient access is blocked by an active information barrier (template=${row.templateKey}).`,
+              },
+            ],
+          });
+          if (dropRes.updated) {
+            droppedBarrierCount += 1;
+            emitTenantTelemetryEvent({
+              eventName: 'outbox.delivery.dropped_barrier',
+              severity: 'warn',
+              tenantId: ctx.tenantId,
+              correlationId: row.correlationId,
+              properties: {
+                outboxId: row.id,
+                templateKey: row.templateKey,
+              },
+            });
+          }
+          continue;
+        }
+
         const outboxEntries = row.attachments.filter(
           (att): att is import('../../api/index').EmailOutboxAttachmentMetadata =>
             'source' in att && att.source === 'outbox',
@@ -366,6 +408,7 @@ export async function drainEmailOutboxForTenant(
       claimedCount,
       sentCount,
       droppedAllowlistCount,
+      droppedBarrierCount,
       retriedCount,
       failedPermanentCount,
       scrubbedCount: scrubRes.scrubbedCount,
@@ -379,6 +422,7 @@ export async function drainEmailOutboxForTenant(
     claimedCount,
     sentCount,
     droppedAllowlistCount,
+    droppedBarrierCount,
     retriedCount,
     failedPermanentCount,
     scrubbedCount: scrubRes.scrubbedCount,

@@ -4,6 +4,7 @@ import {
   CORE_TENANT_MIGRATIONS,
   GLOBAL_SEARCH_ENTITY_TYPES,
   TenantDocumentRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
@@ -249,7 +250,10 @@ async function insertKeyDateForSearchTest(
     updatedAt: nowIso,
     version: 1,
   };
-  await kdRepo.putKeyDate(ctx, kd, { expectedVersion: null });
+  await kdRepo.putKeyDate(ctx, kd, {
+    expectedVersion: null,
+    hasRestrictedMatterAccess: true,
+  });
 }
 
 describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagination & Two-Tenant Isolation', () => {
@@ -657,6 +661,18 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
         await new TenantMatterRepository().putMatter(ctx, wallMatterUpdated, {
           expectedRowVersion: wallMatterRes.matter!.rowVersion ?? 1,
         });
+        const barrierRepo = new TenantInformationBarrierRepository();
+        await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.createBarrierInTx(tx, ctx, {
+            name: 'S0-25 Empty Wall Barrier',
+            reason: 'Search test active barrier',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000004',
+            approvedByPersonId: 'P-000004',
+            targets: [{ targetType: 'matter', targetId: wallMatterId }],
+            principals: [{ personId: 'P-000001', effect: 'allow' }],
+          }),
+        );
 
         // Normal unrestricted matter in team TM-000002 (for team-scoped key date test)
         const normalMatterRes = await saveMatterRecord(
@@ -1505,5 +1521,164 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
       },
       { tenantId: tenantBravo, mfaVerified: true },
     );
+  });
+
+  it('7. R891: search_excludes_named_participant_omitted_from_allow_list', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000004');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const matterRepo = new TenantMatterRepository();
+    const r891StaffToken = 'R891StaffAllowExclusion71';
+    const r891BarrierToken = 'R891BarrierExclusion82';
+    let staffMatterId = '';
+    let barrierMatterId = '';
+
+    try {
+      await runAsActionActor(
+        'P-000004',
+        async () => {
+          const seedStore = createSeedStore();
+          const baseMatter = seedStore.matters.find((m) => m.id === 'M-000011')!;
+          const {
+            id: _omitId,
+            rowVersion: _omitRv,
+            engagementLetterStatus: _omitEls,
+            engagementLetterSignedAt: _omitElsa,
+            ...matterTemplate
+          } = baseMatter;
+          void _omitId;
+          void _omitRv;
+          void _omitEls;
+          void _omitElsa;
+
+          // (a) Non-empty allow-list HR staff matter: P-000005 is named on all participant fields,
+          //     but restrictedAccessUserIds is ['P-000001'], so P-000005 must NOT see it in search.
+          const staffRes = await saveMatterRecord(
+            {
+              ...matterTemplate,
+              matterNumber: 'DRAFT',
+              openedAt: null,
+              title: `${r891StaffToken} Staff Matter`,
+              clientId: 'P-000010',
+              responsiblePartnerId: 'P-000005',
+              supervisingPartnerId: 'P-000005',
+              leadFeeEarnerId: 'P-000005',
+              teamMemberIds: ['P-000005'],
+              fieldValues: { riskAssessment: { answers: BASE_LOW_RISK_ANSWERS } },
+            },
+            { byId: 'P-000004', saveMode: 'draft' },
+          );
+          expect(staffRes.errors).toBeUndefined();
+          expect(staffRes.matter!.isStaffMatter).toBe(true);
+          staffMatterId = staffRes.matter!.id;
+
+          const updatedStaffMatter: Matter = {
+            ...staffRes.matter!,
+            isStaffMatter: true,
+            hasEthicalWall: false,
+            restrictedAccessUserIds: ['P-000001'],
+          };
+          await matterRepo.putMatter(ctx, updatedStaffMatter, {
+            expectedRowVersion: staffRes.matter!.rowVersion ?? 1,
+          });
+
+          // (b) Barriered matter: P-000002 is named on all participant fields,
+          //     and active information barrier allows P-000001 / denies P-000002.
+          const barrierMatterRes = await saveMatterRecord(
+            {
+              ...matterTemplate,
+              matterNumber: 'DRAFT',
+              openedAt: null,
+              title: `${r891BarrierToken} Barrier Matter`,
+              responsiblePartnerId: 'P-000002',
+              supervisingPartnerId: 'P-000002',
+              leadFeeEarnerId: 'P-000002',
+              teamMemberIds: ['P-000002'],
+              fieldValues: { riskAssessment: { answers: BASE_LOW_RISK_ANSWERS } },
+            },
+            { byId: 'P-000004', saveMode: 'draft' },
+          );
+          expect(barrierMatterRes.errors).toBeUndefined();
+          barrierMatterId = barrierMatterRes.matter!.id;
+
+          await barrierRepo.withTenantTransaction(ctx, (tx) =>
+            barrierRepo.createBarrierInTx(tx, ctx, {
+              name: 'S0-25 R891 Barrier',
+              reason: 'R891 search exclusion verification',
+              sourceKind: 'manual',
+              createdByPersonId: 'P-000004',
+              approvedByPersonId: 'P-000004',
+              targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+              principals: [
+                { personId: 'P-000001', effect: 'allow' },
+                { personId: 'P-000002', effect: 'deny' },
+              ],
+            }),
+          );
+        },
+        { mfaVerified: true },
+      );
+
+      // Assert (a): excluded named participant P-000005 receives 0 hits/totalCount; P-000001 sees it
+      const excludedParticipantStaff = await runAsActionActor(
+        'P-000005',
+        () => searchGlobalRecordsAction({ query: r891StaffToken }),
+        { roles: ['partner', 'fee_earner'] },
+      );
+      expect(excludedParticipantStaff.hits).toEqual([]);
+      expect(excludedParticipantStaff.totalCount).toBe(0);
+      expect(excludedParticipantStaff.countsByType.matter).toBe(0);
+
+      const allowedStaff = await runAsActionActor(
+        'P-000001',
+        () =>
+          searchGlobalRecordsAction({
+            query: r891StaffToken,
+            entityTypes: ['matter'],
+          }),
+        { roles: ['partner', 'fee_earner'] },
+      );
+      expect(allowedStaff.countsByType.matter).toBe(1);
+      expect(allowedStaff.totalCount).toBe(1);
+      expect(allowedStaff.hits[0]?.id).toBe(staffMatterId);
+
+      // Assert (b): denied named participant P-000002 and unlisted matter:restricted:access holder P-000003
+      // receive 0 hits/totalCount (S1-D12); allow-listed P-000001 sees it
+      const deniedParticipantBarrier = await runAsActionActor(
+        'P-000002',
+        () => searchGlobalRecordsAction({ query: r891BarrierToken }),
+        { roles: ['fee_earner'] },
+      );
+      expect(deniedParticipantBarrier.hits).toEqual([]);
+      expect(deniedParticipantBarrier.totalCount).toBe(0);
+      expect(deniedParticipantBarrier.countsByType.matter).toBe(0);
+
+      const riskOfficerUnlistedBarrier = await runAsActionActor(
+        'P-000003',
+        () => searchGlobalRecordsAction({ query: r891BarrierToken }),
+        { roles: ['risk_compliance'] },
+      );
+      expect(riskOfficerUnlistedBarrier.hits).toEqual([]);
+      expect(riskOfficerUnlistedBarrier.totalCount).toBe(0);
+      expect(riskOfficerUnlistedBarrier.countsByType.matter).toBe(0);
+
+      const allowedBarrier = await runAsActionActor(
+        'P-000001',
+        () =>
+          searchGlobalRecordsAction({
+            query: r891BarrierToken,
+            entityTypes: ['matter'],
+          }),
+        { roles: ['partner', 'fee_earner'] },
+      );
+      expect(allowedBarrier.countsByType.matter).toBe(1);
+      expect(allowedBarrier.totalCount).toBe(1);
+      expect(allowedBarrier.hits[0]?.id).toBe(barrierMatterId);
+    } finally {
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext()).catch(
+        () => undefined,
+      );
+    }
   });
 });

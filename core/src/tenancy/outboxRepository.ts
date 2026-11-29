@@ -39,12 +39,12 @@ import {
   type TenantContext,
   type UserNotificationPreference,
 } from '../api/index';
-import { TenantAuditRepository } from './auditRepository';
 import {
-  buildMatterHiddenFromViewerSql,
-  ENQUIRY_VISIBLE_SQL_PREDICATE,
-  QUOTE_VISIBLE_SQL_PREDICATE,
-} from './intakeQuoteRepository';
+  evaluateMatterBarrierAccess,
+  evaluateTargetBarrierAccess,
+} from '../domain/rbac/barriers';
+import { TenantAuditRepository } from './auditRepository';
+import { TenantInformationBarrierRepository } from './informationBarrierRepository';
 import { sanitizeJobErrorCode } from './jobRunRepository';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import {
@@ -52,6 +52,11 @@ import {
   toIsoString,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+import {
+  buildEnquiryVisibleSqlPredicate,
+  buildMatterHiddenFromViewerSql,
+  buildQuoteVisibleSqlPredicate,
+} from './visibilitySql';
 
 export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 5;
 export const DEFAULT_OUTBOX_STALE_CLAIM_MINUTES = 5;
@@ -135,6 +140,10 @@ interface DbEmailOutboxRow {
   matter_id: string | null;
   quote_id: string | null;
   enquiry_id: string | null;
+  recipient_person_id: string | null;
+  target_person_id: string | null;
+  target_organisation_id: string | null;
+  related_matter_ids_json: unknown;
   created_by_person_id: string | null;
   created_at: Date | string;
   updated_at: Date | string;
@@ -235,7 +244,28 @@ function toNullableIsoString(val: Date | string | null | undefined): string | nu
   return toIsoString(val);
 }
 
+function normalizeDistinctStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed) {
+        seen.add(trimmed);
+      }
+    }
+  }
+  return Array.from(seen);
+}
+
 function mapOutboxRow(row: DbEmailOutboxRow): EmailOutboxRecord {
+  const relatedMatterIds =
+    row.related_matter_ids_json !== null &&
+    row.related_matter_ids_json !== undefined
+      ? normalizeDistinctStringArray(row.related_matter_ids_json)
+      : null;
   return {
     tenantId: row.tenant_id,
     id: row.id,
@@ -266,6 +296,18 @@ function mapOutboxRow(row: DbEmailOutboxRow): EmailOutboxRecord {
     ...(row.enquiry_id !== null && row.enquiry_id !== undefined
       ? { enquiryId: row.enquiry_id }
       : {}),
+    ...(row.recipient_person_id !== null &&
+    row.recipient_person_id !== undefined
+      ? { recipientPersonId: row.recipient_person_id }
+      : {}),
+    ...(row.target_person_id !== null && row.target_person_id !== undefined
+      ? { targetPersonId: row.target_person_id }
+      : {}),
+    ...(row.target_organisation_id !== null &&
+    row.target_organisation_id !== undefined
+      ? { targetOrganisationId: row.target_organisation_id }
+      : {}),
+    ...(relatedMatterIds !== null ? { relatedMatterIds } : {}),
     createdAt: toIsoString(row.created_at),
     updatedAt: toIsoString(row.updated_at),
   };
@@ -278,7 +320,7 @@ function buildAdminOutboxVisibleWhereSql(): string {
     '(eo.matter_id IS NOT NULL OR eo.quote_id IS NOT NULL OR eo.enquiry_id IS NOT NULL)';
 
   // R823: Always enforce exact matter, quote, and enquiry SQL visibility predicates;
-  // Admin is NEVER exempt from restricted matters, staff matters, or ethical walls.
+  // Admin is NEVER exempt from restricted matters, staff matters, or information barriers.
   return `(
     ${linkageSql}
     AND (
@@ -287,7 +329,7 @@ function buildAdminOutboxVisibleWhereSql(): string {
         SELECT 1 FROM public.matters m
          WHERE m.tenant_id = eo.tenant_id
            AND m.id = eo.matter_id
-           AND NOT ${buildMatterHiddenFromViewerSql('m', 2)}
+           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 'FALSE')}
       )
     )
     AND (
@@ -296,7 +338,7 @@ function buildAdminOutboxVisibleWhereSql(): string {
         SELECT 1 FROM public.quotes q
          WHERE q.tenant_id = eo.tenant_id
            AND q.id = eo.quote_id
-           AND ${QUOTE_VISIBLE_SQL_PREDICATE}
+           AND ${buildQuoteVisibleSqlPredicate(2, 'FALSE', 'q')}
       )
     )
     AND (
@@ -305,7 +347,19 @@ function buildAdminOutboxVisibleWhereSql(): string {
         SELECT 1 FROM public.enquiries e
          WHERE e.tenant_id = eo.tenant_id
            AND e.id = eo.enquiry_id
-           AND ${ENQUIRY_VISIBLE_SQL_PREDICATE}
+           AND ${buildEnquiryVisibleSqlPredicate(2, 'FALSE', 'e')}
+      )
+    )
+    AND (
+      eo.related_matter_ids_json IS NULL
+      OR jsonb_typeof(eo.related_matter_ids_json) <> 'array'
+      OR NOT EXISTS (
+        SELECT 1
+          FROM jsonb_array_elements_text(eo.related_matter_ids_json) AS rm(matter_id)
+          JOIN public.matters m_rel
+            ON m_rel.tenant_id = eo.tenant_id
+           AND m_rel.id = rm.matter_id
+         WHERE ${buildMatterHiddenFromViewerSql('m_rel', 2, 'FALSE')}
       )
     )
   )`;
@@ -346,6 +400,11 @@ interface DbTeamsOutboxRow {
   provider_request_id: string | null;
   last_error_code: string | null;
   content_scrubbed_at: Date | string | null;
+  matter_id: string | null;
+  quote_id: string | null;
+  enquiry_id: string | null;
+  target_person_id: string | null;
+  target_organisation_id: string | null;
   created_by_person_id: string | null;
   created_at: Date | string;
   updated_at: Date | string;
@@ -392,6 +451,22 @@ function mapTeamsOutboxRow(row: DbTeamsOutboxRow): TeamsActivityOutboxRecord {
     lastErrorCode: row.last_error_code ?? null,
     contentScrubbedAt: toNullableIsoString(row.content_scrubbed_at),
     createdByPersonId: row.created_by_person_id ?? null,
+    ...(row.matter_id !== null && row.matter_id !== undefined
+      ? { matterId: row.matter_id }
+      : {}),
+    ...(row.quote_id !== null && row.quote_id !== undefined
+      ? { quoteId: row.quote_id }
+      : {}),
+    ...(row.enquiry_id !== null && row.enquiry_id !== undefined
+      ? { enquiryId: row.enquiry_id }
+      : {}),
+    ...(row.target_person_id !== null && row.target_person_id !== undefined
+      ? { targetPersonId: row.target_person_id }
+      : {}),
+    ...(row.target_organisation_id !== null &&
+    row.target_organisation_id !== undefined
+      ? { targetOrganisationId: row.target_organisation_id }
+      : {}),
     createdAt: toIsoString(row.created_at),
     updatedAt: toIsoString(row.updated_at),
   };
@@ -448,6 +523,11 @@ export interface EnqueueTeamsActivityOutboxInput {
   readonly previewText: string;
   readonly templateParameters?: readonly OutgoingTeamsActivityTemplateParameter[];
   readonly deepLinkPath: string;
+  readonly matterId?: string | null;
+  readonly quoteId?: string | null;
+  readonly enquiryId?: string | null;
+  readonly targetPersonId?: string | null;
+  readonly targetOrganisationId?: string | null;
   readonly correlationId?: string;
   readonly createdByPersonId?: string | null;
   readonly nextAttemptAt?: string;
@@ -469,6 +549,10 @@ export interface EnqueueEmailOutboxInput {
   readonly matterId?: string | null;
   readonly quoteId?: string | null;
   readonly enquiryId?: string | null;
+  readonly recipientPersonId?: string | null;
+  readonly targetPersonId?: string | null;
+  readonly targetOrganisationId?: string | null;
+  readonly relatedMatterIds?: readonly string[] | null;
   readonly createdByPersonId?: string | null;
   readonly nextAttemptAt?: string;
   readonly correlationId?: string;
@@ -490,17 +574,25 @@ export interface UpsertNotificationPreferenceInput {
 
 export class TenantOutboxRepository extends TenantScopedRepository {
   private readonly auditRepo: TenantAuditRepository;
+  private readonly barrierRepo: TenantInformationBarrierRepository;
 
   public constructor(
     options: {
       poolManager?: TenantPostgresPoolManager;
       auditRepo?: TenantAuditRepository;
+      barrierRepo?: TenantInformationBarrierRepository;
     } = {},
   ) {
     super({ poolManager: options.poolManager });
     this.auditRepo =
       options.auditRepo ??
       new TenantAuditRepository({ poolManager: this.poolManager });
+    this.barrierRepo =
+      options.barrierRepo ??
+      new TenantInformationBarrierRepository({
+        poolManager: this.poolManager,
+        auditRepo: this.auditRepo,
+      });
   }
 
   private prepareEmailOutboxEnqueue(input: EnqueueEmailOutboxInput) {
@@ -641,6 +733,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     const nowIso = new Date().toISOString();
     const nextAttemptAt = input.nextAttemptAt?.trim() || nowIso;
     const correlationId = input.correlationId?.trim() || ctx.correlationId;
+    const relatedMatterIds = normalizeDistinctStringArray(input.relatedMatterIds);
 
     const insertRes = await tx.query<DbEmailOutboxRow>(
       `INSERT INTO public.email_outbox (
@@ -649,6 +742,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
          status, attempt_count, next_attempt_at, claimed_at, claim_token,
          sent_at, provider_message_id, last_error_code, content_scrubbed_at,
          matter_id, quote_id, enquiry_id,
+         recipient_person_id, target_person_id, target_organisation_id, related_matter_ids_json,
          created_by_person_id, created_at, updated_at
        ) VALUES (
          $1, $2, $3, $4, $5,
@@ -656,7 +750,8 @@ export class TenantOutboxRepository extends TenantScopedRepository {
          'pending', 0, $11::timestamptz, NULL, NULL,
          NULL, NULL, NULL, NULL,
          $12, $13, $14,
-         $15, $16::timestamptz, $16::timestamptz
+         $15, $16, $17, $18::jsonb,
+         $19, $20::timestamptz, $20::timestamptz
        )
        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
        RETURNING *`,
@@ -675,6 +770,10 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         input.matterId?.trim() || null,
         input.quoteId?.trim() || null,
         input.enquiryId?.trim() || null,
+        input.recipientPersonId?.trim() || null,
+        input.targetPersonId?.trim() || null,
+        input.targetOrganisationId?.trim() || null,
+        relatedMatterIds.length > 0 ? JSON.stringify(relatedMatterIds) : null,
         input.createdByPersonId ?? null,
         nowIso,
       ],
@@ -949,6 +1048,50 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     });
   }
 
+  public async markOutboxDroppedBarrier(
+    ctx: TenantContext,
+    params: {
+      readonly id: string;
+      readonly claimToken: string;
+      readonly reasonCode?: string;
+      readonly droppedAt?: Date;
+      readonly auditEntries?: readonly FirmAuditEntryInput[];
+    },
+  ): Promise<{ readonly updated: boolean; readonly record: EmailOutboxRecord | null }> {
+    const nowIso = (params.droppedAt ?? new Date()).toISOString();
+    const errorCode = params.reasonCode?.trim() || 'BARRIER_RECIPIENT_BLOCKED';
+    return this.withTenantTransaction(ctx, async (tx) => {
+      const res = await tx.query<DbEmailOutboxRow>(
+        `UPDATE public.email_outbox
+            SET status = 'dropped_barrier',
+                attempt_count = attempt_count + 1,
+                claimed_at = NULL,
+                claim_token = NULL,
+                last_error_code = $5,
+                updated_at = $4::timestamptz
+          WHERE tenant_id = $1
+            AND id = $2
+            AND status = 'sending'
+            AND claim_token = $3
+         RETURNING *`,
+        [ctx.tenantId, params.id, params.claimToken, nowIso, errorCode],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return { updated: false, record: null };
+      }
+      this.assertRowTenant(ctx, row.tenant_id, 'EmailOutbox');
+      if (params.auditEntries && params.auditEntries.length > 0) {
+        await this.auditRepo.appendAuditEntriesInTx(
+          tx,
+          ctx,
+          params.auditEntries,
+        );
+      }
+      return { updated: true, record: mapOutboxRow(row) };
+    });
+  }
+
   public async markOutboxAttemptFailed(
     ctx: TenantContext,
     params: {
@@ -1130,7 +1273,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 updated_at = $2::timestamptz
           WHERE tenant_id = $1
             AND content_scrubbed_at IS NULL
-            AND status IN ('sent', 'dropped_allowlist', 'failed_permanent')
+            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'failed_permanent')
             AND COALESCE(sent_at, updated_at, created_at) <= $3::timestamptz
          RETURNING tenant_id, id`,
         [ctx.tenantId, nowIso, cutoffIso],
@@ -1726,13 +1869,17 @@ export class TenantOutboxRepository extends TenantScopedRepository {
            activity_type, preview_text, template_parameters_json, deep_link_path,
            correlation_id, status, attempt_count, next_attempt_at, claimed_at,
            claim_token, sent_at, provider_request_id, last_error_code,
-           content_scrubbed_at, created_by_person_id, created_at, updated_at
+           content_scrubbed_at, matter_id, quote_id, enquiry_id,
+           target_person_id, target_organisation_id,
+           created_by_person_id, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5,
            $6, $7, $8::jsonb, $9,
            $10, 'pending', 0, $11::timestamptz, NULL,
            NULL, NULL, NULL, NULL,
-           NULL, $12, $13::timestamptz, $13::timestamptz
+           NULL, $12, $13, $14,
+           $15, $16,
+           $17, $18::timestamptz, $18::timestamptz
          )
          ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
          RETURNING *`,
@@ -1748,6 +1895,11 @@ export class TenantOutboxRepository extends TenantScopedRepository {
           deepLinkPath,
           correlationId,
           nextAttemptAt,
+          input.matterId?.trim() || null,
+          input.quoteId?.trim() || null,
+          input.enquiryId?.trim() || null,
+          input.targetPersonId?.trim() || null,
+          input.targetOrganisationId?.trim() || null,
           input.createdByPersonId ?? null,
           nowIso,
         ],
@@ -1901,7 +2053,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
 
   private async markTeamsOutboxDropped(
     ctx: TenantContext,
-    status: 'dropped_allowlist' | 'dropped_unbound',
+    status: 'dropped_allowlist' | 'dropped_barrier' | 'dropped_unbound',
     defaultErrorCode: string,
     params: {
       readonly id: string;
@@ -1945,7 +2097,11 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       }
       this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
       if (params.auditEntries && params.auditEntries.length > 0) {
-        await this.auditRepo.appendAuditEntries(ctx, params.auditEntries);
+        await this.auditRepo.appendAuditEntriesInTx(
+          tx,
+          ctx,
+          params.auditEntries,
+        );
       }
       return { updated: true, record: mapTeamsOutboxRow(row) };
     });
@@ -1966,6 +2122,25 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       ctx,
       'dropped_allowlist',
       'TEAMS_ALLOWLIST_BLOCKED',
+      params,
+    );
+  }
+
+  public async markTeamsOutboxDroppedBarrier(
+    ctx: TenantContext,
+    params: {
+      readonly id: string;
+      readonly claimToken: string;
+      readonly entraObjectId?: string | null;
+      readonly reasonCode?: string;
+      readonly droppedAt?: Date;
+      readonly auditEntries?: readonly FirmAuditEntryInput[];
+    },
+  ): Promise<{ readonly updated: boolean; readonly record: TeamsActivityOutboxRecord | null }> {
+    return this.markTeamsOutboxDropped(
+      ctx,
+      'dropped_barrier',
+      'BARRIER_RECIPIENT_BLOCKED',
       params,
     );
   }
@@ -2164,7 +2339,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 updated_at = $2::timestamptz
           WHERE tenant_id = $1
             AND content_scrubbed_at IS NULL
-            AND status IN ('sent', 'dropped_allowlist', 'dropped_unbound', 'failed_permanent')
+            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_unbound', 'failed_permanent')
             AND COALESCE(sent_at, updated_at, created_at) <= $3::timestamptz
          RETURNING tenant_id, id`,
         [ctx.tenantId, nowIso, cutoffIso],
@@ -2235,6 +2410,249 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
         return mapTeamsOutboxRow(row);
+      });
+    });
+  }
+
+  private async evaluateOutboxRowBarrierAccessInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly recipientPersonId: string;
+      readonly matterId: string | null;
+      readonly quoteId: string | null;
+      readonly quoteConvertedMatterId: string | null;
+      readonly enquiryId: string | null;
+      readonly enquiryConvertedMatterId: string | null;
+      readonly relatedMatterIdsRaw?: unknown;
+      readonly targetPersonId: string | null;
+      readonly targetOrganisationId: string | null;
+    },
+  ): Promise<{ readonly blocked: boolean; readonly recipientPersonId: string }> {
+    const recipientPersonId = params.recipientPersonId.trim();
+    const matterIdSet = new Set<string>(
+      normalizeDistinctStringArray(params.relatedMatterIdsRaw),
+    );
+    for (const candidate of [
+      params.matterId,
+      params.quoteConvertedMatterId,
+      params.enquiryConvertedMatterId,
+    ]) {
+      const trimmed = candidate?.trim();
+      if (trimmed) {
+        matterIdSet.add(trimmed);
+      }
+    }
+    const cleanQuoteId = params.quoteId?.trim() || null;
+    const cleanEnquiryId = params.enquiryId?.trim() || null;
+    if (cleanQuoteId || cleanEnquiryId) {
+      const linkedMattersRes = await tx.query<{
+        tenant_id: string;
+        id: string;
+      }>(
+        `SELECT tenant_id, id
+           FROM public.matters
+          WHERE tenant_id = $1
+            AND (
+              ($2::text IS NOT NULL AND source_quote_id = $2::text)
+              OR ($3::text IS NOT NULL AND source_enquiry_id = $3::text)
+            )`,
+        [ctx.tenantId, cleanQuoteId, cleanEnquiryId],
+      );
+      for (const row of linkedMattersRes.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+        if (row.id?.trim()) {
+          matterIdSet.add(row.id.trim());
+        }
+      }
+    }
+
+    const matterIds = Array.from(matterIdSet);
+    const targetPersonId = params.targetPersonId?.trim() || null;
+    const targetOrganisationId = params.targetOrganisationId?.trim() || null;
+    const personIds = targetPersonId ? [targetPersonId] : [];
+    const organisationIds = targetOrganisationId ? [targetOrganisationId] : [];
+
+    if (
+      matterIds.length === 0 &&
+      personIds.length === 0 &&
+      organisationIds.length === 0
+    ) {
+      return { blocked: false, recipientPersonId };
+    }
+
+    const barrierCtx = await this.barrierRepo.listBarrierContextForTargetsInTx(
+      tx,
+      ctx,
+      recipientPersonId,
+      {
+        ...(matterIds.length > 0 ? { matterIds } : {}),
+        ...(personIds.length > 0 ? { personIds } : {}),
+        ...(organisationIds.length > 0 ? { organisationIds } : {}),
+      },
+    );
+
+    if (
+      matterIds.some(
+        (mId) =>
+          !evaluateMatterBarrierAccess(barrierCtx, mId, recipientPersonId)
+            .allowed,
+      )
+    ) {
+      return { blocked: true, recipientPersonId };
+    }
+    if (
+      targetPersonId &&
+      !evaluateTargetBarrierAccess(
+        barrierCtx,
+        'person',
+        targetPersonId,
+        recipientPersonId,
+      ).allowed
+    ) {
+      return { blocked: true, recipientPersonId };
+    }
+    if (
+      targetOrganisationId &&
+      !evaluateTargetBarrierAccess(
+        barrierCtx,
+        'organisation',
+        targetOrganisationId,
+        recipientPersonId,
+      ).allowed
+    ) {
+      return { blocked: true, recipientPersonId };
+    }
+    return { blocked: false, recipientPersonId };
+  }
+
+  public async checkEmailOutboxBarrierAccess(
+    ctx: TenantContext,
+    params: { readonly outboxId: string },
+  ): Promise<{
+    readonly blocked: boolean;
+    readonly recipientPersonId: string | null;
+  }> {
+    const outboxId = params.outboxId?.trim() ?? '';
+    if (!outboxId) {
+      return { blocked: false, recipientPersonId: null };
+    }
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{
+        tenant_id: string;
+        recipient_person_id: string | null;
+        matter_id: string | null;
+        quote_id: string | null;
+        quote_converted_matter_id: string | null;
+        enquiry_id: string | null;
+        enquiry_converted_matter_id: string | null;
+        related_matter_ids_json: unknown;
+        target_person_id: string | null;
+        target_organisation_id: string | null;
+      }>(
+        `SELECT eo.tenant_id,
+                eo.recipient_person_id,
+                eo.matter_id,
+                eo.quote_id,
+                q.converted_matter_id AS quote_converted_matter_id,
+                eo.enquiry_id,
+                e.converted_matter_id AS enquiry_converted_matter_id,
+                eo.related_matter_ids_json,
+                eo.target_person_id,
+                eo.target_organisation_id
+           FROM public.email_outbox eo
+           LEFT JOIN public.quotes q
+             ON q.tenant_id = eo.tenant_id AND q.id = eo.quote_id
+           LEFT JOIN public.enquiries e
+             ON e.tenant_id = eo.tenant_id AND e.id = eo.enquiry_id
+          WHERE eo.tenant_id = $1
+            AND eo.id = $2
+          LIMIT 1`,
+        [ctx.tenantId, outboxId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return { blocked: false, recipientPersonId: null };
+      }
+      this.assertRowTenant(ctx, row.tenant_id, 'EmailOutbox');
+      const recipientPersonId = row.recipient_person_id?.trim() || '';
+      if (!recipientPersonId) {
+        return { blocked: false, recipientPersonId: null };
+      }
+      return this.evaluateOutboxRowBarrierAccessInTx(tx, ctx, {
+        recipientPersonId,
+        matterId: row.matter_id,
+        quoteId: row.quote_id,
+        quoteConvertedMatterId: row.quote_converted_matter_id,
+        enquiryId: row.enquiry_id,
+        enquiryConvertedMatterId: row.enquiry_converted_matter_id,
+        relatedMatterIdsRaw: row.related_matter_ids_json,
+        targetPersonId: row.target_person_id,
+        targetOrganisationId: row.target_organisation_id,
+      });
+    });
+  }
+
+  public async checkTeamsOutboxBarrierAccess(
+    ctx: TenantContext,
+    params: { readonly outboxId: string },
+  ): Promise<{
+    readonly blocked: boolean;
+    readonly recipientPersonId: string | null;
+  }> {
+    const outboxId = params.outboxId?.trim() ?? '';
+    if (!outboxId) {
+      return { blocked: false, recipientPersonId: null };
+    }
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{
+        tenant_id: string;
+        recipient_person_id: string;
+        matter_id: string | null;
+        quote_id: string | null;
+        quote_converted_matter_id: string | null;
+        enquiry_id: string | null;
+        enquiry_converted_matter_id: string | null;
+        target_person_id: string | null;
+        target_organisation_id: string | null;
+      }>(
+        `SELECT tobox.tenant_id,
+                tobox.recipient_person_id,
+                tobox.matter_id,
+                tobox.quote_id,
+                q.converted_matter_id AS quote_converted_matter_id,
+                tobox.enquiry_id,
+                e.converted_matter_id AS enquiry_converted_matter_id,
+                tobox.target_person_id,
+                tobox.target_organisation_id
+           FROM public.teams_activity_outbox tobox
+           LEFT JOIN public.quotes q
+             ON q.tenant_id = tobox.tenant_id AND q.id = tobox.quote_id
+           LEFT JOIN public.enquiries e
+             ON e.tenant_id = tobox.tenant_id AND e.id = tobox.enquiry_id
+          WHERE tobox.tenant_id = $1
+            AND tobox.id = $2
+          LIMIT 1`,
+        [ctx.tenantId, outboxId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return { blocked: false, recipientPersonId: null };
+      }
+      this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
+      const recipientPersonId = row.recipient_person_id?.trim() || '';
+      if (!recipientPersonId) {
+        return { blocked: false, recipientPersonId: null };
+      }
+      return this.evaluateOutboxRowBarrierAccessInTx(tx, ctx, {
+        recipientPersonId,
+        matterId: row.matter_id,
+        quoteId: row.quote_id,
+        quoteConvertedMatterId: row.quote_converted_matter_id,
+        enquiryId: row.enquiry_id,
+        enquiryConvertedMatterId: row.enquiry_converted_matter_id,
+        targetPersonId: row.target_person_id,
+        targetOrganisationId: row.target_organisation_id,
       });
     });
   }

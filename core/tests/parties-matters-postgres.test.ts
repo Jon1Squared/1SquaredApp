@@ -8,6 +8,7 @@ import {
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
   TenantDirectoryRepository,
+  TenantInformationBarrierRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
   TenantPartyRepository,
@@ -308,10 +309,81 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
   it('Staff-matter & ethical-wall enforcement (B12): TenantMatterRepository filters out staff and ethical-wall matters (including empty allow-list) for non-permitted viewers while returning them to authorised viewers', async () => {
     const ctx = makeTenantCtx('tenant-alpha', 'P-ALLOW-1');
     const matterRepo = getMatterRepository();
+    const partyRepo = getPartyRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
     try {
+      await barrierRepo.clearTenantData(ctx);
       await matterRepo.clearTenantData(ctx);
+      await partyRepo.clearTenantData(ctx);
 
-      const base = structuredClone(loadCommittedSeedStore().matters[0]!);
+      const seedStore = loadCommittedSeedStore();
+      const basePerson = seedStore.people.find((p) => p.isEmployee)!;
+      await partyRepo.putPerson(ctx, {
+        ...basePerson,
+        id: 'P-BARRIER-ADMIN',
+        firstName: 'Barrier',
+        surname: 'Approver',
+        isEmployee: true,
+        mergedIntoId: null,
+        entraObjectId: null,
+        emails: [
+          {
+            id: 'EM-BARRIER-ADMIN',
+            typeId: 'email_type.work',
+            address: 'barrier.approver@notalawfirm.example',
+            isPrimary: true,
+            active: true,
+          },
+        ],
+        ...(basePerson.employment
+          ? {
+              employment: {
+                ...basePerson.employment,
+                employeeNumber: 'EMP-BARRIER-ADMIN',
+                systems: {
+                  ...basePerson.employment.systems,
+                  entraUsername: 'barrier.approver@notalawfirm.example',
+                  firmWorkEmail: 'barrier.approver@notalawfirm.example',
+                  entraObjectId: null,
+                },
+              },
+            }
+          : {}),
+      });
+      await partyRepo.putPerson(ctx, {
+        ...basePerson,
+        id: 'P-BARRIER-ALLOW',
+        firstName: 'Barrier',
+        surname: 'Allowed',
+        isEmployee: true,
+        mergedIntoId: null,
+        entraObjectId: null,
+        emails: [
+          {
+            id: 'EM-BARRIER-ALLOW',
+            typeId: 'email_type.work',
+            address: 'barrier.allowed@notalawfirm.example',
+            isPrimary: true,
+            active: true,
+          },
+        ],
+        ...(basePerson.employment
+          ? {
+              employment: {
+                ...basePerson.employment,
+                employeeNumber: 'EMP-BARRIER-ALLOW',
+                systems: {
+                  ...basePerson.employment.systems,
+                  entraUsername: 'barrier.allowed@notalawfirm.example',
+                  firmWorkEmail: 'barrier.allowed@notalawfirm.example',
+                  entraObjectId: null,
+                },
+              },
+            }
+          : {}),
+      });
+
+      const base = structuredClone(seedStore.matters[0]!);
       const openMatter = {
         ...base,
         id: 'M-WALL-OPEN',
@@ -336,13 +408,24 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
         matterNumber: 'ALP001-0103',
         title: 'Ethical Wall Empty Allow List Matter',
         isStaffMatter: false,
-        hasEthicalWall: true,
+        hasEthicalWall: false,
         restrictedAccessUserIds: [],
       };
 
       await matterRepo.createMatter(ctx, openMatter);
       await matterRepo.createMatter(ctx, staffMatter);
       await matterRepo.createMatter(ctx, emptyWallMatter);
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'Empty Wall Test Barrier',
+          reason: 'Isolation test',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-BARRIER-ADMIN',
+          approvedByPersonId: 'P-BARRIER-ADMIN',
+          targets: [{ targetType: 'matter', targetId: emptyWallMatter.id }],
+          principals: [{ personId: 'P-BARRIER-ALLOW', effect: 'allow' }],
+        }),
+      );
 
       // Non-permitted viewer P-OUTSIDER sees only the standard unwalled matter across get, list, search, and export
       expect(
@@ -365,7 +448,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
         ),
       ).toEqual(['M-WALL-OPEN']);
 
-      // Authorised allow-list member P-ALLOW-1 sees openMatter + staffMatter, but STILL cannot see emptyWallMatter (B12 fail-closed)
+      // Authorised allow-list member P-ALLOW-1 sees openMatter + staffMatter, but STILL cannot see emptyWallMatter (S1-D12)
       expect(
         (await matterRepo.getMatterById(ctx, staffMatter.id, { viewerUserId: 'P-ALLOW-1' }))?.id,
       ).toBe(staffMatter.id);
@@ -378,7 +461,12 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
           .sort(),
       ).toEqual(['M-WALL-OPEN', 'M-WALL-STAFF']);
 
-      // Viewer with explicit matter:restricted:access sees all 3 matters
+      // Barrier allow-list member P-BARRIER-ALLOW sees openMatter + emptyWallMatter
+      expect(
+        (await matterRepo.getMatterById(ctx, emptyWallMatter.id, { viewerUserId: 'P-BARRIER-ALLOW' }))?.id,
+      ).toBe(emptyWallMatter.id);
+
+      // Viewer with explicit matter:restricted:access sees HR staffMatter + openMatter, NEVER bypasses active barrier on emptyWallMatter (S1-D12)
       expect(
         (
           await matterRepo.listVisibleMatters(ctx, {
@@ -388,9 +476,11 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
         )
           .map((m) => m.id)
           .sort(),
-      ).toEqual(['M-WALL-EMPTY', 'M-WALL-OPEN', 'M-WALL-STAFF']);
+      ).toEqual(['M-WALL-OPEN', 'M-WALL-STAFF']);
     } finally {
+      await barrierRepo.clearTenantData(ctx);
       await matterRepo.clearTenantData(ctx);
+      await partyRepo.clearTenantData(ctx);
     }
   });
 
@@ -1786,6 +1876,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
       userUCtx,
       staffMatter.id,
       userU,
+      { hasRestrictedMatterAccess: true },
     );
     expect(step1RepoListU.some((kd) => kd.id === testKeyDateId)).toBe(true);
     const step1SnapU = await runInReplicaA(userUSessionA, () =>
@@ -1833,6 +1924,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
       userUCtx,
       staffMatter.id,
       userU,
+      { hasRestrictedMatterAccess: false },
     );
     expect(step2RepoListU).toHaveLength(0);
     const step2SnapU = await runInReplicaB(userUSessionB, () =>
@@ -1870,6 +1962,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
       userUCtx,
       staffMatter.id,
       userU,
+      { hasRestrictedMatterAccess: true },
     );
     expect(step3RepoListU.some((kd) => kd.id === testKeyDateId)).toBe(true);
     const step3SnapU = await runInReplicaA(userUSessionA, () =>

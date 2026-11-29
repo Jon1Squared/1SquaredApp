@@ -1,0 +1,375 @@
+/**
+ * Single Shared Entity Visibility & Barrier SQL Predicate Builders
+ * (`core/src/tenancy/visibilitySql.ts`).
+ *
+ * Implements ADR 0044 (§§3.1, 4.1, `R885`, `R886`, `R890`, `R891`, `R899`, Decision 17):
+ * - Enforces ONE SQL rule matching TypeScript `canAccessMatter` / `evaluateTargetBarrierAccess`:
+ *   1. Active information barriers (`information_barriers` / `information_barrier_targets` /
+ *      `information_barrier_principals`): strict S1-D12 (`deny` beats `allow`; every covering
+ *      active barrier requires explicit `allow`; empty viewer fails closed). Zero bypass via
+ *      `matter:restricted:access` or admin role.
+ *   2. Client cascade (`person` / `organisation` targets covering `client_id` or
+ *      `additional_client_ids_json`, enforced whenever such targets exist; refused until S1-09b).
+ *   3. HR staff matters (`is_staff_matter = TRUE` or non-empty explicit allow-list): `Rule A`
+ *      unified across every SQL repository, search, notifications, and shares with TypeScript
+ *      via `buildMatterNamedParticipantSqlCondition`. Zero runtime `has_ethical_wall` fallback (`R885`).
+ */
+
+import type { InformationBarrierTargetType } from '../api/index';
+import { buildMatterNamedParticipantSqlCondition } from '../domain/rbac/barriers';
+
+/**
+ * SQL boolean source passed to `buildMatterHiddenFromViewerSql` and entity predicates:
+ * either a PostgreSQL positional boolean parameter index (`$N::boolean`) or literal `'FALSE'` / `'TRUE'`.
+ */
+export type SqlBooleanExpr = number | 'FALSE' | 'TRUE';
+
+function toSqlBooleanExpr(expr: SqlBooleanExpr): string {
+  if (expr === 'FALSE') return 'FALSE';
+  if (expr === 'TRUE') return 'TRUE';
+  return `$${expr}::boolean`;
+}
+
+/**
+ * Extracts the explicit `restrictedAccessUserIds` JSONB array configured on a matter row,
+ * respecting `opening_record_json.hasRestrictedAccessUserIds` so SQL predicates never mistake
+ * pre-expanded participant cache columns for an explicit allow-list (`R676`, `R885`).
+ */
+export function buildMatterExplicitAllowJsonSql(alias = 'm'): string {
+  return `(
+    CASE
+      WHEN (${alias}.opening_record_json->>'hasRestrictedAccessUserIds') = 'true'
+        THEN CASE
+          WHEN jsonb_typeof(${alias}.opening_record_json->'restrictedAccessUserIdsFallback') = 'array'
+            THEN ${alias}.opening_record_json->'restrictedAccessUserIdsFallback'
+          WHEN jsonb_typeof(${alias}.restricted_access_user_ids_json) = 'array'
+            THEN ${alias}.restricted_access_user_ids_json
+          ELSE '[]'::jsonb
+        END
+      WHEN (${alias}.opening_record_json->>'hasRestrictedAccessUserIds') = 'false'
+        THEN '[]'::jsonb
+      WHEN jsonb_typeof(${alias}.restricted_access_user_ids_json) = 'array'
+        THEN ${alias}.restricted_access_user_ids_json
+      ELSE '[]'::jsonb
+    END
+  )`;
+}
+
+/**
+ * Returns a SQL boolean `EXISTS (...)` expression evaluating to `TRUE` when `(targetType, targetIdExpr)`
+ * is blocked for viewer `$viewerParamIndex` by one or more active barriers under strict S1-D12 (`ADR 0044 §4.1`).
+ */
+export function buildTargetBarrierHiddenSql(
+  targetType: InformationBarrierTargetType,
+  targetIdExpr: string,
+  viewerParamIndex = 2,
+  tenantIdExpr = '$1',
+): string {
+  const v = `$${viewerParamIndex}::text`;
+  return `EXISTS (
+    SELECT 1
+      FROM public.information_barrier_targets ibt
+      JOIN public.information_barriers ib
+        ON ib.tenant_id = ibt.tenant_id
+       AND ib.id = ibt.barrier_id
+     WHERE ibt.tenant_id = ${tenantIdExpr}
+       AND ib.status = 'active'
+       AND ibt.target_type = '${targetType}'
+       AND ibt.target_id = ${targetIdExpr}
+       AND (
+         ${v} = ''
+         OR EXISTS (
+           SELECT 1
+             FROM public.information_barrier_principals ibp_d
+            WHERE ibp_d.tenant_id = ib.tenant_id
+              AND ibp_d.barrier_id = ib.id
+              AND ibp_d.person_id = ${v}
+              AND ibp_d.effect = 'deny'
+         )
+         OR NOT EXISTS (
+           SELECT 1
+             FROM public.information_barrier_principals ibp_a
+            WHERE ibp_a.tenant_id = ib.tenant_id
+              AND ibp_a.barrier_id = ib.id
+              AND ibp_a.person_id = ${v}
+              AND ibp_a.effect = 'allow'
+         )
+       )
+  )`;
+}
+
+/**
+ * Returns `TRUE` when matter `alias` is hidden from viewer `$viewerParamIndex` by an active direct
+ * matter barrier OR an active cascading client (`person` / `organisation`) barrier (`ADR 0044 §3.1 Steps 1–2`).
+ * Never bypassable by `matter:restricted:access` or admin roles.
+ */
+export function buildMatterBarrierHiddenSql(
+  alias = 'm',
+  viewerParamIndex = 2,
+): string {
+  const v = `$${viewerParamIndex}::text`;
+  return `(
+    ${buildTargetBarrierHiddenSql('matter', `${alias}.id`, viewerParamIndex, `${alias}.tenant_id`)}
+    OR EXISTS (
+      SELECT 1
+        FROM public.information_barrier_targets ibt_c
+        JOIN public.information_barriers ib_c
+          ON ib_c.tenant_id = ibt_c.tenant_id
+         AND ib_c.id = ibt_c.barrier_id
+       WHERE ibt_c.tenant_id = ${alias}.tenant_id
+         AND ib_c.status = 'active'
+         AND (
+           (
+             ibt_c.target_type = CASE WHEN ${alias}.client_type = 'organisation' THEN 'organisation' ELSE 'person' END
+             AND ibt_c.target_id = ${alias}.client_id
+           )
+           OR (
+             ibt_c.target_type IN ('person', 'organisation')
+             AND jsonb_typeof(${alias}.additional_client_ids_json) = 'array'
+             AND ${alias}.additional_client_ids_json ? ibt_c.target_id
+           )
+         )
+         AND (
+           ${v} = ''
+           OR EXISTS (
+             SELECT 1
+               FROM public.information_barrier_principals ibp_cd
+              WHERE ibp_cd.tenant_id = ib_c.tenant_id
+                AND ibp_cd.barrier_id = ib_c.id
+                AND ibp_cd.person_id = ${v}
+                AND ibp_cd.effect = 'deny'
+           )
+           OR NOT EXISTS (
+             SELECT 1
+               FROM public.information_barrier_principals ibp_ca
+              WHERE ibp_ca.tenant_id = ib_c.tenant_id
+                AND ibp_ca.barrier_id = ib_c.id
+                AND ibp_ca.person_id = ${v}
+                AND ibp_ca.effect = 'allow'
+           )
+         )
+    )
+  )`;
+}
+
+/**
+ * Unified SQL visibility predicate returning `TRUE` when matter row `alias` is HIDDEN from viewer
+ * `$viewerParamIndex` (matching TypeScript `canAccessMatter` 100%, `ADR 0044 §3.1` & `R890`):
+ * 1. Active direct or cascading client barrier -> always hidden (no `matter:restricted:access` bypass).
+ * 2. HR staff matter (`is_staff_matter = TRUE`) or non-empty explicit allow-list (zero runtime
+ *    `has_ethical_wall` fallback, `R885`) -> hidden unless `hasRestrictedAccessExpr` is `TRUE`,
+ *    or viewer matches non-empty `allowJson` (or canonical named participants when `allowJson` is empty, `R899`).
+ */
+export function buildMatterHiddenFromViewerSql(
+  alias = 'm',
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+): string {
+  const v = `$${viewerParamIndex}::text`;
+  const allowJson = buildMatterExplicitAllowJsonSql(alias);
+  const hasRestrictedSql = toSqlBooleanExpr(hasRestrictedAccessExpr);
+  const namedParticipantSql = buildMatterNamedParticipantSqlCondition(alias, v);
+
+  return `(
+    ${buildMatterBarrierHiddenSql(alias, viewerParamIndex)}
+    OR (
+      NOT (COALESCE(${hasRestrictedSql}, FALSE) = TRUE)
+      AND (
+        ${alias}.is_staff_matter = TRUE
+        OR jsonb_array_length(${allowJson}) > 0
+      )
+      AND (
+        CASE
+          WHEN jsonb_array_length(${allowJson}) > 0
+            THEN NOT (${v} <> '' AND COALESCE(${allowJson} ? ${v}, FALSE))
+          ELSE NOT (
+            ${v} <> ''
+            AND ${namedParticipantSql}
+          )
+        END
+      )
+    )
+  )`;
+}
+
+export function buildEnquiryDraftOnlySqlPredicate(
+  viewerParamIndex = 2,
+  alias = 'e',
+): string {
+  const v = `$${viewerParamIndex}::text`;
+  return `(
+    ${alias}.status <> 'Draft'
+    OR (
+      ${v} <> ''
+      AND (
+        COALESCE(${alias}.created_by_id = ${v}, FALSE)
+        OR COALESCE(${alias}.taken_by_id = ${v}, FALSE)
+      )
+    )
+  )`;
+}
+
+export function buildQuoteDraftOnlySqlPredicate(
+  viewerParamIndex = 2,
+  alias = 'q',
+): string {
+  return `(
+    NOT EXISTS (
+      SELECT 1 FROM public.enquiries e_qd
+      WHERE e_qd.tenant_id = ${alias}.tenant_id
+        AND e_qd.id = ${alias}.source_enquiry_id
+        AND NOT ${buildEnquiryDraftOnlySqlPredicate(viewerParamIndex, 'e_qd')}
+    )
+  )`;
+}
+
+export function buildEnquiryVisibleSqlPredicate(
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+  alias = 'e',
+): string {
+  return `(
+    ${buildEnquiryDraftOnlySqlPredicate(viewerParamIndex, alias)}
+    AND NOT EXISTS (
+      SELECT 1 FROM public.matters m_enq
+      WHERE m_enq.tenant_id = ${alias}.tenant_id
+        AND (m_enq.id = ${alias}.converted_matter_id OR m_enq.source_enquiry_id = ${alias}.id)
+        AND ${buildMatterHiddenFromViewerSql('m_enq', viewerParamIndex, hasRestrictedAccessExpr)}
+    )
+  )`;
+}
+
+export function buildQuoteVisibleSqlPredicate(
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+  alias = 'q',
+): string {
+  return `(
+    NOT EXISTS (
+      SELECT 1 FROM public.matters m_q
+      WHERE m_q.tenant_id = ${alias}.tenant_id
+        AND (m_q.id = ${alias}.converted_matter_id OR m_q.source_quote_id = ${alias}.id)
+        AND ${buildMatterHiddenFromViewerSql('m_q', viewerParamIndex, hasRestrictedAccessExpr)}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.enquiries e_q
+      WHERE e_q.tenant_id = ${alias}.tenant_id
+        AND e_q.id = ${alias}.source_enquiry_id
+        AND NOT ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'e_q')}
+    )
+  )`;
+}
+
+export function buildLinkedKeyDateInaccessibleSql(
+  kdAlias: string,
+  matterAlias: string,
+  enqAlias: string,
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+): string {
+  return `(
+    (${kdAlias}.matter_id IS NOT NULL AND ${matterAlias}.id IS NOT NULL AND ${buildMatterHiddenFromViewerSql(matterAlias, viewerParamIndex, hasRestrictedAccessExpr)})
+    OR (
+      ${enqAlias}.id IS NOT NULL
+      AND NOT ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, enqAlias)}
+    )
+  )`;
+}
+
+export function buildTaskVisibleSqlPredicate(
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+  alias = 't',
+): string {
+  return `(
+    (
+      ${alias}.linked_key_date_id IS NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM public.key_dates kd_t
+        LEFT JOIN public.matters km_t
+          ON km_t.tenant_id = kd_t.tenant_id AND km_t.id = kd_t.matter_id
+        LEFT JOIN public.enquiries ke_t
+          ON ke_t.tenant_id = kd_t.tenant_id AND ke_t.id = kd_t.enquiry_id
+        WHERE kd_t.tenant_id = ${alias}.tenant_id
+          AND kd_t.id = ${alias}.linked_key_date_id
+          AND ${buildLinkedKeyDateInaccessibleSql('kd_t', 'km_t', 'ke_t', viewerParamIndex, hasRestrictedAccessExpr)}
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.task_linked_records tlr
+      JOIN public.key_dates kdl
+        ON kdl.tenant_id = tlr.tenant_id
+       AND kdl.id = tlr.record_id
+      LEFT JOIN public.matters kml
+        ON kml.tenant_id = kdl.tenant_id AND kml.id = kdl.matter_id
+      LEFT JOIN public.enquiries kel
+        ON kel.tenant_id = kdl.tenant_id AND kel.id = kdl.enquiry_id
+      WHERE tlr.tenant_id = ${alias}.tenant_id
+        AND tlr.task_id = ${alias}.id
+        AND tlr.record_type = 'key_date'
+        AND ${buildLinkedKeyDateInaccessibleSql('kdl', 'kml', 'kel', viewerParamIndex, hasRestrictedAccessExpr)}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.task_linked_records tlr
+      JOIN public.matters m_tl
+        ON m_tl.tenant_id = tlr.tenant_id
+       AND m_tl.id = tlr.record_id
+      WHERE tlr.tenant_id = ${alias}.tenant_id
+        AND tlr.task_id = ${alias}.id
+        AND tlr.record_type = 'matter'
+        AND ${buildMatterHiddenFromViewerSql('m_tl', viewerParamIndex, hasRestrictedAccessExpr)}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.task_linked_records tlr
+      JOIN public.enquiries e_tl
+        ON e_tl.tenant_id = tlr.tenant_id
+       AND e_tl.id = tlr.record_id
+      WHERE tlr.tenant_id = ${alias}.tenant_id
+        AND tlr.task_id = ${alias}.id
+        AND tlr.record_type = 'enquiry'
+        AND NOT ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'e_tl')}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.task_linked_records tlr
+      JOIN public.quotes q_tl
+        ON q_tl.tenant_id = tlr.tenant_id
+       AND q_tl.id = tlr.record_id
+      WHERE tlr.tenant_id = ${alias}.tenant_id
+        AND tlr.task_id = ${alias}.id
+        AND tlr.record_type = 'quote'
+        AND NOT ${buildQuoteVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'q_tl')}
+    )
+  )`;
+}
+
+export function buildSignOffVisibleSqlPredicate(
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+  alias = 's',
+): string {
+  return `(
+    ${alias}.matter_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM public.matters m_so
+      WHERE m_so.tenant_id = ${alias}.tenant_id
+        AND m_so.id = ${alias}.matter_id
+        AND ${buildMatterHiddenFromViewerSql('m_so', viewerParamIndex, hasRestrictedAccessExpr)}
+    )
+  )`;
+}
+
+export function buildRegisterRecordVisibleSqlPredicate(
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+  alias = 'r',
+): string {
+  return `(
+    ${alias}.matter_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM public.matters m_rr
+      WHERE m_rr.tenant_id = ${alias}.tenant_id
+        AND m_rr.id = ${alias}.matter_id
+        AND ${buildMatterHiddenFromViewerSql('m_rr', viewerParamIndex, hasRestrictedAccessExpr)}
+    )
+  )`;
+}

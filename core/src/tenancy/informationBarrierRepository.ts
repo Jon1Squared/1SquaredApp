@@ -1354,7 +1354,23 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
         ) {
           await tx.query(
             `UPDATE public.matters
-                SET restricted_access_user_ids_json = '[]'::jsonb
+                SET restricted_access_user_ids_json = '[]'::jsonb,
+                    opening_record_json = CASE
+                      WHEN COALESCE(opening_record_json, '{}'::jsonb) ? 'hasRestrictedAccessUserIds'
+                        OR COALESCE(opening_record_json, '{}'::jsonb) ? 'restrictedAccessUserIdsFallback'
+                        THEN jsonb_set(
+                          jsonb_set(
+                            COALESCE(opening_record_json, '{}'::jsonb),
+                            '{hasRestrictedAccessUserIds}',
+                            'false'::jsonb,
+                            true
+                          ),
+                          '{restrictedAccessUserIdsFallback}',
+                          '[]'::jsonb,
+                          true
+                        )
+                      ELSE opening_record_json
+                    END
               WHERE tenant_id = $1
                 AND id = $2`,
             [ctx.tenantId, m.id],

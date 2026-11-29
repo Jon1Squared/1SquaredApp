@@ -17679,12 +17679,15 @@ async function finalizeEnquiryConversionToMatter(
         writeAudit(store, rest);
       }
 
-      for (const carriedKd of carried) {
-        const expectedVersion = existingVersionById.get(carriedKd.id) ?? null;
-        const savedKd = await keyDateRepo.putKeyDate(ctx, carriedKd, {
-          expectedVersion,
-        });
-        carriedKd.version = savedKd.version;
+      if (carried.length > 0) {
+        const [convPeople, convRbac] = await Promise.all([loadStaffPeople(ctx), loadEffectiveTenantRbacConfig(ctx)]);
+        const convActor = convPeople.find((p) => p.id === byId) ?? null;
+        const convRestricted = convActor ? hasPersonPermission(convActor, 'matter:restricted:access', { allPeople: convPeople, teams, config: { rbac: convRbac }, tenantId: ctx.tenantId }) : false;
+        for (const carriedKd of carried) {
+          const expectedVersion = existingVersionById.get(carriedKd.id) ?? null;
+          const savedKd = await keyDateRepo.putKeyDate(ctx, carriedKd, { expectedVersion, hasRestrictedMatterAccess: convRestricted });
+          carriedKd.version = savedKd.version;
+        }
       }
     });
   }
@@ -25654,6 +25657,7 @@ async function resolveKeyDatesActorAndData(
   teams: Team[];
   rbacOptions: ResolvePersonPermissionsOptions;
   personRbacOptions: ResolvePersonPermissionsOptions;
+  hasRestrictedMatterAccess: boolean;
 } | null> {
   if (!byId || !byId.trim()) return null;
   let prelimCtx: TenantContext;
@@ -25699,6 +25703,7 @@ async function resolveKeyDatesActorAndData(
       teams,
       rbacOptions: baseRbacOptions,
       personRbacOptions,
+      hasRestrictedMatterAccess: false,
     };
   }
   const ctx = resolveDefaultServiceTenantContext(store, actor.id, {
@@ -25710,6 +25715,7 @@ async function resolveKeyDatesActorAndData(
     tokenRolesActorId: actor.id,
     tenantId: ctx.tenantId,
   };
+  const hasRestrictedMatterAccess = hasPersonPermission(actor, 'matter:restricted:access', finalRbacOptions);
   let matters: Matter[] = [];
   if (options?.matterId?.trim()) {
     const m = await getMatterRepository().getMatterById<Matter>(
@@ -25719,14 +25725,9 @@ async function resolveKeyDatesActorAndData(
     );
     if (m) matters = [m];
   } else if (options?.includeVisibleMatters) {
-    const hasRestrictedAccess = hasPersonPermission(
-      actor,
-      'matter:restricted:access',
-      finalRbacOptions,
-    );
     matters = await getMatterRepository().listVisibleMatters<Matter>(ctx, {
       viewerId: actor.id,
-      hasRestrictedMatterAccess: hasRestrictedAccess,
+      hasRestrictedMatterAccess,
     });
   }
   return {
@@ -25736,10 +25737,8 @@ async function resolveKeyDatesActorAndData(
     matters,
     teams,
     rbacOptions: finalRbacOptions,
-    personRbacOptions: {
-      ...personRbacOptions,
-      tenantId: ctx.tenantId,
-    },
+    personRbacOptions: { ...personRbacOptions, tenantId: ctx.tenantId },
+    hasRestrictedMatterAccess,
   };
 }
 
@@ -25802,6 +25801,7 @@ async function runPostCommitKeyDateCalendarSync(params: {
   items: Array<{ keyDate: KeyDate; matter: Matter | null; enquiry: Enquiry | null }>;
   adapter?: GraphCalendarAdapter;
   leaseTtlMs?: number;
+  hasRestrictedMatterAccess?: boolean;
 }): Promise<{ calendarSyncWarning?: string }> {
   if (params.items.length === 0) return {};
   const keyDateRepo = getKeyDateRepository();
@@ -25860,10 +25860,7 @@ async function runPostCommitKeyDateCalendarSync(params: {
             params.ctx,
             async () => {
               const { keyDate: latestKd, calendarSync: latestSync } =
-                await keyDateRepo.readKeyDateAndCalendarSyncForUpdate(
-                  params.ctx,
-                  keyDateId,
-                );
+                await keyDateRepo.readKeyDateAndCalendarSyncForUpdate(params.ctx, keyDateId, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
               if (!latestKd) {
                 return { status: 'missing' as const };
               }
@@ -25891,10 +25888,7 @@ async function runPostCommitKeyDateCalendarSync(params: {
                 leaseToken: myLeaseToken,
                 leaseExpiresAt,
               };
-              const savedClaim = await keyDateRepo.putCalendarSync(
-                params.ctx,
-                claimedSync,
-              );
+              const savedClaim = await keyDateRepo.putCalendarSync(params.ctx, claimedSync, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
 
               const [latestMatter, latestEnquiry, latestConfig] = await Promise.all([
                 latestKd.matterId
@@ -25994,10 +25988,7 @@ async function runPostCommitKeyDateCalendarSync(params: {
         // Short TX 2 (R607, R627): verify lease ownership & key date version before committing sync state
         const tx2Result = await keyDateRepo.withTenantTransaction(params.ctx, async () => {
           const { keyDate: recheckedKd, calendarSync: currentDbSync } =
-            await keyDateRepo.readKeyDateAndCalendarSyncForUpdate(
-              params.ctx,
-              keyDateId,
-            );
+            await keyDateRepo.readKeyDateAndCalendarSyncForUpdate(params.ctx, keyDateId, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
           if (!recheckedKd) {
             return {
               action: 'done' as const,
@@ -26030,7 +26021,7 @@ async function runPostCommitKeyDateCalendarSync(params: {
               ...(updatedSync.lastError ? { lastError: updatedSync.lastError } : {}),
               attempts: updatedSync.attempts,
             };
-            await keyDateRepo.putCalendarSync(params.ctx, committedSync);
+            await keyDateRepo.putCalendarSync(params.ctx, committedSync, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
             return {
               action: 'done' as const,
               finalSync: committedSync,
@@ -26077,7 +26068,7 @@ async function runPostCommitKeyDateCalendarSync(params: {
                   leaseExpiresAt: new Date(Date.now() + leaseTtlMs).toISOString(),
                 }),
           };
-          await keyDateRepo.putCalendarSync(params.ctx, skewedSync);
+          await keyDateRepo.putCalendarSync(params.ctx, skewedSync, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
           return {
             action: isFinalAttempt ? ('failed' as const) : ('retry' as const),
             finalSync: skewedSync,
@@ -26115,26 +26106,10 @@ async function runPostCommitKeyDateCalendarSync(params: {
         let recordedAttempts = attempt;
         try {
           if (claimedLeaseInTx1) {
-            const existingFailed = await keyDateRepo.getCalendarSync(
-              params.ctx,
-              keyDateId,
-            );
+            const existingFailed = await keyDateRepo.getCalendarSync(params.ctx, keyDateId, params.ctx.actorId, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
             if (!existingFailed?.leaseToken || existingFailed.leaseToken === myLeaseToken) {
               recordedAttempts = (existingFailed?.attempts ?? 0) + 1;
-              await keyDateRepo.putCalendarSync(
-                params.ctx,
-                {
-                  keyDateId,
-                  state: 'failed',
-                  externalEvents:
-                    existingFailed?.externalEvents ?? observedExternalEvents,
-                  ...(existingFailed?.lastSyncedAt
-                    ? { lastSyncedAt: existingFailed.lastSyncedAt }
-                    : {}),
-                  lastError: redacted,
-                  attempts: recordedAttempts,
-                },
-              );
+              await keyDateRepo.putCalendarSync(params.ctx, { keyDateId, state: 'failed', externalEvents: existingFailed?.externalEvents ?? observedExternalEvents, ...(existingFailed?.lastSyncedAt ? { lastSyncedAt: existingFailed.lastSyncedAt } : {}), lastError: redacted, attempts: recordedAttempts }, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
             }
           }
         } catch {
@@ -26208,6 +26183,7 @@ async function loadKeyDateReminderTasks(
 
 async function commitKeyDateDomainWritesInPostgres(params: {
   ctx: TenantContext;
+  hasRestrictedMatterAccess?: boolean;
   keyDatesToUpsert?: readonly KeyDate[];
   expectedVersionsById?: ReadonlyMap<string, number | null>;
   notApplicableToUpsert?: readonly KeyDateNotApplicable[];
@@ -26259,19 +26235,17 @@ async function commitKeyDateDomainWritesInPostgres(params: {
           `KEY_DATE_VALIDATION_ERROR: commitKeyDateDomainWritesInPostgres requires expectedVersion for KeyDate "${kd.id}".`,
         );
       }
-      const savedKd = await keyDateRepo.putKeyDate(params.ctx, kd, {
-        expectedVersion,
-      });
+      const savedKd = await keyDateRepo.putKeyDate(params.ctx, kd, { expectedVersion, hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
       kd.version = savedKd.version;
     }
     for (const na of params.notApplicableToUpsert ?? []) {
-      await keyDateRepo.putNotApplicable(params.ctx, na);
+      await keyDateRepo.putNotApplicable(params.ctx, na, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
     }
     for (const rs of params.reminderStatesToUpsert ?? []) {
-      await keyDateRepo.putReminderState(params.ctx, rs);
+      await keyDateRepo.putReminderState(params.ctx, rs, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
     }
     for (const cs of params.calendarSyncsToUpsert ?? []) {
-      await keyDateRepo.putCalendarSync(params.ctx, cs);
+      await keyDateRepo.putCalendarSync(params.ctx, cs, { hasRestrictedMatterAccess: params.hasRestrictedMatterAccess });
     }
     if (params.auditEntries.length > 0) {
       const auditInputs: FirmAuditEntryInput[] = params.auditEntries.map((a) => ({
@@ -26317,7 +26291,7 @@ export async function getMatterKeyDatesSnapshot(
       canVerifyByKeyDateId: {},
     };
   }
-  const { ctx, actor: user, people, matters, teams, rbacOptions } = resolved;
+  const { ctx, actor: user, people, matters, teams, rbacOptions, hasRestrictedMatterAccess } = resolved;
   const config = await getKeyDatesConfig({ ctx, userId: user.id });
   if (
     !hasKeyDatePermission(user, 'keydate:view', {
@@ -26347,13 +26321,13 @@ export async function getMatterKeyDatesSnapshot(
   }
   const keyDateRepo = getKeyDateRepository();
   const [keyDates, keyDateNotApplicable] = await Promise.all([
-    keyDateRepo.listKeyDatesForMatter(ctx, matter.id, user.id),
-    keyDateRepo.listNotApplicableForMatter(ctx, matter.id, user.id),
+    keyDateRepo.listKeyDatesForMatter(ctx, matter.id, user.id, { hasRestrictedMatterAccess }),
+    keyDateRepo.listNotApplicableForMatter(ctx, matter.id, user.id, { hasRestrictedMatterAccess }),
   ]);
   const keyDateIds = keyDates.map((kd) => kd.id);
   const [keyDateReminderStates, keyDateCalendarSyncs] = await Promise.all([
-    keyDateRepo.listReminderStatesForKeyDateIds(ctx, keyDateIds, user.id),
-    keyDateRepo.listCalendarSyncsForKeyDateIds(ctx, keyDateIds, user.id),
+    keyDateRepo.listReminderStatesForKeyDateIds(ctx, keyDateIds, { viewerId: user.id, hasRestrictedMatterAccess }),
+    keyDateRepo.listCalendarSyncsForKeyDateIds(ctx, keyDateIds, { viewerId: user.id, hasRestrictedMatterAccess }),
   ]);
   const canVerifyByKeyDateId: Record<
     string,
@@ -26483,7 +26457,7 @@ export async function createOrProposeKeyDateRecord(
             error: `Unknown or unauthenticated user "${byId}".`,
           };
         }
-        const { ctx, actor, people, matters, teams, rbacOptions, personRbacOptions } = resolved;
+        const { ctx, actor, people, matters, teams, rbacOptions, personRbacOptions, hasRestrictedMatterAccess } = resolved;
         const config = await getKeyDatesConfig({ ctx, userId: actor.id });
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
@@ -26567,7 +26541,7 @@ export async function createOrProposeKeyDateRecord(
 
         if (kd.status === 'confirmed') {
           const existingNaForMatter = kd.matterId
-            ? await keyDateRepo.listNotApplicableForMatter(ctx, kd.matterId, actor.id)
+            ? await keyDateRepo.listNotApplicableForMatter(ctx, kd.matterId, actor.id, { hasRestrictedMatterAccess })
             : [];
           const isMarkedNotApplicable = existingNaForMatter.some(
             (na) => na.keyDateTypeId === kd.keyDateTypeId && Boolean(na.reason?.trim()),
@@ -26610,6 +26584,7 @@ export async function createOrProposeKeyDateRecord(
 
         await commitKeyDateDomainWritesInPostgres({
           ctx,
+          hasRestrictedMatterAccess,
           keyDatesToUpsert: [kd],
           expectedVersionsById: new Map([[kd.id, null]]),
           reminderStatesToUpsert: reminderStatesWorking,
@@ -26623,6 +26598,7 @@ export async function createOrProposeKeyDateRecord(
           keyDate: kd,
           postCommitSync: {
             ctx,
+            hasRestrictedMatterAccess,
             config,
             nowIso,
             existingSyncs: [] as KeyDateCalendarSync[],
@@ -26680,7 +26656,7 @@ export async function proposeProvisionalKeyDateRecord(
             error: `Unknown or unauthenticated user "${byId}".`,
           };
         }
-        const { ctx, actor, people, matters, teams, rbacOptions, personRbacOptions } = resolved;
+        const { ctx, actor, people, matters, teams, rbacOptions, personRbacOptions, hasRestrictedMatterAccess } = resolved;
         const config = await getKeyDatesConfig({ ctx, userId: actor.id });
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
@@ -26727,17 +26703,17 @@ export async function proposeProvisionalKeyDateRecord(
           nextAuditId: () => `AU-PENDING-${++pendingIdx}`,
         });
 
-        const existingReminder = await keyDateRepo.getReminderState(ctx, kd.id, actor.id);
+        const existingReminder = await keyDateRepo.getReminderState(ctx, kd.id, actor.id, { hasRestrictedMatterAccess });
         const reminderStatesWorking: KeyDateReminderState[] = existingReminder
           ? [existingReminder]
           : [];
-        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, actor.id);
+        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, actor.id, { hasRestrictedMatterAccess });
 
         let changedTasks: Task[] = [];
         let deletedTaskIds: string[] = [];
         if (kd.status === 'confirmed') {
           const existingNaForMatter = kd.matterId
-            ? await keyDateRepo.listNotApplicableForMatter(ctx, kd.matterId, actor.id)
+            ? await keyDateRepo.listNotApplicableForMatter(ctx, kd.matterId, actor.id, { hasRestrictedMatterAccess })
             : [];
           const isMarkedNotApplicable = existingNaForMatter.some(
             (na) => na.keyDateTypeId === kd.keyDateTypeId && Boolean(na.reason?.trim()),
@@ -26780,6 +26756,7 @@ export async function proposeProvisionalKeyDateRecord(
 
         await commitKeyDateDomainWritesInPostgres({
           ctx,
+          hasRestrictedMatterAccess,
           keyDatesToUpsert: [kd],
           expectedVersionsById: new Map([[kd.id, expectedVersion]]),
           reminderStatesToUpsert: reminderStatesWorking,
@@ -26793,6 +26770,7 @@ export async function proposeProvisionalKeyDateRecord(
           keyDate: kd,
           postCommitSync: {
             ctx,
+            hasRestrictedMatterAccess,
             config,
             nowIso,
             existingSyncs: existingSync ? [existingSync] : [],
@@ -26834,9 +26812,16 @@ async function loadKeyDateForActorOrClassifyError(
   options?: { forUpdate?: boolean },
 ): Promise<{ kd: KeyDate | null; error?: string; matter: Matter | null; enquiry: Enquiry | null }> {
   const keyDateRepo = getKeyDateRepository();
+  const effectiveRbacOptions: ResolvePersonPermissionsOptions = rbacOptions ?? {
+    allPeople: people,
+    teams,
+    config: { rbac: await loadEffectiveTenantRbacConfig(ctx) },
+    tenantId: ctx.tenantId,
+  };
+  const hasRestrictedMatterAccess = hasPersonPermission(actor, 'matter:restricted:access', effectiveRbacOptions);
   const kd = options?.forUpdate
-    ? await keyDateRepo.getKeyDateByIdForUpdate(ctx, keyDateId, actor.id)
-    : await keyDateRepo.getKeyDateById(ctx, keyDateId, actor.id);
+    ? await keyDateRepo.getKeyDateByIdForUpdate(ctx, keyDateId, actor.id, { hasRestrictedMatterAccess })
+    : await keyDateRepo.getKeyDateById(ctx, keyDateId, actor.id, { hasRestrictedMatterAccess });
   if (!kd) {
     // Distinguish missing key date vs restricted/orphan matter key date (R30, R82):
     const probeExists = await keyDateRepo.withTenantReadTransaction(ctx, async (tx) => {
@@ -26862,12 +26847,6 @@ async function loadKeyDateForActorOrClassifyError(
         includeRestricted: true,
       })
     : null;
-  const effectiveRbacOptions: ResolvePersonPermissionsOptions = rbacOptions ?? {
-    allPeople: people,
-    teams,
-    config: { rbac: await loadEffectiveTenantRbacConfig(ctx) },
-    tenantId: ctx.tenantId,
-  };
   if (
     kd.matterId &&
     (!matter ||
@@ -26956,11 +26935,6 @@ export async function verifyProposedKeyDateRecord(
           nextAuditId: () => `AU-PENDING-${++pendingIdx}`,
         });
 
-        const verifierHasRestrictedAccess = hasPersonPermission(
-          verifier,
-          'matter:restricted:access',
-          rbacOptions,
-        );
         const targetReminderKeyDateIds = [kd.id, kd.supersedesKeyDateId].filter(
           (id): id is string => Boolean(id),
         );
@@ -26970,10 +26944,10 @@ export async function verifyProposedKeyDateRecord(
             targetReminderKeyDateIds,
             {
               viewerId: verifier.id,
-              hasRestrictedMatterAccess: verifierHasRestrictedAccess,
+              hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess,
             },
           );
-        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, verifier.id);
+        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, verifier.id, { hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess });
 
         const storeTasks = await loadKeyDateReminderTasks(
           ctx,
@@ -26984,7 +26958,7 @@ export async function verifyProposedKeyDateRecord(
           storeTasks.map((t) => [t.id, JSON.stringify(t)]),
         );
         const existingNaForMatter = kd.matterId
-          ? await keyDateRepo.listNotApplicableForMatter(ctx, kd.matterId, verifier.id)
+          ? await keyDateRepo.listNotApplicableForMatter(ctx, kd.matterId, verifier.id, { hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess })
           : [];
         const isMarkedNotApplicable = existingNaForMatter.some(
           (na) => na.keyDateTypeId === kd.keyDateTypeId && Boolean(na.reason?.trim()),
@@ -27024,6 +26998,7 @@ export async function verifyProposedKeyDateRecord(
 
         await commitKeyDateDomainWritesInPostgres({
           ctx,
+          hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess,
           keyDatesToUpsert: [kd],
           expectedVersionsById: new Map([[kd.id, expectedVersion]]),
           reminderStatesToUpsert: targetReminders,
@@ -27037,6 +27012,7 @@ export async function verifyProposedKeyDateRecord(
           keyDate: kd,
           postCommitSync: {
             ctx,
+            hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess,
             config,
             nowIso,
             existingSyncs: existingSync ? [existingSync] : [],
@@ -27083,7 +27059,7 @@ export async function rejectProposedKeyDateRecord(
       if (!resolved || !resolved.actor) {
         return { ok: false, error: `Unknown or unauthenticated user "${byId}".` };
       }
-      const { ctx, actor: verifier, people, matters, teams, rbacOptions } = resolved;
+      const { ctx, actor: verifier, people, matters, teams, rbacOptions, hasRestrictedMatterAccess } = resolved;
       const config = await getKeyDatesConfig({ ctx, userId: verifier.id });
       const disabledErr = assertKeyDatesModuleEnabled(config);
       if (disabledErr) return disabledErr;
@@ -27122,6 +27098,7 @@ export async function rejectProposedKeyDateRecord(
 
       await commitKeyDateDomainWritesInPostgres({
         ctx,
+        hasRestrictedMatterAccess,
         keyDatesToUpsert: [kd],
         expectedVersionsById: new Map([[kd.id, expectedVersion]]),
         auditEntries: stagedAudit,
@@ -27252,27 +27229,18 @@ export async function supersedeConfirmedKeyDateRecord(
           nextAuditId: () => `AU-PENDING-${++pendingIdx}`,
         });
 
-        const actorHasRestrictedAccess = hasPersonPermission(
-          actor,
-          'matter:restricted:access',
-          rbacOptions,
-        );
         const reminderStatesWorking =
           await keyDateRepo.listReminderStatesForKeyDateIds(
             ctx,
             [supersededKeyDate.id, replacementKeyDate.id],
             {
               viewerId: actor.id,
-              hasRestrictedMatterAccess: actorHasRestrictedAccess,
+              hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess,
             },
           );
-        const existingSync = await keyDateRepo.getCalendarSync(
-          ctx,
-          supersededKeyDate.id,
-          actor.id,
-        );
+        const existingSync = await keyDateRepo.getCalendarSync(ctx, supersededKeyDate.id, actor.id, { hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess });
         const existingNaForMatter = existing.matterId
-          ? await keyDateRepo.listNotApplicableForMatter(ctx, existing.matterId, actor.id)
+          ? await keyDateRepo.listNotApplicableForMatter(ctx, existing.matterId, actor.id, { hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess })
           : [];
         const isMarkedNotApplicable = existingNaForMatter.some(
           (na) => na.keyDateTypeId === existing.keyDateTypeId && Boolean(na.reason?.trim()),
@@ -27355,17 +27323,9 @@ export async function supersedeConfirmedKeyDateRecord(
 
         // Insert replacement first (version 1, referencing existing supersededKeyDate.id),
         // then update supersededKeyDate ONCE (+1 version, referencing replacementKeyDate.id) (R610).
-        const savedReplacement = await keyDateRepo.putKeyDate(
-          ctx,
-          replacementKeyDate,
-          { expectedVersion: null },
-        );
+        const savedReplacement = await keyDateRepo.putKeyDate(ctx, replacementKeyDate, { expectedVersion: null, hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess });
         replacementKeyDate.version = savedReplacement.version;
-        const savedSuperseded = await keyDateRepo.putKeyDate(
-          ctx,
-          supersededKeyDate,
-          { expectedVersion: expectedSupersededVersion },
-        );
+        const savedSuperseded = await keyDateRepo.putKeyDate(ctx, supersededKeyDate, { expectedVersion: expectedSupersededVersion, hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess });
         supersededKeyDate.version = savedSuperseded.version;
 
         if (!reminderStatesWorking.some((rs) => rs.keyDateId === supersededKeyDate.id)) {
@@ -27376,7 +27336,7 @@ export async function supersedeConfirmedKeyDateRecord(
             rs.keyDateId === replacementKeyDate.id ||
             rs.keyDateId === supersededKeyDate.id
           ) {
-            await keyDateRepo.putReminderState(ctx, rs);
+            await keyDateRepo.putReminderState(ctx, rs, { hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess });
           }
         }
         const auditInputs: FirmAuditEntryInput[] = stagedAudit.map((a) => ({
@@ -27399,6 +27359,7 @@ export async function supersedeConfirmedKeyDateRecord(
           replacementKeyDate,
           postCommitSync: {
             ctx,
+            hasRestrictedMatterAccess: resolved.hasRestrictedMatterAccess,
             config,
             nowIso,
             existingSyncs: existingSync ? [existingSync] : [],
@@ -27465,7 +27426,7 @@ export async function resolveKeyDateOutcomeRecord(
             error: `Unknown or unauthenticated user "${byId}".`,
           };
         }
-        const { ctx, actor, people, matters, teams, rbacOptions } = resolved;
+        const { ctx, actor, people, matters, teams, rbacOptions, hasRestrictedMatterAccess } = resolved;
         const config = await getKeyDatesConfig({ ctx, userId: actor.id });
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
@@ -27504,9 +27465,9 @@ export async function resolveKeyDateOutcomeRecord(
           nextAuditId: () => `AU-PENDING-${++pendingIdx}`,
         });
 
-        const existingReminder = await keyDateRepo.getReminderState(ctx, kd.id, actor.id);
+        const existingReminder = await keyDateRepo.getReminderState(ctx, kd.id, actor.id, { hasRestrictedMatterAccess });
         const reminderStatesWorking = existingReminder ? [existingReminder] : [];
-        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, actor.id);
+        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, actor.id, { hasRestrictedMatterAccess });
 
         const storeTasks = await loadKeyDateReminderTasks(
           ctx,
@@ -27531,6 +27492,7 @@ export async function resolveKeyDateOutcomeRecord(
 
         await commitKeyDateDomainWritesInPostgres({
           ctx,
+          hasRestrictedMatterAccess,
           keyDatesToUpsert: [kd],
           expectedVersionsById: new Map([[kd.id, expectedVersion]]),
           reminderStatesToUpsert: reminderStatesWorking,
@@ -27543,6 +27505,7 @@ export async function resolveKeyDateOutcomeRecord(
           keyDate: kd,
           postCommitSync: {
             ctx,
+            hasRestrictedMatterAccess,
             config,
             nowIso,
             existingSyncs: existingSync ? [existingSync] : [],
@@ -27605,7 +27568,7 @@ export async function reassignKeyDateTeamRecord(
             error: `Unknown or unauthenticated user "${byId}".`,
           };
         }
-        const { ctx, actor, people, matters, teams, rbacOptions } = resolved;
+        const { ctx, actor, people, matters, teams, rbacOptions, hasRestrictedMatterAccess } = resolved;
         const config = await getKeyDatesConfig({ ctx, userId: actor.id });
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
@@ -27630,7 +27593,7 @@ export async function reassignKeyDateTeamRecord(
         const stagedAudit: AuditEntry[] = [];
         let pendingIdx = 0;
 
-        const existingReminder = await keyDateRepo.getReminderState(ctx, kd.id, actor.id);
+        const existingReminder = await keyDateRepo.getReminderState(ctx, kd.id, actor.id, { hasRestrictedMatterAccess });
         const storeTasks = await loadKeyDateReminderTasks(
           ctx,
           [kd.id],
@@ -27657,7 +27620,7 @@ export async function reassignKeyDateTeamRecord(
           nextAuditId: () => `AU-PENDING-${++pendingIdx}`,
         });
 
-        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, actor.id);
+        const existingSync = await keyDateRepo.getCalendarSync(ctx, kd.id, actor.id, { hasRestrictedMatterAccess });
 
         const changedTasks = storeTasks.filter(
           (t) => beforeTaskJsonById.get(t.id) !== JSON.stringify(t),
@@ -27665,6 +27628,7 @@ export async function reassignKeyDateTeamRecord(
 
         await commitKeyDateDomainWritesInPostgres({
           ctx,
+          hasRestrictedMatterAccess,
           keyDatesToUpsert: [kd],
           expectedVersionsById: new Map([[kd.id, expectedVersion]]),
           tasksToUpsert: changedTasks,
@@ -27676,6 +27640,7 @@ export async function reassignKeyDateTeamRecord(
           keyDate: kd,
           postCommitSync: {
             ctx,
+            hasRestrictedMatterAccess,
             config,
             nowIso,
             existingSyncs: existingSync ? [existingSync] : [],
@@ -27727,7 +27692,7 @@ export async function recordKeyDateNotApplicableRecord(
       if (!resolved || !resolved.actor) {
         return { ok: false, error: `Unknown or unauthenticated user "${byId}".` };
       }
-      const { ctx, actor, people, matters, teams, rbacOptions } = resolved;
+      const { ctx, actor, people, matters, teams, rbacOptions, hasRestrictedMatterAccess } = resolved;
       const config = await getKeyDatesConfig({ ctx, userId: actor.id });
       const disabledErr = assertKeyDatesModuleEnabled(config);
       if (disabledErr) return disabledErr;
@@ -27743,11 +27708,7 @@ export async function recordKeyDateNotApplicableRecord(
         keyDateTypeId: input.keyDateTypeId,
       });
 
-      const existingNaList = await keyDateRepo.listNotApplicableForMatter(
-        ctx,
-        matter.id,
-        actor.id,
-      );
+      const existingNaList = await keyDateRepo.listNotApplicableForMatter(ctx, matter.id, actor.id, { hasRestrictedMatterAccess });
       const nowIso = new Date().toISOString();
       const stagedAudit: AuditEntry[] = [];
       let pendingIdx = 0;
@@ -27767,12 +27728,7 @@ export async function recordKeyDateNotApplicableRecord(
         nextAuditId: () => `AU-PENDING-${++pendingIdx}`,
       });
 
-      const matterKeyDates = await keyDateRepo.listKeyDatesForMatter(
-        ctx,
-        matter.id,
-        actor.id,
-        { forUpdate: true, keyDateTypeId: input.keyDateTypeId },
-      );
+      const matterKeyDates = await keyDateRepo.listKeyDatesForMatter(ctx, matter.id, actor.id, { forUpdate: true, keyDateTypeId: input.keyDateTypeId, hasRestrictedMatterAccess });
       const matchingKeyDateIds = matterKeyDates
         .filter((kd) => kd.keyDateTypeId === input.keyDateTypeId)
         .map((kd) => kd.id);
@@ -27793,6 +27749,7 @@ export async function recordKeyDateNotApplicableRecord(
 
       await commitKeyDateDomainWritesInPostgres({
         ctx,
+        hasRestrictedMatterAccess,
         notApplicableToUpsert: [rec],
         reminderStatesToDeleteKeyDateIds: matchingKeyDateIds,
         tasksToDeleteIds: deletedTaskIds,
@@ -27829,7 +27786,7 @@ export async function acknowledgeKeyDateReminderRecord(
       if (!resolved || !resolved.actor) {
         return { ok: false, error: `Unknown or unauthenticated user "${byId}".` };
       }
-      const { ctx, actor, people, matters, teams, rbacOptions, personRbacOptions } = resolved;
+      const { ctx, actor, people, matters, teams, rbacOptions, personRbacOptions, hasRestrictedMatterAccess } = resolved;
       const config = await getKeyDatesConfig({ ctx, userId: actor.id });
       const disabledErr = assertKeyDatesModuleEnabled(config);
       if (disabledErr) return disabledErr;
@@ -27879,11 +27836,7 @@ export async function acknowledgeKeyDateReminderRecord(
       }
 
       if (kd.matterId) {
-        const naList = await keyDateRepo.listNotApplicableForMatter(
-          ctx,
-          kd.matterId,
-          actor.id,
-        );
+        const naList = await keyDateRepo.listNotApplicableForMatter(ctx, kd.matterId, actor.id, { hasRestrictedMatterAccess });
         if (
           naList.some(
             (na) => na.keyDateTypeId === kd.keyDateTypeId && Boolean(na.reason?.trim()),
@@ -27910,12 +27863,7 @@ export async function acknowledgeKeyDateReminderRecord(
 
       const nowIso = new Date().toISOString();
       const todayIso = toIsoDate(new Date());
-      const existingReminder = await keyDateRepo.getReminderState(
-        ctx,
-        keyDateId,
-        actor.id,
-        { forUpdate: true },
-      );
+      const existingReminder = await keyDateRepo.getReminderState(ctx, keyDateId, actor.id, { forUpdate: true, hasRestrictedMatterAccess });
       const reminderStatesWorking: KeyDateReminderState[] = existingReminder
         ? [existingReminder]
         : [];
@@ -27966,6 +27914,7 @@ export async function acknowledgeKeyDateReminderRecord(
 
       await commitKeyDateDomainWritesInPostgres({
         ctx,
+        hasRestrictedMatterAccess,
         reminderStatesToUpsert: reminderStatesWorking,
         tasksToUpsert: changedTasks,
         tasksToDeleteIds: deletedTaskIds,
@@ -29057,25 +29006,18 @@ export async function queryKeyDatesTeamDiaryRecord(
     resolved = null;
   }
   if (!resolved || !resolved.actor) return [];
-  const { ctx, actor: viewer, people, matters, teams, rbacOptions } = resolved;
+  const { ctx, actor: viewer, people, matters, teams, rbacOptions, hasRestrictedMatterAccess } = resolved;
   const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
   const keyDateRepo = getKeyDateRepository();
   const intakeRepo = getIntakeQuoteRepository();
-  const hasRestrictedMatterAccess = hasPersonPermission(
-    viewer,
-    'matter:restricted:access',
-    rbacOptions,
-  );
   const [keyDates, enquiries] = await Promise.all([
-    keyDateRepo.listAllVisibleKeyDates(ctx, viewer.id),
-    intakeRepo.listVisibleEnquiries<Enquiry>(ctx, viewer.id, {
-      hasRestrictedMatterAccess,
-    }),
+    keyDateRepo.listAllVisibleKeyDates(ctx, viewer.id, { hasRestrictedMatterAccess }),
+    intakeRepo.listVisibleEnquiries<Enquiry>(ctx, viewer.id, { hasRestrictedMatterAccess }),
   ]);
   const reminderStates = await keyDateRepo.listReminderStatesForKeyDateIds(
     ctx,
     keyDates.map((kd) => kd.id),
-    viewer.id,
+    { viewerId: viewer.id, hasRestrictedMatterAccess },
   );
   const visibleMatters = matters.filter((m) =>
     canPersonAccessMatter(m, viewer.id, viewer, rbacOptions),
@@ -29109,7 +29051,7 @@ export async function getKeyDateExceptionsReportRecord(
     resolved = null;
   }
   if (!resolved || !resolved.actor) return [];
-  const { ctx, actor: viewer, people, matters, teams, rbacOptions } = resolved;
+  const { ctx, actor: viewer, people, matters, teams, rbacOptions, hasRestrictedMatterAccess } = resolved;
   const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
   const canConfigure = hasKeyDatePermission(viewer, 'keydate:configure', {
     config,
@@ -29119,9 +29061,7 @@ export async function getKeyDateExceptionsReportRecord(
   });
   const keyDateRepo = getKeyDateRepository();
   const [keyDates, values] = await Promise.all([
-    keyDateRepo.listKeyDatesForExceptionsReport(ctx, viewer.id, {
-      includeMissingMatterOrphans: canConfigure,
-    }),
+    keyDateRepo.listKeyDatesForExceptionsReport(ctx, viewer.id, { includeMissingMatterOrphans: canConfigure, hasRestrictedMatterAccess }),
     getCatalogueRepository().listAllChoiceValues<ChoiceValue>(ctx),
   ]);
   const visibleMatters = matters.filter((m) =>
@@ -29137,13 +29077,9 @@ export async function getKeyDateExceptionsReportRecord(
     ),
   );
   const [notApplicable, reminderStates, calendarSyncs] = await Promise.all([
-    keyDateRepo.listNotApplicableForMatterIds(
-      ctx,
-      exceptionMatterIds,
-      viewer.id,
-    ),
-    keyDateRepo.listReminderStatesForKeyDateIds(ctx, keyDateIds, viewer.id),
-    keyDateRepo.listCalendarSyncsForKeyDateIds(ctx, keyDateIds, viewer.id),
+    keyDateRepo.listNotApplicableForMatterIds(ctx, exceptionMatterIds, { viewerId: viewer.id, hasRestrictedMatterAccess }),
+    keyDateRepo.listReminderStatesForKeyDateIds(ctx, keyDateIds, { viewerId: viewer.id, hasRestrictedMatterAccess }),
+    keyDateRepo.listCalendarSyncsForKeyDateIds(ctx, keyDateIds, { viewerId: viewer.id, hasRestrictedMatterAccess }),
   ]);
   return computeKeyDateExceptions({
     viewer,
@@ -29733,12 +29669,8 @@ export async function updateMatterLifecycleStatusRecord(
           if (kdConfig.enabled) {
             const targetMatterTypeId =
               existing.matterTypeId || existing.practiceAreaId;
-            const matterKds =
-              await getKeyDateRepository().listKeyDatesForMatter(
-                ctx,
-                existing.id,
-                actorId,
-              );
+            const closeRestricted = hasPersonPermission(actingUser, 'matter:restricted:access', { allPeople: people, teams, config: { rbac: rbacConfig }, tenantId: ctx.tenantId });
+            const matterKds = await getKeyDateRepository().listKeyDatesForMatter(ctx, existing.id, actorId, { hasRestrictedMatterAccess: closeRestricted });
             const closeGate = evaluateMatterKeyDateClosureGate(
               kdConfig,
               targetMatterTypeId,

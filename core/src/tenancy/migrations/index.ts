@@ -16,7 +16,7 @@ import {
   computeOrganisationLookupKeys,
   computePersonLookupKeys,
 } from '../candidateKeys';
-import { buildMatterExplicitAllowJsonSql } from '../intakeQuoteRepository';
+import { buildMatterExplicitAllowJsonSql } from '../visibilitySql';
 import {
   assertValidPostgresTenantContext,
   createDirectMigrationClient,

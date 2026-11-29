@@ -37,6 +37,7 @@ import {
   TEAMS_OUTBOX_AND_DIGESTS_MIGRATION_0020,
   TenantAuditRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantJobRunRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
@@ -386,8 +387,8 @@ describe('S0-29: Teams Activity Notifier, Daily/Weekly Digests & Self-Service No
     expect(TEAMS_OUTBOX_AND_DIGESTS_MIGRATION_0020.version).toBe('0020');
     expect(TEAMS_OUTBOX_AND_DIGESTS_MIGRATION_0020.dependsOn).toEqual(['0019']);
 
-    expect(ALL_PERMISSION_KEYS).toHaveLength(85);
-    expect(ALL_USER_PERMISSION_KEYS).toHaveLength(74);
+    expect(ALL_PERMISSION_KEYS).toHaveLength(87);
+    expect(ALL_USER_PERMISSION_KEYS).toHaveLength(76);
     expect(ALL_JOB_ONLY_PERMISSION_KEYS).toHaveLength(11);
     expect(ALL_USER_PERMISSION_KEYS).toContain('notification:view_own');
     expect(ALL_USER_PERMISSION_KEYS).toContain('notification:manage_own_preferences');
@@ -407,8 +408,10 @@ describe('S0-29: Teams Activity Notifier, Daily/Weekly Digests & Self-Service No
     expect(DEFAULT_RBAC_ROLES.admin.permissions).not.toContain(
       'money_on_account:record_receipt',
     );
+    expect(DEFAULT_RBAC_ROLES.admin.permissions).not.toContain('barrier:view');
+    expect(DEFAULT_RBAC_ROLES.admin.permissions).not.toContain('barrier:manage');
     expect(DEFAULT_RBAC_ROLES.admin.permissions).toHaveLength(
-      ALL_USER_PERMISSION_KEYS.length - 5,
+      ALL_USER_PERMISSION_KEYS.length - 7,
     );
 
     expect(JOB_PERMISSIONS['notification-digests']).toMatchObject({
@@ -2172,5 +2175,174 @@ describe('S0-29: Teams Activity Notifier, Daily/Weekly Digests & Self-Service No
     });
     expect(bravoCounts).toBe(0);
     expect(bravoCfg.tenantId).toBe('s029-r646-bravo');
+  });
+
+  it('8. #24 Teams outbox drain re-checks live recipient barriers, drops blocked rows with zero-PII audit/telemetry, and still delivers allow-listed recipients', async () => {
+    const ctx = await setupCleanMigratedTenant('s029-barrier-drain');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const outboxRepo = getOutboxRepository();
+    const auditRepo = new TenantAuditRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    try {
+      const secretTitle = 'Project Obsidian Secret Teams';
+      await partyRepo.putPerson(
+        ctx,
+        makeEmployeeRecord({
+          id: 'P-000001',
+          firstName: 'Alice',
+          surname: 'Allow',
+          email: 'alice.allow@notalawfirm.example',
+          entraObjectId: 'oid-alice-allow',
+        }),
+      );
+      await partyRepo.putPerson(
+        ctx,
+        makeEmployeeRecord({
+          id: 'P-000002',
+          firstName: 'Bob',
+          surname: 'Blocked',
+          email: 'bob.blocked@notalawfirm.example',
+          entraObjectId: 'oid-bob-blocked',
+        }),
+      );
+
+      await matterRepo.putMatter(ctx, {
+        id: 'MAT-S029-WALL',
+        matterNumber: 'NLF-2026-0291',
+        title: secretTitle,
+        description: secretTitle,
+        clientId: 'ORG-1',
+        statusId: 'matter_status.open',
+        practiceAreaId: 'practice_area.dispute_resolution',
+        teamId: 'TEAM-1',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        isStaffMatter: false,
+        hasEthicalWall: true,
+        restrictedAccessUserIds: [],
+      } as never);
+
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S0-29 Live Teams Drain Barrier',
+          reason: 'Teams outbox drain barrier enforcement test',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: 'MAT-S029-WALL' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        }),
+      );
+
+      const catcher = await startEphemeralHttpCatcher();
+      activeClosers.push(catcher.close);
+      const teamsActiveCfg: TenantConfiguration = loadAndValidateTenantConfig(
+        getActiveTenantRawBaseConfig(),
+        {
+          tenantId: 's029-barrier-drain',
+          environment: 'test',
+          integrations: {
+            email: { provider: 'disabled', outboxContentRetentionDays: 30 },
+            teams: {
+              provider: 'dev_catcher',
+              teamsAppId: '76474047-ac1f-49ee-83f3-5a2a58c2b3f8',
+              recipientAllowList: ['@notalawfirm.example'],
+              devCatcher: { endpointUrl: catcher.endpointUrl },
+            },
+          },
+        },
+      );
+
+      const dueAt = new Date().toISOString();
+      const blockedEnq = await outboxRepo.enqueueTeamsActivity(ctx, {
+        idempotencyKey: 'teams:s029-barrier-blocked',
+        recipientPersonId: 'P-000002',
+        activityType: 'taskAssigned',
+        previewText: `Scrubbed notification without ${secretTitle}`,
+        templateParameters: [{ name: 'notificationKind', value: 'task_assigned' }],
+        deepLinkPath: '/matters/MAT-S029-WALL',
+        matterId: 'MAT-S029-WALL',
+        correlationId: 'corr-s029-barrier-blocked',
+        nextAttemptAt: dueAt,
+      });
+
+      const allowedEnq = await outboxRepo.enqueueTeamsActivity(ctx, {
+        idempotencyKey: 'teams:s029-barrier-allowed',
+        recipientPersonId: 'P-000001',
+        activityType: 'taskAssigned',
+        previewText: 'A task was assigned to you.',
+        templateParameters: [{ name: 'notificationKind', value: 'task_assigned' }],
+        deepLinkPath: '/matters/MAT-S029-WALL',
+        matterId: 'MAT-S029-WALL',
+        correlationId: 'corr-s029-barrier-allowed',
+        nextAttemptAt: dueAt,
+      });
+
+      const drainRes = await drainTeamsOutboxForTenant(ctx, {
+        tenantConfig: teamsActiveCfg,
+        outboxRepository: outboxRepo,
+        now: new Date(Date.now() + 5_000),
+      });
+      expect(drainRes.droppedBarrierCount).toBe(1);
+      expect(drainRes.sentCount).toBe(1);
+      expect(catcher.captured).toHaveLength(1);
+
+      const reloadedBlocked = await outboxRepo.getTeamsOutboxRecordById(
+        ctx,
+        blockedEnq.record.id,
+      );
+      expect(reloadedBlocked?.status).toBe('dropped_barrier');
+      expect(reloadedBlocked?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+      const reloadedAllowed = await outboxRepo.getTeamsOutboxRecordById(
+        ctx,
+        allowedEnq.record.id,
+      );
+      expect(reloadedAllowed?.status).toBe('sent');
+
+      const blockedAudits = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'teams_activity_outbox',
+        blockedEnq.record.id,
+        { limit: 10 },
+      );
+      expect(
+        blockedAudits.some(
+          (a) => a.action === 'teams-notification-dropped-barrier',
+        ),
+      ).toBe(true);
+      const auditJson = JSON.stringify(blockedAudits);
+      expect(auditJson).not.toContain(secretTitle);
+      expect(auditJson).not.toContain('bob.blocked@notalawfirm.example');
+
+      const telemetryEntries = getPlatformTelemetryRecorder().getRecentEntries({
+        tenantId: ctx.tenantId,
+      });
+      const droppedTelemetry = telemetryEntries.filter(
+        (e) =>
+          e.eventName === 'outbox.delivery.dropped_barrier' &&
+          e.severity === 'warn' &&
+          e.properties?.channel === 'teams',
+      );
+      expect(droppedTelemetry).toHaveLength(1);
+      const telemetryJson = JSON.stringify(telemetryEntries);
+      expect(telemetryJson).not.toContain(secretTitle);
+      expect(telemetryJson).not.toContain('bob.blocked@notalawfirm.example');
+    } finally {
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await outboxRepo.clearTenantData(ctx).catch(() => undefined);
+      await matterRepo.clearTenantData(ctx).catch(() => undefined);
+      await partyRepo.clearTenantData(ctx).catch(() => undefined);
+    }
   });
 });

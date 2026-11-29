@@ -30,8 +30,11 @@ import {
   PERMISSION_REGISTRY,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantInformationBarrierRepository,
+  TenantMatterRepository,
   TenantMigrationRunner,
   TenantOutboxRepository,
+  TenantPartyRepository,
   type KeyVaultSecretReader,
   type TenantConfiguration,
   type TenantContext,
@@ -46,6 +49,7 @@ import {
   getTaskWorkflowRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
+import type { Person } from '@/domain/types';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { JOB_PERMISSIONS } from '@/server/actionPermissions';
 import {
@@ -365,8 +369,8 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
       '0018',
     ]);
 
-    expect(ALL_PERMISSION_KEYS).toHaveLength(85);
-    expect(ALL_USER_PERMISSION_KEYS).toHaveLength(74);
+    expect(ALL_PERMISSION_KEYS).toHaveLength(87);
+    expect(ALL_USER_PERMISSION_KEYS).toHaveLength(76);
     expect(ALL_JOB_ONLY_PERMISSION_KEYS).toHaveLength(11);
     expect(ALL_JOB_ONLY_PERMISSION_KEYS).toContain('notification:drain_outbox');
     expect(PERMISSION_REGISTRY['notification:drain_outbox'].jobOnly).toBe(true);
@@ -2106,6 +2110,325 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
       await resetAllDemoData('P-000001', testDataResetContext()).catch(
         () => undefined,
       );
+    }
+  });
+
+  it('9. #24 Email outbox drain re-checks live recipient barriers, drops blocked internal rows (single-matter and multi-matter digest) with zero-PII audit/telemetry, and still delivers external client emails', async () => {
+    const ctx = await setupMigratedTenant('s026-barrier-drain', 'test');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const outboxRepo = new TenantOutboxRepository();
+    const matterRepo = new TenantMatterRepository();
+    const partyRepo = new TenantPartyRepository();
+    const auditRepo = new TenantAuditRepository();
+
+    const makeS026Person = (
+      id: string,
+      firstName: string,
+      surname: string,
+      email: string,
+    ): Person =>
+      ({
+        id,
+        recordType: 'person',
+        recordOwnerId: 'P-000001',
+        recordStatusId: 'record_status.active',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        sourceId: null,
+        lastVerifiedAt: '2026-01-10T09:00:00.000Z',
+        tags: [],
+        duplicateStatusId: 'duplicate_status.unique',
+        notDuplicateOf: [],
+        possibleMatchIds: [],
+        mergedIntoId: null,
+        titleId: null,
+        firstName,
+        middleNames: '',
+        surname,
+        preferredName: '',
+        otherNames: [],
+        jobTitle: 'Solicitor',
+        emails: [
+          {
+            typeId: 'email_type.work',
+            address: email,
+            isPrimary: true,
+            active: true,
+            isWorkContact: true,
+          },
+        ],
+        phones: [],
+        preferredContactMethodId: null,
+        preferredLanguageId: null,
+        addresses: [],
+        website: '',
+        relationshipOwnerId: null,
+        relationshipStatusId: null,
+        relationshipStandingId: null,
+        relationshipRoleIds: ['person_role.employee'],
+        originId: null,
+        firstKnownAt: '2026-01-10T09:00:00.000Z',
+        engagementLevelId: null,
+        interests: '',
+        relationshipNotes: '',
+        marketingConsentId: null,
+        consentRecord: '',
+        verificationStatusId: null,
+        verifiedAt: null,
+        verificationMethodId: null,
+        verificationReviewerId: null,
+        riskReferences: '',
+        isEmployee: true,
+        employeeRoleId: 'employee_role.fee_earner',
+        departmentId: 'DEPT-DISP',
+        roles: ['fee_earner'],
+        appRole: 'fee_earner',
+        employment: {
+          employeeNumber: `EMP-${id}`,
+          status: 'Active',
+          contractType: 'Permanent',
+          workLocationArrangement: 'Hybrid',
+          startDate: '2025-01-01',
+          probationEndDate: null,
+          probationOutcome: null,
+          leavingDate: null,
+          exitReasonId: null,
+          assignments: [],
+          hoursAndPattern: {
+            contractedHoursPerWeek: 37.5,
+            fte: 1,
+            workingDays: [1, 2, 3, 4, 5],
+            partTime: false,
+          },
+          practising: {
+            isRegulatedLegalProfessional: true,
+            practisingCertificateHeld: true,
+          },
+          absenceSummary: {
+            annualLeaveEntitlementDays: 25,
+            leaveYearStartMonth: 1,
+          },
+          systems: {
+            entraUsername: email,
+            firmWorkEmail: email,
+            dmsUserId: null,
+            pmsFeeEarnerCode: null,
+            entraObjectId: null,
+          },
+        },
+      }) as unknown as Person;
+
+    await barrierRepo.clearTenantData(ctx);
+    await outboxRepo.clearTenantData(ctx);
+    await matterRepo.clearTenantData(ctx);
+    await partyRepo.clearTenantData(ctx);
+
+    try {
+      const secretTitle = 'Project Obsidian Secret Acquisition';
+      await partyRepo.putPerson(
+        ctx,
+        makeS026Person('P-000001', 'Alice', 'Allow', 'alice.allow@notalawfirm.example'),
+      );
+      await partyRepo.putPerson(
+        ctx,
+        makeS026Person('P-000002', 'Bob', 'Blocked', 'bob.blocked@notalawfirm.example'),
+      );
+
+      await matterRepo.putMatter(ctx, {
+        id: 'MAT-S026-OPEN',
+        matterNumber: 'NLF-2026-0261',
+        title: 'Ordinary Open Commercial Matter',
+        description: 'Ordinary Open Commercial Matter',
+        clientId: 'ORG-1',
+        statusId: 'matter_status.open',
+        practiceAreaId: 'practice_area.dispute_resolution',
+        teamId: 'TEAM-1',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        restrictedAccessUserIds: [],
+      } as never);
+
+      await matterRepo.putMatter(ctx, {
+        id: 'MAT-S026-WALL',
+        matterNumber: 'NLF-2026-0262',
+        title: secretTitle,
+        description: secretTitle,
+        clientId: 'ORG-2',
+        statusId: 'matter_status.open',
+        practiceAreaId: 'practice_area.dispute_resolution',
+        teamId: 'TEAM-1',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        isStaffMatter: false,
+        hasEthicalWall: true,
+        restrictedAccessUserIds: [],
+      } as never);
+
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S0-26 Live Outbox Drain Barrier',
+          reason: 'Email drain barrier enforcement test',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: 'MAT-S026-WALL' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        }),
+      );
+
+      const catcher = await startEphemeralSmtpCatcher();
+      activeClosers.push(catcher.close);
+      const baseCfg = getActiveTenantRawBaseConfig();
+      const tenantConfig: TenantConfiguration = loadAndValidateTenantConfig(
+        baseCfg,
+        {
+          integrations: {
+            pmsConnectionSecretVaultRef:
+              'kv://kv-notalawfirm-test/pms-connection-string',
+            companiesHouseApiKeyVaultRef:
+              'kv://kv-notalawfirm-test/companies-house-api-key',
+            aiProviderChoice: 'disabled',
+            email: {
+              provider: 'dev_catcher',
+              senderAddress: 'noreply@notalawfirm.example',
+              outboxContentRetentionDays: 30,
+              recipientAllowList: [
+                '@notalawfirm.example',
+                '@external-client.example',
+              ],
+              devCatcher: { host: catcher.host, port: catcher.port, secure: false },
+            },
+          },
+        },
+        'test',
+      );
+
+      const dueAt = new Date().toISOString();
+      const singleBlocked = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-barrier-single',
+        templateKey: 'notification.task_assigned',
+        recipients: { to: ['bob.blocked@notalawfirm.example'] },
+        subject: `Update on ${secretTitle}`,
+        htmlBody: `<p>${secretTitle}</p>`,
+        textBody: secretTitle,
+        matterId: 'MAT-S026-WALL',
+        recipientPersonId: 'P-000002',
+        nextAttemptAt: dueAt,
+      });
+
+      const digestBlocked = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-barrier-digest',
+        templateKey: 'notification.daily_digest',
+        recipients: { to: ['bob.blocked@notalawfirm.example'] },
+        subject: `Daily Digest including ${secretTitle}`,
+        htmlBody: `<p>${secretTitle}</p>`,
+        textBody: secretTitle,
+        matterId: null,
+        relatedMatterIds: ['MAT-S026-OPEN', 'MAT-S026-WALL'],
+        recipientPersonId: 'P-000002',
+        nextAttemptAt: dueAt,
+      });
+
+      const externalAllowed = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-barrier-external',
+        templateKey: 'enquiry.update',
+        recipients: { to: ['client@external-client.example'] },
+        subject: 'External Client Update',
+        htmlBody: '<p>External update</p>',
+        textBody: 'External update',
+        matterId: 'MAT-S026-WALL',
+        recipientPersonId: null,
+        nextAttemptAt: dueAt,
+      });
+
+      const drainRes = await drainEmailOutboxForTenant(ctx, {
+        tenantConfig,
+        outboxRepository: outboxRepo,
+        now: new Date(Date.now() + 5_000),
+      });
+      expect(drainRes.droppedBarrierCount).toBe(2);
+      expect(drainRes.sentCount).toBe(1);
+      expect(catcher.messages).toHaveLength(1);
+      expect(catcher.messages[0]!.rcptTo).toContain('client@external-client.example');
+
+      const reloadedSingle = await outboxRepo.getOutboxRecordById(
+        ctx,
+        singleBlocked.record.id,
+      );
+      expect(reloadedSingle?.status).toBe('dropped_barrier');
+      expect(reloadedSingle?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+      const reloadedDigest = await outboxRepo.getOutboxRecordById(
+        ctx,
+        digestBlocked.record.id,
+      );
+      expect(reloadedDigest?.status).toBe('dropped_barrier');
+      expect(reloadedDigest?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+      const reloadedExternal = await outboxRepo.getOutboxRecordById(
+        ctx,
+        externalAllowed.record.id,
+      );
+      expect(reloadedExternal?.status).toBe('sent');
+
+      const singleAudits = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'email_outbox',
+        singleBlocked.record.id,
+        { limit: 10 },
+      );
+      expect(singleAudits.some((a) => a.action === 'email-dropped-barrier')).toBe(
+        true,
+      );
+
+      const digestAudits = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'email_outbox',
+        digestBlocked.record.id,
+        { limit: 10 },
+      );
+      expect(digestAudits.some((a) => a.action === 'email-dropped-barrier')).toBe(
+        true,
+      );
+
+      const auditJson = JSON.stringify([...singleAudits, ...digestAudits]);
+      expect(auditJson).not.toContain(secretTitle);
+      expect(auditJson).not.toContain('bob.blocked@notalawfirm.example');
+
+      const telemetryEntries = getPlatformTelemetryRecorder().getRecentEntries({
+        tenantId: ctx.tenantId,
+      });
+      const droppedTelemetry = telemetryEntries.filter(
+        (e) =>
+          e.eventName === 'outbox.delivery.dropped_barrier' &&
+          e.severity === 'warn',
+      );
+      expect(droppedTelemetry).toHaveLength(2);
+      const telemetryJson = JSON.stringify(telemetryEntries);
+      expect(telemetryJson).not.toContain(secretTitle);
+      expect(telemetryJson).not.toContain('bob.blocked@notalawfirm.example');
+    } finally {
+      setTestEntraSessionOverride(null);
+      setActiveTenantConfigForTesting(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await outboxRepo.clearTenantData(ctx).catch(() => undefined);
+      await matterRepo.clearTenantData(ctx).catch(() => undefined);
+      await partyRepo.clearTenantData(ctx).catch(() => undefined);
     }
   });
 });

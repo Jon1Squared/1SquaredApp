@@ -46,6 +46,7 @@ export interface TeamsOutboxDrainResult {
   readonly claimedCount: number;
   readonly sentCount: number;
   readonly droppedAllowlistCount: number;
+  readonly droppedBarrierCount: number;
   readonly droppedUnboundCount: number;
   readonly retriedCount: number;
   readonly failedPermanentCount: number;
@@ -85,6 +86,7 @@ export async function drainTeamsOutboxForTenant(
   let claimedCount = 0;
   let sentCount = 0;
   let droppedAllowlistCount = 0;
+  let droppedBarrierCount = 0;
   let droppedUnboundCount = 0;
   let retriedCount = 0;
   let failedPermanentCount = 0;
@@ -111,6 +113,49 @@ export async function drainTeamsOutboxForTenant(
       if (!row.claimToken) continue;
 
       try {
+        const barrierCheck = await outboxRepo.checkTeamsOutboxBarrierAccess(
+          ctx,
+          { outboxId: row.id },
+        );
+        if (barrierCheck.blocked) {
+          const dropRes = await outboxRepo.markTeamsOutboxDroppedBarrier(
+            ctx,
+            {
+              id: row.id,
+              claimToken: row.claimToken,
+              reasonCode: 'BARRIER_RECIPIENT_BLOCKED',
+              droppedAt: now,
+              auditEntries: [
+                {
+                  recordType: 'teams_activity_outbox',
+                  recordId: row.id,
+                  action: 'teams-notification-dropped-barrier',
+                  field: 'status',
+                  oldValue: 'sending',
+                  newValue: 'dropped_barrier',
+                  byId: actorId,
+                  at: now.toISOString(),
+                  reason: `Blocked Teams Activity delivery for outbox ${row.id} at drain time because recipient access is blocked by an active information barrier.`,
+                },
+              ],
+            },
+          );
+          if (dropRes.updated) {
+            droppedBarrierCount += 1;
+            emitTenantTelemetryEvent({
+              eventName: 'outbox.delivery.dropped_barrier',
+              severity: 'warn',
+              tenantId: ctx.tenantId,
+              correlationId: row.correlationId,
+              properties: {
+                channel: 'teams',
+                outboxId: row.id,
+              },
+            });
+          }
+          continue;
+        }
+
         const sendWithOptions = notifier.sendActivity as (
           c: TenantContext,
           a: {
@@ -302,6 +347,7 @@ export async function drainTeamsOutboxForTenant(
     claimedCount,
     sentCount,
     droppedAllowlistCount,
+    droppedBarrierCount,
     droppedUnboundCount,
     retriedCount,
     failedPermanentCount,

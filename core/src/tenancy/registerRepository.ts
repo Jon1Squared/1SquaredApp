@@ -29,7 +29,10 @@ import {
   createRegisterDomainError,
 } from '../domain/registers/index';
 import { TenantAuditRepository } from './auditRepository';
-import { buildMatterHiddenFromViewerSql } from './intakeQuoteRepository';
+import {
+  buildMatterHiddenFromViewerSql,
+  buildRegisterRecordVisibleSqlPredicate,
+} from './visibilitySql';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import {
   TenantScopedRepository,
@@ -37,15 +40,8 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 
-export const REGISTER_RECORD_VISIBLE_SQL_PREDICATE = `(
-  r.matter_id IS NULL
-  OR NOT EXISTS (
-    SELECT 1 FROM public.matters m
-    WHERE m.tenant_id = r.tenant_id
-      AND m.id = r.matter_id
-      AND ${buildMatterHiddenFromViewerSql('m', 2)}
-  )
-)`;
+export const REGISTER_RECORD_VISIBLE_SQL_PREDICATE =
+  buildRegisterRecordVisibleSqlPredicate(2, 'FALSE');
 
 export const MATTER_ACTIVE_PARTICIPANT_ROLE_KEYS_NOTE =
   'responsiblePartnerId, supervisingPartnerId, leadFeeEarnerId, relationshipPartnerId, teamMemberIds';
@@ -653,11 +649,14 @@ export class TenantRegisterRepository extends TenantScopedRepository {
   ): Promise<RegisterRecord | null> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const includeRestricted = Boolean(options?.includeRestricted);
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
       const viewerId = options?.viewerId ?? ctx.actorId;
       const canViewCdd = Boolean(options?.canViewCdd);
       const canBypassCdd =
         Boolean(options?.canBypassEmployeeCddVisibility) ||
-        Boolean(options?.hasRestrictedMatterAccess);
+        hasRestrictedMatterAccess;
       const res = includeRestricted
         ? await tx.query<DbRegisterRecordRow>(
             `SELECT * FROM public.register_records r WHERE r.tenant_id = $1 AND r.id = $2`,
@@ -667,13 +666,20 @@ export class TenantRegisterRepository extends TenantScopedRepository {
             `SELECT * FROM public.register_records r
              WHERE r.tenant_id = $1
                AND r.id = $3
-               AND (${Boolean(options?.hasRestrictedMatterAccess)} OR ${REGISTER_RECORD_VISIBLE_SQL_PREDICATE})
+               AND ${buildRegisterRecordVisibleSqlPredicate(2, 6)}
                AND ${buildRegisterEmployeeClientVisibleSqlPredicate({
                  viewerParamIndex: 2,
                  canViewCddParamIndex: 4,
                  canBypassEmployeeCddParamIndex: 5,
                })}`,
-            [ctx.tenantId, viewerId, recordId, canViewCdd, canBypassCdd],
+            [
+              ctx.tenantId,
+              viewerId,
+              recordId,
+              canViewCdd,
+              canBypassCdd,
+              hasRestrictedMatterAccess,
+            ],
           );
       const row = res.rows[0];
       if (!row) return null;
@@ -689,8 +695,9 @@ export class TenantRegisterRepository extends TenantScopedRepository {
   ): Promise<RegisterRecord[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const includeRestricted = Boolean(options?.includeRestricted);
-      const bypassMatterRestriction =
-        includeRestricted || Boolean(options?.hasRestrictedMatterAccess);
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
       const params: unknown[] = includeRestricted
         ? [ctx.tenantId]
         : [
@@ -699,14 +706,13 @@ export class TenantRegisterRepository extends TenantScopedRepository {
             Boolean(options?.canViewCdd),
             Boolean(
               options?.canBypassEmployeeCddVisibility ||
-                options?.hasRestrictedMatterAccess,
+                hasRestrictedMatterAccess,
             ),
+            hasRestrictedMatterAccess,
           ];
       const clauses: string[] = ['r.tenant_id = $1'];
       if (!includeRestricted) {
-        if (!bypassMatterRestriction) {
-          clauses.push(REGISTER_RECORD_VISIBLE_SQL_PREDICATE);
-        }
+        clauses.push(buildRegisterRecordVisibleSqlPredicate(2, 5));
         clauses.push(
           buildRegisterEmployeeClientVisibleSqlPredicate({
             viewerParamIndex: 2,
@@ -796,11 +802,14 @@ export class TenantRegisterRepository extends TenantScopedRepository {
   ): Promise<RegisterTransition[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const includeRestricted = Boolean(options?.includeRestricted);
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
       const viewerId = options?.viewerId ?? ctx.actorId;
       const canViewCdd = Boolean(options?.canViewCdd);
       const canBypassCdd =
         Boolean(options?.canBypassEmployeeCddVisibility) ||
-        Boolean(options?.hasRestrictedMatterAccess);
+        hasRestrictedMatterAccess;
       const recordVisible = includeRestricted
         ? await tx.query<{ tenant_id: string }>(
             `SELECT r.tenant_id FROM public.register_records r WHERE r.tenant_id = $1 AND r.id = $2`,
@@ -810,13 +819,20 @@ export class TenantRegisterRepository extends TenantScopedRepository {
             `SELECT r.tenant_id FROM public.register_records r
              WHERE r.tenant_id = $1
                AND r.id = $3
-               AND (${Boolean(options?.hasRestrictedMatterAccess)} OR ${REGISTER_RECORD_VISIBLE_SQL_PREDICATE})
+               AND ${buildRegisterRecordVisibleSqlPredicate(2, 6)}
                AND ${buildRegisterEmployeeClientVisibleSqlPredicate({
                  viewerParamIndex: 2,
                  canViewCddParamIndex: 4,
                  canBypassEmployeeCddParamIndex: 5,
                })}`,
-            [ctx.tenantId, viewerId, registerRecordId, canViewCdd, canBypassCdd],
+            [
+              ctx.tenantId,
+              viewerId,
+              registerRecordId,
+              canViewCdd,
+              canBypassCdd,
+              hasRestrictedMatterAccess,
+            ],
           );
       if (!recordVisible.rows[0]) {
         return [];

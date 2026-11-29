@@ -30,6 +30,7 @@ import {
   isRegisteredPermissionKey,
   isUserAssignablePermissionKey,
 } from './registry';
+import { isViewerNamedMatterParticipant } from './barriers';
 
 export interface MatterAccessRecord {
   readonly id: string;
@@ -665,25 +666,8 @@ export function canAccessMatter(
     return matter.restrictedAccessUserIds!.includes(userId);
   }
 
-  // 3. Empty-allowlist fallback (`B12`): named matter participants on the matter record
-  if (
-    matter.responsiblePartnerId === userId ||
-    matter.responsibleSolicitorId === userId ||
-    matter.supervisingPartnerId === userId ||
-    matter.leadFeeEarnerId === userId ||
-    matter.originatingSolicitorId === userId
-  ) {
-    return true;
-  }
-
-  if (
-    Array.isArray(matter.teamMemberIds) &&
-    matter.teamMemberIds.includes(userId)
-  ) {
-    return true;
-  }
-
-  return false;
+  // 3. Empty-allowlist fallback (`B12`, `R899`, Decision 17): canonical named participants only
+  return isViewerNamedMatterParticipant(matter, userId);
 }
 
 /**

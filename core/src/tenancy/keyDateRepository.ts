@@ -25,9 +25,10 @@ import type {
   TenantContext,
 } from '../api/index';
 import {
-  buildEnquiryDraftOnlySqlPredicate,
   buildEnquiryVisibleSqlPredicate,
-} from './intakeQuoteRepository';
+  buildMatterHiddenFromViewerSql,
+  type SqlBooleanExpr,
+} from './visibilitySql';
 import {
   hasActiveTenantTransaction,
   TenantScopedRepository,
@@ -372,26 +373,20 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     matterId: string | undefined,
     viewerId: string,
+    hasRestrictedMatterAccess = false,
   ): Promise<boolean> {
     if (!matterId) return true;
-    const res = await tx.query<DbMatterRestrictionFromMattersRow>(
-      `SELECT tenant_id, id, is_staff_matter, has_ethical_wall, restricted_access_user_ids_json
-       FROM matters
-       WHERE tenant_id = $1 AND id = $2`,
-      [ctx.tenantId, matterId],
+    const res = await tx.query<{ tenant_id: string; visible: boolean }>(
+      `SELECT m.tenant_id,
+              NOT ${buildMatterHiddenFromViewerSql('m', 3, 4)} AS visible
+       FROM public.matters m
+       WHERE m.tenant_id = $1 AND m.id = $2`,
+      [ctx.tenantId, matterId, viewerId, Boolean(hasRestrictedMatterAccess)],
     );
     const row = res.rows[0];
     if (!row) return false;
     this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-    const allowIds = Array.isArray(row.restricted_access_user_ids_json)
-      ? row.restricted_access_user_ids_json
-      : [];
-    const isRestricted =
-      Boolean(row.is_staff_matter) ||
-      Boolean(row.has_ethical_wall) ||
-      allowIds.length > 0;
-    if (!isRestricted) return true;
-    return allowIds.includes(viewerId);
+    return Boolean(row.visible);
   }
 
   public async setMatterRestriction(
@@ -439,10 +434,17 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     matterId: string | undefined,
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<boolean> {
     if (!matterId) return true;
     return this.withTenantReadTransaction(ctx, (tx) =>
-      this.checkMatterVisibleInTx(tx, ctx, matterId, viewerId),
+      this.checkMatterVisibleInTx(
+        tx,
+        ctx,
+        matterId,
+        viewerId,
+        Boolean(options?.hasRestrictedMatterAccess),
+      ),
     );
   }
 
@@ -516,8 +518,14 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async putKeyDate(
     ctx: TenantContext,
     keyDate: KeyDate,
-    options: { expectedVersion: number | null },
+    options: {
+      expectedVersion: number | null;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<KeyDate> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     const expectedVersion = options?.expectedVersion;
     const validExpectedVersion =
       options !== null &&
@@ -560,6 +568,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           ctx,
           keyDate.matterId,
           ctx.actorId,
+          hasRestrictedMatterAccess,
         ))
       ) {
         throw new Error(
@@ -582,6 +591,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
             ctx,
             existing.matter_id,
             ctx.actorId,
+            hasRestrictedMatterAccess,
           ))
         ) {
           throw new Error(
@@ -865,10 +875,18 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async listKeyDatesForExceptionsReport(
     ctx: TenantContext,
     viewerId: string = ctx.actorId,
-    options?: { includeMissingMatterOrphans?: boolean },
+    options?: {
+      includeMissingMatterOrphans?: boolean;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<KeyDate[]> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     if (!options?.includeMissingMatterOrphans) {
-      return this.listAllVisibleKeyDates(ctx, viewerId);
+      return this.listAllVisibleKeyDates(ctx, viewerId, {
+        hasRestrictedMatterAccess,
+      });
     }
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<DbKeyDateRow>(
@@ -880,15 +898,10 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
            AND (
              kd.matter_id IS NULL
              OR m.id IS NULL
-             OR (
-               m.is_staff_matter = FALSE
-               AND m.has_ethical_wall = FALSE
-               AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-             )
-             OR m.restricted_access_user_ids_json ? $2
+             OR NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
            )
          ORDER BY kd.due_date ASC, kd.id ASC`,
-        [ctx.tenantId, viewerId],
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
       );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
@@ -901,7 +914,10 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     id: KeyDateId,
     viewerId: string = ctx.actorId,
-    options?: { includeRestricted?: boolean },
+    options?: {
+      includeRestricted?: boolean;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<KeyDate | null> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<DbKeyDateRow>(
@@ -914,7 +930,13 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       if (
         !options?.includeRestricted &&
         row.matter_id &&
-        !(await this.checkMatterVisibleInTx(tx, ctx, row.matter_id, viewerId))
+        !(await this.checkMatterVisibleInTx(
+          tx,
+          ctx,
+          row.matter_id,
+          viewerId,
+          Boolean(options?.hasRestrictedMatterAccess),
+        ))
       ) {
         return null;
       }
@@ -926,7 +948,10 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     id: KeyDateId,
     viewerId: string = ctx.actorId,
-    options?: { includeRestricted?: boolean },
+    options?: {
+      includeRestricted?: boolean;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<KeyDate | null> {
     return this.withTenantTransaction(ctx, async (tx) => {
       const res = await tx.query<DbKeyDateRow>(
@@ -939,7 +964,13 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       if (
         !options?.includeRestricted &&
         row.matter_id &&
-        !(await this.checkMatterVisibleInTx(tx, ctx, row.matter_id, viewerId))
+        !(await this.checkMatterVisibleInTx(
+          tx,
+          ctx,
+          row.matter_id,
+          viewerId,
+          Boolean(options?.hasRestrictedMatterAccess),
+        ))
       ) {
         return null;
       }
@@ -951,10 +982,25 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     matterId: string,
     viewerId: string = ctx.actorId,
-    options?: { forUpdate?: boolean; keyDateTypeId?: KeyDateTypeId },
+    options?: {
+      forUpdate?: boolean;
+      keyDateTypeId?: KeyDateTypeId;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<KeyDate[]> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     const run = async (tx: TenantSqlClient): Promise<KeyDate[]> => {
-      if (!(await this.checkMatterVisibleInTx(tx, ctx, matterId, viewerId))) {
+      if (
+        !(await this.checkMatterVisibleInTx(
+          tx,
+          ctx,
+          matterId,
+          viewerId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
         return [];
       }
       const clauses = ['tenant_id = $1', 'matter_id = $2'];
@@ -1027,7 +1073,11 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async listAllVisibleKeyDates(
     ctx: TenantContext,
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDate[]> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<DbKeyDateRow>(
         `SELECT kd.*
@@ -1039,18 +1089,11 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
              kd.matter_id IS NULL
              OR (
                m.id IS NOT NULL
-               AND (
-                 (
-                   m.is_staff_matter = FALSE
-                   AND m.has_ethical_wall = FALSE
-                   AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-                 )
-                 OR m.restricted_access_user_ids_json ? $2
-               )
+               AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
              )
            )
          ORDER BY kd.due_date ASC, kd.id ASC`,
-        [ctx.tenantId, viewerId],
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
       );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
@@ -1063,8 +1106,9 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     query: TeamDiaryQuery,
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDate[]> {
-    const visible = await this.listAllVisibleKeyDates(ctx, viewerId);
+    const visible = await this.listAllVisibleKeyDates(ctx, viewerId, options);
     const teamSet = new Set(query.teamIds);
     const categorySet = query.categories?.length
       ? new Set(query.categories)
@@ -1099,6 +1143,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async putNotApplicable(
     ctx: TenantContext,
     record: KeyDateNotApplicable,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateNotApplicable> {
     return this.withTenantTransaction(ctx, async (tx) => {
       if (
@@ -1107,6 +1152,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           ctx,
           record.matterId,
           ctx.actorId,
+          Boolean(options?.hasRestrictedMatterAccess),
         ))
       ) {
         throw new Error(
@@ -1149,9 +1195,18 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     matterId: string,
     keyDateTypeId: KeyDateTypeId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<boolean> {
     return this.withTenantTransaction(ctx, async (tx) => {
-      if (!(await this.checkMatterVisibleInTx(tx, ctx, matterId, ctx.actorId))) {
+      if (
+        !(await this.checkMatterVisibleInTx(
+          tx,
+          ctx,
+          matterId,
+          ctx.actorId,
+          Boolean(options?.hasRestrictedMatterAccess),
+        ))
+      ) {
         throw new Error(
           `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to remove not-applicable records for matter "${matterId}".`,
         );
@@ -1169,9 +1224,21 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     matterId: string,
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateNotApplicable[]> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      if (!(await this.checkMatterVisibleInTx(tx, ctx, matterId, viewerId))) {
+      if (
+        !(await this.checkMatterVisibleInTx(
+          tx,
+          ctx,
+          matterId,
+          viewerId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
         return [];
       }
       const res = await tx.query<DbNotApplicableRow>(
@@ -1221,32 +1288,24 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         ? viewerOrOptions
         : viewerOrOptions?.viewerId ?? ctx.actorId;
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res =
-        includeRestricted || hasRestrictedMatterAccess
-          ? await tx.query<DbNotApplicableRow>(
-              `SELECT * FROM key_date_not_applicable
-               WHERE tenant_id = $1 AND matter_id = ANY($2::text[])
-               ORDER BY matter_id ASC, key_date_type_id ASC`,
-              [ctx.tenantId, cleanIds],
-            )
-          : await tx.query<DbNotApplicableRow>(
-              `SELECT na.*
-               FROM key_date_not_applicable na
-               INNER JOIN matters m
-                 ON m.tenant_id = na.tenant_id AND m.id = na.matter_id
-               WHERE na.tenant_id = $1
-                 AND na.matter_id = ANY($2::text[])
-                 AND (
-                   (
-                     m.is_staff_matter = FALSE
-                     AND m.has_ethical_wall = FALSE
-                     AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-                   )
-                   OR m.restricted_access_user_ids_json ? $3
-                 )
-               ORDER BY na.matter_id ASC, na.key_date_type_id ASC`,
-              [ctx.tenantId, cleanIds, viewerId],
-            );
+      const res = includeRestricted
+        ? await tx.query<DbNotApplicableRow>(
+            `SELECT * FROM key_date_not_applicable
+             WHERE tenant_id = $1 AND matter_id = ANY($2::text[])
+             ORDER BY matter_id ASC, key_date_type_id ASC`,
+            [ctx.tenantId, cleanIds],
+          )
+        : await tx.query<DbNotApplicableRow>(
+            `SELECT na.*
+             FROM key_date_not_applicable na
+             INNER JOIN matters m
+               ON m.tenant_id = na.tenant_id AND m.id = na.matter_id
+             WHERE na.tenant_id = $1
+               AND na.matter_id = ANY($2::text[])
+               AND NOT ${buildMatterHiddenFromViewerSql('m', 3, 4)}
+             ORDER BY na.matter_id ASC, na.key_date_type_id ASC`,
+            [ctx.tenantId, cleanIds, viewerId, hasRestrictedMatterAccess],
+          );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'KeyDateNotApplicable');
         return {
@@ -1263,7 +1322,11 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async listAllVisibleNotApplicable(
     ctx: TenantContext,
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateNotApplicable[]> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<DbNotApplicableRow>(
         `SELECT na.*
@@ -1271,16 +1334,9 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
          INNER JOIN matters m
            ON m.tenant_id = na.tenant_id AND m.id = na.matter_id
          WHERE na.tenant_id = $1
-           AND (
-             (
-               m.is_staff_matter = FALSE
-               AND m.has_ethical_wall = FALSE
-               AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-             )
-             OR m.restricted_access_user_ids_json ? $2
-           )
+           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
          ORDER BY na.matter_id ASC, na.key_date_type_id ASC`,
-        [ctx.tenantId, viewerId],
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
       );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'KeyDateNotApplicable');
@@ -1337,6 +1393,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async putReminderState(
     ctx: TenantContext,
     state: KeyDateReminderState,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateReminderState> {
     if (
       state.lastSkippedReason !== undefined &&
@@ -1349,6 +1406,9 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     }
 
     const bypassMatterCheck = this.isSystemReminderSchedulerContext(ctx);
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
 
     return this.withTenantTransaction(ctx, async (tx) => {
       const kdRes = await tx.query<DbKeyDateRow>(
@@ -1370,6 +1430,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           ctx,
           kdRow.matter_id,
           ctx.actorId,
+          hasRestrictedMatterAccess,
         ))
       ) {
         throw new Error(
@@ -1440,8 +1501,14 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     keyDateId: KeyDateId,
     viewerId: string = ctx.actorId,
-    options?: { forUpdate?: boolean },
+    options?: {
+      forUpdate?: boolean;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<KeyDateReminderState | null> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     const run = async (tx: TenantSqlClient): Promise<KeyDateReminderState | null> => {
       const kdRes = await tx.query<{ tenant_id: string; matter_id: string | null }>(
         'SELECT tenant_id, matter_id FROM key_dates WHERE id = $1 AND tenant_id = $2',
@@ -1452,7 +1519,13 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, kdRow.tenant_id, 'KeyDate');
       if (
         kdRow.matter_id &&
-        !(await this.checkMatterVisibleInTx(tx, ctx, kdRow.matter_id, viewerId))
+        !(await this.checkMatterVisibleInTx(
+          tx,
+          ctx,
+          kdRow.matter_id,
+          viewerId,
+          hasRestrictedMatterAccess,
+        ))
       ) {
         return null;
       }
@@ -1499,6 +1572,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   private resolveKeyDateVisibilitySql(
     alias: string,
     viewerParamIndex: number,
+    hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
   ): string {
     return `EXISTS (
       SELECT 1
@@ -1512,38 +1586,12 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         AND (
           (
             kd.matter_id IS NULL
-            AND (e.id IS NULL OR ${buildEnquiryVisibleSqlPredicate(viewerParamIndex)})
+            AND (e.id IS NULL OR ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'e')})
           )
           OR (
             m.id IS NOT NULL
-            AND (
-              (
-                m.is_staff_matter = FALSE
-                AND m.has_ethical_wall = FALSE
-                AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-              )
-              OR m.restricted_access_user_ids_json ? $${viewerParamIndex}
-            )
+            AND NOT ${buildMatterHiddenFromViewerSql('m', viewerParamIndex, hasRestrictedAccessExpr)}
           )
-        )
-    )`;
-  }
-
-  private resolveKeyDateDraftOnlyVisibilitySql(
-    alias: string,
-    viewerParamIndex: number,
-  ): string {
-    return `EXISTS (
-      SELECT 1
-      FROM key_dates kd
-      LEFT JOIN enquiries e
-        ON e.tenant_id = kd.tenant_id AND e.id = kd.enquiry_id
-      WHERE kd.tenant_id = ${alias}.tenant_id
-        AND kd.id = ${alias}.key_date_id
-        AND (
-          kd.matter_id IS NOT NULL
-          OR e.id IS NULL
-          OR ${buildEnquiryDraftOnlySqlPredicate(viewerParamIndex)}
         )
     )`;
   }
@@ -1583,23 +1631,14 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
              ORDER BY rs.key_date_id ASC`,
             [ctx.tenantId, cleanIds],
           )
-        : hasRestrictedMatterAccess
-          ? await tx.query<DbReminderStateRow>(
-              `SELECT rs.* FROM key_date_reminder_states rs
-               WHERE rs.tenant_id = $1
-                 AND rs.key_date_id = ANY($2::text[])
-                 AND ${this.resolveKeyDateDraftOnlyVisibilitySql('rs', 3)}
-               ORDER BY rs.key_date_id ASC`,
-              [ctx.tenantId, cleanIds, viewerId],
-            )
-          : await tx.query<DbReminderStateRow>(
-              `SELECT rs.* FROM key_date_reminder_states rs
-               WHERE rs.tenant_id = $1
-                 AND rs.key_date_id = ANY($2::text[])
-                 AND ${this.resolveKeyDateVisibilitySql('rs', 3)}
-               ORDER BY rs.key_date_id ASC`,
-              [ctx.tenantId, cleanIds, viewerId],
-            );
+        : await tx.query<DbReminderStateRow>(
+            `SELECT rs.* FROM key_date_reminder_states rs
+             WHERE rs.tenant_id = $1
+               AND rs.key_date_id = ANY($2::text[])
+               AND ${this.resolveKeyDateVisibilitySql('rs', 3, 4)}
+             ORDER BY rs.key_date_id ASC`,
+            [ctx.tenantId, cleanIds, viewerId, hasRestrictedMatterAccess],
+          );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'KeyDateReminderState');
         return mapReminderStateRow(row);
@@ -1725,8 +1764,12 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async putCalendarSync(
     ctx: TenantContext,
     sync: KeyDateCalendarSync,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateCalendarSync> {
     const bypassMatterCheck = this.isSystemReminderSchedulerContext(ctx);
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
 
     return this.withTenantTransaction(ctx, async (tx) => {
       const kdRes = await tx.query<DbKeyDateRow>(
@@ -1748,6 +1791,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           ctx,
           kdRow.matter_id,
           ctx.actorId,
+          hasRestrictedMatterAccess,
         ))
       ) {
         throw new Error(
@@ -1793,11 +1837,15 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async readKeyDateAndCalendarSyncForUpdate(
     ctx: TenantContext,
     keyDateId: KeyDateId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<{
     keyDate: KeyDate | null;
     calendarSync: KeyDateCalendarSync | null;
   }> {
     const bypassMatterCheck = this.isSystemReminderSchedulerContext(ctx);
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
 
     return this.withTenantTransaction(ctx, async (tx) => {
       const kdRes = await tx.query<DbKeyDateRow>(
@@ -1817,6 +1865,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           ctx,
           kdRow.matter_id,
           ctx.actorId,
+          hasRestrictedMatterAccess,
         ))
       ) {
         throw new Error(
@@ -1841,9 +1890,12 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     keyDateId: KeyDateId,
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateCalendarSync | null> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const kd = await this.getKeyDateById(ctx, keyDateId, viewerId);
+      const kd = await this.getKeyDateById(ctx, keyDateId, viewerId, {
+        hasRestrictedMatterAccess: options?.hasRestrictedMatterAccess,
+      });
       if (!kd) return null;
       const res = await tx.query<DbCalendarSyncRow>(
         'SELECT * FROM key_date_calendar_syncs WHERE tenant_id = $1 AND key_date_id = $2',
@@ -1891,23 +1943,14 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
              ORDER BY cs.key_date_id ASC`,
             [ctx.tenantId, cleanIds],
           )
-        : hasRestrictedMatterAccess
-          ? await tx.query<DbCalendarSyncRow>(
-              `SELECT cs.* FROM key_date_calendar_syncs cs
-               WHERE cs.tenant_id = $1
-                 AND cs.key_date_id = ANY($2::text[])
-                 AND ${this.resolveKeyDateDraftOnlyVisibilitySql('cs', 3)}
-               ORDER BY cs.key_date_id ASC`,
-              [ctx.tenantId, cleanIds, viewerId],
-            )
-          : await tx.query<DbCalendarSyncRow>(
-              `SELECT cs.* FROM key_date_calendar_syncs cs
-               WHERE cs.tenant_id = $1
-                 AND cs.key_date_id = ANY($2::text[])
-                 AND ${this.resolveKeyDateVisibilitySql('cs', 3)}
-               ORDER BY cs.key_date_id ASC`,
-              [ctx.tenantId, cleanIds, viewerId],
-            );
+        : await tx.query<DbCalendarSyncRow>(
+            `SELECT cs.* FROM key_date_calendar_syncs cs
+             WHERE cs.tenant_id = $1
+               AND cs.key_date_id = ANY($2::text[])
+               AND ${this.resolveKeyDateVisibilitySql('cs', 3, 4)}
+             ORDER BY cs.key_date_id ASC`,
+            [ctx.tenantId, cleanIds, viewerId, hasRestrictedMatterAccess],
+          );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'KeyDateCalendarSync');
         return mapCalendarSyncRow(row);
@@ -1918,10 +1961,13 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   public async listAllVisibleCalendarSyncs(
     ctx: TenantContext,
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateCalendarSync[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const visibleIds = new Set(
-        (await this.listAllVisibleKeyDates(ctx, viewerId)).map((kd) => kd.id),
+        (await this.listAllVisibleKeyDates(ctx, viewerId, options)).map(
+          (kd) => kd.id,
+        ),
       );
       if (visibleIds.size === 0) return [];
       const res = await tx.query<DbCalendarSyncRow>(
@@ -2030,7 +2076,11 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     filter?: { keyDateId?: KeyDateId; matterId?: string; enquiryId?: string },
     viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<KeyDateAuditEventRecord[]> {
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const clauses = ['tenant_id = $1'];
       const values: unknown[] = [ctx.tenantId];
@@ -2055,7 +2105,13 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         this.assertRowTenant(ctx, row.tenant_id, 'KeyDateAuditEventRecord');
         if (
           row.matter_id &&
-          !(await this.checkMatterVisibleInTx(tx, ctx, row.matter_id, viewerId))
+          !(await this.checkMatterVisibleInTx(
+            tx,
+            ctx,
+            row.matter_id,
+            viewerId,
+            hasRestrictedMatterAccess,
+          ))
         ) {
           continue;
         }
