@@ -113,7 +113,10 @@ import { DocumentListSection } from './DocumentListSection';
 import { KeyDatesPanel } from './KeyDatesPanel';
 import { MatterDocumentStoreSection } from './MatterDocumentStoreSection';
 import { MatterFinanceTab } from './MatterFinanceTab';
-import { MatterMoneyOnAccountPanel } from './MatterMoneyOnAccountPanel';
+import {
+  MatterMoneyOnAccountPanel,
+  useMatterMoneyOnAccountPanelState,
+} from './MatterMoneyOnAccountPanel';
 import { RecordTasksSection } from './RecordTasksSection';
 import { RegistersWorkspaceClient } from './RegistersWorkspaceClient';
 import { StatusPill } from './SearchBox';
@@ -592,6 +595,15 @@ export function MatterProfileClient({
       fundsPre: fundsPre ?? null,
     };
   }, [moneyOnAccountRequests, moneyOnAccountReceipts, openingGateState]);
+  const moaPanelState = useMatterMoneyOnAccountPanelState({
+    matter,
+    moneyOnAccountRequests,
+    moneyOnAccountReceipts,
+    unmatchedPmsClientReceipts,
+    moneyOnAccountAgreedPence,
+    defaultEngagementContact,
+    moaSummaryMetrics,
+  });
 
   const canApproveReg = userPermissions.includes('register:approve');
   const isPartnerOrMpRole =
@@ -2771,7 +2783,6 @@ export function MatterProfileClient({
               matter={matter}
               moneyOnAccountSummary={moneyOnAccountSummary}
               moneyOnAccountRequests={moneyOnAccountRequests}
-              moneyOnAccountReceipts={moneyOnAccountReceipts}
               moneyOnAccountChases={moneyOnAccountChases}
               unmatchedPmsClientReceipts={unmatchedPmsClientReceipts}
               moaReceiptDownloadUrls={moaReceiptDownloadUrls}
@@ -2782,12 +2793,12 @@ export function MatterProfileClient({
               canMatchPmsClientLedgerReceipt={canMatchPmsClientLedgerReceipt}
               emailProviderDisabled={emailProviderDisabled}
               isMatterCurrentlyClosed={isMatterCurrentlyClosed}
-              defaultEngagementContact={defaultEngagementContact}
               nameMap={nameMap}
               moaPanelRef={moaPanelRef}
               moaBusy={moaBusy}
               setMoaBusy={setMoaBusy}
               moaSummaryMetrics={moaSummaryMetrics}
+              state={moaPanelState}
             />
           ) : null}
           <div className="home-grid">

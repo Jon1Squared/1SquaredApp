@@ -43,56 +43,29 @@ export interface MatterMoneyOnAccountSummaryMetrics {
   fundsPre: MatterOpeningGateView['evaluation']['preconditions'][number] | null;
 }
 
-export interface MatterMoneyOnAccountPanelProps {
+export interface UseMatterMoneyOnAccountPanelStateParams {
   matter: Matter;
-  moneyOnAccountSummary: MoneyOnAccountDisplaySummary | null;
   moneyOnAccountRequests: MoneyOnAccountRequestRecord[];
   moneyOnAccountReceipts: MoneyOnAccountReceiptRecord[];
-  moneyOnAccountChases: Array<{
-    chase: CommunicationChaseRecord;
-    events: readonly CommunicationChaseEventRecord[];
-  }>;
   unmatchedPmsClientReceipts: PmsClientAccountEntry[];
-  moaReceiptDownloadUrls: Record<string, string>;
   moneyOnAccountAgreedPence: number | null;
-  moneyOnAccountBankConfigured: boolean;
-  canRequestMoneyOnAccount: boolean;
-  canRecordMoneyOnAccountReceipt: boolean;
-  canMatchPmsClientLedgerReceipt: boolean;
-  emailProviderDisabled: boolean;
-  isMatterCurrentlyClosed: boolean;
   defaultEngagementContact: { email: string; name: string };
-  nameMap: ReadonlyMap<string, string>;
-  moaPanelRef: React.RefObject<HTMLElement | null>;
-  moaBusy: boolean;
-  setMoaBusy: React.Dispatch<React.SetStateAction<boolean>>;
   moaSummaryMetrics: MatterMoneyOnAccountSummaryMetrics;
 }
 
-export function MatterMoneyOnAccountPanel({
+/**
+ * Holds Money on Account form inputs and idempotency controllers above the tab
+ * panel so switching matter tabs preserves unsent drafts and controller state.
+ */
+export function useMatterMoneyOnAccountPanelState({
   matter,
-  moneyOnAccountSummary,
   moneyOnAccountRequests,
   moneyOnAccountReceipts,
-  moneyOnAccountChases,
   unmatchedPmsClientReceipts,
-  moaReceiptDownloadUrls,
   moneyOnAccountAgreedPence,
-  moneyOnAccountBankConfigured,
-  canRequestMoneyOnAccount,
-  canRecordMoneyOnAccountReceipt,
-  canMatchPmsClientLedgerReceipt,
-  emailProviderDisabled,
-  isMatterCurrentlyClosed,
   defaultEngagementContact,
-  nameMap,
-  moaPanelRef,
-  moaBusy,
-  setMoaBusy,
   moaSummaryMetrics,
-}: MatterMoneyOnAccountPanelProps) {
-  const router = useRouter();
-  const { showToast } = useToast();
+}: UseMatterMoneyOnAccountPanelStateParams) {
   const moaReceiptFileInputRef = useRef<HTMLInputElement | null>(null);
   const moaSendControllerRef = useRef<ReturnType<
     typeof createSendIdempotencyController
@@ -172,6 +145,135 @@ export function MatterMoneyOnAccountPanel({
   )
     ? pmsMatchRequestId
     : (moaSummaryMetrics.activeOpenRequests[0]?.id ?? '');
+
+  return {
+    moaReceiptFileInputRef,
+    getMoaSendController,
+    getMoaReceiptController,
+    moaRequestAmountGbp,
+    setMoaRequestAmountGbp,
+    moaRecipientEmail,
+    setMoaRecipientEmail,
+    moaRecipientName,
+    setMoaRecipientName,
+    moaRequestNotes,
+    setMoaRequestNotes,
+    cancelTargetRequestId,
+    setCancelTargetRequestId,
+    cancelRequestReason,
+    setCancelRequestReason,
+    reverseTargetReceiptId,
+    setReverseTargetReceiptId,
+    reverseReceiptReason,
+    setReverseReceiptReason,
+    setMoaReceiptRequestId,
+    selectedReceiptRequestId,
+    moaReceiptAmountGbp,
+    setMoaReceiptAmountGbp,
+    moaReceiptDate,
+    setMoaReceiptDate,
+    moaReceiptBankRef,
+    setMoaReceiptBankRef,
+    moaReceiptNotes,
+    setMoaReceiptNotes,
+    moaReceiptFile,
+    setMoaReceiptFile,
+    setSelectedPmsMoaTxId,
+    effectiveSelectedPmsMoaTxId,
+    setPmsMatchRequestId,
+    effectivePmsMatchRequestId,
+  };
+}
+
+export type MatterMoneyOnAccountPanelState = ReturnType<
+  typeof useMatterMoneyOnAccountPanelState
+>;
+
+export interface MatterMoneyOnAccountPanelProps {
+  matter: Matter;
+  moneyOnAccountSummary: MoneyOnAccountDisplaySummary | null;
+  moneyOnAccountRequests: MoneyOnAccountRequestRecord[];
+  moneyOnAccountChases: Array<{
+    chase: CommunicationChaseRecord;
+    events: readonly CommunicationChaseEventRecord[];
+  }>;
+  unmatchedPmsClientReceipts: PmsClientAccountEntry[];
+  moaReceiptDownloadUrls: Record<string, string>;
+  moneyOnAccountAgreedPence: number | null;
+  moneyOnAccountBankConfigured: boolean;
+  canRequestMoneyOnAccount: boolean;
+  canRecordMoneyOnAccountReceipt: boolean;
+  canMatchPmsClientLedgerReceipt: boolean;
+  emailProviderDisabled: boolean;
+  isMatterCurrentlyClosed: boolean;
+  nameMap: ReadonlyMap<string, string>;
+  moaPanelRef: React.RefObject<HTMLElement | null>;
+  moaBusy: boolean;
+  setMoaBusy: React.Dispatch<React.SetStateAction<boolean>>;
+  moaSummaryMetrics: MatterMoneyOnAccountSummaryMetrics;
+  state: MatterMoneyOnAccountPanelState;
+}
+
+export function MatterMoneyOnAccountPanel({
+  matter,
+  moneyOnAccountSummary,
+  moneyOnAccountRequests,
+  moneyOnAccountChases,
+  unmatchedPmsClientReceipts,
+  moaReceiptDownloadUrls,
+  moneyOnAccountAgreedPence,
+  moneyOnAccountBankConfigured,
+  canRequestMoneyOnAccount,
+  canRecordMoneyOnAccountReceipt,
+  canMatchPmsClientLedgerReceipt,
+  emailProviderDisabled,
+  isMatterCurrentlyClosed,
+  nameMap,
+  moaPanelRef,
+  moaBusy,
+  setMoaBusy,
+  moaSummaryMetrics,
+  state,
+}: MatterMoneyOnAccountPanelProps) {
+  const router = useRouter();
+  const { showToast } = useToast();
+  const {
+    moaReceiptFileInputRef,
+    getMoaSendController,
+    getMoaReceiptController,
+    moaRequestAmountGbp,
+    setMoaRequestAmountGbp,
+    moaRecipientEmail,
+    setMoaRecipientEmail,
+    moaRecipientName,
+    setMoaRecipientName,
+    moaRequestNotes,
+    setMoaRequestNotes,
+    cancelTargetRequestId,
+    setCancelTargetRequestId,
+    cancelRequestReason,
+    setCancelRequestReason,
+    reverseTargetReceiptId,
+    setReverseTargetReceiptId,
+    reverseReceiptReason,
+    setReverseReceiptReason,
+    setMoaReceiptRequestId,
+    selectedReceiptRequestId,
+    moaReceiptAmountGbp,
+    setMoaReceiptAmountGbp,
+    moaReceiptDate,
+    setMoaReceiptDate,
+    moaReceiptBankRef,
+    setMoaReceiptBankRef,
+    moaReceiptNotes,
+    setMoaReceiptNotes,
+    moaReceiptFile,
+    setMoaReceiptFile,
+    setSelectedPmsMoaTxId,
+    effectiveSelectedPmsMoaTxId,
+    setPmsMatchRequestId,
+    effectivePmsMatchRequestId,
+  } = state;
 
   return (
     <section
