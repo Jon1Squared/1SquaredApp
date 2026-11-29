@@ -89,6 +89,9 @@ const eslintConfig = defineConfig([
     ignores: [
       "core/src/tenancy/**",
       "src/server/services.ts",
+      // S1-14: holds `loadTenantCatalogueStoreView` & `resolveDefaultServiceTenantContext`
+      // relocated verbatim from `services.ts`; restricted below to catalogue/type imports only.
+      "src/server/serviceSupport.ts",
       "src/server/storePostgresImport.ts",
       "src/server/**/*.test.ts",
       "src/server/testSupport/**",
@@ -122,6 +125,64 @@ const eslintConfig = defineConfig([
             },
             {
               group: ["@/seed/*", "**/seed/*"],
+              message:
+                "S0-20 / ADR 0026: Seed builders (`src/seed/*`) may only be imported by explicit seeding scripts, tests, and the gated non-live demo reset helper.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  // S1-14: `src/server/serviceSupport.ts` only permits the three legacy `@/seed/*` catalogue/type
+  // imports relocated verbatim from `services.ts` for `loadTenantCatalogueStoreView`; seed store builders
+  // and all other `src/seed/*`, `pg`, and `@/server/store` imports remain blocked.
+  {
+    files: ["src/server/serviceSupport.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "pg",
+              message:
+                "Rule 4 / Owner Decision 2: Direct `pg` imports are forbidden outside `core/src/tenancy/**`. Use a `TenantScopedRepository` subclass instead.",
+            },
+            {
+              name: "@/server/store",
+              message:
+                "S0-20 / ADR 0028: The transitional JSON runtime store (`src/server/store.ts`) is retired.",
+            },
+            {
+              name: "@/seed/seedStoreBuilder",
+              importNames: [
+                "createSeedStore",
+                "createCleanDeploymentStore",
+                "repairOrphanTaxonomyIds",
+              ],
+              message:
+                "S0-20 / ADR 0026: Seed store builders must not be imported in serviceSupport.ts (type FirmStore only).",
+            },
+          ],
+          patterns: [
+            {
+              group: ["pg/*"],
+              message:
+                "Rule 4 / Owner Decision 2: Direct `pg` imports are forbidden outside `core/src/tenancy/**`.",
+            },
+            {
+              group: ["**/server/store", "**/server/store.*"],
+              message:
+                "S0-20 / ADR 0028: The transitional JSON runtime store (`src/server/store.ts`) is retired.",
+            },
+            {
+              group: [
+                "@/seed/*",
+                "**/seed/*",
+                "!@/seed/demo",
+                "!@/seed/lists",
+                "!@/seed/seedStoreBuilder",
+              ],
               message:
                 "S0-20 / ADR 0026: Seed builders (`src/seed/*`) may only be imported by explicit seeding scripts, tests, and the gated non-live demo reset helper.",
             },

@@ -139,6 +139,17 @@ Every database schema change (`core/src/tenancy/migrations/`) is tracked per ten
 
 ---
 
+### Server modules
+
+Host business logic is organised into focused, `import 'server-only';`-guarded domain modules under `src/server/` rather than growing the legacy monolith in `src/server/services.ts`:
+
+- **Extracted service modules (`src/server/`):** `serviceSupport.ts` (shared leaf helpers and tenant/register context loaders), `moneyOnAccountServices.ts`, `communicationChaseServices.ts`, `engagementServices.ts`, `outboxAdminServices.ts`, `financeServices.ts`, `documentStoreServices.ts`, and `documentGenerationServices.ts`.
+- **One-way dependency rule:** Extracted modules may import from `serviceSupport.ts`, lower core/domain/tenancy modules, and each other without cycles, and **must never** import `./services` or `@/server/services` (directly or transitively). Functions that depend on deep matter helpers in `services.ts` (`putMatterWithInTxRestrictions`, `evaluateAndEnforceOpeningGateInTx`, `pushNotification`) stay in `services.ts` until those helpers are extracted; `services.ts` re-exports moved public symbols so existing callers migrate incrementally as later slices touch them.
+- **Automated boundaries & ratchet (`src/server/__tests__/serviceModuleBoundaries.test.ts`):** CI enforces the one-way dependency ban, verifies an acyclic internal import graph across extracted modules, and holds `src/server/services.ts` at or below `MAX_SERVICES_TS_LINE_COUNT` (which may only move down unless explicitly raised with justification).
+- **Rule for new features:** New server-side feature code goes into its own dedicated module (or an appropriate extracted module), never into `src/server/services.ts`.
+
+---
+
 ## 4. Slide Deck Blueprint: Explaining Our Development Process to Clients (6 Slides)
 
 1. **Slide 1 — Built for Legal-Grade Reliability**: Introduce the 6 mandatory quality gates standing between an idea and live production (Architecture Design → Isolated Coding → Automated Isolation Tests → Staging Integration → Independent Claude Code Audit → Ring Rollout).

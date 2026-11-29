@@ -2231,6 +2231,14 @@ test.describe.serial('S1-08: Joined Stage 1 journey — Enquiry -> Quote -> CDD 
       await expect(moaPanel).toBeVisible({ timeout: 15_000 });
       await expect(fePage.getByTestId('moa-record-receipt-panel')).toHaveCount(0);
       await expect(fePage.getByTestId('moa-amount-input')).toHaveValue('500.00');
+      // R904 regression check: tab switching unmounts the panel but preserves Money on Account draft state
+      await fePage.getByTestId('moa-amount-input').fill('750.00');
+      await fePage.getByRole('tab', { name: 'Time & billing' }).click();
+      await expect(moaPanel).toHaveCount(0);
+      await fePage.getByRole('tab', { name: 'Overview' }).click();
+      await expect(moaPanel).toBeVisible();
+      await expect(fePage.getByTestId('moa-amount-input')).toHaveValue('750.00');
+      await fePage.getByTestId('moa-amount-input').fill('500.00');
       await fePage.getByTestId('moa-recipient-email-input').fill(uniqueEmail);
       await fePage.getByTestId('moa-send-request-btn').click();
 
