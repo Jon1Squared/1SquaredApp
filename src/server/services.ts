@@ -6811,16 +6811,50 @@ export async function saveMatterRecord(
     linkedPersonIdsFromEnquiries.length > 0
       ? await partyRepo.listPeopleByIds<Person>(extensionCtx, linkedPersonIdsFromEnquiries)
       : [];
+  const visibleUnnamedParties =
+    unnamedPartyCandidates.people.length > 0 || unnamedPartyCandidates.organisations.length > 0
+      ? await splitPartiesByBarrierVisibility(extensionCtx, opts.byId, {
+          people: unnamedPartyCandidates.people,
+          organisations: unnamedPartyCandidates.organisations,
+        })
+      : { visiblePeople: [] as Person[], visibleOrganisations: [] as Organisation[] };
   const scopedPeopleForMatter = dedupeById([
-    ...people,
-    ...directMatterPeople,
-    ...extraEnquiryPeople,
-    ...unnamedPartyCandidates.people,
+    ...people, ...directMatterPeople, ...extraEnquiryPeople, ...visibleUnnamedParties.visiblePeople,
   ]);
-  const organisations = dedupeById([
-    ...directMatterOrgs,
-    ...unnamedPartyCandidates.organisations,
-  ]);
+  const organisations = dedupeById([...directMatterOrgs, ...visibleUnnamedParties.visibleOrganisations]);
+  const existingRefIdSet = new Set(
+    [
+      existing?.clientId, ...(existing?.additionalClientIds ?? []),
+      existing?.instructingContactId, existing?.billingContactId, existing?.referrerContactId,
+      ...(existing?.parties ?? []).map((p) => p.linkedRecordId),
+    ].filter((id): id is string => Boolean(id?.trim())),
+  );
+  const newExplicitInputRefIds = Array.from(
+    new Set(
+      [
+        input.clientId, ...(input.additionalClientIds ?? []),
+        input.instructingContactId, input.billingContactId, input.referrerContactId,
+        ...(input.parties ?? []).map((p) => p.linkedRecordId),
+      ].filter(
+        (id): id is string =>
+          Boolean(id?.trim()) && !id!.startsWith('ENQ-') && !existingRefIdSet.has(id!) &&
+          !scopedPeopleForMatter.some((p) => p.id === id) && !organisations.some((o) => o.id === id),
+      ),
+    ),
+  );
+  if (newExplicitInputRefIds.length > 0 && opts.source !== 'pms_import') {
+    const explicitBarrierCtx = await hydrateViewerBarrierContextForRecords(
+      extensionCtx, opts.byId, { personIds: newExplicitInputRefIds, organisationIds: newExplicitInputRefIds },
+    );
+    const blockedRef = newExplicitInputRefIds.find(
+      (id) => !canPersonAccessBarrierTarget('person', id, opts.byId, explicitBarrierCtx) ||
+        !canPersonAccessBarrierTarget('organisation', id, opts.byId, explicitBarrierCtx),
+    );
+    if (blockedRef) {
+      const msg = 'You cannot link a party protected by an active information barrier.';
+      return { matter: null, code: 'FORBIDDEN', message: msg, errors: { parties: msg } };
+    }
+  }
   const enquiriesBase: Enquiry[] = directMatterEnquiries;
   const quotes: Quote[] = directMatterQuotes;
 

@@ -91,6 +91,7 @@ import {
   loadScopedConflictSearchGraphForParity,
   logQuoteFollowUpRecord,
   prepareQuoteConversionRecord,
+  runMatterConflictSearchRecord,
   saveEnquiryRecord,
   saveTaskRecord,
   takeTaskRecord,
@@ -3877,5 +3878,170 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     expect(allowedMatches.some((m) => m.matchedRecordId === barrieredOrgId)).toBe(true);
     expect(allowedMatches.some((m) => m.matterId === indirectVisibleMatterId)).toBe(true);
     expect(allowedMatches.some((m) => m.matchedRecordId === visibleLinkedAffiliateId)).toBe(true);
+  });
+
+  it('matter_save_never_links_party_to_barriered_record', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const partyRepo = getPartyRepository();
+    let barrieredPersonId = '';
+    let barrieredOrgId = '';
+    const barrieredPersonFirst = 'Zephyrus';
+    const barrieredPersonSurname = 'Hawthorn-R919';
+    const barrieredOrgName = 'Quicksilver Halcyon Ltd R919';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const pRes = await savePersonAction(
+          { firstName: barrieredPersonFirst, surname: barrieredPersonSurname },
+          {},
+        );
+        barrieredPersonId = (pRes as { person: Person }).person.id;
+        const oRes = await saveOrganisationAction({ legalName: barrieredOrgName }, {});
+        barrieredOrgId = (oRes as { organisation: Organisation }).organisation.id;
+        const bRes = await createInformationBarrierAction({
+          name: 'R919 Matter Save Link Block',
+          reason: 'Prevent auto-linking barriered parties on matter save',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: barrieredPersonId },
+            { targetType: 'organisation', targetId: barrieredOrgId },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const ctxBlocked = testTenantCtx('P-000002');
+    const seedTemplate = cloneSeedMatterTemplate();
+    const seedMatterFieldValues = structuredClone(
+      createSeedStore().matters[0]!.fieldValues,
+    );
+    let unbarrieredClientId = '';
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const unbarrieredClientRes = await saveOrganisationAction(
+          { legalName: 'Visible Client R919 Co' },
+          {},
+        );
+        expect(isActionDenied(unbarrieredClientRes)).toBe(false);
+        unbarrieredClientId = (unbarrieredClientRes as { organisation: Organisation }).organisation.id;
+
+        // 1. Typing exact names with linkedRecordId: null creates fresh records and NEVER links barriered IDs,
+        //    while conflict detection still flags restricted hits cleanly.
+        const saveRes = await saveMatterRecord(
+          {
+            ...seedTemplate,
+            fieldValues: structuredClone(seedMatterFieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'Unlinked Exact Name Party Matter R919',
+            clientId: unbarrieredClientId,
+            responsiblePartnerId: 'P-000002',
+            supervisingPartnerId: 'P-000002',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000002'],
+            parties: [
+              {
+                id: 'mp-r919-p',
+                name: `${barrieredPersonFirst} ${barrieredPersonSurname}`,
+                role: 'Opponent',
+                entityType: 'person',
+                linkedRecordId: null,
+              },
+              {
+                id: 'mp-r919-o',
+                name: barrieredOrgName,
+                role: 'Third Party',
+                entityType: 'organisation',
+                linkedRecordId: null,
+              },
+            ],
+          },
+          { byId: 'P-000002', saveMode: 'draft' },
+        );
+        if (!saveRes.matter) {
+          throw new Error(`Expected saved matter, got: ${JSON.stringify(saveRes)}`);
+        }
+        const linkedPartyPerson = saveRes.matter.parties.find((pt) => pt.id === 'mp-r919-p');
+        const linkedPartyOrg = saveRes.matter.parties.find((pt) => pt.id === 'mp-r919-o');
+        expect(linkedPartyPerson?.linkedRecordId).toBeTruthy();
+        expect(linkedPartyPerson?.linkedRecordId).not.toBe(barrieredPersonId);
+        expect(linkedPartyOrg?.linkedRecordId).toBeTruthy();
+        expect(linkedPartyOrg?.linkedRecordId).not.toBe(barrieredOrgId);
+        const conflictSearchRes = await runMatterConflictSearchRecord(
+          {
+            currentMatterId: saveRes.matter.id,
+            parties: saveRes.matter.parties.map((pt) => ({
+              id: pt.id,
+              name: pt.name,
+              role: pt.role ?? 'Party',
+              entityType: pt.entityType ?? 'person',
+              linkedRecordId: pt.linkedRecordId ?? null,
+            })),
+          },
+          'P-000002',
+        );
+        expect(conflictSearchRes.matches.some((m) => m.restricted)).toBe(true);
+        expect(
+          conflictSearchRes.matches.some(
+            (m) => m.matchedRecordId === barrieredPersonId || m.matchedRecordId === barrieredOrgId,
+          ),
+        ).toBe(false);
+        const newlyCreatedOrg = await partyRepo.getOrganisationById<Organisation>(
+          ctxBlocked,
+          linkedPartyOrg!.linkedRecordId!,
+        );
+        expect(newlyCreatedOrg?.legalName).toBe(barrieredOrgName);
+
+        // 2. Explicitly tampering linkedRecordId or clientId to a barriered ID is refused
+        const tamperedPartyRes = await saveMatterRecord(
+          {
+            ...seedTemplate,
+            fieldValues: structuredClone(seedMatterFieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'Tampered Party Link Matter R919',
+            clientId: unbarrieredClientId,
+            responsiblePartnerId: 'P-000002',
+            supervisingPartnerId: 'P-000002',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000002'],
+            parties: [
+              {
+                id: 'mp-r919-tampered',
+                name: 'Arbitrary Display Label',
+                role: 'Opponent',
+                entityType: 'organisation',
+                linkedRecordId: barrieredOrgId,
+              },
+            ],
+          },
+          { byId: 'P-000002', saveMode: 'draft' },
+        );
+        expect(tamperedPartyRes.matter).toBeNull();
+        expect(tamperedPartyRes.code).toBe('FORBIDDEN');
+
+        const tamperedClientRes = await saveMatterRecord(
+          {
+            ...seedTemplate,
+            fieldValues: structuredClone(seedMatterFieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'Tampered Client ID Matter R919',
+            clientId: barrieredPersonId,
+            responsiblePartnerId: 'P-000002',
+            supervisingPartnerId: 'P-000002',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000002'],
+            parties: [],
+          },
+          { byId: 'P-000002', saveMode: 'draft' },
+        );
+        expect(tamperedClientRes.matter).toBeNull();
+        expect(tamperedClientRes.code).toBe('FORBIDDEN');
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
   });
 });
