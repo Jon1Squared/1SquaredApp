@@ -34,6 +34,7 @@ import { isActionDenied } from '@/domain/actionResult';
 import type { MicrosoftGraphCalendarAdapter } from '@/domain/keyDateCalendarSync';
 import type { KeyDate } from '@/domain/keyDates.types';
 import type {
+  ConflictCheckRecordInput,
   Enquiry,
   Matter,
   Organisation,
@@ -73,7 +74,10 @@ import { canPersonAccessBarrierTarget } from '@/server/rbacRuntime';
 import { loadEffectiveTenantRbacConfig } from '@/server/serviceSupport';
 import {
   resetAllDemoData,
+  saveEnquiryRecord,
   saveMatterRecord,
+  saveQuoteRecord,
+  updateMatterConflictRecord,
 } from '@/server/services';
 import { buildRecordVisibility } from '@/server/visibility';
 import {
@@ -2359,5 +2363,330 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     }
 
     expect(mismatches).toEqual([]);
+  });
+
+  it('conflict_resync_keeps_barriers_page_targets_and_principals', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx = testTenantCtx('P-000003');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const iqRepo = getIntakeQuoteRepository();
+    const docRepo = new TenantDocumentRepository();
+
+    await barrierRepo.clearTenantData(ctx);
+
+    const protectedOrgId = 'ORG-R914-CLIENT';
+    await partyRepo.putOrganisation(
+      ctx,
+      makeClientOrganisation(protectedOrgId, 'R914 Protected Org Ltd'),
+    );
+    await matterRepo.putMatter(
+      ctx,
+      makeMinimalMatter({
+        id: 'M-R914-ORG-MATTER',
+        matterNumber: 'R914-ORG-1',
+        title: 'R914 Protected Client Matter',
+        clientId: protectedOrgId,
+        responsiblePartnerId: 'P-000003',
+        supervisingPartnerId: 'P-000003',
+        leadFeeEarnerId: 'P-000003',
+        teamMemberIds: ['P-000003'],
+      }),
+      { expectedRowVersion: null },
+    );
+
+    const orgEnqRes = await runAsActionActor(
+      'P-000003',
+      () =>
+        saveEnquiryRecord(
+          {
+            takenById: 'P-000003',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R914',
+            lastName: 'OrgContact',
+            callingOnBehalfOf: 'R914 Protected Org Ltd',
+            email: 'r914.org@invented.example',
+            phone: '029 2010 9140',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R914 Org Enquiry',
+            notes: 'Enquiry linked to R914 Protected Org Ltd',
+            linkedOrganisationId: protectedOrgId,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        ),
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+    expect(orgEnqRes.errors).toBeUndefined();
+    expect(orgEnqRes.enquiry).toBeTruthy();
+    const orgEnqId = orgEnqRes.enquiry!.id;
+
+    const orgQuoteRes = await runAsActionActor(
+      'P-000003',
+      () =>
+        saveQuoteRecord(
+          {
+            clientType: 'existing',
+            linkedOrganisationId: protectedOrgId,
+            prospectOrganisationName: 'R914 Protected Org Ltd',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            workTypeSubcategoryId: null,
+            scope: 'R914 Org Quote',
+            feeBasis: 'Fixed fee',
+            feeAmountExVat: 1500,
+          },
+          { byId: 'P-000003' },
+        ),
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+    expect(orgQuoteRes.error).toBeUndefined();
+    expect(orgQuoteRes.quote).toBeTruthy();
+    const orgQuoteId = orgQuoteRes.quote!.id;
+
+    const docR914Id = 'DOC-R914-TARGET';
+    await docRepo.putDocument(ctx, {
+      id: docR914Id,
+      tenantId: ctx.tenantId,
+      templateId: 'TPL-R914',
+      templateVersionId: 'TPLV-R914',
+      templateVersionNumber: 1,
+      title: 'R914 Confidential Doc',
+      fileName: 'r914-confidential.docx',
+      documentType: 'letter',
+      templateName: 'TPL-R914',
+      outputFormat: 'docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      fileSizeBytes: 16,
+      fileSha256: 'hash-r914',
+      storageProvider: 'local-fs',
+      storageKey: 'docs/r914-confidential.docx',
+      primaryMatterId: 'M-R914-ORG-MATTER',
+      generatedByUserId: 'P-000003',
+      generatedAt: '2026-11-15T10:00:00.000Z',
+      isDeleted: false,
+    });
+
+    const sourceOrgId = 'ORG-R914-SOURCE';
+    await partyRepo.putOrganisation(
+      ctx,
+      makeClientOrganisation(sourceOrgId, 'R914 Source Client Ltd'),
+    );
+    const seedTemplate = cloneSeedMatterTemplate();
+    const seedMatterFieldValues = structuredClone(
+      createSeedStore().matters[0]!.fieldValues,
+    );
+    const reviewMatterRes = await runAsActionActor(
+      'P-000003',
+      () =>
+        saveMatterRecord(
+          {
+            ...seedTemplate,
+            fieldValues: seedMatterFieldValues,
+            title: 'R914 Conflict Review Matter',
+            clientId: sourceOrgId,
+            engagementLetterStatus: 'Not started',
+            responsiblePartnerId: 'P-000003',
+            supervisingPartnerId: 'P-000003',
+            leadFeeEarnerId: 'P-000003',
+            teamMemberIds: ['P-000003'],
+            feeEstimateGbp: 5000,
+            parties: [
+              {
+                id: 'pty-r914-1',
+                name: 'R914 Source Client Ltd',
+                role: 'Client',
+                entityType: 'organisation',
+                linkedRecordId: sourceOrgId,
+              },
+            ],
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        ),
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+    expect(reviewMatterRes.errors).toBeUndefined();
+    expect(reviewMatterRes.matter).toBeTruthy();
+    const reviewMatterId = reviewMatterRes.matter!.id;
+
+    // 1. Create initial conflict-decision barrier on source matter
+    const conflictMatchId = 'MCH-R914-RESYNC';
+    const buildConflictInput = (
+      allowIds: string[],
+      note: string,
+    ): ConflictCheckRecordInput => ({
+      status: 'Cleared',
+      outcomeLabel: 'Approved with conditions',
+      declarationConfirmed: true,
+      reviewerMessage: note,
+      lastRunAtDisplay: null,
+      lastRunById: 'P-000003',
+      lastRunByName: 'Bethan Rees',
+      parties: [
+        {
+          id: 'pty-r914-1',
+          name: 'R914 Source Client Ltd',
+          role: 'Client',
+          entityType: 'organisation',
+          linkedRecordId: sourceOrgId,
+        },
+      ],
+      matches: [
+        {
+          id: conflictMatchId,
+          partyId: 'pty-r914-1',
+          partyName: 'R914 Source Client Ltd',
+          matchedRecordId: 'M-R914-ORG-MATTER',
+          matchedRecordName: 'R914 Protected Client Matter',
+          matchedRecordType: 'matter',
+          strength: 'Exact',
+          whereFound: 'matter clients',
+          matterId: 'M-R914-ORG-MATTER',
+          matterNumber: 'R914-ORG-1',
+          responsiblePartnerId: 'P-000003',
+          responsiblePartnerName: 'Bethan Rees',
+          dateLabel: '01/11/2026',
+          disposition: 'potential_conflict',
+          note: 'Initial conflict wall',
+          reviewerDecision: 'approve_with_conditions',
+          reviewerConditionType: 'information_barrier',
+          reviewerNote: note,
+          barrierName: 'R914 Conflict Wall',
+          barrierApprovedByPersonId: 'P-000038',
+          barrierAllowPersonIds: allowIds,
+          barrierTargets: [{ targetType: 'matter', targetId: reviewMatterId }],
+        },
+      ],
+      runs: [],
+      comments: [],
+    });
+
+    const initialConflictSave = await runAsActionActor(
+      'P-000003',
+      () =>
+        updateMatterConflictRecord(
+          reviewMatterId,
+          buildConflictInput(['P-000003', 'P-000005'], 'Initial conflict wall'),
+          'P-000003',
+        ),
+      { roles: ['risk_compliance', 'partner', 'barrier_manage'], mfaVerified: true },
+    );
+    expect(initialConflictSave.errors).toBeUndefined();
+
+    const createdBarrier = (await barrierRepo.listBarriers(ctx)).find(
+      (b) =>
+        b.sourceKind === 'conflict_decision' &&
+        b.sourceMatterId === reviewMatterId &&
+        b.sourceConflictMatchId === conflictMatchId,
+    )!;
+    expect(createdBarrier).toBeDefined();
+    const initialSourceTarget = createdBarrier.targets.find(
+      (t) => t.targetType === 'matter' && t.targetId === reviewMatterId,
+    )!;
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // 2. On `/barriers`, add organisation O, document D, allow P-000049, and explicit deny P-000002
+    const barriersPageEdit = await runAsActionActor(
+      'P-000003',
+      () =>
+        updateInformationBarrierAction({
+          barrierId: createdBarrier.id,
+          expectedRowVersion: createdBarrier.rowVersion,
+          name: createdBarrier.name,
+          reason: createdBarrier.reason,
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'matter', targetId: reviewMatterId },
+            { targetType: 'organisation', targetId: protectedOrgId },
+            { targetType: 'document', targetId: docR914Id },
+          ],
+          principals: [
+            { personId: 'P-000003', effect: 'allow' },
+            { personId: 'P-000005', effect: 'allow' },
+            { personId: 'P-000049', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        }),
+      { roles: ['risk_compliance', 'partner', 'barrier_manage'], mfaVerified: true },
+    );
+    expect((barriersPageEdit as { ok: boolean }).ok).toBe(true);
+
+    const afterBarriersEdit = (await barrierRepo.getBarrierById(ctx, createdBarrier.id))!;
+    const sourceTargetAfterEdit = afterBarriersEdit.targets.find(
+      (t) => t.targetType === 'matter' && t.targetId === reviewMatterId,
+    )!;
+    const orgTargetAfterEdit = afterBarriersEdit.targets.find(
+      (t) => t.targetType === 'organisation' && t.targetId === protectedOrgId,
+    )!;
+    const docTargetAfterEdit = afterBarriersEdit.targets.find(
+      (t) => t.targetType === 'document' && t.targetId === docR914Id,
+    )!;
+    // Diff-based upsert kept the unchanged source matter target's original added_at & added_by_person_id,
+    // while giving newly added targets a fresh timestamp
+    expect(sourceTargetAfterEdit.addedAt).toBe(initialSourceTarget.addedAt);
+    expect(sourceTargetAfterEdit.addedByPersonId).toBe(initialSourceTarget.addedByPersonId);
+    expect(orgTargetAfterEdit.addedAt).not.toBe(initialSourceTarget.addedAt);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // 3. Edit the conflict match allow-list in conflict review (replacing P-000005 with P-000038; no org/doc/deny in payload)
+    const conflictResync = await runAsActionActor(
+      'P-000003',
+      () =>
+        updateMatterConflictRecord(
+          reviewMatterId,
+          buildConflictInput(['P-000003', 'P-000038'], 'Updated conflict allow-list'),
+          'P-000003',
+        ),
+      { roles: ['risk_compliance', 'partner', 'barrier_manage'], mfaVerified: true },
+    );
+    expect(conflictResync.errors).toBeUndefined();
+
+    const afterResync = (await barrierRepo.getBarrierById(ctx, createdBarrier.id))!;
+    // Client & document targets from `/barriers` are preserved with exact original addedAt & addedByPersonId
+    const resyncSourceTarget = afterResync.targets.find(
+      (t) => t.targetType === 'matter' && t.targetId === reviewMatterId,
+    );
+    const resyncOrgTarget = afterResync.targets.find(
+      (t) => t.targetType === 'organisation' && t.targetId === protectedOrgId,
+    );
+    const resyncDocTarget = afterResync.targets.find(
+      (t) => t.targetType === 'document' && t.targetId === docR914Id,
+    );
+    expect(resyncSourceTarget?.addedAt).toBe(initialSourceTarget.addedAt);
+    expect(resyncSourceTarget?.addedByPersonId).toBe(initialSourceTarget.addedByPersonId);
+    expect(resyncOrgTarget?.addedAt).toBe(orgTargetAfterEdit.addedAt);
+    expect(resyncOrgTarget?.addedByPersonId).toBe(orgTargetAfterEdit.addedByPersonId);
+    expect(resyncDocTarget?.addedAt).toBe(docTargetAfterEdit.addedAt);
+    expect(resyncDocTarget?.addedByPersonId).toBe(docTargetAfterEdit.addedByPersonId);
+
+    // Explicit deny & `/barriers` allow-list principal preserved alongside updated conflict allow-list
+    expect(
+      afterResync.principals.some((p) => p.personId === 'P-000002' && p.effect === 'deny'),
+    ).toBe(true);
+    expect(
+      afterResync.principals.some((p) => p.personId === 'P-000049' && p.effect === 'allow'),
+    ).toBe(true);
+    expect(
+      afterResync.principals.some((p) => p.personId === 'P-000038' && p.effect === 'allow'),
+    ).toBe(true);
+    expect(
+      afterResync.principals.some((p) => p.personId === 'P-000003' && p.effect === 'allow'),
+    ).toBe(true);
+    expect(
+      afterResync.principals.some((p) => p.personId === 'P-000005'),
+    ).toBe(false);
+
+    // Protected org's matters, enquiries, quotes, and document stay hidden from P-000002 (and unlisted P-000006)
+    for (const blockedId of ['P-000002', 'P-000006']) {
+      expect(await matterRepo.getMatterById(ctx, 'M-R914-ORG-MATTER', { viewerId: blockedId })).toBeNull();
+      expect(await iqRepo.getEnquiryById(ctx, orgEnqId, { viewerId: blockedId })).toBeNull();
+      expect(await iqRepo.getQuoteById(ctx, orgQuoteId, { viewerId: blockedId })).toBeNull();
+      expect(await docRepo.getDocumentById(ctx, docR914Id, { viewerId: blockedId })).toBeNull();
+    }
+    expect(await matterRepo.getMatterById(ctx, 'M-R914-ORG-MATTER', { viewerId: 'P-000049' })).not.toBeNull();
   });
 });

@@ -1926,6 +1926,25 @@ export async function updateInformationBarrierRecord(
         );
       }
 
+      const rawPrincipalByKey = new Map(
+        input.principals.map((raw) => [
+          `${raw.personId.trim()}:${raw.effect}`,
+          raw,
+        ]),
+      );
+      const existingPrincipalByKey = new Map(
+        currentInTx.principals.map((ep) => [`${ep.personId}:${ep.effect}`, ep]),
+      );
+      const effectivePrincipals = principals.map((p) => {
+        const key = `${p.personId}:${p.effect}`;
+        const raw = rawPrincipalByKey.get(key);
+        const existingPrincipal = existingPrincipalByKey.get(key);
+        if (raw?.note === undefined && existingPrincipal?.note) {
+          return { ...p, note: existingPrincipal.note };
+        }
+        return p;
+      });
+
       const updated = await repo.updateBarrierInTx(tx, actorCtx.ctx, {
         barrierId: input.barrierId,
         expectedRowVersion: input.expectedRowVersion,
@@ -1936,7 +1955,7 @@ export async function updateInformationBarrierRecord(
           : {}),
         updatedByPersonId: actorCtx.actor.id,
         targets,
-        principals,
+        principals: effectivePrincipals,
       });
 
       await repo.dropPendingBlockedInternalOutboxItemsInTx(
@@ -2116,6 +2135,9 @@ export async function liftInformationBarrierRecord(
  * active `'conflict_decision'` barrier, derived `has_ethical_wall`, outbox drop (`#24`),
  * and zero-PII audit log commit atomically together.
  */
+const CONFLICT_DECISION_ALLOW_NOTE = 'Conflict decision allow-list';
+const CONFLICT_DECISION_DENY_NOTE = 'Conflict decision deny-list';
+
 export async function createOrSyncConflictInformationBarrierInTx(
   tx: TenantSqlClient,
   ctx: TenantContext,
@@ -2151,12 +2173,12 @@ export async function createOrSyncConflictInformationBarrierInTx(
       ...input.allowPersonIds.map((personId) => ({
         personId,
         effect: 'allow' as const,
-        note: 'Conflict decision allow-list',
+        note: CONFLICT_DECISION_ALLOW_NOTE,
       })),
       ...(input.denyPersonIds ?? []).map((personId) => ({
         personId,
         effect: 'deny' as const,
-        note: 'Conflict decision deny-list',
+        note: CONFLICT_DECISION_DENY_NOTE,
       })),
     ],
     input.people,
@@ -2172,6 +2194,11 @@ export async function createOrSyncConflictInformationBarrierInTx(
 
   let barrier: InformationBarrierRecord;
   let affectedMatterIds: readonly string[];
+  let dropScope: {
+    readonly matterIds: readonly string[];
+    readonly personIds?: readonly string[];
+    readonly organisationIds?: readonly string[];
+  };
   if (existing.length > 0) {
     const primary = existing[0]!;
     if (checkActorDeniedOnBarrier(primary, input.actorId)) {
@@ -2181,6 +2208,80 @@ export async function createOrSyncConflictInformationBarrierInTx(
         403,
       );
     }
+
+    // R914: Preserve every existing target (such as client and document targets added via
+    // `/barriers`) and ensure the source matter plus any incoming targets are included.
+    const mergedTargetsByKey = new Map<string, InformationBarrierTargetRef>();
+    for (const existingTarget of primary.targets) {
+      mergedTargetsByKey.set(
+        `${existingTarget.targetType}:${existingTarget.targetId}`,
+        { targetType: existingTarget.targetType, targetId: existingTarget.targetId },
+      );
+    }
+    for (const incomingTarget of targets) {
+      mergedTargetsByKey.set(
+        `${incomingTarget.targetType}:${incomingTarget.targetId}`,
+        incomingTarget,
+      );
+    }
+    mergedTargetsByKey.set(`matter:${input.sourceMatterId}`, {
+      targetType: 'matter',
+      targetId: input.sourceMatterId,
+    });
+    const mergedTargets = Array.from(mergedTargetsByKey.values());
+
+    // R914: Preserve every existing explicit `deny` (never remove a deny) and every
+    // allow principal not exclusively owned by a conflict-decision note, while applying
+    // the updated conflict-decision principals.
+    const incomingDenyByPerson = new Map(
+      principals
+        .filter((p) => p.effect === 'deny')
+        .map((p) => [p.personId, p] as const),
+    );
+    const finalDenyIds = new Set<string>([
+      ...primary.principals
+        .filter((p) => p.effect === 'deny')
+        .map((p) => p.personId),
+      ...incomingDenyByPerson.keys(),
+    ]);
+    const mergedPrincipalsByPerson = new Map<string, InformationBarrierPrincipalInput>();
+    for (const existingPrincipal of primary.principals) {
+      if (existingPrincipal.effect === 'deny') {
+        mergedPrincipalsByPerson.set(existingPrincipal.personId, {
+          personId: existingPrincipal.personId,
+          effect: 'deny',
+          note:
+            existingPrincipal.note ??
+            incomingDenyByPerson.get(existingPrincipal.personId)?.note ??
+            null,
+        });
+      } else if (
+        existingPrincipal.effect === 'allow' &&
+        !finalDenyIds.has(existingPrincipal.personId) &&
+        existingPrincipal.note !== CONFLICT_DECISION_ALLOW_NOTE
+      ) {
+        mergedPrincipalsByPerson.set(existingPrincipal.personId, {
+          personId: existingPrincipal.personId,
+          effect: 'allow',
+          note: existingPrincipal.note,
+        });
+      }
+    }
+    for (const [denyPid, denyPrincipal] of incomingDenyByPerson.entries()) {
+      if (!mergedPrincipalsByPerson.has(denyPid)) {
+        mergedPrincipalsByPerson.set(denyPid, denyPrincipal);
+      }
+    }
+    for (const allowPrincipal of principals.filter((p) => p.effect === 'allow')) {
+      if (finalDenyIds.has(allowPrincipal.personId)) {
+        continue;
+      }
+      if (!mergedPrincipalsByPerson.has(allowPrincipal.personId)) {
+        mergedPrincipalsByPerson.set(allowPrincipal.personId, allowPrincipal);
+      }
+    }
+    const mergedPrincipals = Array.from(mergedPrincipalsByPerson.values());
+
     const updated = await repo.updateBarrierInTx(tx, ctx, {
       barrierId: primary.id,
       expectedRowVersion: primary.rowVersion,
@@ -2188,11 +2289,16 @@ export async function createOrSyncConflictInformationBarrierInTx(
       reason: cleanReason,
       approvedByPersonId: approverId,
       updatedByPersonId: input.actorId,
-      targets,
-      principals,
+      targets: mergedTargets,
+      principals: mergedPrincipals,
     });
     barrier = updated.barrier;
     affectedMatterIds = updated.affectedMatterIds;
+    dropScope = {
+      matterIds: updated.affectedMatterIds,
+      personIds: updated.affectedPersonIds,
+      organisationIds: updated.affectedOrganisationIds,
+    };
   } else {
     barrier = await repo.createBarrierInTx(tx, ctx, {
       name: cleanName,
@@ -2206,12 +2312,13 @@ export async function createOrSyncConflictInformationBarrierInTx(
       principals,
     });
     affectedMatterIds = targets.map((t) => t.targetId);
+    dropScope = { matterIds: affectedMatterIds };
   }
 
   await repo.dropPendingBlockedInternalOutboxItemsInTx(
     tx,
     ctx,
-    affectedMatterIds,
+    dropScope,
     input.actorId,
   );
 

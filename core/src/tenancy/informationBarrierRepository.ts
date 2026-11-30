@@ -1842,47 +1842,131 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       );
     }
 
-    await tx.query(
-      `DELETE FROM public.information_barrier_targets
-        WHERE tenant_id = $1 AND barrier_id = $2`,
-      [ctx.tenantId, cleanId],
-    );
-    for (const target of targets) {
-      await tx.query(
-        `INSERT INTO public.information_barrier_targets (
-           tenant_id, barrier_id, target_type, target_id, added_by_person_id, added_at
-         ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
-        [
-          ctx.tenantId,
-          cleanId,
-          target.targetType,
-          target.targetId,
-          input.updatedByPersonId,
-          nowIso,
-        ],
+    const existingTargetsByKey = new Map<string, DbBarrierTargetRow>();
+    for (const existingTarget of existingTargetsRes.rows) {
+      this.assertRowTenant(ctx, existingTarget.tenant_id, 'InformationBarrierTarget');
+      existingTargetsByKey.set(
+        `${existingTarget.target_type}:${existingTarget.target_id}`,
+        existingTarget,
       );
     }
+    const nextTargetsByKey = new Map<string, (typeof targets)[number]>();
+    for (const target of targets) {
+      nextTargetsByKey.set(`${target.targetType}:${target.targetId}`, target);
+    }
+    for (const existingTarget of existingTargetsRes.rows) {
+      const key = `${existingTarget.target_type}:${existingTarget.target_id}`;
+      if (!nextTargetsByKey.has(key)) {
+        await tx.query(
+          `DELETE FROM public.information_barrier_targets
+            WHERE tenant_id = $1
+              AND barrier_id = $2
+              AND target_type = $3
+              AND target_id = $4`,
+          [
+            ctx.tenantId,
+            cleanId,
+            existingTarget.target_type,
+            existingTarget.target_id,
+          ],
+        );
+      }
+    }
+    for (const target of targets) {
+      const key = `${target.targetType}:${target.targetId}`;
+      if (!existingTargetsByKey.has(key)) {
+        await tx.query(
+          `INSERT INTO public.information_barrier_targets (
+             tenant_id, barrier_id, target_type, target_id, added_by_person_id, added_at
+           ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
+          [
+            ctx.tenantId,
+            cleanId,
+            target.targetType,
+            target.targetId,
+            input.updatedByPersonId,
+            nowIso,
+          ],
+        );
+      }
+    }
 
-    await tx.query(
-      `DELETE FROM public.information_barrier_principals
-        WHERE tenant_id = $1 AND barrier_id = $2`,
+    const existingPrincipalsRes = await tx.query<DbBarrierPrincipalRow>(
+      `SELECT tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
+         FROM public.information_barrier_principals
+        WHERE tenant_id = $1
+          AND barrier_id = $2`,
       [ctx.tenantId, cleanId],
     );
-    for (const principal of principals) {
-      await tx.query(
-        `INSERT INTO public.information_barrier_principals (
-           tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
-         ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7)`,
-        [
-          ctx.tenantId,
-          cleanId,
-          principal.personId,
-          principal.effect,
-          input.updatedByPersonId,
-          nowIso,
-          principal.note,
-        ],
+    const existingPrincipalsByKey = new Map<string, DbBarrierPrincipalRow>();
+    for (const existingPrincipal of existingPrincipalsRes.rows) {
+      this.assertRowTenant(
+        ctx,
+        existingPrincipal.tenant_id,
+        'InformationBarrierPrincipal',
       );
+      existingPrincipalsByKey.set(
+        `${existingPrincipal.person_id}:${existingPrincipal.effect}`,
+        existingPrincipal,
+      );
+    }
+    const nextPrincipalsByKey = new Map<string, (typeof principals)[number]>();
+    for (const principal of principals) {
+      nextPrincipalsByKey.set(`${principal.personId}:${principal.effect}`, principal);
+    }
+    for (const existingPrincipal of existingPrincipalsRes.rows) {
+      const key = `${existingPrincipal.person_id}:${existingPrincipal.effect}`;
+      if (!nextPrincipalsByKey.has(key)) {
+        await tx.query(
+          `DELETE FROM public.information_barrier_principals
+            WHERE tenant_id = $1
+              AND barrier_id = $2
+              AND person_id = $3
+              AND effect = $4`,
+          [
+            ctx.tenantId,
+            cleanId,
+            existingPrincipal.person_id,
+            existingPrincipal.effect,
+          ],
+        );
+      }
+    }
+    for (const principal of principals) {
+      const key = `${principal.personId}:${principal.effect}`;
+      const existingPrincipal = existingPrincipalsByKey.get(key);
+      if (!existingPrincipal) {
+        await tx.query(
+          `INSERT INTO public.information_barrier_principals (
+             tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
+           ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7)`,
+          [
+            ctx.tenantId,
+            cleanId,
+            principal.personId,
+            principal.effect,
+            input.updatedByPersonId,
+            nowIso,
+            principal.note,
+          ],
+        );
+      } else if ((existingPrincipal.note ?? null) !== (principal.note ?? null)) {
+        await tx.query(
+          `UPDATE public.information_barrier_principals
+              SET note = $5
+            WHERE tenant_id = $1
+              AND barrier_id = $2
+              AND person_id = $3
+              AND effect = $4`,
+          [
+            ctx.tenantId,
+            cleanId,
+            principal.personId,
+            principal.effect,
+            principal.note,
+          ],
+        );
+      }
     }
 
     const nextMatterIds = targets
