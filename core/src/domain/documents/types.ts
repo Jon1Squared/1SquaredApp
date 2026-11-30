@@ -192,9 +192,13 @@ export interface MatterRoutingSubject {
   workTypeId: string;
   practiceAreaId?: string;
   workTypeCode?: string;
-  /** True when `matter.isStaffMatter` or `matter.hasEthicalWall` is true */
+  /** True when `matter.isStaffMatter` or a legacy restriction applies */
   isRestricted: boolean;
-  /** Explicit user IDs permitted on a restricted matter (plus named participants) */
+  /** True when one or more active information barriers cover the matter (ADR 0019 §5, Decision 10) */
+  hasActiveInformationBarrier?: boolean;
+  /** Effective allowed user IDs across active barriers (`intersection(allow) \\ union(deny)`) */
+  barrierEffectiveAllowedUserIds?: readonly string[];
+  /** Explicit user IDs permitted on a restricted matter */
   restrictedAccessUserIds: string[];
   /** User IDs belonging to the owning team */
   owningTeamMemberIds: string[];
@@ -228,7 +232,12 @@ export interface ResolvedMatterFolderTemplate {
 
 export interface IntendedFolderPermissionPlan {
   inherit: boolean;
-  reason: 'inherited_standard' | 'restricted_matter' | 'matter_team_outsiders' | 'closed_matter_readonly';
+  reason:
+    | 'inherited_standard'
+    | 'information_barrier'
+    | 'restricted_matter'
+    | 'matter_team_outsiders'
+    | 'closed_matter_readonly';
   grants: DocumentPermissionGrant[];
   outsiderUserIds: string[];
   consumesUniqueScope: boolean;

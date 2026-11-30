@@ -1220,4 +1220,5 @@ export interface PmsLinksAdminPageData {
     readonly items: readonly PmsUnlinkedMatterRow[];
     readonly totalCount: number;
   };
+  readonly hiddenRestrictedMatterLinksCount?: number;
 }

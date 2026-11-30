@@ -28,17 +28,25 @@ import {
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
 import {
-  ENQUIRY_DRAFT_ONLY_SQL_PREDICATE,
-  ENQUIRY_VISIBLE_SQL_PREDICATE,
-  QUOTE_DRAFT_ONLY_SQL_PREDICATE,
-  QUOTE_VISIBLE_SQL_PREDICATE,
-} from './intakeQuoteRepository';
-import {
-  REGISTER_RECORD_VISIBLE_SQL_PREDICATE,
-  TenantRegisterRepository,
-} from './registerRepository';
+  buildEnquiryDraftOnlySqlPredicate,
+  buildEnquiryVisibleSqlPredicate,
+  buildLinkedKeyDateInaccessibleSql,
+  buildMatterHiddenFromViewerSql,
+  buildQuoteDraftOnlySqlPredicate,
+  buildQuoteVisibleSqlPredicate,
+  buildRegisterRecordVisibleSqlPredicate,
+  buildSignOffVisibleSqlPredicate,
+  buildTaskVisibleSqlPredicate,
+} from './visibilitySql';
+import { TenantRegisterRepository } from './registerRepository';
 export interface TenantTaskLinkedRecord {
-  recordType: 'matter' | 'person' | 'organisation' | 'enquiry' | 'quote';
+  recordType:
+    | 'matter'
+    | 'person'
+    | 'organisation'
+    | 'enquiry'
+    | 'quote'
+    | 'information_barrier';
   recordId: string;
 }
 
@@ -87,6 +95,7 @@ export interface TenantTaskRecord {
     | 'conflict_check_review'
     | 'work_type_auto_task'
     | 'communication_chase_escalation'
+    | 'barrier_leaver_reassignment'
     | null;
   linkedKeyDateId?: string | null;
   idempotencyKey?: string | null;
@@ -495,108 +504,13 @@ function mapRowToSignOff(row: RegisterSignOffRow): TenantSignOffRecord {
   return result;
 }
 
-function buildLinkedKeyDateInaccessibleSql(
-  kdAlias: string,
-  matterAlias: string,
-  enqAlias: string,
-  enqMatterAlias: string,
-): string {
-  return `(
-    (${kdAlias}.matter_id IS NOT NULL AND ${matterAlias}.id IS NOT NULL AND (
-      ${matterAlias}.is_staff_matter = TRUE
-      OR ${matterAlias}.has_ethical_wall = TRUE
-      OR jsonb_array_length(COALESCE(${matterAlias}.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-    ) AND NOT (${matterAlias}.restricted_access_user_ids_json ? $2))
-    OR (
-      ${enqAlias}.id IS NOT NULL
-      AND NOT (
-        (${enqAlias}.status <> 'Draft' OR ${enqAlias}.created_by_id = $2)
-        AND (
-          ${enqAlias}.converted_matter_id IS NULL
-          OR NOT EXISTS (
-            SELECT 1 FROM matters ${enqMatterAlias}
-            WHERE ${enqMatterAlias}.tenant_id = ${enqAlias}.tenant_id
-              AND ${enqMatterAlias}.id = ${enqAlias}.converted_matter_id
-              AND (
-                ${enqMatterAlias}.is_staff_matter = TRUE
-                OR ${enqMatterAlias}.has_ethical_wall = TRUE
-                OR jsonb_array_length(COALESCE(${enqMatterAlias}.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-              )
-              AND NOT (${enqMatterAlias}.restricted_access_user_ids_json ? $2)
-          )
-        )
-      )
-    )
-  )`;
-}
+const ENQUIRY_DRAFT_ONLY_SQL_PREDICATE = buildEnquiryDraftOnlySqlPredicate(2);
+const QUOTE_DRAFT_ONLY_SQL_PREDICATE = buildQuoteDraftOnlySqlPredicate(2);
 
 /**
  * SQL predicate returning TRUE when a task row `t` (`t.tenant_id = $1`) is visible to `viewerId` (`$2`).
  */
-export const TASK_VISIBLE_SQL_PREDICATE = `(
-  (
-    t.linked_key_date_id IS NULL
-    OR NOT EXISTS (
-      SELECT 1 FROM key_dates kd
-      LEFT JOIN matters km
-        ON km.tenant_id = kd.tenant_id AND km.id = kd.matter_id
-      LEFT JOIN enquiries ke
-        ON ke.tenant_id = kd.tenant_id AND ke.id = kd.enquiry_id
-      WHERE kd.tenant_id = t.tenant_id
-        AND kd.id = t.linked_key_date_id
-        AND ${buildLinkedKeyDateInaccessibleSql('kd', 'km', 'ke', 'kem')}
-    )
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM task_linked_records tlr
-    JOIN key_dates kdl
-      ON kdl.tenant_id = tlr.tenant_id
-     AND kdl.id = tlr.record_id
-    LEFT JOIN matters kml
-      ON kml.tenant_id = kdl.tenant_id AND kml.id = kdl.matter_id
-    LEFT JOIN enquiries kel
-      ON kel.tenant_id = kdl.tenant_id AND kel.id = kdl.enquiry_id
-    WHERE tlr.tenant_id = t.tenant_id
-      AND tlr.task_id = t.id
-      AND tlr.record_type = 'key_date'
-      AND ${buildLinkedKeyDateInaccessibleSql('kdl', 'kml', 'kel', 'keml')}
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM task_linked_records tlr
-    JOIN matters m
-      ON m.tenant_id = tlr.tenant_id
-     AND m.id = tlr.record_id
-    WHERE tlr.tenant_id = t.tenant_id
-      AND tlr.task_id = t.id
-      AND tlr.record_type = 'matter'
-      AND (
-        m.is_staff_matter = TRUE
-        OR m.has_ethical_wall = TRUE
-        OR jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-      )
-      AND NOT (m.restricted_access_user_ids_json ? $2)
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM task_linked_records tlr
-    JOIN enquiries e
-      ON e.tenant_id = tlr.tenant_id
-     AND e.id = tlr.record_id
-    WHERE tlr.tenant_id = t.tenant_id
-      AND tlr.task_id = t.id
-      AND tlr.record_type = 'enquiry'
-      AND NOT ${ENQUIRY_VISIBLE_SQL_PREDICATE}
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM task_linked_records tlr
-    JOIN quotes q
-      ON q.tenant_id = tlr.tenant_id
-     AND q.id = tlr.record_id
-    WHERE tlr.tenant_id = t.tenant_id
-      AND tlr.task_id = t.id
-      AND tlr.record_type = 'quote'
-      AND NOT ${QUOTE_VISIBLE_SQL_PREDICATE}
-  )
-)`;
+export const TASK_VISIBLE_SQL_PREDICATE = buildTaskVisibleSqlPredicate(2, 'FALSE');
 
 export const TASK_DRAFT_ONLY_SQL_PREDICATE = `(
   NOT EXISTS (
@@ -624,20 +538,7 @@ export const TASK_DRAFT_ONLY_SQL_PREDICATE = `(
 /**
  * SQL predicate returning TRUE when a sign-off row `s` (`s.tenant_id = $1`) is visible to `viewerId` (`$2`).
  */
-export const SIGN_OFF_VISIBLE_SQL_PREDICATE = `(
-  s.matter_id IS NULL
-  OR NOT EXISTS (
-    SELECT 1 FROM matters m
-    WHERE m.tenant_id = s.tenant_id
-      AND m.id = s.matter_id
-      AND (
-        m.is_staff_matter = TRUE
-        OR m.has_ethical_wall = TRUE
-        OR jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-      )
-      AND NOT (m.restricted_access_user_ids_json ? $2)
-  )
-)`;
+export const SIGN_OFF_VISIBLE_SQL_PREDICATE = buildSignOffVisibleSqlPredicate(2, 'FALSE');
 
 export class TenantTaskWorkflowRepository extends TenantScopedRepository {
   private readonly auditRepo: TenantAuditRepository;
@@ -985,9 +886,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const viewerId = options?.viewerId ?? ctx.actorId;
-      const pred = hasRestrictedMatterAccess
-        ? TASK_DRAFT_ONLY_SQL_PREDICATE
-        : TASK_VISIBLE_SQL_PREDICATE;
+      const pred = buildTaskVisibleSqlPredicate(2, 3);
       const res = includeRestricted
         ? await tx.query<TaskRow>(
             `SELECT * FROM tasks t WHERE t.tenant_id = $1 AND t.id = $2`,
@@ -996,9 +895,9 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         : await tx.query<TaskRow>(
             `SELECT * FROM tasks t
              WHERE t.tenant_id = $1
-               AND t.id = $3
+               AND t.id = $4
                AND ${pred}`,
-            [ctx.tenantId, viewerId, taskId],
+            [ctx.tenantId, viewerId, hasRestrictedMatterAccess, taskId],
           );
       const row = res.rows[0];
       if (!row) {
@@ -1085,14 +984,10 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     );
     const params: unknown[] = includeRestricted
       ? [ctx.tenantId]
-      : [ctx.tenantId, viewerId];
+      : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
     const clauses: string[] = ['t.tenant_id = $1'];
     if (!includeRestricted) {
-      clauses.push(
-        hasRestrictedMatterAccess
-          ? TASK_DRAFT_ONLY_SQL_PREDICATE
-          : TASK_VISIBLE_SQL_PREDICATE,
-      );
+      clauses.push(buildTaskVisibleSqlPredicate(2, 3));
     }
     if (options?.status) {
       params.push(options.status);
@@ -1532,9 +1427,10 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     const now = new Date();
     const fallbackTodayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     const todayIso = options?.todayIso?.trim().slice(0, 10) || fallbackTodayIso;
-    const predicate = options?.hasRestrictedMatterAccess
-      ? TASK_DRAFT_ONLY_SQL_PREDICATE
-      : TASK_VISIBLE_SQL_PREDICATE;
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
+    const predicate = buildTaskVisibleSqlPredicate(2, 5);
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt
@@ -1546,7 +1442,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
            AND t.due_at <> ''
            AND substring(t.due_at from 1 for 10) <= $4
            AND ${predicate}`,
-        [ctx.tenantId, viewerId, cleanAssigneeId, todayIso],
+        [ctx.tenantId, viewerId, cleanAssigneeId, todayIso, hasRestrictedMatterAccess],
       );
       return Number(res.rows[0]?.cnt ?? 0);
     });
@@ -1705,127 +1601,55 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
              ORDER BY n.created_at DESC, n.id ASC${hasLimit ? ' LIMIT $3' : ''}`,
             hasLimit ? [ctx.tenantId, userId, limitValue] : [ctx.tenantId, userId],
           )
-        : hasRestrictedMatterAccess
-          ? await tx.query<NotificationRow>(
-              `SELECT * FROM notifications n
-               WHERE n.tenant_id = $1
-                 AND n.user_id = $3
-                 AND NOT EXISTS (
-                   SELECT 1 FROM key_dates kd
-                   JOIN enquiries ke
-                     ON ke.tenant_id = kd.tenant_id AND ke.id = kd.enquiry_id
-                   WHERE kd.tenant_id = n.tenant_id
-                     AND kd.id = n.record_id
-                     AND ke.status = 'Draft'
-                     AND ke.created_by_id <> $2
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM enquiries e
-                   WHERE e.tenant_id = n.tenant_id
-                     AND e.id = n.record_id
-                     AND NOT ${ENQUIRY_DRAFT_ONLY_SQL_PREDICATE}
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM quotes q
-                   WHERE q.tenant_id = n.tenant_id
-                     AND q.id = n.record_id
-                     AND NOT ${QUOTE_DRAFT_ONLY_SQL_PREDICATE}
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM tasks t
-                   WHERE t.tenant_id = n.tenant_id
-                     AND t.id = n.record_id
-                     AND NOT ${TASK_DRAFT_ONLY_SQL_PREDICATE}
-                 )
-               ORDER BY n.created_at DESC, n.id ASC${hasLimit ? ' LIMIT $4' : ''}`,
-              hasLimit
-                ? [ctx.tenantId, viewerId, userId, limitValue]
-                : [ctx.tenantId, viewerId, userId],
-            )
-          : await tx.query<NotificationRow>(
-              `SELECT * FROM notifications n
-               WHERE n.tenant_id = $1
-                 AND n.user_id = $3
-                 AND NOT EXISTS (
-                   SELECT 1 FROM matters m
-                   WHERE m.tenant_id = n.tenant_id
-                     AND (m.id = n.record_id OR m.id = n.matter_id)
-                     AND (
-                       m.is_staff_matter = TRUE
-                       OR m.has_ethical_wall = TRUE
-                       OR jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-                     )
-                     AND NOT (m.restricted_access_user_ids_json ? $2)
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM key_dates kd
-                   LEFT JOIN matters km
-                     ON km.tenant_id = kd.tenant_id AND km.id = kd.matter_id
-                   LEFT JOIN enquiries ke
-                     ON ke.tenant_id = kd.tenant_id AND ke.id = kd.enquiry_id
-                   WHERE kd.tenant_id = n.tenant_id
-                     AND kd.id = n.record_id
-                     AND (
-                       (
-                         km.id IS NOT NULL
-                         AND (
-                           km.is_staff_matter = TRUE
-                           OR km.has_ethical_wall = TRUE
-                           OR jsonb_array_length(COALESCE(km.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-                         )
-                         AND NOT (km.restricted_access_user_ids_json ? $2)
-                       )
-                       OR (
-                         ke.id IS NOT NULL
-                         AND NOT (
-                           (ke.status <> 'Draft' OR ke.created_by_id = $2)
-                           AND (
-                             ke.converted_matter_id IS NULL
-                             OR NOT EXISTS (
-                               SELECT 1 FROM matters kem
-                               WHERE kem.tenant_id = ke.tenant_id
-                                 AND kem.id = ke.converted_matter_id
-                                 AND (
-                                   kem.is_staff_matter = TRUE
-                                   OR kem.has_ethical_wall = TRUE
-                                   OR jsonb_array_length(COALESCE(kem.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-                                 )
-                                 AND NOT (kem.restricted_access_user_ids_json ? $2)
-                             )
-                           )
-                         )
-                       )
-                     )
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM enquiries e
-                   WHERE e.tenant_id = n.tenant_id
-                     AND e.id = n.record_id
-                     AND NOT ${ENQUIRY_VISIBLE_SQL_PREDICATE}
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM quotes q
-                   WHERE q.tenant_id = n.tenant_id
-                     AND q.id = n.record_id
-                     AND NOT ${QUOTE_VISIBLE_SQL_PREDICATE}
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM tasks t
-                   WHERE t.tenant_id = n.tenant_id
-                     AND t.id = n.record_id
-                     AND NOT ${TASK_VISIBLE_SQL_PREDICATE}
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM public.register_records r
-                   WHERE r.tenant_id = n.tenant_id
-                     AND r.id = n.record_id
-                     AND NOT ${REGISTER_RECORD_VISIBLE_SQL_PREDICATE}
-                 )
-               ORDER BY n.created_at DESC, n.id ASC${hasLimit ? ' LIMIT $4' : ''}`,
-              hasLimit
-                ? [ctx.tenantId, viewerId, userId, limitValue]
-                : [ctx.tenantId, viewerId, userId],
-            );
+        : await tx.query<NotificationRow>(
+            `SELECT * FROM notifications n
+             WHERE n.tenant_id = $1
+               AND n.user_id = $3
+               AND NOT EXISTS (
+                 SELECT 1 FROM matters m
+                 WHERE m.tenant_id = n.tenant_id
+                   AND (m.id = n.record_id OR m.id = n.matter_id)
+                   AND ${buildMatterHiddenFromViewerSql('m', 2, 4)}
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM key_dates kd
+                 LEFT JOIN matters km
+                   ON km.tenant_id = kd.tenant_id AND km.id = kd.matter_id
+                 LEFT JOIN enquiries ke
+                   ON ke.tenant_id = kd.tenant_id AND ke.id = kd.enquiry_id
+                 WHERE kd.tenant_id = n.tenant_id
+                   AND kd.id = n.record_id
+                   AND ${buildLinkedKeyDateInaccessibleSql('kd', 'km', 'ke', 2, 4)}
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM enquiries e
+                 WHERE e.tenant_id = n.tenant_id
+                   AND e.id = n.record_id
+                   AND NOT ${buildEnquiryVisibleSqlPredicate(2, 4, 'e')}
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM quotes q
+                 WHERE q.tenant_id = n.tenant_id
+                   AND q.id = n.record_id
+                   AND NOT ${buildQuoteVisibleSqlPredicate(2, 4, 'q')}
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM tasks t
+                 WHERE t.tenant_id = n.tenant_id
+                   AND t.id = n.record_id
+                   AND NOT ${buildTaskVisibleSqlPredicate(2, 4, 't')}
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM public.register_records r
+                 WHERE r.tenant_id = n.tenant_id
+                   AND r.id = n.record_id
+                   AND NOT ${buildRegisterRecordVisibleSqlPredicate(2, 4, 'r')}
+               )
+             ORDER BY n.created_at DESC, n.id ASC${hasLimit ? ' LIMIT $5' : ''}`,
+            hasLimit
+              ? [ctx.tenantId, viewerId, userId, hasRestrictedMatterAccess, limitValue]
+              : [ctx.tenantId, viewerId, userId, hasRestrictedMatterAccess],
+          );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'notifications.listNotificationsForUser');
         return mapRowToNotification(row) as unknown as T;
@@ -2160,10 +1984,17 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
   public async getSignOffById<T = TenantSignOffRecord>(
     ctx: TenantContext,
     signOffId: string,
-    options?: { viewerId?: string; includeRestricted?: boolean },
+    options?: {
+      viewerId?: string;
+      includeRestricted?: boolean;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<T | null> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const includeRestricted = Boolean(options?.includeRestricted);
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
       const viewerId = options?.viewerId ?? ctx.actorId;
       const res = includeRestricted
         ? await tx.query<RegisterSignOffRow>(
@@ -2182,8 +2013,8 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
              WHERE r.tenant_id = $1
                AND r.register_type_key = 'sign_off'
                AND r.id = $3
-               AND ${REGISTER_RECORD_VISIBLE_SQL_PREDICATE}`,
-            [ctx.tenantId, viewerId, signOffId],
+               AND ${buildRegisterRecordVisibleSqlPredicate(2, 4, 'r')}`,
+            [ctx.tenantId, viewerId, signOffId, hasRestrictedMatterAccess],
           );
       const row = res.rows[0];
       if (!row) {
@@ -2205,18 +2036,19 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     },
   ): Promise<T[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const bypassRestricted =
-        Boolean(options?.includeRestricted) ||
-        Boolean(options?.hasRestrictedMatterAccess);
-      const params: unknown[] = bypassRestricted
+      const includeRestricted = Boolean(options?.includeRestricted);
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
+      const params: unknown[] = includeRestricted
         ? [ctx.tenantId]
-        : [ctx.tenantId, viewerId];
+        : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
       const clauses: string[] = [
         'r.tenant_id = $1',
         "r.register_type_key = 'sign_off'",
       ];
-      if (!bypassRestricted) {
-        clauses.push(REGISTER_RECORD_VISIBLE_SQL_PREDICATE);
+      if (!includeRestricted) {
+        clauses.push(buildRegisterRecordVisibleSqlPredicate(2, 3, 'r'));
       }
       if (options?.status) {
         const canonicalFilter = mapSignOffStatusToRegisterStatus(options.status);
@@ -2277,9 +2109,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const viewerId = options?.viewerId ?? ctx.actorId;
-      const pred = hasRestrictedMatterAccess
-        ? TASK_DRAFT_ONLY_SQL_PREDICATE
-        : TASK_VISIBLE_SQL_PREDICATE;
+      const pred = buildTaskVisibleSqlPredicate(2, 3);
       const res = includeRestricted
         ? await tx.query<TaskRow>(
             `SELECT * FROM tasks t
@@ -2290,10 +2120,10 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         : await tx.query<TaskRow>(
             `SELECT * FROM tasks t
              WHERE t.tenant_id = $1
-               AND t.id = ANY($3::text[])
+               AND t.id = ANY($4::text[])
                AND ${pred}
              ORDER BY t.created_at DESC, t.id ASC`,
-            [ctx.tenantId, viewerId, cleanIds],
+            [ctx.tenantId, viewerId, hasRestrictedMatterAccess, cleanIds],
           );
       for (const row of res.rows) {
         this.assertRowTenant(ctx, row.tenant_id, 'tasks.listTasksByIds');
@@ -2412,14 +2242,15 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<string[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const pred = options?.hasRestrictedMatterAccess
-        ? TASK_DRAFT_ONLY_SQL_PREDICATE
-        : TASK_VISIBLE_SQL_PREDICATE;
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
+      const pred = buildTaskVisibleSqlPredicate(2, 3);
       const res = await tx.query<{ tenant_id: string; id: string }>(
         `SELECT t.tenant_id, t.id FROM tasks t
          WHERE t.tenant_id = $1 AND NOT ${pred}
          ORDER BY t.id ASC`,
-        [ctx.tenantId, viewerId],
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
       );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'tasks.listHiddenTaskIds');
@@ -2532,44 +2363,27 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         return items;
       }
       const viewerId = options?.viewerId ?? userId;
-      const hiddenRes = options?.hasRestrictedMatterAccess
-        ? await tx.query<{ id: string }>(
-            `SELECT e.id FROM enquiries e
-             WHERE e.tenant_id = $1 AND e.id = ANY($3::text[])
-               AND NOT ${ENQUIRY_DRAFT_ONLY_SQL_PREDICATE}
-             UNION ALL
-             SELECT q.id FROM quotes q
-             WHERE q.tenant_id = $1 AND q.id = ANY($3::text[])
-               AND NOT ${QUOTE_DRAFT_ONLY_SQL_PREDICATE}
-             UNION ALL
-             SELECT t.id FROM tasks t
-             WHERE t.tenant_id = $1 AND t.id = ANY($3::text[])
-               AND NOT ${TASK_DRAFT_ONLY_SQL_PREDICATE}`,
-            [ctx.tenantId, viewerId, items],
-          )
-        : await tx.query<{ id: string }>(
-            `SELECT m.id FROM matters m
-             WHERE m.tenant_id = $1 AND m.id = ANY($3::text[])
-               AND (
-                 m.is_staff_matter = TRUE
-                 OR m.has_ethical_wall = TRUE
-                 OR jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) > 0
-               )
-               AND NOT (m.restricted_access_user_ids_json ? $2)
-             UNION ALL
-             SELECT e.id FROM enquiries e
-             WHERE e.tenant_id = $1 AND e.id = ANY($3::text[])
-               AND NOT ${ENQUIRY_VISIBLE_SQL_PREDICATE}
-             UNION ALL
-             SELECT q.id FROM quotes q
-             WHERE q.tenant_id = $1 AND q.id = ANY($3::text[])
-               AND NOT ${QUOTE_VISIBLE_SQL_PREDICATE}
-             UNION ALL
-             SELECT t.id FROM tasks t
-             WHERE t.tenant_id = $1 AND t.id = ANY($3::text[])
-               AND NOT ${TASK_VISIBLE_SQL_PREDICATE}`,
-            [ctx.tenantId, viewerId, items],
-          );
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
+      const hiddenRes = await tx.query<{ id: string }>(
+        `SELECT m.id FROM matters m
+         WHERE m.tenant_id = $1 AND m.id = ANY($3::text[])
+           AND ${buildMatterHiddenFromViewerSql('m', 2, 4)}
+         UNION ALL
+         SELECT e.id FROM enquiries e
+         WHERE e.tenant_id = $1 AND e.id = ANY($3::text[])
+           AND NOT ${buildEnquiryVisibleSqlPredicate(2, 4, 'e')}
+         UNION ALL
+         SELECT q.id FROM quotes q
+         WHERE q.tenant_id = $1 AND q.id = ANY($3::text[])
+           AND NOT ${buildQuoteVisibleSqlPredicate(2, 4, 'q')}
+         UNION ALL
+         SELECT t.id FROM tasks t
+         WHERE t.tenant_id = $1 AND t.id = ANY($3::text[])
+           AND NOT ${buildTaskVisibleSqlPredicate(2, 4, 't')}`,
+        [ctx.tenantId, viewerId, items, hasRestrictedMatterAccess],
+      );
       const hiddenIds = new Set(hiddenRes.rows.map((r) => r.id));
       return items.filter((id) => !hiddenIds.has(id));
     });

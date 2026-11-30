@@ -1,4 +1,4 @@
-import type { RbacConfiguration } from '@platform/core';
+import type { RbacConfiguration, ViewerBarrierContext } from '@platform/core';
 import { canPersonAccessMatter } from './rbacRuntime';
 import type { Enquiry, Matter, Person, Quote, Task, Team } from '@/domain/types';
 
@@ -22,6 +22,7 @@ export function buildRecordVisibility(
   opts: {
     tokenRoles?: readonly string[];
     hiddenMatterKeyDateIds: ReadonlySet<string>;
+    barrierContext: ViewerBarrierContext;
     teams?: readonly Team[];
     people?: readonly Person[];
     matters?: readonly Matter[];
@@ -38,13 +39,19 @@ export function buildRecordVisibility(
   const allQuotes = opts.quotes ?? [];
   const canViewMatter = (m: Matter): boolean =>
     Boolean(userId) &&
-    canPersonAccessMatter(m, userId, user ?? null, {
-      allPeople,
-      teams: [...allTeams],
-      tokenRoles: opts.tokenRoles,
-      tokenRolesActorId: userId,
-      ...(opts.rbacConfig ? { config: { rbac: opts.rbacConfig } } : {}),
-    });
+    canPersonAccessMatter(
+      m,
+      userId,
+      user ?? null,
+      {
+        allPeople,
+        teams: [...allTeams],
+        tokenRoles: opts.tokenRoles,
+        tokenRolesActorId: userId,
+        ...(opts.rbacConfig ? { config: { rbac: opts.rbacConfig } } : {}),
+      },
+      opts.barrierContext,
+    );
 
   const hiddenMatterIds = new Set<string>();
   const hiddenMatterSourceEnquiryIds = new Set<string>();

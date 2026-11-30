@@ -17,6 +17,7 @@ import {
   getActiveTenantConfiguration,
   getCatalogueRepository,
   getChasingRepository,
+  getInformationBarrierRepository,
   getIntakeQuoteRepository,
   getMatterRepository,
   getMoneyOnAccountRepository,
@@ -38,6 +39,7 @@ import {
   validateChasingConfig,
   validateChasingRuleSchedule,
 } from '@platform/core';
+import { buildPerPersonBarrierContextLookup } from './informationBarrierServices';
 import type {
   ChasingConfiguration,
   ChasingRuleConfig,
@@ -189,13 +191,23 @@ export async function authorizeCommunicationChaseSubjectAccess(params: {
       chase.matterId ?? chase.entityId,
       { includeRestricted: true },
     );
-    return Boolean(
-      matter &&
-        canPersonAccessMatter(matter, actor.id, actor, {
-          allPeople: people,
-          teams,
-          config: { rbac: rbacConfig },
-        }),
+    if (!matter) return false;
+    const barrierContext =
+      await getInformationBarrierRepository().listBarrierContextForTargets(
+        ctx,
+        actor.id,
+        { matterIds: [matter.id] },
+      );
+    return canPersonAccessMatter(
+      matter,
+      actor.id,
+      actor,
+      {
+        allPeople: people,
+        teams,
+        config: { rbac: rbacConfig },
+      },
+      barrierContext,
     );
   }
   if (chase.entityKind === 'money_on_account') {
@@ -218,13 +230,23 @@ export async function authorizeCommunicationChaseSubjectAccess(params: {
       resolvedMatterId,
       { includeRestricted: true },
     );
-    return Boolean(
-      matter &&
-        canPersonAccessMatter(matter, actor.id, actor, {
-          allPeople: people,
-          teams,
-          config: { rbac: rbacConfig },
-        }),
+    if (!matter) return false;
+    const barrierContext =
+      await getInformationBarrierRepository().listBarrierContextForTargets(
+        ctx,
+        actor.id,
+        { matterIds: [matter.id] },
+      );
+    return canPersonAccessMatter(
+      matter,
+      actor.id,
+      actor,
+      {
+        allPeople: people,
+        teams,
+        config: { rbac: rbacConfig },
+      },
+      barrierContext,
     );
   }
   if (chase.entityKind === 'quote') {
@@ -507,6 +529,8 @@ const ENGAGEMENT_LETTER_CHASE_ADAPTER: CommunicationChaseAdapter<Matter> = {
     };
   },
   async escalationCandidates({
+    tx,
+    ctx,
     rule,
     subject: matter,
     people,
@@ -534,14 +558,31 @@ const ENGAGEMENT_LETTER_CHASE_ADAPTER: CommunicationChaseAdapter<Matter> = {
       matter.supervisingPartnerId,
       ...(owningTeam?.leadIds ?? []),
     ].filter((id): id is string => Boolean(id?.trim()));
+    const activeBarriersMap =
+      await getInformationBarrierRepository().listActiveBarriersForMatterIdsInTx(
+        tx,
+        ctx,
+        [matter.id],
+      );
+    const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
+      ctx.tenantId,
+      activeBarriersMap,
+      [matter.id],
+    );
     return {
       orderedPersonIds,
       canPersonAccessSubject: (candidate) =>
-        canPersonAccessMatter(matter, candidate.id, candidate, {
-          allPeople: people,
-          teams,
-          config: { rbac: rbacConfig },
-        }),
+        canPersonAccessMatter(
+          matter,
+          candidate.id,
+          candidate,
+          {
+            allPeople: people,
+            teams,
+            config: { rbac: rbacConfig },
+          },
+          buildCandidateBarrierContext(candidate.id),
+        ),
       taskTitle: `Follow up unsigned engagement letter: ${matter.matterNumber || matter.id}`,
       taskDescription: `No signed engagement letter has been recorded after ${rule.escalateTaskDays} days. Please contact the client to confirm instructions.`,
       failureTaskTitle: `Follow up failed engagement chase: ${matter.matterNumber || matter.id}`,
@@ -889,6 +930,8 @@ const MONEY_ON_ACCOUNT_CHASE_ADAPTER: CommunicationChaseAdapter<MoneyOnAccountCh
     };
   },
   async escalationCandidates({
+    tx,
+    ctx,
     rule,
     subject: { request, matter, outstandingPence },
     people,
@@ -924,14 +967,32 @@ const MONEY_ON_ACCOUNT_CHASE_ADAPTER: CommunicationChaseAdapter<MoneyOnAccountCh
         : []),
     ];
 
+    const activeBarriersMap =
+      await getInformationBarrierRepository().listActiveBarriersForMatterIdsInTx(
+        tx,
+        ctx,
+        [matter.id],
+      );
+    const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
+      ctx.tenantId,
+      activeBarriersMap,
+      [matter.id],
+    );
+
     return {
       orderedPersonIds,
       canPersonAccessSubject: (candidate) =>
-        canPersonAccessMatter(matter, candidate.id, candidate, {
-          allPeople: people,
-          teams,
-          config: { rbac: rbacConfig },
-        }),
+        canPersonAccessMatter(
+          matter,
+          candidate.id,
+          candidate,
+          {
+            allPeople: people,
+            teams,
+            config: { rbac: rbacConfig },
+          },
+          buildCandidateBarrierContext(candidate.id),
+        ),
       taskTitle: `Follow up outstanding payment on account: ${request.paymentReference} (${matter.matterNumber || matter.id})`,
       taskDescription: `Payment on account ${request.paymentReference} (${formatMinorUnitsGbp(outstandingPence)} remaining) remains unpaid after ${rule.escalateTaskDays} days. Please contact the client to follow up.`,
       failureTaskTitle: `Follow up failed money on account chase: ${request.paymentReference}`,

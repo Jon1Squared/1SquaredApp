@@ -2,6 +2,7 @@
  * Domain logic for Employment records, permissions, effective dating,
  * conversion paths (contact/client <-> employee <-> leaver), and migration.
  */
+import type { ViewerBarrierContext } from '@platform/core';
 import { addDays, toIsoDate } from './dates';
 import { resolveLabel } from './lists';
 import { personDisplayName } from './names';
@@ -879,10 +880,17 @@ export function computeStaffMatterStatus(
 export function canUserAccessMatter(
   matter: Matter,
   userId: string,
-  user?: Person | null,
-  rbacOptions?: ResolvePersonPermissionsOptions,
+  user: Person | null | undefined,
+  rbacOptions: ResolvePersonPermissionsOptions | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
-  return canPersonAccessMatter(matter, userId, user, rbacOptions);
+  return canPersonAccessMatter(
+    matter,
+    userId,
+    user,
+    rbacOptions,
+    barrierContext,
+  );
 }
 
 /**

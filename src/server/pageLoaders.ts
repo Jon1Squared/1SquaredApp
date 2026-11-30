@@ -46,7 +46,10 @@ import {
   type ClientCddSummary,
 } from '@/domain/cdd';
 import { addDays, addMonths, toIsoDate } from '@/domain/dates';
-import { findRecordsOwnedByLeavers } from '@/domain/employment';
+import {
+  findRecordsOwnedByLeavers,
+  isWorkingAtFirm,
+} from '@/domain/employment';
 import type { EnquiriesQueueTab } from '@/domain/enquiries';
 import {
   createDefaultRoleConfigs,
@@ -112,9 +115,11 @@ import {
   resolveEmployeePermissions,
   resolveKeyDatePermissions,
   resolvePersonPermissions,
+  resolvePersonPermissionSet,
   resolveUserAppRole,
   runWithActiveActorSession,
 } from './rbacRuntime';
+import { getBarriersManagementBootstrapForActor } from './informationBarrierServices';
 import {
   activeEmployees,
   buildPmsLinksAdminDataFromSnapshot,
@@ -168,6 +173,7 @@ import {
   getChasingRepository,
   getEngagementRepository,
   getEvidenceArtifactRepository,
+  getInformationBarrierRepository,
   getMoneyOnAccountRepository,
   getOutboxRepository,
   isNonLiveDemoEnvironment,
@@ -737,6 +743,7 @@ async function loadShellContextUncached(
       Boolean(keyDatesConfig.enabled) &&
       baseRail.keyDates &&
       currentUserKeyDatePermissions.includes('keydate:view'),
+    barriers: currentUserPermissions.includes('barrier:view'),
   };
 
   const hasRestrictedMatterAccess = currentUserPermissions.includes(
@@ -2460,6 +2467,32 @@ export async function loadMattersListPageData(
   });
 }
 
+function resolveEligibleBarrierApprovers(
+  shell: Pick<ShellContextData, 'staffPeopleRaw' | 'teams' | 'rbacConfig'>,
+): ReadonlyArray<{
+  readonly id: string;
+  readonly displayName: string;
+  readonly jobTitle: string;
+}> {
+  return shell.staffPeopleRaw
+    .filter((p) => {
+      if (!p.isEmployee || p.mergedIntoId || !isWorkingAtFirm(p)) return false;
+      const permSet = resolvePersonPermissionSet(p, {
+        allPeople: shell.staffPeopleRaw,
+        teams: shell.teams,
+        mfaVerified: true,
+        config: { rbac: shell.rbacConfig },
+      });
+      return permSet.permissions.has('barrier:manage');
+    })
+    .map((p) => ({
+      id: p.id,
+      displayName: personDisplayName(p),
+      jobTitle: p.employment?.jobTitle ?? p.jobTitle ?? '',
+    }))
+    .sort((a, b) => a.displayName.localeCompare(b.displayName));
+}
+
 export async function loadMatterDetailPageData(
   actorId: string,
   id: string,
@@ -2487,6 +2520,11 @@ export async function loadMatterDetailPageData(
         riskReviewerId: string | null;
         practiceManagerId: string | null;
       };
+      eligibleBarrierApprovers: ReadonlyArray<{
+        readonly id: string;
+        readonly displayName: string;
+        readonly jobTitle: string;
+      }>;
     }
   | {
       kind: 'profile';
@@ -2700,6 +2738,13 @@ export async function loadMatterDetailPageData(
       toClientPriorMatterSummary(m, { canViewCdd: canViewClientCdd }),
     );
 
+    const draftBarrierCtx =
+      await getInformationBarrierRepository().listBarrierContextForTargets(
+        ctx,
+        currentUserId,
+        { matterIds: [matter.id] },
+      );
+
     return {
       kind: 'form',
       shell,
@@ -2722,11 +2767,17 @@ export async function loadMatterDetailPageData(
       clientMatters,
       canSignOffCosts:
         shell.currentUserPermissions.includes('matter:costs:sign_off') &&
-        canPersonAccessMatter(matter, currentUserId, shell.currentUser, {
-          allPeople: shell.staffPeopleRaw,
-          teams: shell.teams,
-          config: { rbac: shell.rbacConfig },
-        }),
+        canPersonAccessMatter(
+          matter,
+          currentUserId,
+          shell.currentUser,
+          {
+            allPeople: shell.staffPeopleRaw,
+            teams: shell.teams,
+            config: { rbac: shell.rbacConfig },
+          },
+          draftBarrierCtx,
+        ),
       canViewClientCdd,
       canManageMatterRateOverrides: shell.currentUserPermissions.some((p) =>
         ['matter:costs:sign_off', 'finance:credit_control', 'admin:access'].includes(p),
@@ -2740,6 +2791,7 @@ export async function loadMatterDetailPageData(
         riskReviewerId: riskReviewer?.id ?? null,
         practiceManagerId: practiceManager?.id ?? null,
       },
+      eligibleBarrierApprovers: resolveEligibleBarrierApprovers(shell),
     };
   }
 
@@ -3108,6 +3160,11 @@ export async function loadMatterFormPageData(
     riskReviewerId: string | null;
     practiceManagerId: string | null;
   };
+  eligibleBarrierApprovers: ReadonlyArray<{
+    readonly id: string;
+    readonly displayName: string;
+    readonly jobTitle: string;
+  }>;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess } = shell;
@@ -3244,14 +3301,28 @@ export async function loadMatterFormPageData(
         e.employeeRoleId === 'employee_role.practice_manager',
     ) ?? null;
 
-  const canSignOffCosts = existingMatter
-    ? shell.currentUserPermissions.includes('matter:costs:sign_off') &&
-      canPersonAccessMatter(existingMatter, currentUserId, shell.currentUser, {
-        allPeople: shell.staffPeopleRaw,
-        teams: shell.teams,
-        config: { rbac: shell.rbacConfig },
-      })
-    : false;
+  const existingBarrierCtx = existingMatter
+    ? await getInformationBarrierRepository().listBarrierContextForTargets(
+        ctx,
+        currentUserId,
+        { matterIds: [existingMatter.id] },
+      )
+    : null;
+  const canSignOffCosts =
+    existingMatter && existingBarrierCtx
+      ? shell.currentUserPermissions.includes('matter:costs:sign_off') &&
+        canPersonAccessMatter(
+          existingMatter,
+          currentUserId,
+          shell.currentUser,
+          {
+            allPeople: shell.staffPeopleRaw,
+            teams: shell.teams,
+            config: { rbac: shell.rbacConfig },
+          },
+          existingBarrierCtx,
+        )
+      : false;
   const initialSignOffEstimateGbp = existingMatter
     ? resolveMatterSignOffEstimateGbp(shell.store, shell.activeTenantCfg, existingMatter)
         .estimatedFeeGbp
@@ -3297,6 +3368,7 @@ export async function loadMatterFormPageData(
       riskReviewerId: riskReviewer?.id ?? null,
       practiceManagerId: practiceManager?.id ?? null,
     },
+    eligibleBarrierApprovers: resolveEligibleBarrierApprovers(shell),
   };
   });
 }
@@ -4509,6 +4581,7 @@ export async function loadAdminPageData(
       emailProviderDisabled: boolean;
       entraEnvStatus: ReturnType<typeof getEntraEnvStatus>;
       firmAuditPage: Awaited<ReturnType<typeof listFirmAuditEntriesPage>>;
+      activeBarrierCount: number;
     }
 > {
   return withPageShell(actorId, options, async (shell) => {
@@ -4570,6 +4643,7 @@ export async function loadAdminPageData(
     effectiveChasingConfig,
     effectiveEngagementConfig,
     effectiveMoneyOnAccountConfig,
+    activeBarrierCount,
   ] = await Promise.all([
     listFirmAuditEntriesPage(actorId, {
       limit: 250,
@@ -4588,6 +4662,7 @@ export async function loadAdminPageData(
     resolveEffectiveChasingConfig(ctx, activeTenantCfg),
     resolveEffectiveEngagementConfig(ctx, activeTenantCfg),
     resolveEffectiveMoneyOnAccountConfigRecord(ctx, activeTenantCfg),
+    getInformationBarrierRepository().countActiveBarriers(ctx),
   ]);
 
   const pmsAdmin = isActionDenied(pmsAdminResult) ? undefined : pmsAdminResult;
@@ -4697,6 +4772,32 @@ export async function loadAdminPageData(
       activeTenantCfg.integrations.email?.provider === 'disabled',
     entraEnvStatus: getEntraEnvStatus(),
     firmAuditPage,
+    activeBarrierCount,
   };
+  });
+}
+
+// ============================================================================
+// Route 25: Information Barriers (`/barriers`)
+// ============================================================================
+
+export async function loadBarriersPageData(
+  actorId: string,
+  params?: { readonly mfaVerified?: boolean },
+  options?: LoaderOptions,
+) {
+  return withPageShell(actorId, options, async (shell) => {
+    const data = await getBarriersManagementBootstrapForActor(actorId, {
+      tenantCtx: shell.ctx,
+      ...(params?.mfaVerified !== undefined
+        ? { mfaVerified: params.mfaVerified }
+        : {}),
+    });
+    const status: 200 | 401 | 403 = isActionDenied(data)
+      ? data.code === 'UNAUTHENTICATED'
+        ? 401
+        : 403
+      : 200;
+    return { shell, status, data };
   });
 }

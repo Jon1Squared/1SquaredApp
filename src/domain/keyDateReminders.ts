@@ -11,7 +11,11 @@
  * - Enforces restricted (staff) matter isolation (`matter.restrictedAccessUserIds.includes(userId)`).
  */
 
-import { runTenantBackgroundJob } from '@platform/core';
+import {
+  evaluateMatterBarrierAccess,
+  runTenantBackgroundJob,
+  type ViewerBarrierContext,
+} from '@platform/core';
 import {
   buildKeyDateReminderIdempotencyKey,
   canViewerAccessMatterKeyDates,
@@ -162,14 +166,28 @@ export function filterRecipientsForMatterRestriction(
     | Pick<Matter, 'id' | 'isStaffMatter' | 'restrictedAccessUserIds'>
     | null
     | undefined,
-  people?: readonly Person[],
-  rbacOptions?: ResolvePersonPermissionsOptions,
+  people: readonly Person[] | undefined,
+  rbacOptions: ResolvePersonPermissionsOptions | undefined,
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext,
+  options?: { readonly hasActiveBarrier?: boolean },
 ): PersonId[] {
   const unique = Array.from(new Set(candidatePersonIds.filter(Boolean)));
-  if (!isMatterRestrictedForKeyDates(matter)) {
+  if (!matter || !matter.id) {
+    return isMatterRestrictedForKeyDates(matter, options) ? [] : unique;
+  }
+  const anyActiveBarrier =
+    Boolean(options?.hasActiveBarrier) ||
+    unique.some(
+      (pid) =>
+        evaluateMatterBarrierAccess(
+          getRecipientBarrierContext(pid),
+          matter.id,
+          pid,
+        ).hasActiveBarrier,
+    );
+  if (!isMatterRestrictedForKeyDates(matter, { hasActiveBarrier: anyActiveBarrier })) {
     return unique;
   }
-  if (!matter || !matter.id) return [];
   const recipientRbac = rbacOptions
     ? { ...rbacOptions, tokenRoles: undefined, mfaVerified: undefined }
     : undefined;
@@ -180,13 +198,14 @@ export function filterRecipientsForMatterRestriction(
       undefined,
       people,
       recipientRbac,
+      getRecipientBarrierContext(pid),
     ),
   );
 }
 
 /**
  * Resolves escalation target person IDs for a given escalation level token
- * (`'team_leads'` or `'role:<roleKey>'`), filtered by restricted matter access.
+ * (`'team_leads'` or `'role:<roleKey>'`), filtered by restricted matter access and information barriers.
  */
 export function resolveEscalationRecipientIds(
   levelSpec: string,
@@ -197,7 +216,9 @@ export function resolveEscalationRecipientIds(
     | Pick<Matter, 'id' | 'isStaffMatter' | 'restrictedAccessUserIds'>
     | null
     | undefined,
-  rbacOptions?: ResolvePersonPermissionsOptions,
+  rbacOptions: ResolvePersonPermissionsOptions | undefined,
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext,
+  options?: { readonly hasActiveBarrier?: boolean },
 ): PersonId[] {
   if (keyDate.matterId && !matter) {
     return [];
@@ -218,7 +239,14 @@ export function resolveEscalationRecipientIds(
       }
     }
   }
-  return filterRecipientsForMatterRestriction(candidates, matter, people, rbacOptions);
+  return filterRecipientsForMatterRestriction(
+    candidates,
+    matter,
+    people,
+    rbacOptions,
+    getRecipientBarrierContext,
+    options,
+  );
 }
 
 export interface SyncReminderForConfirmedKeyDateParams {
@@ -230,6 +258,8 @@ export interface SyncReminderForConfirmedKeyDateParams {
   matters?: readonly Matter[];
   people?: readonly Person[];
   rbacOptions?: ResolvePersonPermissionsOptions;
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext;
+  activeBarrierMatterIds?: ReadonlySet<string>;
   audit?: AuditEntry[];
   nextAuditId?: () => string;
   todayIso: IsoDate;
@@ -260,6 +290,8 @@ export function syncReminderForConfirmedKeyDate(
     matters = [],
     people,
     rbacOptions,
+    getRecipientBarrierContext,
+    activeBarrierMatterIds,
     audit,
     nextAuditId = () => `AU-KD-${Date.now()}-${Math.random()}`,
     todayIso,
@@ -287,6 +319,9 @@ export function syncReminderForConfirmedKeyDate(
     ? matters.find((m) => m.id === keyDate.matterId)
     : undefined;
   const isMissingMatter = Boolean(keyDate.matterId && !matter);
+  const matterHasActiveBarrier = Boolean(
+    keyDate.matterId && activeBarrierMatterIds?.has(keyDate.matterId),
+  );
   const permittedAssignees = isMissingMatter
     ? []
     : filterRecipientsForMatterRestriction(
@@ -294,12 +329,19 @@ export function syncReminderForConfirmedKeyDate(
         matter,
         people,
         rbacOptions,
+        getRecipientBarrierContext,
+        { hasActiveBarrier: matterHasActiveBarrier },
       );
   // R29 & R97: Never fall back to unfiltered responsiblePersonIds on a restricted or missing matter!
   const effectiveAssignees = permittedAssignees;
   const isRestrictedWithNoPermittedAssignees =
     (isMissingMatter ||
-      Boolean(matter && isMatterRestrictedForKeyDates(matter))) &&
+      Boolean(
+        matter &&
+          isMatterRestrictedForKeyDates(matter, {
+            hasActiveBarrier: matterHasActiveBarrier,
+          }),
+      )) &&
     effectiveAssignees.length === 0;
 
   // Check if there is an existing reminder state for this keyDate OR a superseded keyDate handing over its task
@@ -554,6 +596,8 @@ export interface RunTenantKeyDateReminderJobInput {
   teams?: readonly Team[];
   people?: readonly Person[];
   rbacOptions?: ResolvePersonPermissionsOptions;
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext;
+  activeBarrierMatterIds?: ReadonlySet<string>;
   notifications?: NotificationItem[];
   audit?: AuditEntry[];
   nextTaskId: () => string;
@@ -608,6 +652,8 @@ export function runTenantKeyDateReminderJob(
     teams = [],
     people = [],
     rbacOptions,
+    getRecipientBarrierContext,
+    activeBarrierMatterIds,
     notifications = [],
     audit = [],
     nextTaskId,
@@ -663,6 +709,9 @@ export function runTenantKeyDateReminderJob(
       ? matters.find((m) => m.id === keyDate.matterId)
       : undefined;
     const isMissingMatter = Boolean(keyDate.matterId && !matter);
+    const matterHasActiveBarrier = Boolean(
+      keyDate.matterId && activeBarrierMatterIds?.has(keyDate.matterId),
+    );
 
     let state = reminderStates.find((s) => s.keyDateId === keyDate.id);
     if (!state) {
@@ -676,6 +725,8 @@ export function runTenantKeyDateReminderJob(
         matters,
         people,
         rbacOptions,
+        getRecipientBarrierContext,
+        activeBarrierMatterIds,
         todayIso,
         nowIso,
         actorId: effectiveActorId,
@@ -690,6 +741,8 @@ export function runTenantKeyDateReminderJob(
             matter,
             people,
             rbacOptions,
+            getRecipientBarrierContext,
+            { hasActiveBarrier: matterHasActiveBarrier },
           );
       if (recipients.length > 0 && synced.task) {
         notifications.push({
@@ -710,7 +763,10 @@ export function runTenantKeyDateReminderJob(
         notificationsSentCount += 1;
       } else if (
         isMissingMatter ||
-        (matter && isMatterRestrictedForKeyDates(matter))
+        (matter &&
+          isMatterRestrictedForKeyDates(matter, {
+            hasActiveBarrier: matterHasActiveBarrier,
+          }))
       ) {
         audit.push({
           id: nextAuditId(),
@@ -746,10 +802,17 @@ export function runTenantKeyDateReminderJob(
             matter,
             people,
             rbacOptions,
+            getRecipientBarrierContext,
+            { hasActiveBarrier: matterHasActiveBarrier },
           );
       const isRestrictedWithNoPermitted =
         (isMissingMatter ||
-          Boolean(matter && isMatterRestrictedForKeyDates(matter))) &&
+          Boolean(
+            matter &&
+              isMatterRestrictedForKeyDates(matter, {
+                hasActiveBarrier: matterHasActiveBarrier,
+              }),
+          )) &&
         permittedAssignees.length === 0;
 
       state.currentStageDaysBefore = evaluated.stageDaysBefore;
@@ -852,6 +915,8 @@ export function runTenantKeyDateReminderJob(
             people,
             matter,
             rbacOptions,
+            getRecipientBarrierContext,
+            { hasActiveBarrier: matterHasActiveBarrier },
           );
 
           state.escalationLevel = targetLevel;
@@ -898,6 +963,8 @@ export function runTenantKeyDateReminderJob(
                 matter,
                 people,
                 rbacOptions,
+                getRecipientBarrierContext,
+                { hasActiveBarrier: matterHasActiveBarrier },
               )[0]);
           if (notifyTarget) {
             notifications.push({

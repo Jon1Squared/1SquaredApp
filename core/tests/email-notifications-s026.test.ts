@@ -30,8 +30,11 @@ import {
   PERMISSION_REGISTRY,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantInformationBarrierRepository,
+  TenantMatterRepository,
   TenantMigrationRunner,
   TenantOutboxRepository,
+  TenantPartyRepository,
   type KeyVaultSecretReader,
   type TenantConfiguration,
   type TenantContext,
@@ -46,6 +49,7 @@ import {
   getTaskWorkflowRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
+import type { Person } from '@/domain/types';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { JOB_PERMISSIONS } from '@/server/actionPermissions';
 import {
@@ -365,8 +369,8 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
       '0018',
     ]);
 
-    expect(ALL_PERMISSION_KEYS).toHaveLength(85);
-    expect(ALL_USER_PERMISSION_KEYS).toHaveLength(74);
+    expect(ALL_PERMISSION_KEYS).toHaveLength(87);
+    expect(ALL_USER_PERMISSION_KEYS).toHaveLength(76);
     expect(ALL_JOB_ONLY_PERMISSION_KEYS).toHaveLength(11);
     expect(ALL_JOB_ONLY_PERMISSION_KEYS).toContain('notification:drain_outbox');
     expect(PERMISSION_REGISTRY['notification:drain_outbox'].jobOnly).toBe(true);
@@ -934,6 +938,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     const enq1 = await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'idem-001',
       templateKey: 'notification.task_assigned',
+      recipientPersonId: 'P-000001',
       recipients: { to: [piiRecipient] },
       subject: piiSubject,
       htmlBody: `<p>${piiBody}</p>`,
@@ -1087,6 +1092,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     const stillPending = await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'idem-pending-keep',
       templateKey: 'notification.general',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['keep@notalawfirm.example'] },
       subject: 'Keep Pending',
       htmlBody: '<p>Keep</p>',
@@ -1267,6 +1273,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'sweep-msg-1',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['approver@notalawfirm.example'] },
       subject: 'Approval Needed 1',
       htmlBody: '<p>Approve 1</p>',
@@ -1304,6 +1311,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'sweep-msg-2',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000002',
       recipients: { to: ['approver2@notalawfirm.example'] },
       subject: 'Approval Needed 2',
       htmlBody: '<p>Approve 2</p>',
@@ -2106,6 +2114,823 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
       await resetAllDemoData('P-000001', testDataResetContext()).catch(
         () => undefined,
       );
+    }
+  });
+
+  it('9. #24 Email outbox drain re-checks live recipient barriers, drops blocked internal rows (single-matter and multi-matter digest) with zero-PII audit/telemetry, and still delivers external client emails', async () => {
+    const ctx = await setupMigratedTenant('s026-barrier-drain', 'test');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const outboxRepo = new TenantOutboxRepository();
+    const matterRepo = new TenantMatterRepository();
+    const partyRepo = new TenantPartyRepository();
+    const auditRepo = new TenantAuditRepository();
+
+    const makeS026Person = (
+      id: string,
+      firstName: string,
+      surname: string,
+      email: string,
+    ): Person =>
+      ({
+        id,
+        recordType: 'person',
+        recordOwnerId: 'P-000001',
+        recordStatusId: 'record_status.active',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        sourceId: null,
+        lastVerifiedAt: '2026-01-10T09:00:00.000Z',
+        tags: [],
+        duplicateStatusId: 'duplicate_status.unique',
+        notDuplicateOf: [],
+        possibleMatchIds: [],
+        mergedIntoId: null,
+        titleId: null,
+        firstName,
+        middleNames: '',
+        surname,
+        preferredName: '',
+        otherNames: [],
+        jobTitle: 'Solicitor',
+        emails: [
+          {
+            typeId: 'email_type.work',
+            address: email,
+            isPrimary: true,
+            active: true,
+            isWorkContact: true,
+          },
+        ],
+        phones: [],
+        preferredContactMethodId: null,
+        preferredLanguageId: null,
+        addresses: [],
+        website: '',
+        relationshipOwnerId: null,
+        relationshipStatusId: null,
+        relationshipStandingId: null,
+        relationshipRoleIds: ['person_role.employee'],
+        originId: null,
+        firstKnownAt: '2026-01-10T09:00:00.000Z',
+        engagementLevelId: null,
+        interests: '',
+        relationshipNotes: '',
+        marketingConsentId: null,
+        consentRecord: '',
+        verificationStatusId: null,
+        verifiedAt: null,
+        verificationMethodId: null,
+        verificationReviewerId: null,
+        riskReferences: '',
+        isEmployee: true,
+        employeeRoleId: 'employee_role.fee_earner',
+        departmentId: 'DEPT-DISP',
+        roles: ['fee_earner'],
+        appRole: 'fee_earner',
+        employment: {
+          employeeNumber: `EMP-${id}`,
+          status: 'Active',
+          contractType: 'Permanent',
+          workLocationArrangement: 'Hybrid',
+          startDate: '2025-01-01',
+          probationEndDate: null,
+          probationOutcome: null,
+          leavingDate: null,
+          exitReasonId: null,
+          assignments: [],
+          hoursAndPattern: {
+            contractedHoursPerWeek: 37.5,
+            fte: 1,
+            workingDays: [1, 2, 3, 4, 5],
+            partTime: false,
+          },
+          practising: {
+            isRegulatedLegalProfessional: true,
+            practisingCertificateHeld: true,
+          },
+          absenceSummary: {
+            annualLeaveEntitlementDays: 25,
+            leaveYearStartMonth: 1,
+          },
+          systems: {
+            entraUsername: email,
+            firmWorkEmail: email,
+            dmsUserId: null,
+            pmsFeeEarnerCode: null,
+            entraObjectId: null,
+          },
+        },
+      }) as unknown as Person;
+
+    await barrierRepo.clearTenantData(ctx);
+    await outboxRepo.clearTenantData(ctx);
+    await matterRepo.clearTenantData(ctx);
+    await partyRepo.clearTenantData(ctx);
+
+    try {
+      const secretTitle = 'Project Obsidian Secret Acquisition';
+      await partyRepo.putPerson(
+        ctx,
+        makeS026Person('P-000001', 'Alice', 'Allow', 'alice.allow@notalawfirm.example'),
+      );
+      await partyRepo.putPerson(
+        ctx,
+        makeS026Person('P-000002', 'Bob', 'Blocked', 'bob.blocked@notalawfirm.example'),
+      );
+
+      await matterRepo.putMatter(ctx, {
+        id: 'MAT-S026-OPEN',
+        matterNumber: 'NLF-2026-0261',
+        title: 'Ordinary Open Commercial Matter',
+        description: 'Ordinary Open Commercial Matter',
+        clientId: 'ORG-1',
+        statusId: 'matter_status.open',
+        practiceAreaId: 'practice_area.dispute_resolution',
+        teamId: 'TEAM-1',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        restrictedAccessUserIds: [],
+      } as never);
+
+      await matterRepo.putMatter(ctx, {
+        id: 'MAT-S026-WALL',
+        matterNumber: 'NLF-2026-0262',
+        title: secretTitle,
+        description: secretTitle,
+        clientId: 'ORG-2',
+        statusId: 'matter_status.open',
+        practiceAreaId: 'practice_area.dispute_resolution',
+        teamId: 'TEAM-1',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        isStaffMatter: false,
+        hasEthicalWall: true,
+        restrictedAccessUserIds: [],
+      } as never);
+
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S0-26 Live Outbox Drain Barrier',
+          reason: 'Email drain barrier enforcement test',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: 'MAT-S026-WALL' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        }),
+      );
+
+      const catcher = await startEphemeralSmtpCatcher();
+      activeClosers.push(catcher.close);
+      const baseCfg = getActiveTenantRawBaseConfig();
+      const tenantConfig: TenantConfiguration = loadAndValidateTenantConfig(
+        baseCfg,
+        {
+          integrations: {
+            pmsConnectionSecretVaultRef:
+              'kv://kv-notalawfirm-test/pms-connection-string',
+            companiesHouseApiKeyVaultRef:
+              'kv://kv-notalawfirm-test/companies-house-api-key',
+            aiProviderChoice: 'disabled',
+            email: {
+              provider: 'dev_catcher',
+              senderAddress: 'noreply@notalawfirm.example',
+              outboxContentRetentionDays: 30,
+              recipientAllowList: [
+                '@notalawfirm.example',
+                '@external-client.example',
+              ],
+              devCatcher: { host: catcher.host, port: catcher.port, secure: false },
+            },
+          },
+        },
+        'test',
+      );
+
+      const dueAt = new Date().toISOString();
+      const singleBlocked = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-barrier-single',
+        templateKey: 'notification.task_assigned',
+        recipients: { to: ['bob.blocked@notalawfirm.example'] },
+        subject: `Update on ${secretTitle}`,
+        htmlBody: `<p>${secretTitle}</p>`,
+        textBody: secretTitle,
+        matterId: 'MAT-S026-WALL',
+        recipientPersonId: 'P-000002',
+        nextAttemptAt: dueAt,
+      });
+
+      const digestBlocked = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-barrier-digest',
+        templateKey: 'notification.daily_digest',
+        recipients: { to: ['bob.blocked@notalawfirm.example'] },
+        subject: `Daily Digest including ${secretTitle}`,
+        htmlBody: `<p>${secretTitle}</p>`,
+        textBody: secretTitle,
+        matterId: null,
+        relatedMatterIds: ['MAT-S026-OPEN', 'MAT-S026-WALL'],
+        recipientPersonId: 'P-000002',
+        nextAttemptAt: dueAt,
+      });
+
+      const externalAllowed = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-barrier-external',
+        templateKey: 'enquiry.update',
+        recipients: { to: ['client@external-client.example'] },
+        subject: 'External Client Update',
+        htmlBody: '<p>External update</p>',
+        textBody: 'External update',
+        matterId: 'MAT-S026-WALL',
+        recipientPersonId: null,
+        nextAttemptAt: dueAt,
+      });
+
+      const drainRes = await drainEmailOutboxForTenant(ctx, {
+        tenantConfig,
+        outboxRepository: outboxRepo,
+        now: new Date(Date.now() + 5_000),
+      });
+      expect(drainRes.droppedBarrierCount).toBe(2);
+      expect(drainRes.sentCount).toBe(1);
+      expect(catcher.messages).toHaveLength(1);
+      expect(catcher.messages[0]!.rcptTo).toContain('client@external-client.example');
+
+      const reloadedSingle = await outboxRepo.getOutboxRecordById(
+        ctx,
+        singleBlocked.record.id,
+      );
+      expect(reloadedSingle?.status).toBe('dropped_barrier');
+      expect(reloadedSingle?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+      const reloadedDigest = await outboxRepo.getOutboxRecordById(
+        ctx,
+        digestBlocked.record.id,
+      );
+      expect(reloadedDigest?.status).toBe('dropped_barrier');
+      expect(reloadedDigest?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+      const reloadedExternal = await outboxRepo.getOutboxRecordById(
+        ctx,
+        externalAllowed.record.id,
+      );
+      expect(reloadedExternal?.status).toBe('sent');
+
+      const singleAudits = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'email_outbox',
+        singleBlocked.record.id,
+        { limit: 10 },
+      );
+      expect(singleAudits.some((a) => a.action === 'email-dropped-barrier')).toBe(
+        true,
+      );
+
+      const digestAudits = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'email_outbox',
+        digestBlocked.record.id,
+        { limit: 10 },
+      );
+      expect(digestAudits.some((a) => a.action === 'email-dropped-barrier')).toBe(
+        true,
+      );
+
+      const auditJson = JSON.stringify([...singleAudits, ...digestAudits]);
+      expect(auditJson).not.toContain(secretTitle);
+      expect(auditJson).not.toContain('bob.blocked@notalawfirm.example');
+
+      const telemetryEntries = getPlatformTelemetryRecorder().getRecentEntries({
+        tenantId: ctx.tenantId,
+      });
+      const droppedTelemetry = telemetryEntries.filter(
+        (e) =>
+          e.eventName === 'outbox.delivery.dropped_barrier' &&
+          e.severity === 'warn',
+      );
+      expect(droppedTelemetry).toHaveLength(2);
+      const telemetryJson = JSON.stringify(telemetryEntries);
+      expect(telemetryJson).not.toContain(secretTitle);
+      expect(telemetryJson).not.toContain('bob.blocked@notalawfirm.example');
+    } finally {
+      setTestEntraSessionOverride(null);
+      setActiveTenantConfigForTesting(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await outboxRepo.clearTenantData(ctx).catch(() => undefined);
+      await matterRepo.clearTenantData(ctx).catch(() => undefined);
+      await partyRepo.clearTenantData(ctx).catch(() => undefined);
+    }
+  });
+
+  it('10. S1-09a (ADR 0044) Cases A-D: drainEmailOutboxForTenant enforces active barriers over unlisted fee earner, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    const ctx = await setupMigratedTenant('s026-barrier-cases-ad', 'test');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const outboxRepo = new TenantOutboxRepository();
+    const matterRepo = new TenantMatterRepository();
+    const partyRepo = new TenantPartyRepository();
+
+    const makeActor = (
+      id: string,
+      firstName: string,
+      surname: string,
+      email: string,
+      roles: readonly string[],
+      employeeRoleId: string,
+    ): Person =>
+      ({
+        id,
+        recordType: 'person',
+        recordOwnerId: 'P-000001',
+        recordStatusId: 'record_status.active',
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        sourceId: null,
+        lastVerifiedAt: '2026-01-10T09:00:00.000Z',
+        tags: [],
+        duplicateStatusId: 'duplicate_status.unique',
+        notDuplicateOf: [],
+        possibleMatchIds: [],
+        mergedIntoId: null,
+        titleId: null,
+        firstName,
+        middleNames: '',
+        surname,
+        preferredName: '',
+        otherNames: [],
+        jobTitle: 'Solicitor',
+        emails: [
+          {
+            typeId: 'email_type.work',
+            address: email,
+            isPrimary: true,
+            active: true,
+            isWorkContact: true,
+          },
+        ],
+        phones: [],
+        preferredContactMethodId: null,
+        preferredLanguageId: null,
+        addresses: [],
+        website: '',
+        relationshipOwnerId: null,
+        relationshipStatusId: null,
+        relationshipStandingId: null,
+        relationshipRoleIds: ['person_role.employee'],
+        originId: null,
+        firstKnownAt: '2026-01-10T09:00:00.000Z',
+        engagementLevelId: null,
+        interests: '',
+        relationshipNotes: '',
+        marketingConsentId: null,
+        consentRecord: '',
+        verificationStatusId: null,
+        verifiedAt: null,
+        verificationMethodId: null,
+        verificationReviewerId: null,
+        riskReferences: '',
+        isEmployee: true,
+        employeeRoleId,
+        departmentId: 'DEPT-DISP',
+        roles: [...roles],
+        appRole: roles[0] ?? 'fee_earner',
+        employment: {
+          employeeNumber: `EMP-${id}`,
+          status: 'Active',
+          contractType: 'Permanent',
+          workLocationArrangement: 'Hybrid',
+          startDate: '2025-01-01',
+          probationEndDate: null,
+          probationOutcome: null,
+          leavingDate: null,
+          exitReasonId: null,
+          assignments: [],
+          hoursAndPattern: {
+            contractedHoursPerWeek: 37.5,
+            fte: 1,
+            workingDays: [1, 2, 3, 4, 5],
+            partTime: false,
+          },
+          practising: {
+            isRegulatedLegalProfessional: true,
+            practisingCertificateHeld: true,
+          },
+          absenceSummary: {
+            annualLeaveEntitlementDays: 25,
+            leaveYearStartMonth: 1,
+          },
+          systems: {
+            entraUsername: email,
+            firmWorkEmail: email,
+            dmsUserId: null,
+            pmsFeeEarnerCode: null,
+            entraObjectId: null,
+          },
+        },
+      }) as unknown as Person;
+
+    await barrierRepo.clearTenantData(ctx);
+    await outboxRepo.clearTenantData(ctx);
+    await matterRepo.clearTenantData(ctx);
+    await partyRepo.clearTenantData(ctx);
+
+    try {
+      const barrierTitle = 'Project Topaz Secret Barrier Matter';
+      const staffTitle = 'Project Topaz HR Staff Matter';
+      await partyRepo.putPerson(
+        ctx,
+        makeActor('P-000001', 'Rhian', 'Morgan', 'p1.allow@notalawfirm.example', ['partner'], 'employee_role.partner'),
+      );
+      await partyRepo.putPerson(
+        ctx,
+        makeActor('P-000002', 'Dafydd', 'Evans', 'p2.denied@notalawfirm.example', ['partner'], 'employee_role.partner'),
+      );
+      await partyRepo.putPerson(
+        ctx,
+        makeActor('P-000003', 'Bethan', 'Rees', 'p3.risk@notalawfirm.example', ['risk_compliance'], 'employee_role.risk_and_compliance'),
+      );
+      await partyRepo.putPerson(
+        ctx,
+        makeActor('P-000006', 'Owain', 'Jenkins', 'p6.unlisted@notalawfirm.example', ['fee_earner'], 'employee_role.fee_earner'),
+      );
+
+      await matterRepo.putMatter(ctx, {
+        id: 'MAT-S026-CASE-B',
+        matterNumber: 'NLF-2026-0921',
+        title: barrierTitle,
+        description: barrierTitle,
+        clientId: 'ORG-1',
+        statusId: 'matter_status.open',
+        practiceAreaId: 'practice_area.dispute_resolution',
+        teamId: 'TEAM-1',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000006',
+        leadFeeEarnerId: 'P-000006',
+        teamMemberIds: ['P-000001', 'P-000006'],
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        restrictedAccessUserIds: [],
+      } as never);
+
+      await matterRepo.putMatter(
+        ctx,
+        {
+          id: 'MAT-S026-CASE-D',
+          matterNumber: 'NLF-2026-0922',
+          title: staffTitle,
+          description: staffTitle,
+          clientId: 'ORG-2',
+          statusId: 'matter_status.open',
+          practiceAreaId: 'practice_area.dispute_resolution',
+          teamId: 'TEAM-1',
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          createdById: 'P-000001',
+          createdAt: '2026-01-10T09:00:00.000Z',
+          updatedById: 'P-000001',
+          updatedAt: '2026-01-10T09:00:00.000Z',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          restrictedAccessUserIds: ['P-000001'],
+        } as never,
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      // Overlapping B1 allow [P-000001, P-000002] + B2 allow [P-000001] deny [P-000002]
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S0-26 Cases A-C Allow B1',
+          reason: 'Allow P1 and P2',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: 'MAT-S026-CASE-B' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S0-26 Cases A-C Deny B2',
+          reason: 'Case C deny P2 while preserving P1',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: 'MAT-S026-CASE-B' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const catcher = await startEphemeralSmtpCatcher();
+      activeClosers.push(catcher.close);
+      const baseCfg = getActiveTenantRawBaseConfig();
+      const devCatcherOverlay = {
+        tenantId: 's026-barrier-cases-ad',
+        integrations: {
+          pmsConnectionSecretVaultRef:
+            'kv://kv-notalawfirm-test/pms-connection-string',
+          companiesHouseApiKeyVaultRef:
+            'kv://kv-notalawfirm-test/companies-house-api-key',
+          aiProviderChoice: 'disabled',
+          email: {
+            provider: 'dev_catcher',
+            senderAddress: 'noreply@notalawfirm.example',
+            outboxContentRetentionDays: 30,
+            recipientAllowList: ['@notalawfirm.example'],
+            devCatcher: { host: catcher.host, port: catcher.port, secure: false },
+          },
+        },
+      } as const;
+      setActiveTenantConfigForTesting(baseCfg, devCatcherOverlay);
+      const tenantConfig: TenantConfiguration = loadAndValidateTenantConfig(
+        baseCfg,
+        devCatcherOverlay,
+        'test',
+      );
+
+      for (const pid of ['P-000001', 'P-000002', 'P-000003', 'P-000006']) {
+        await outboxRepo.upsertNotificationPreference(ctx, {
+          personId: pid,
+          notificationKind: 'task_assigned',
+          emailFrequency: 'immediate',
+          digestDayOfWeek: 3,
+        });
+      }
+
+      // Layer 1 (#14): enqueueNotificationEmailIfImmediate enforces BOTH active barriers (Cases A-C) and HR staff matters (Case D)
+      const nowIso = new Date().toISOString();
+      const enqB_P1 = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-B-P1',
+          recipientId: 'P-000001',
+          kind: 'task_assigned',
+          title: `Task update on ${barrierTitle}`,
+          detail: 'Allowed by B1 and B2',
+          href: '/matters/MAT-S026-CASE-B',
+          recordId: 'MAT-S026-CASE-B',
+          matterId: 'MAT-S026-CASE-B',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqB_P1?.recipientPersonId).toBe('P-000001');
+      expect(enqB_P1?.matterId).toBe('MAT-S026-CASE-B');
+
+      const enqB_P6 = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-B-P6',
+          recipientId: 'P-000006',
+          kind: 'task_assigned',
+          title: `Task update on ${barrierTitle}`,
+          detail: 'Case A unlisted participant',
+          href: '/matters/MAT-S026-CASE-B',
+          recordId: 'MAT-S026-CASE-B',
+          matterId: 'MAT-S026-CASE-B',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqB_P6).toBeNull();
+
+      const enqB_P3 = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-B-P3',
+          recipientId: 'P-000003',
+          kind: 'task_assigned',
+          title: `Task update on ${barrierTitle}`,
+          detail: 'Case B matter:restricted:access unlisted',
+          href: '/matters/MAT-S026-CASE-B',
+          recordId: 'MAT-S026-CASE-B',
+          matterId: 'MAT-S026-CASE-B',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqB_P3).toBeNull();
+
+      const enqB_P2 = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-B-P2',
+          recipientId: 'P-000002',
+          kind: 'task_assigned',
+          title: `Task update on ${barrierTitle}`,
+          detail: 'Case C B1 allow overridden by B2 deny',
+          href: '/matters/MAT-S026-CASE-B',
+          recordId: 'MAT-S026-CASE-B',
+          matterId: 'MAT-S026-CASE-B',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqB_P2).toBeNull();
+
+      const enqD_P6_pre = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-D-P6-PRE',
+          recipientId: 'P-000006',
+          kind: 'task_assigned',
+          title: `Staff update on ${staffTitle}`,
+          detail: 'Unlisted fee earner excluded on HR staff matter',
+          href: '/matters/MAT-S026-CASE-D',
+          recordId: 'MAT-S026-CASE-D',
+          matterId: 'MAT-S026-CASE-D',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqD_P6_pre).toBeNull();
+
+      const enqD_P3_pre = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-D-P3-PRE',
+          recipientId: 'P-000003',
+          kind: 'task_assigned',
+          title: `Staff update on ${staffTitle}`,
+          detail: 'Case D pre-barrier oversight allowed per ADR 0014',
+          href: '/matters/MAT-S026-CASE-D',
+          recordId: 'MAT-S026-CASE-D',
+          matterId: 'MAT-S026-CASE-D',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqD_P3_pre?.recipientPersonId).toBe('P-000003');
+      expect(enqD_P3_pre?.matterId).toBe('MAT-S026-CASE-D');
+
+      // Layer 2 (#24): Simulate pre-existing queued rows when B1+B2 become active -> drain re-check drops Cases A, B, C
+      const dueAt = new Date().toISOString();
+      const qCaseA = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-ad-p6-barrier',
+        templateKey: 'notification.task_assigned',
+        recipients: { to: ['p6.unlisted@notalawfirm.example'] },
+        subject: `Update on ${barrierTitle}`,
+        htmlBody: `<p>${barrierTitle}</p>`,
+        textBody: barrierTitle,
+        matterId: 'MAT-S026-CASE-B',
+        recipientPersonId: 'P-000006',
+        nextAttemptAt: dueAt,
+      });
+      const qCaseB = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-ad-p3-barrier',
+        templateKey: 'notification.task_assigned',
+        recipients: { to: ['p3.risk@notalawfirm.example'] },
+        subject: `Update on ${barrierTitle}`,
+        htmlBody: `<p>${barrierTitle}</p>`,
+        textBody: barrierTitle,
+        matterId: 'MAT-S026-CASE-B',
+        recipientPersonId: 'P-000003',
+        nextAttemptAt: dueAt,
+      });
+      const qCaseC = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-ad-p2-barrier',
+        templateKey: 'notification.task_assigned',
+        recipients: { to: ['p2.denied@notalawfirm.example'] },
+        subject: `Update on ${barrierTitle}`,
+        htmlBody: `<p>${barrierTitle}</p>`,
+        textBody: barrierTitle,
+        matterId: 'MAT-S026-CASE-B',
+        recipientPersonId: 'P-000002',
+        nextAttemptAt: dueAt,
+      });
+
+      const drain1 = await drainEmailOutboxForTenant(ctx, {
+        tenantConfig,
+        outboxRepository: outboxRepo,
+        now: new Date(Date.now() + 5_000),
+      });
+      expect(drain1.sentCount).toBe(2);
+      expect(drain1.droppedBarrierCount).toBe(3);
+      expect((await outboxRepo.getOutboxRecordById(ctx, enqB_P1!.id))?.status).toBe('sent');
+      expect((await outboxRepo.getOutboxRecordById(ctx, enqD_P3_pre!.id))?.status).toBe('sent');
+      for (const blockedRow of [qCaseA, qCaseB, qCaseC]) {
+        const reloaded = await outboxRepo.getOutboxRecordById(ctx, blockedRow.record.id);
+        expect(reloaded?.status).toBe('dropped_barrier');
+        expect(reloaded?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+      }
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 blocked at enqueue AND dropped at drain
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S0-26 Case D Staff B3',
+          reason: 'Block P3 on staffMatter once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: 'MAT-S026-CASE-D' }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      const enqD_P3_post = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-D-P3-POST',
+          recipientId: 'P-000003',
+          kind: 'task_assigned',
+          title: `Post-barrier update on ${staffTitle}`,
+          detail: 'Now blocked at enqueue by B3',
+          href: '/matters/MAT-S026-CASE-D',
+          recordId: 'MAT-S026-CASE-D',
+          matterId: 'MAT-S026-CASE-D',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqD_P3_post).toBeNull();
+
+      const enqD_P1_post = await enqueueNotificationEmailIfImmediate(
+        ctx,
+        {
+          id: 'NTF-S026-AD-D-P1-POST',
+          recipientId: 'P-000001',
+          kind: 'task_assigned',
+          title: `Post-barrier update on ${staffTitle}`,
+          detail: 'Allowed by B3',
+          href: '/matters/MAT-S026-CASE-D',
+          recordId: 'MAT-S026-CASE-D',
+          matterId: 'MAT-S026-CASE-D',
+          createdAt: nowIso,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig, drainImmediately: false },
+      );
+      expect(enqD_P1_post?.recipientPersonId).toBe('P-000001');
+
+      const qStaffPostP3 = await outboxRepo.enqueueEmail(ctx, {
+        idempotencyKey: 's026-ad-p3-staff-post',
+        templateKey: 'notification.task_assigned',
+        recipients: { to: ['p3.risk@notalawfirm.example'] },
+        subject: `Post-barrier update on ${staffTitle}`,
+        htmlBody: `<p>${staffTitle}</p>`,
+        textBody: staffTitle,
+        matterId: 'MAT-S026-CASE-D',
+        recipientPersonId: 'P-000003',
+        nextAttemptAt: dueAt,
+      });
+
+      const drain2 = await drainEmailOutboxForTenant(ctx, {
+        tenantConfig,
+        outboxRepository: outboxRepo,
+        now: new Date(Date.now() + 10_000),
+      });
+      expect(drain2.sentCount).toBe(1);
+      expect(drain2.droppedBarrierCount).toBe(1);
+      expect((await outboxRepo.getOutboxRecordById(ctx, enqD_P1_post!.id))?.status).toBe('sent');
+      const postP3Reloaded = await outboxRepo.getOutboxRecordById(ctx, qStaffPostP3.record.id);
+      expect(postP3Reloaded?.status).toBe('dropped_barrier');
+      expect(postP3Reloaded?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      setActiveTenantConfigForTesting(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await outboxRepo.clearTenantData(ctx).catch(() => undefined);
+      await matterRepo.clearTenantData(ctx).catch(() => undefined);
+      await partyRepo.clearTenantData(ctx).catch(() => undefined);
     }
   });
 });

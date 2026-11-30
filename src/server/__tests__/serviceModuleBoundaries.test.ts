@@ -13,6 +13,8 @@ const SERVICES_TS_PATH = path.join(SERVER_DIR, 'services.ts');
  */
 export const EXTRACTED_SERVICE_MODULES = [
   'serviceSupport.ts',
+  'informationBarrierServices.ts',
+  'keyDateCalendarSyncService.ts',
   'moneyOnAccountServices.ts',
   'communicationChaseServices.ts',
   'engagementServices.ts',
@@ -23,11 +25,11 @@ export const EXTRACTED_SERVICE_MODULES = [
 ] as const;
 
 /**
- * Line-count ratchet for `src/server/services.ts` captured at S1-14 (`P14`) completion.
+ * Line-count ratchet for `src/server/services.ts` captured at S1-14 (`P14`) and tightened in S1-09a.
  * This ceiling may only move down in future slices; any intentional increase requires
  * an explicit ratchet update with a documented reason in the commit message.
  */
-export const MAX_SERVICES_TS_LINE_COUNT = 41421;
+export const MAX_SERVICES_TS_LINE_COUNT = 41192;
 
 interface ServerModuleEdge {
   readonly specifier: string;

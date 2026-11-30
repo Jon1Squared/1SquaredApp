@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  createViewerBarrierContextInternal,
   expectedBlobContainerName,
   getPlatformTelemetryRecorder,
+  toBarrierTargetKey,
 } from '@platform/core';
 import { MockSharePointGraphBackend } from '@platform/core/testing';
 import { updateTenantRbacConfigAction } from '@/app/actions';
@@ -434,12 +436,20 @@ describe('S0-02: authorize.ts runtime enforcement (ADR 0025)', () => {
   it('authorizeResource enforces restricted staff matter access via canAccessMatter', async () => {
     setTestEntraSessionOverride(makeSession());
     await guardedAction('saveMatterAction', (actor) => {
+      const barrierCtx = createViewerBarrierContextInternal({
+        tenantId: 'not-a-law-firm',
+        viewerId: actor.personId,
+        coveredTargetKeys: [
+          toBarrierTargetKey('matter', 'M-OPEN-1'),
+          toBarrierTargetKey('matter', 'M-STAFF-1'),
+        ],
+      });
       // Standard matter is accessible
       expect(() =>
         authorizeResource(actor.permissions, {
           id: 'M-OPEN-1',
           isStaffMatter: false,
-        }),
+        }, barrierCtx),
       ).not.toThrow();
 
       // Restricted staff matter where P-000002 is not on the allow-list is denied
@@ -448,7 +458,7 @@ describe('S0-02: authorize.ts runtime enforcement (ADR 0025)', () => {
           id: 'M-STAFF-1',
           isStaffMatter: true,
           restrictedAccessUserIds: ['P-000001'],
-        }),
+        }, barrierCtx),
       ).toThrow(/permission to access this matter/i);
     });
   });

@@ -7,6 +7,7 @@ import {
   getGlobalTenantPostgresPoolManager,
   loadAndValidateTenantConfig,
   resolveTenantFromVerifiedToken,
+  TenantInformationBarrierRepository,
   TenantJobRunRepository,
   TenantMigrationRunner,
   type EmailSender,
@@ -22,6 +23,7 @@ import {
   getActiveTenantConfiguration,
   getActiveTenantRawBaseConfig,
   getJobRunRepository,
+  getMatterRepository,
   getOutboxRepository,
   getPartyRepository,
   getRegisterRepository,
@@ -52,7 +54,7 @@ import {
   setJobRunBeforeCommitHookForTesting,
   setTestActorSession,
 } from '@/server/testSupport/auditTestSupport';
-import type { Person, Task } from '@/domain/types';
+import type { Matter, NotificationItem, Person, Task } from '@/domain/types';
 
 function makeVerifiedTenantCtx(tenantId: string): TenantContext {
   return resolveTenantFromVerifiedToken({
@@ -205,6 +207,8 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
     vi.useRealTimers();
     await getJobRunRepository().clearTenantJobRuns(ctxAlpha).catch(() => undefined);
     await getJobRunRepository().clearTenantJobRuns(ctxBravo).catch(() => undefined);
+    await new TenantInformationBarrierRepository().clearTenantData(ctxAlpha).catch(() => undefined);
+    await new TenantInformationBarrierRepository().clearTenantData(ctxBravo).catch(() => undefined);
   });
 
   it('R586: tenant config helpers and single-tenant job runners refuse cross-tenant fallback to active process config with TENANT_CONFIG_MISMATCH', async () => {
@@ -729,6 +733,7 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
     const emailRow = await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 'r587-outbox-alpha-email',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['alpha-user@alpha.example'] },
       subject: 'Alpha Outbox Positive Control',
       htmlBody: '<p>Alpha</p>',
@@ -973,6 +978,7 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
     await outboxRepo.enqueueEmail(ctxBravo, {
       idempotencyKey: 'r587-fault-iso-bravo',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['bravo-user@bravo.example'] },
       subject: 'Bravo Succeeds When Alpha Fails',
       htmlBody: '<p>Bravo</p>',
@@ -1055,6 +1061,7 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
     await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 'r587-fault-iso-alpha',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['alpha-user@alpha.example'] },
       subject: 'Alpha Throws Mid-Send',
       htmlBody: '<p>Alpha</p>',
@@ -1502,5 +1509,400 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
         includeRestricted: true,
       }),
     ).toMatchObject({ id: bravoTaskId, reference: 'T-R632-BRVO' });
+  });
+
+  it('S1-09a (ADR 0044) Two-tenant PG16 sweeps: key-date-reminders, register-reminders, outbox-drain, and notification-digests enforce tenant-alpha barriers without bleeding to tenant-bravo', async () => {
+    const rawKeyDates = structuredClone(
+      getActiveTenantRawBaseConfig().keyDates,
+    ) as Record<string, unknown>;
+    const rawIntegrations = structuredClone(
+      getActiveTenantRawBaseConfig().integrations,
+    ) as Record<string, unknown>;
+
+    const buildBarrierJobCfg = (tenantId: string, domain: string) =>
+      buildTenantConfig(tenantId, {
+        keyDates: { ...structuredClone(rawKeyDates), enabled: true },
+        integrations: {
+          ...structuredClone(rawIntegrations),
+          email: {
+            provider: 'dev_catcher',
+            senderAddress: 'noreply@notalawfirm.example',
+            recipientAllowList: [domain],
+            devCatcher: { host: '127.0.0.1', port: 1025, secure: false },
+          },
+          teams: {
+            provider: 'dev_catcher',
+            recipientAllowList: [domain],
+            devCatcher: { endpointUrl: 'http://127.0.0.1:19999/teams-catcher' },
+          },
+        },
+      });
+
+    const alphaCfg = buildBarrierJobCfg('tenant-alpha', '@alpha.example');
+    const bravoCfg = buildBarrierJobCfg('tenant-bravo', '@bravo.example');
+
+    const alphaEntities = await seedMinimalTenantEntities(ctxAlpha, alphaCfg);
+    await seedMinimalTenantEntities(ctxBravo, bravoCfg);
+
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const matterRepo = getMatterRepository();
+    const partyRepo = getPartyRepository();
+    const kdRepo = getKeyDateRepository();
+    const regRepo = getRegisterRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+
+    await barrierRepo.clearTenantData(ctxAlpha);
+    await barrierRepo.clearTenantData(ctxBravo);
+
+    const sharedMatterId = 'MAT-JOB-BARRIER-SHARED';
+    const seedSharedMatterAndPeople = async (
+      ctx: TenantContext,
+      emailDomain: string,
+    ) => {
+      for (const [pid, oid, emailName, roles] of [
+        ['P-000001', `oid-${ctx.tenantId}-p1`, `p1@${emailDomain}`, ['partner', 'fee_earner']],
+        ['P-000002', `oid-${ctx.tenantId}-p2`, `p2@${emailDomain}`, ['partner']],
+        ['P-000003', `oid-${ctx.tenantId}-p3`, `p3@${emailDomain}`, ['risk_compliance', 'partner']],
+      ] as const) {
+        const existing = await partyRepo.getPersonById<Person>(ctx, pid);
+        if (existing) {
+          await partyRepo.putPerson(ctx, {
+            ...existing,
+            roles: [...roles],
+            entraObjectId: oid,
+            emails: [
+              {
+                id: `em-${pid}`,
+                typeId: 'email_type.work',
+                address: emailName,
+                isPrimary: true,
+                active: true,
+              },
+            ],
+            employment: existing.employment
+              ? {
+                  ...existing.employment,
+                  status: 'Active',
+                  systems: {
+                    ...existing.employment.systems,
+                    firmWorkEmail: emailName,
+                    entraObjectId: oid,
+                  },
+                }
+              : undefined,
+          });
+        }
+      }
+
+      const baseMatter = await matterRepo.getMatterById<Matter>(
+        ctx,
+        alphaEntities.matterId,
+        { includeRestricted: true },
+      );
+      await matterRepo.putMatter(ctx, {
+        ...structuredClone(baseMatter!),
+        id: sharedMatterId,
+        matterNumber: 'NLF-2026-9901',
+        title: `Shared Job Sweep Matter (${ctx.tenantId})`,
+        description: `Shared Job Sweep Matter (${ctx.tenantId})`,
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000002',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000001', 'P-000002'],
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        restrictedAccessUserIds: [],
+      } as never);
+    };
+
+    try {
+      await seedSharedMatterAndPeople(ctxAlpha, 'alpha.example');
+      await seedSharedMatterAndPeople(ctxBravo, 'bravo.example');
+
+      // Overlapping barriers ONLY in tenant-alpha: B1 allows [P1, P2]; B2 allows [P1] and denies [P2]
+      await barrierRepo.withTenantTransaction(ctxAlpha, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctxAlpha, {
+          name: 'Alpha Job Sweep Allow B1',
+          reason: 'Allow P1 and P2 in alpha only',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: sharedMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctxAlpha, {
+          name: 'Alpha Job Sweep Deny B2',
+          reason: 'Deny P2 while keeping P1 in alpha only',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: sharedMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const registry: TenantRegistry = {
+        schemaVersion: '1.0.0',
+        environment: 'test',
+        hostingMode: 'multi_tenant',
+        tenants: [
+          makeRegistryEntry('tenant-alpha'),
+          makeRegistryEntry('tenant-bravo'),
+        ],
+      };
+
+      // 1. key-date-reminders across both tenants
+      for (const ctx of [ctxAlpha, ctxBravo] as const) {
+        await kdRepo.putKeyDate(
+          ctx,
+          {
+            id: 'KD-JOB-SHARED-DUE',
+            matterId: sharedMatterId,
+            keyDateTypeId: 'limitation',
+            category: 'limitation',
+            title: 'Shared Barrier Key Date Sweep',
+            dueDate: '2026-07-10',
+            isCritical: true,
+            status: 'confirmed',
+            source: 'manual',
+            teamId: alphaEntities.teamId,
+            responsiblePersonIds: ['P-000001', 'P-000002', 'P-000003'],
+            verification: { required: false },
+            createdById: 'P-000001',
+            createdAt: '2026-06-01T10:00:00.000Z',
+            updatedById: 'P-000001',
+            updatedAt: '2026-06-01T10:00:00.000Z',
+            version: 1,
+          },
+          { expectedVersion: null },
+        );
+      }
+
+      const kdSweep = await withFakeClock('2026-07-06T01:30:00.000Z', () =>
+        runScheduledKeyDateRemindersJobSweep({
+          registry,
+          defaultRunHourLocal: 0,
+          tenantConfigOverrideByTenantId: {
+            'tenant-alpha': alphaCfg,
+            'tenant-bravo': bravoCfg,
+          },
+        }),
+      );
+      expect(kdSweep.exitCode).toBe(0);
+
+      const alphaKdTasks = await taskRepo.listAllTasksUnfiltered<Task>(ctxAlpha);
+      const bravoKdTasks = await taskRepo.listAllTasksUnfiltered<Task>(ctxBravo);
+      const alphaKdTask = alphaKdTasks.find((t) => t.title.includes('Shared Barrier Key Date Sweep'));
+      const bravoKdTask = bravoKdTasks.find((t) => t.title.includes('Shared Barrier Key Date Sweep'));
+      expect(alphaKdTask?.assignedPersonIds).toEqual(['P-000001']);
+      expect(bravoKdTask?.assignedPersonIds).toEqual(
+        expect.arrayContaining(['P-000001', 'P-000002', 'P-000003']),
+      );
+
+      // 2. register-reminders across both tenants
+      for (const ctx of [ctxAlpha, ctxBravo] as const) {
+        for (const ownerId of ['P-000001', 'P-000002', 'P-000003'] as const) {
+          await regRepo.createRegisterRecord(ctx, {
+            id: `REG-JOB-SHARED-${ownerId}`,
+            registerTypeKey: 'undertaking',
+            reference: `UND-JOB-${ownerId}`,
+            title: `Shared Barrier Undertaking (${ownerId})`,
+            status: 'open',
+            matterId: sharedMatterId,
+            ownerId,
+            dueAt: '2026-07-12T12:00:00.000Z',
+            reminderScheduleDays: [7, 1],
+            fieldValues: {
+              recipientName: 'Shared Lender Ltd',
+              undertakingTerms: 'Return deed',
+              givenByPersonId: 'P-000001',
+            },
+            createdById: 'P-000001',
+          });
+        }
+      }
+
+      const regSweep = await withFakeClock('2026-07-11T09:00:00.000Z', () =>
+        runScheduledRegisterRemindersJobSweep({
+          registry,
+          defaultRunHourLocal: 0,
+          tenantConfigOverrideByTenantId: {
+            'tenant-alpha': alphaCfg,
+            'tenant-bravo': bravoCfg,
+          },
+        }),
+      );
+      expect(regSweep.exitCode).toBe(0);
+
+      const alphaRegNotifs = await taskRepo.listAllNotificationsUnfiltered<NotificationItem>(ctxAlpha);
+      const bravoRegNotifs = await taskRepo.listAllNotificationsUnfiltered<NotificationItem>(ctxBravo);
+      expect(
+        alphaRegNotifs.filter((n) => n.kind === 'register_reminder' && n.recipientId === 'P-000001'),
+      ).toHaveLength(3);
+      expect(
+        alphaRegNotifs.filter(
+          (n) => n.kind === 'register_reminder' && (n.recipientId === 'P-000002' || n.recipientId === 'P-000003'),
+        ),
+      ).toHaveLength(0);
+      for (const pid of ['P-000001', 'P-000002', 'P-000003'] as const) {
+        expect(
+          bravoRegNotifs.some((n) => n.kind === 'register_reminder' && n.recipientId === pid),
+        ).toBe(true);
+      }
+
+      // 3. outbox-drain (#24) across both tenants (email + Teams)
+      const dueAt = new Date().toISOString();
+      const emailRows = new Map<string, string>();
+      const teamsRows = new Map<string, string>();
+      for (const [ctx, domain] of [
+        [ctxAlpha, 'alpha.example'],
+        [ctxBravo, 'bravo.example'],
+      ] as const) {
+        for (const pid of ['P-000001', 'P-000002', 'P-000003'] as const) {
+          const eEnq = await outboxRepo.enqueueEmail(ctx, {
+            idempotencyKey: `job-drain-email:${ctx.tenantId}:${pid}`,
+            templateKey: 'notification.task_assigned',
+            recipients: { to: [`${pid.toLowerCase().replace('p-00000', 'p')}@${domain}`] },
+            subject: 'Shared Matter Outbox Sweep',
+            htmlBody: '<p>Update</p>',
+            textBody: 'Update',
+            matterId: sharedMatterId,
+            recipientPersonId: pid,
+            nextAttemptAt: dueAt,
+          });
+          emailRows.set(`${ctx.tenantId}:${pid}`, eEnq.record.id);
+
+          const tEnq = await outboxRepo.enqueueTeamsActivity(ctx, {
+            idempotencyKey: `job-drain-teams:${ctx.tenantId}:${pid}`,
+            recipientPersonId: pid,
+            activityType: 'taskAssigned',
+            previewText: 'Task update',
+            deepLinkPath: `/matters/${sharedMatterId}`,
+            matterId: sharedMatterId,
+            correlationId: `corr-job-drain-${pid}`,
+            nextAttemptAt: dueAt,
+          });
+          teamsRows.set(`${ctx.tenantId}:${pid}`, tEnq.record.id);
+        }
+      }
+
+      const emailSender: EmailSender = {
+        provider: 'dev_catcher',
+        send: async () => ({
+          status: 'sent',
+          provider: 'dev_catcher',
+          providerMessageId: 'job-email-ok',
+        }),
+      };
+      const teamsNotifier: TeamsNotifier = {
+        provider: 'dev_catcher',
+        sendActivity: async () => ({
+          outcome: 'sent',
+          providerRequestId: 'job-teams-ok',
+        }),
+      };
+
+      const drainSweep = await runScheduledOutboxDrainJobSweep({
+        registry,
+        tenantConfigOverrideByTenantId: {
+          'tenant-alpha': alphaCfg,
+          'tenant-bravo': bravoCfg,
+        },
+        emailSender,
+        teamsNotifier,
+      });
+      expect(drainSweep.exitCode).toBe(0);
+
+      expect(
+        (await outboxRepo.getOutboxRecordById(ctxAlpha, emailRows.get('tenant-alpha:P-000001')!))?.status,
+      ).toBe('sent');
+      expect(
+        (await outboxRepo.getTeamsOutboxRecordById(ctxAlpha, teamsRows.get('tenant-alpha:P-000001')!))?.status,
+      ).toBe('sent');
+      for (const blockedPid of ['P-000002', 'P-000003'] as const) {
+        const eRow = await outboxRepo.getOutboxRecordById(ctxAlpha, emailRows.get(`tenant-alpha:${blockedPid}`)!);
+        expect(eRow?.status).toBe('dropped_barrier');
+        expect(eRow?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+        const tRow = await outboxRepo.getTeamsOutboxRecordById(ctxAlpha, teamsRows.get(`tenant-alpha:${blockedPid}`)!);
+        expect(tRow?.status).toBe('dropped_barrier');
+        expect(tRow?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+      }
+      for (const bravoPid of ['P-000001', 'P-000002', 'P-000003'] as const) {
+        expect(
+          (await outboxRepo.getOutboxRecordById(ctxBravo, emailRows.get(`tenant-bravo:${bravoPid}`)!))?.status,
+        ).toBe('sent');
+        expect(
+          (await outboxRepo.getTeamsOutboxRecordById(ctxBravo, teamsRows.get(`tenant-bravo:${bravoPid}`)!))?.status,
+        ).toBe('sent');
+      }
+
+      // 4. notification-digests across both tenants
+      for (const ctx of [ctxAlpha, ctxBravo] as const) {
+        for (const pid of ['P-000001', 'P-000002', 'P-000003'] as const) {
+          await outboxRepo.upsertNotificationPreference(ctx, {
+            personId: pid,
+            notificationKind: 'task_assigned',
+            emailFrequency: 'daily_digest',
+            teamsEnabled: false,
+            digestDayOfWeek: 1,
+          });
+          await taskRepo.putNotification(ctx, {
+            id: `NTF-JOB-DIGEST-${ctx.tenantId}-${pid}`,
+            recipientId: pid,
+            kind: 'task_assigned',
+            title: `Shared Matter Digest (${ctx.tenantId}:${pid})`,
+            detail: 'Shared matter digest body',
+            href: `/matters/${sharedMatterId}`,
+            recordId: sharedMatterId,
+            matterId: sharedMatterId,
+            createdAt: '2026-07-13T05:00:00.000Z',
+            read: false,
+            byId: 'P-000001',
+          });
+        }
+      }
+
+      const nowRef = new Date();
+      const daysUntilMonday = nowRef.getUTCDay() === 1 ? 7 : (8 - nowRef.getUTCDay()) % 7;
+      const nextMonday0900Utc = new Date(nowRef.getTime());
+      nextMonday0900Utc.setUTCDate(nextMonday0900Utc.getUTCDate() + daysUntilMonday);
+      nextMonday0900Utc.setUTCHours(9, 0, 0, 0);
+
+      const digestSweep = await runScheduledNotificationDigestsJobSweep({
+        registry,
+        digestHourLocal: 0,
+        now: nextMonday0900Utc,
+        tenantConfigOverrideByTenantId: {
+          'tenant-alpha': alphaCfg,
+          'tenant-bravo': bravoCfg,
+        },
+        emailSender,
+      });
+      expect(digestSweep.exitCode).toBe(0);
+
+      const alphaDigests = (await outboxRepo.listOutboxRecords(ctxAlpha)).filter((r) =>
+        r.templateKey.includes('digest'),
+      );
+      const bravoDigests = (await outboxRepo.listOutboxRecords(ctxBravo)).filter((r) =>
+        r.templateKey.includes('digest'),
+      );
+      expect(alphaDigests.map((d) => d.recipientPersonId)).toEqual(['P-000001']);
+      expect(bravoDigests.map((d) => d.recipientPersonId).sort()).toEqual([
+        'P-000001',
+        'P-000002',
+        'P-000003',
+      ]);
+    } finally {
+      await barrierRepo.clearTenantData(ctxAlpha).catch(() => undefined);
+      await barrierRepo.clearTenantData(ctxBravo).catch(() => undefined);
+    }
   });
 });

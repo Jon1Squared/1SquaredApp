@@ -17,6 +17,7 @@ import {
   type ResolvedPermissionSet,
   type TenantConfiguration,
   type VerifiedOidcTokenClaims,
+  type ViewerBarrierContext,
 } from '@platform/core';
 import {
   canUserAccessMatter as domainCanUserAccessMatter,
@@ -69,7 +70,6 @@ import {
   resolvePersonForEntraClaims as domainResolvePersonForEntraClaims,
   resolvePersonPermissionSet as domainResolvePersonPermissionSet,
   getActiveActorSession,
-  mergeRbacConfigOverlay,
   type ResolvePersonPermissionsOptions,
 } from '@/domain/rbac';
 import {
@@ -221,8 +221,9 @@ export function canPersonAccessMatter(
     | 'teamMemberIds'
   > | null | undefined,
   userId: string,
-  user?: Person | null,
-  options: ResolvePersonPermissionsOptions = {},
+  user: Person | null | undefined,
+  options: ResolvePersonPermissionsOptions | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   if (!matter || !userId) return false;
   const effectiveUser: Person = user ?? {
@@ -278,17 +279,21 @@ export function canPersonAccessMatter(
     roles: [],
   };
   const permSet = resolvePersonPermissionSet(effectiveUser, options);
-  return canAccessMatter(permSet, {
-    id: matter.id,
-    clientId: matter.clientId,
-    isStaffMatter: matter.isStaffMatter,
-    hasEthicalWall: matter.hasEthicalWall,
-    restrictedAccessUserIds: matter.restrictedAccessUserIds,
-    responsiblePartnerId: matter.responsiblePartnerId,
-    supervisingPartnerId: matter.supervisingPartnerId,
-    leadFeeEarnerId: matter.leadFeeEarnerId,
-    teamMemberIds: matter.teamMemberIds,
-  });
+  return canAccessMatter(
+    permSet,
+    {
+      id: matter.id,
+      clientId: matter.clientId,
+      isStaffMatter: matter.isStaffMatter,
+      hasEthicalWall: matter.hasEthicalWall,
+      restrictedAccessUserIds: matter.restrictedAccessUserIds,
+      responsiblePartnerId: matter.responsiblePartnerId,
+      supervisingPartnerId: matter.supervisingPartnerId,
+      leadFeeEarnerId: matter.leadFeeEarnerId,
+      teamMemberIds: matter.teamMemberIds,
+    },
+    barrierContext,
+  );
 }
 
 export { isPrivilegedPersonForEmailLinking };
@@ -378,14 +383,16 @@ export function filterEmploymentForUser(
 export function canUserAccessMatter(
   matter: Matter,
   userId: string,
-  user?: Person | null,
-  options: ResolvePersonPermissionsOptions = {},
+  user: Person | null | undefined,
+  options: ResolvePersonPermissionsOptions | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   return domainCanUserAccessMatter(
     matter,
     userId,
     user,
     withActiveTenantRbacOptions(options),
+    barrierContext,
   );
 }
 
@@ -575,9 +582,10 @@ export function canViewerAccessMatterKeyDates(
     | null
     | undefined,
   viewerUserId: PersonId | Person | null | undefined,
-  viewerPerson?: Person | null,
-  people?: readonly Person[],
-  options: ResolvePersonPermissionsOptions = {},
+  viewerPerson: Person | null | undefined,
+  people: readonly Person[] | undefined,
+  options: ResolvePersonPermissionsOptions | undefined,
+  barrierContext: ViewerBarrierContext,
 ): boolean {
   return domainCanViewerAccessMatterKeyDates(
     matter,
@@ -585,6 +593,7 @@ export function canViewerAccessMatterKeyDates(
     viewerPerson,
     people,
     withActiveTenantRbacOptions(options),
+    barrierContext,
   );
 }
 
@@ -612,14 +621,18 @@ export function filterRecipientsForMatterRestriction(
     | Pick<Matter, 'id' | 'isStaffMatter' | 'restrictedAccessUserIds'>
     | null
     | undefined,
-  people?: readonly Person[],
-  options: ResolvePersonPermissionsOptions = {},
+  people: readonly Person[] | undefined,
+  options: ResolvePersonPermissionsOptions | undefined,
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext,
+  restrictionOptions?: { readonly hasActiveBarrier?: boolean },
 ): PersonId[] {
   return domainFilterRecipientsForMatterRestriction(
     candidatePersonIds,
     matter,
     people,
     withActiveTenantRbacOptions(options),
+    getRecipientBarrierContext,
+    restrictionOptions,
   );
 }
 
@@ -632,7 +645,9 @@ export function resolveEscalationRecipientIds(
     | Pick<Matter, 'id' | 'isStaffMatter' | 'restrictedAccessUserIds'>
     | null
     | undefined,
-  options: ResolvePersonPermissionsOptions = {},
+  options: ResolvePersonPermissionsOptions | undefined,
+  getRecipientBarrierContext: (recipientPersonId: string) => ViewerBarrierContext,
+  restrictionOptions?: { readonly hasActiveBarrier?: boolean },
 ): PersonId[] {
   return domainResolveEscalationRecipientIds(
     levelSpec,
@@ -641,6 +656,8 @@ export function resolveEscalationRecipientIds(
     people,
     matter,
     withActiveTenantRbacOptions(options),
+    getRecipientBarrierContext,
+    restrictionOptions,
   );
 }
 

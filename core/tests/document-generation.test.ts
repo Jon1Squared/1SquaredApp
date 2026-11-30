@@ -40,9 +40,12 @@ import {
   submitTemplateVersionForApproval,
   TenantAuditRepository,
   TenantDocumentRepository,
+  TenantInformationBarrierRepository,
   TenantMigrationRunner,
   updateDraftTemplateVersion,
   createDocumentStorageProvider,
+  createViewerBarrierContextInternal,
+  toBarrierTargetKey,
   type DocumentGenerationConfig,
   type DocumentPermission,
   type PlatformExtension,
@@ -65,6 +68,7 @@ import {
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import {
+  downloadGeneratedDocumentService,
   generateDocumentService,
   getDocumentGenerationSnapshotForUser,
   getInitializedDocGenContext,
@@ -824,6 +828,13 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       responsibleSolicitorId: 'P-FE-ASSIGNED',
     };
 
+    const staffBarrierFor = (viewerId: string) =>
+      createViewerBarrierContextInternal({
+        tenantId: ctxA.tenantId,
+        viewerId,
+        coveredTargetKeys: [toBarrierTargetKey('matter', 'MAT-STAFF-01')],
+      });
+
     // Unassigned fee earner is blocked from generating on the restricted staff matter
     await expect(
       generateDocumentFromTemplate({
@@ -833,6 +844,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         engine,
         catalogue,
         actor: feeEarnerUnassigned,
+        barrierContext: staffBarrierFor(feeEarnerUnassigned.id),
         config: baseTenantConfig,
         templateId: created.template.id,
         sourceEntityType: 'matter',
@@ -856,6 +868,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       engine,
       catalogue,
       actor: feeEarnerAssigned,
+      barrierContext: staffBarrierFor(feeEarnerAssigned.id),
       config: baseTenantConfig,
       templateId: created.template.id,
       sourceEntityType: 'matter',
@@ -882,6 +895,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       engine,
       catalogue,
       actor: feeEarnerAssigned,
+      barrierContext: staffBarrierFor(feeEarnerAssigned.id),
       config: baseTenantConfig,
       templateId: created.template.id,
       sourceEntityType: 'matter',
@@ -915,6 +929,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerAssigned,
+        barrierContext: staffBarrierFor(feeEarnerAssigned.id),
         config: baseTenantConfig,
         entityType: 'matter',
         entityId: 'MAT-STAFF-01',
@@ -927,6 +942,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerAssigned,
+        barrierContext: staffBarrierFor(feeEarnerAssigned.id),
         config: baseTenantConfig,
         entityType: 'person',
         entityId: 'CLI-STAFF-01',
@@ -940,6 +956,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerUnassigned,
+        barrierContext: staffBarrierFor(feeEarnerUnassigned.id),
         config: baseTenantConfig,
         entityType: 'matter',
         entityId: 'MAT-STAFF-01',
@@ -952,6 +969,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: feeEarnerUnassigned,
+        barrierContext: staffBarrierFor(feeEarnerUnassigned.id),
         config: baseTenantConfig,
         entityType: 'person',
         entityId: 'CLI-STAFF-01',
@@ -1039,6 +1057,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       repo,
       storage,
       actor: builderA,
+      barrierContext: staffBarrierFor(builderA.id),
       config: baseTenantConfig,
       documentId: generatedRes.document!.id,
       resolveMatterSubject: resolveMatter,
@@ -1396,6 +1415,12 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
     };
     const resolveStaffMatter = (matterId: string) =>
       matterId === 'M-STAFF-CFG-1' ? staffMatterSubject : null;
+    const cfgBarrierFor = (viewerId: string) =>
+      createViewerBarrierContextInternal({
+        tenantId: ctxA.tenantId,
+        viewerId,
+        coveredTargetKeys: [toBarrierTargetKey('matter', 'M-STAFF-CFG-1')],
+      });
 
     // R6: Unnamed partner is refused by previewTemplateVersion and generateDocumentFromTemplate when tenant config removes matter:restricted:access from partner
     await expect(
@@ -1406,6 +1431,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         engine,
         catalogue,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         versionId: created.version.id,
         matterAccessSubject: staffMatterSubject,
@@ -1425,6 +1451,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         engine,
         catalogue,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         templateId: created.template.id,
         sourceEntityType: 'matter',
@@ -1445,6 +1472,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       engine,
       catalogue,
       actor: namedPartner,
+      barrierContext: cfgBarrierFor(namedPartner.id),
       config: customPartnerConfig,
       templateId: created.template.id,
       sourceEntityType: 'matter',
@@ -1463,6 +1491,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         ctx: ctxA,
         repo,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         entityType: 'matter',
         entityId: 'M-STAFF-CFG-1',
@@ -1476,6 +1505,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         repo,
         storage,
         actor: unnamedPartner,
+        barrierContext: cfgBarrierFor(unnamedPartner.id),
         config: customPartnerConfig,
         documentId: genOk.document!.id,
         resolveMatterSubject: resolveStaffMatter,
@@ -2827,4 +2857,343 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 30_000);
+
+  it('S1-09a (ADR 0044) Cases A-D (#19 & #26): getDocumentGenerationSnapshotForUser, downloadGeneratedDocumentService, and GET /api/documents/download enforce active barriers and HR staff matters', async () => {
+    const { ctx, repo: hostRepo, storage: hostStorage } = await runAsTestEmployee(
+      'P-000001',
+      () => getInitializedDocGenContext('P-000001'),
+    );
+    const matterRepo = getMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    const store = loadCommittedSeedStore();
+    const origM1 =
+      (await matterRepo.getMatterById(ctx, 'M-000001', { includeRestricted: true })) ??
+      structuredClone(store.matters.find((m) => m.id === 'M-000001')!);
+    const origM2 =
+      (await matterRepo.getMatterById(ctx, 'M-000002', { includeRestricted: true })) ??
+      structuredClone(store.matters.find((m) => m.id === 'M-000002')!);
+
+    try {
+      const m1Base = structuredClone(store.matters.find((m) => m.id === 'M-000001')!);
+      m1Base.isStaffMatter = false;
+      m1Base.hasEthicalWall = false;
+      m1Base.responsiblePartnerId = 'P-000001';
+      m1Base.supervisingPartnerId = 'P-000006';
+      m1Base.leadFeeEarnerId = 'P-000006';
+      m1Base.teamMemberIds = ['P-000001', 'P-000006'];
+      m1Base.restrictedAccessUserIds = [];
+      await matterRepo.putMatter(ctx, m1Base, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: [],
+      });
+
+      const m2Base = structuredClone(store.matters.find((m) => m.id === 'M-000002')!);
+      m2Base.isStaffMatter = true;
+      m2Base.hasEthicalWall = false;
+      m2Base.responsiblePartnerId = 'P-000001';
+      m2Base.supervisingPartnerId = 'P-000001';
+      m2Base.leadFeeEarnerId = 'P-000001';
+      m2Base.teamMemberIds = ['P-000001'];
+      m2Base.restrictedAccessUserIds = ['P-000001'];
+      await matterRepo.putMatter(ctx, m2Base, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: ['P-000001'],
+      });
+
+      // Overlapping B1 (allow P1, P2) + B2 (allow P1, deny P2) on M-000001
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'DocGen Barrier B1',
+          reason: 'Allow P1 and P2 on M-000001',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000003',
+          targets: [{ targetType: 'matter', targetId: 'M-000001' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'DocGen Barrier B2',
+          reason: 'Deny P2 while preserving P1',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000003',
+          targets: [{ targetType: 'matter', targetId: 'M-000001' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const barrierDocId = 'DOC-S109A-BARRIER-AD';
+      const staffDocId = 'DOC-S109A-STAFF-AD';
+      const blobBarrier = await hostStorage.putObject(ctx, {
+        category: 'documents',
+        objectId: barrierDocId,
+        fileName: 'barrier-letter.docx',
+        contentType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes: new Uint8Array([80, 75, 3, 4, 1, 2]),
+      });
+      const blobStaff = await hostStorage.putObject(ctx, {
+        category: 'documents',
+        objectId: staffDocId,
+        fileName: 'staff-letter.docx',
+        contentType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes: new Uint8Array([80, 75, 3, 4, 5, 6]),
+      });
+
+      await hostRepo.putDocument(ctx, {
+        id: barrierDocId,
+        tenantId: ctx.tenantId,
+        templateId: 'TPL-S109A',
+        templateVersionId: 'TPLV-S109A',
+        templateVersionNumber: 1,
+        title: 'Barriered Matter Document',
+        fileName: 'barrier-letter.docx',
+        documentType: 'letter',
+        templateName: 'TPL-S109A',
+        outputFormat: 'docx',
+        mimeType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 6,
+        fileSha256: blobBarrier.sha256,
+        storageProvider: 'local-fs',
+        storageKey: blobBarrier.blobKey,
+        primaryMatterId: 'M-000001',
+        generatedByUserId: 'P-000001',
+        generatedAt: '2026-11-29T10:00:00.000Z',
+        isDeleted: false,
+      });
+      await hostRepo.putDocument(ctx, {
+        id: staffDocId,
+        tenantId: ctx.tenantId,
+        templateId: 'TPL-S109A',
+        templateVersionId: 'TPLV-S109A',
+        templateVersionNumber: 1,
+        title: 'HR Staff Matter Document',
+        fileName: 'staff-letter.docx',
+        documentType: 'letter',
+        templateName: 'TPL-S109A',
+        outputFormat: 'docx',
+        mimeType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 6,
+        fileSha256: blobStaff.sha256,
+        storageProvider: 'local-fs',
+        storageKey: blobStaff.blobKey,
+        primaryMatterId: 'M-000002',
+        generatedByUserId: 'P-000001',
+        generatedAt: '2026-11-29T10:05:00.000Z',
+        isDeleted: false,
+      });
+
+      const issueTokenForActor = async (
+        personId: string,
+        rolesOverride: string[],
+        docId: string,
+        blobKey: string,
+        fileName: string,
+      ) => {
+        const scope = buildTestSessionScopeForEmployee(personId, { rolesOverride })!;
+        setTestEntraSessionOverride(scope.verifiedSession);
+        try {
+          const actorInit = await getInitializedDocGenContext(personId, scope.verifiedSession);
+          const issued = await actorInit.storage.issueScopedDownloadToken(
+            actorInit.ctx,
+            { documentId: docId, blobKey, fileName },
+            300,
+          );
+          return { token: issued.token, session: scope.verifiedSession };
+        } finally {
+          setTestEntraSessionOverride(undefined);
+        }
+      };
+
+      const callDownloadRouteWithToken = async (
+        session: NonNullable<ReturnType<typeof buildTestSessionScopeForEmployee>>['verifiedSession'],
+        token: string,
+      ) => {
+        setTestEntraSessionOverride(session);
+        try {
+          return await getDocumentDownloadRoute(
+            new NextRequest(
+              `http://localhost:3000/api/documents/download?token=${encodeURIComponent(token)}`,
+            ),
+          );
+        } finally {
+          setTestEntraSessionOverride(undefined);
+        }
+      };
+
+      // Pre-mint valid scoped download tokens for all actors on both docs
+      const barrierTokP1 = await issueTokenForActor(
+        'P-000001',
+        ['partner', 'fee_earner'],
+        barrierDocId,
+        blobBarrier.blobKey,
+        'barrier-letter.docx',
+      );
+      const barrierTokP6 = await issueTokenForActor(
+        'P-000006',
+        ['fee_earner'],
+        barrierDocId,
+        blobBarrier.blobKey,
+        'barrier-letter.docx',
+      );
+      const barrierTokP3 = await issueTokenForActor(
+        'P-000003',
+        ['risk_compliance', 'fee_earner', 'partner'],
+        barrierDocId,
+        blobBarrier.blobKey,
+        'barrier-letter.docx',
+      );
+      const barrierTokP2 = await issueTokenForActor(
+        'P-000002',
+        ['partner', 'fee_earner'],
+        barrierDocId,
+        blobBarrier.blobKey,
+        'barrier-letter.docx',
+      );
+
+      const staffTokP1 = await issueTokenForActor(
+        'P-000001',
+        ['partner', 'fee_earner'],
+        staffDocId,
+        blobStaff.blobKey,
+        'staff-letter.docx',
+      );
+      const staffTokP3 = await issueTokenForActor(
+        'P-000003',
+        ['risk_compliance', 'fee_earner', 'partner'],
+        staffDocId,
+        blobStaff.blobKey,
+        'staff-letter.docx',
+      );
+      const staffTokP6 = await issueTokenForActor(
+        'P-000006',
+        ['fee_earner'],
+        staffDocId,
+        blobStaff.blobKey,
+        'staff-letter.docx',
+      );
+
+      // Snapshot (#19) & service download & route (#26) checks
+      const snapP1 = await runAsTestEmployee('P-000001', () =>
+        getDocumentGenerationSnapshotForUser('P-000001'),
+      );
+      if (isActionDenied(snapP1)) throw new Error(snapP1.message);
+      expect(snapP1.documents.some((d) => d.id === barrierDocId)).toBe(true);
+      expect(snapP1.documents.some((d) => d.id === staffDocId)).toBe(true);
+      expect(
+        (await callDownloadRouteWithToken(barrierTokP1.session, barrierTokP1.token)).status,
+      ).toBe(200);
+      expect(
+        (await callDownloadRouteWithToken(staffTokP1.session, staffTokP1.token)).status,
+      ).toBe(200);
+      const svcOk = await downloadGeneratedDocumentService(
+        barrierDocId,
+        'P-000001',
+        barrierTokP1.session,
+      );
+      expect(svcOk.fileName).toBe('barrier-letter.docx');
+
+      // Cases A (P-000006), B (P-000003), C (P-000002) blocked on DOC-S109A-BARRIER
+      for (const [pid, roles, tok] of [
+        ['P-000006', ['fee_earner'], barrierTokP6],
+        ['P-000003', ['risk_compliance', 'fee_earner', 'partner'], barrierTokP3],
+        ['P-000002', ['partner', 'fee_earner'], barrierTokP2],
+      ] as const) {
+        const snap = await runAsTestEmployee(
+          pid,
+          () => getDocumentGenerationSnapshotForUser(pid),
+          { rolesOverride: [...roles] },
+        );
+        if (isActionDenied(snap)) throw new Error(snap.message);
+        expect(snap.documents.some((d) => d.id === barrierDocId)).toBe(false);
+        await expect(
+          downloadGeneratedDocumentService(barrierDocId, pid, tok.session),
+        ).rejects.toThrow(/DOCUMENT_ACCESS_DENIED/);
+        const dlResp = await callDownloadRouteWithToken(tok.session, tok.token);
+        expect(dlResp.status).toBe(404);
+        await expect(dlResp.json()).resolves.toEqual({ error: 'Document not found.' });
+      }
+
+      // Case D pre-barrier on M-000002: P-000003 sees and downloads staffDoc; P-000006 is excluded
+      const snapP3Pre = await runAsTestEmployee(
+        'P-000003',
+        () => getDocumentGenerationSnapshotForUser('P-000003'),
+        { rolesOverride: ['risk_compliance', 'fee_earner', 'partner'] },
+      );
+      if (isActionDenied(snapP3Pre)) throw new Error(snapP3Pre.message);
+      expect(snapP3Pre.documents.some((d) => d.id === staffDocId)).toBe(true);
+      expect((await callDownloadRouteWithToken(staffTokP3.session, staffTokP3.token)).status).toBe(
+        200,
+      );
+
+      const snapP6Pre = await runAsTestEmployee('P-000006', () =>
+        getDocumentGenerationSnapshotForUser('P-000006'),
+      );
+      if (isActionDenied(snapP6Pre)) throw new Error(snapP6Pre.message);
+      expect(snapP6Pre.documents.some((d) => d.id === staffDocId)).toBe(false);
+      expect((await callDownloadRouteWithToken(staffTokP6.session, staffTokP6.token)).status).toBe(
+        404,
+      );
+
+      // Case D post-barrier: place B3 (allow P-000001) on M-000002 -> P-000003 loses access even with pre-minted token!
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'DocGen Staff B3',
+          reason: 'Block P3 on staff matter once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000003',
+          targets: [{ targetType: 'matter', targetId: 'M-000002' }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      const snapP3Post = await runAsTestEmployee(
+        'P-000003',
+        () => getDocumentGenerationSnapshotForUser('P-000003'),
+        { rolesOverride: ['risk_compliance', 'fee_earner', 'partner'] },
+      );
+      if (isActionDenied(snapP3Post)) throw new Error(snapP3Post.message);
+      expect(snapP3Post.documents.some((d) => d.id === staffDocId)).toBe(false);
+      await expect(
+        downloadGeneratedDocumentService(staffDocId, 'P-000003', staffTokP3.session),
+      ).rejects.toThrow(/DOCUMENT_ACCESS_DENIED/);
+      expect((await callDownloadRouteWithToken(staffTokP3.session, staffTokP3.token)).status).toBe(
+        404,
+      );
+      expect((await callDownloadRouteWithToken(staffTokP1.session, staffTokP1.token)).status).toBe(
+        200,
+      );
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await matterRepo
+        .putMatter(ctx, origM1 as never, { expectedRowVersion: null })
+        .catch(() => undefined);
+      await matterRepo
+        .putMatter(ctx, origM2 as never, { expectedRowVersion: null })
+        .catch(() => undefined);
+      for (const docId of ['DOC-S109A-BARRIER-AD', 'DOC-S109A-STAFF-AD']) {
+        await hostRepo
+          .withTenantTransaction(ctx, async (tx) => {
+            await tx.query(
+              `DELETE FROM public.documents WHERE tenant_id = $1 AND id = $2`,
+              [ctx.tenantId, docId],
+            );
+          })
+          .catch(() => undefined);
+      }
+    }
+  });
 });

@@ -5,6 +5,7 @@ import {
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
@@ -1391,8 +1392,15 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
       }
       const allPeopleOut = Array.from(byId.values());
       const viewerPerson = allPeopleOut.find((p) => p.id === viewerId) ?? null;
+      const barrierRepo = new TenantInformationBarrierRepository();
+      const barrierContext = await barrierRepo.listBarrierContextForTargets(
+        ctxAlpha,
+        viewerId,
+        { matterIds: matters.map((m) => m.id) },
+      );
       const legacyVis = buildRecordVisibility({ teams }, viewerPerson, {
         hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+        barrierContext,
         teams,
         people: allPeopleOut,
         matters,

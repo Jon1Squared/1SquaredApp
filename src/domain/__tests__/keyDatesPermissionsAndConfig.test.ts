@@ -3,10 +3,12 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CORE_API_VERSION,
+  createViewerBarrierContextInternal,
   ExtensionHost,
   isCoreApiRangeCompatible,
   loadAndValidateTenantConfig,
   PERMISSION_REGISTRY,
+  toBarrierTargetKey,
   validateKeyDatesConfig,
   type PlatformExtension,
 } from '@platform/core';
@@ -847,19 +849,72 @@ describe('Key Dates permissions, config schema validation, and extension contrac
         isStaffMatter: true,
         restrictedAccessUserIds: ['P-ALLOWED-1', 'P-ALLOWED-2'],
       };
-      expect(canViewerAccessMatterKeyDates(staffMatter, 'P-ALLOWED-1')).toBe(
-        true,
-      );
-      expect(canViewerAccessMatterKeyDates(staffMatter, 'P-OTHER')).toBe(false);
-      expect(canViewerAccessMatterKeyDates(staffMatter, null)).toBe(false);
-      expect(canViewerAccessMatterKeyDates(null, 'P-ALLOWED-1')).toBe(false);
-      expect(canViewerAccessMatterKeyDates(undefined, 'P-ALLOWED-1')).toBe(
-        false,
-      );
+      const barrierFor = (viewerId: string, matterId = 'M-STAFF-TEST') =>
+        createViewerBarrierContextInternal({
+          tenantId: 'not-a-law-firm',
+          viewerId,
+          coveredTargetKeys: matterId
+            ? [toBarrierTargetKey('matter', matterId)]
+            : [],
+        });
+      expect(
+        canViewerAccessMatterKeyDates(
+          staffMatter,
+          'P-ALLOWED-1',
+          undefined,
+          undefined,
+          undefined,
+          barrierFor('P-ALLOWED-1'),
+        ),
+      ).toBe(true);
+      expect(
+        canViewerAccessMatterKeyDates(
+          staffMatter,
+          'P-OTHER',
+          undefined,
+          undefined,
+          undefined,
+          barrierFor('P-OTHER'),
+        ),
+      ).toBe(false);
+      expect(
+        canViewerAccessMatterKeyDates(
+          staffMatter,
+          null,
+          undefined,
+          undefined,
+          undefined,
+          barrierFor(''),
+        ),
+      ).toBe(false);
+      expect(
+        canViewerAccessMatterKeyDates(
+          null,
+          'P-ALLOWED-1',
+          undefined,
+          undefined,
+          undefined,
+          barrierFor('P-ALLOWED-1', ''),
+        ),
+      ).toBe(false);
+      expect(
+        canViewerAccessMatterKeyDates(
+          undefined,
+          'P-ALLOWED-1',
+          undefined,
+          undefined,
+          undefined,
+          barrierFor('P-ALLOWED-1', ''),
+        ),
+      ).toBe(false);
       expect(
         canViewerAccessMatterKeyDates(
           { id: '', isStaffMatter: false },
           'P-ALLOWED-1',
+          undefined,
+          undefined,
+          undefined,
+          barrierFor('P-ALLOWED-1', ''),
         ),
       ).toBe(false);
     });

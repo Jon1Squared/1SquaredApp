@@ -171,6 +171,7 @@ export interface SyncKeyDateCalendarParams {
   config: KeyDatesConfig;
   matter?: Matter | null;
   enquiry?: Enquiry | null;
+  hasActiveBarrier?: boolean;
   calendarSyncs: KeyDateCalendarSync[];
   nowIso: IsoDateTime;
   adapter?: MicrosoftGraphCalendarAdapter;
@@ -178,7 +179,7 @@ export interface SyncKeyDateCalendarParams {
 
 /**
  * Synchronises a `KeyDate` one-way to Microsoft Outlook via Microsoft Graph.
- * - Restricted matters NEVER sync (`state: 'disabled'`, any prior external events removed).
+ * - Restricted or barriered matters NEVER sync (`state: 'disabled'`, any prior external events removed).
  * - Matter types with `calendarSync.enabled === false` do not sync (`state: 'disabled'`).
  * - Statuses in `statusesToSync` (default `['confirmed']`) create or update the external events.
  * - Statuses outside `statusesToSync` (e.g. `superseded`, `met`, `missed`, `waived`) remove any existing external events.
@@ -192,6 +193,7 @@ export async function syncKeyDateToOutlookCalendar(
     config,
     matter,
     enquiry,
+    hasActiveBarrier,
     calendarSyncs,
     nowIso,
     adapter = new ManagedIdentityGraphCalendarAdapter(),
@@ -208,7 +210,9 @@ export async function syncKeyDateToOutlookCalendar(
     calendarSyncs.push(syncRecord);
   }
 
-  const isRestricted = isMatterRestrictedForKeyDates(matter);
+  const isRestricted = isMatterRestrictedForKeyDates(matter, {
+    hasActiveBarrier,
+  });
   const matterTypeId =
     matter?.matterTypeId ??
     matter?.practiceAreaId ??

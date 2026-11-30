@@ -1700,6 +1700,26 @@ export function DocumentStoresAdminPanel({
             </div>
           </div>
 
+          {(dashboard?.hiddenRestrictedCount ?? 0) > 0 ? (
+            <div
+              role="status"
+              data-testid="dms-hidden-restricted-note"
+              style={{
+                marginBottom: 12,
+                padding: '8px 10px',
+                borderRadius: 6,
+                background: '#f8fafc',
+                border: '1px solid #cbd5e1',
+                color: '#475569',
+                fontSize: 12.5,
+              }}
+            >
+              {dashboard?.hiddenRestrictedCount} restricted{' '}
+              {dashboard?.hiddenRestrictedCount === 1 ? 'matter is' : 'matters are'} excluded
+              from this view.
+            </div>
+          ) : null}
+
           {filteredFindings.length === 0 ? (
             <div
               style={{

@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  createViewerBarrierContextInternal,
+  TenantInformationBarrierRepository,
+} from '@platform/core';
+import {
   clearMatterExtractionCacheForTesting,
   POST as matterExtractPost,
 } from '@/app/api/matters/extract/route';
@@ -487,6 +491,11 @@ describe('S0-06: POST /api/matters/extract permissions, tenant settings, B10, an
     const visibility = buildRecordVisibility(store, feeEarner, {
       enquiries: [hiddenEnq, visibleEnq],
       hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: 'not-a-law-firm',
+        viewerId: feeEarner.id,
+        coveredTargetKeys: [],
+      }),
     });
     expect(visibility.canViewEnquiry(hiddenEnq)).toBe(false);
     expect(visibility.canViewEnquiry(visibleEnq)).toBe(true);
@@ -826,5 +835,265 @@ describe('S0-06: POST /api/matters/extract permissions, tenant settings, B10, an
       .update(docOneText)
       .digest('hex');
     expect(k1).toContain(expectedHash);
+  });
+
+  it('S1-09a (ADR 0044) Cases A-D: POST /api/matters/extract hides contacts linked to enquiries converted to barriered matters over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    const ctx = testDataResetContext();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const intakeRepo = getIntakeQuoteRepository();
+    const matterRepo = getMatterRepository();
+    const partyRepo = getPartyRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    try {
+      const store = loadCommittedSeedStore();
+      const baseMatter = structuredClone(store.matters.find((m) => !m.isStaffMatter)!);
+      const baseEnq = structuredClone(
+        (await intakeRepo.listAllEnquiriesUnfiltered(ctx))[0]!,
+      );
+      const baseExtPerson = structuredClone(store.people.find((p) => !p.isEmployee)!);
+
+      const barrierMatterId = 'M-S109A-EXT-B1';
+      const staffMatterId = 'M-S109A-EXT-S1';
+
+      await matterRepo.putMatter(ctx, {
+        ...baseMatter,
+        id: barrierMatterId,
+        matterNumber: 'EXT-S109A-B1',
+        title: 'S1-09a Extract Barrier Matter',
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000006',
+        leadFeeEarnerId: 'P-000006',
+        teamMemberIds: ['P-000001', 'P-000006'],
+        restrictedAccessUserIds: [],
+      });
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'EXT-S109A-S1',
+          title: 'S1-09a Extract Staff Matter',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      const enqBarrier = {
+        ...baseEnq,
+        id: 'ENQ-S109A-EXT-B1',
+        reference: 'ENQ-S109A-B1',
+        status: 'Converted' as const,
+        createdById: 'P-000001',
+        takenById: 'P-000001',
+        assignedToId: 'P-000001',
+        convertedMatterId: barrierMatterId,
+        firstName: 'Gareth',
+        lastName: 'BarrierContact',
+      };
+      const enqStaff = {
+        ...baseEnq,
+        id: 'ENQ-S109A-EXT-S1',
+        reference: 'ENQ-S109A-S1',
+        status: 'Converted' as const,
+        createdById: 'P-000001',
+        takenById: 'P-000001',
+        assignedToId: 'P-000001',
+        convertedMatterId: staffMatterId,
+        firstName: 'Siwan',
+        lastName: 'StaffContact',
+      };
+      await intakeRepo.putEnquiries(ctx, [enqBarrier, enqStaff]);
+
+      const personBarrier = {
+        ...baseExtPerson,
+        id: 'P-S109A-EXT-B1',
+        firstName: 'Gareth',
+        surname: 'BarrierContact',
+        isEmployee: false,
+        createdFromEnquiryId: enqBarrier.id,
+        emails: [
+          {
+            id: 'em-s109a-ext-b1',
+            address: 'gareth.barriercontact@example.test',
+            typeId: 'email_type.personal',
+            isPrimary: true,
+          },
+        ],
+      };
+      const personStaff = {
+        ...baseExtPerson,
+        id: 'P-S109A-EXT-S1',
+        firstName: 'Siwan',
+        surname: 'StaffContact',
+        isEmployee: false,
+        createdFromEnquiryId: enqStaff.id,
+        emails: [
+          {
+            id: 'em-s109a-ext-s1',
+            address: 'siwan.staffcontact@example.test',
+            typeId: 'email_type.personal',
+            isPrimary: true,
+          },
+        ],
+      };
+      await partyRepo.putPerson(ctx, personBarrier);
+      await partyRepo.putPerson(ctx, personStaff);
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Extract Wall B1',
+          reason: 'Cases A-C allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Extract Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      globalThis.fetch = mockAnthropicSuccessResponse({
+        matters: [
+          {
+            matter_ref: 'Matter A',
+            title: { value: 'New Commercial Dispute', source: ['instruction.eml'] },
+            work_type: 'Dispute resolution',
+            sub_type: 'Contract dispute',
+            description: { value: 'Commercial dispute extraction check', source: ['instruction.eml'] },
+            other_parties_for_conflict_check: [
+              {
+                name: 'Gareth BarrierContact',
+                entity_type: 'person',
+                role: 'Counterparty',
+                relationship_code: 'OP',
+                source: ['instruction.eml'],
+              },
+              {
+                name: 'Siwan StaffContact',
+                entity_type: 'person',
+                role: 'Witness',
+                relationship_code: 'WT',
+                source: ['instruction.eml'],
+              },
+            ],
+          },
+        ],
+      }) as unknown as typeof fetch;
+
+      const extractAs = async (
+        personId: string,
+        roles: readonly string[],
+        email: string,
+        displayName: string,
+      ) => {
+        clearMatterExtractionCacheForTesting();
+        setTestEntraSessionOverride({
+          ...FEE_EARNER_SESSION,
+          personId,
+          oid: `00000000-0000-4000-8000-${personId.replace(/\D/g, '').padStart(12, '0')}`,
+          sub: personId,
+          email,
+          displayName,
+          entraRoles: [...roles],
+          mappedRoles: [...roles],
+        });
+        const res = await matterExtractPost(
+          buildExtractRequest(`Extract check for ${personId} naming Gareth BarrierContact and Siwan StaffContact.`),
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          people: Array<{ id: string }>;
+          extraction: {
+            otherParties?: Array<{ name: string; matchedRecordId?: string }>;
+            matters?: Array<{ otherParties?: Array<{ name: string; matchedRecordId?: string }> }>;
+          };
+        };
+        const matchedIds = new Set<string>([
+          ...body.people.map((p) => p.id),
+          ...(body.extraction.otherParties ?? [])
+            .map((pt) => pt.matchedRecordId)
+            .filter((id): id is string => Boolean(id)),
+          ...(body.extraction.matters ?? [])
+            .flatMap((m) => m.otherParties ?? [])
+            .map((pt) => pt.matchedRecordId)
+            .filter((id): id is string => Boolean(id)),
+        ]);
+        return { matchedIds, raw: JSON.stringify(body) };
+      };
+
+      // Positive control: P-000001 matches both barrier and staff enquiry contacts
+      const p1Res = await extractAs('P-000001', ['partner'], 'rhian.morgan@notalawfirm.example', 'Rhian Morgan');
+      expect(p1Res.matchedIds.has(personBarrier.id)).toBe(true);
+      expect(p1Res.matchedIds.has(personStaff.id)).toBe(true);
+
+      // Case A (P-000006 named supervisor on barrierMatter), Case B (P-000003 matter:restricted:access), Case C (P-000002 deny): hide barrier contact
+      const p6Res = await extractAs('P-000006', ['fee_earner'], 'owain.jenkins@notalawfirm.example', 'Owain Jenkins');
+      expect(p6Res.matchedIds.has(personBarrier.id)).toBe(false);
+      expect(p6Res.matchedIds.has(personStaff.id)).toBe(false);
+      expect(p6Res.raw).not.toContain(personBarrier.id);
+
+      const p3PreRes = await extractAs(
+        'P-000003',
+        ['risk_compliance', 'partner'],
+        'bethan.rees@notalawfirm.example',
+        'Bethan Rees',
+      );
+      expect(p3PreRes.matchedIds.has(personBarrier.id)).toBe(false);
+      expect(p3PreRes.raw).not.toContain(personBarrier.id);
+      // Case D pre-barrier: P-000003 (matter:restricted:access) sees pure HR staff enquiry contact
+      expect(p3PreRes.matchedIds.has(personStaff.id)).toBe(true);
+
+      const p2Res = await extractAs('P-000002', ['fee_earner'], 'dafydd.evans@notalawfirm.example', 'Dafydd Evans');
+      expect(p2Res.matchedIds.has(personBarrier.id)).toBe(false);
+      expect(p2Res.raw).not.toContain(personBarrier.id);
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 now hides personStaff
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Extract Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      const p3PostRes = await extractAs(
+        'P-000003',
+        ['risk_compliance', 'partner'],
+        'bethan.rees@notalawfirm.example',
+        'Bethan Rees',
+      );
+      expect(p3PostRes.matchedIds.has(personBarrier.id)).toBe(false);
+      expect(p3PostRes.matchedIds.has(personStaff.id)).toBe(false);
+      expect(p3PostRes.raw).not.toContain(personStaff.id);
+    } finally {
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+    }
   });
 });

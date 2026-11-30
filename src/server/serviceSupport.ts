@@ -53,6 +53,7 @@ import {
   type VerifiedEntraSessionPayload,
 } from './entraAuth';
 import {
+  createDefaultRbacConfig,
   REGISTER_DOMAIN_ERROR_CODES,
 } from '@platform/core';
 import type {
@@ -379,6 +380,24 @@ export async function loadEffectiveTenantRbacConfig(
     activeSession.effectiveRbacConfig = effective;
   }
   return effective;
+}
+
+export async function loadEffectiveRbacConfigForMatterAccess(
+  ctx: TenantContext,
+  explicitTenantConfig?: TenantConfiguration,
+): Promise<RbacConfiguration> {
+  const activeCfg = getActiveTenantConfiguration();
+  if (explicitTenantConfig || ctx.tenantId === activeCfg.tenantId) {
+    return loadEffectiveTenantRbacConfig(ctx, undefined, explicitTenantConfig);
+  }
+  // Model B multi-tenant call without explicit TenantConfiguration: never fall back
+  // to another tenant's active process config (R586); compose core default RBAC with
+  // this tenant's own PostgreSQL override row.
+  const override =
+    await getHrAndRbacRepository().getRbacConfigOverride<RbacConfiguration>(ctx);
+  return override
+    ? mergeRbacConfigOverlay(createDefaultRbacConfig(), override)
+    : createDefaultRbacConfig();
 }
 
 export function escapeHtmlTextForEmail(value: string): string {

@@ -7,6 +7,7 @@ import {
   PERMISSION_REGISTRY,
   TenantAuditRepository,
   TenantEvidenceArtifactRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
@@ -2213,5 +2214,215 @@ describe('S1-04 (ADR 0039): Client Due Diligence (CDD) workflow, evidence securi
       ),
     ).toThrow(/cdd/i);
     expect(registersConfigJsonSchema.properties.typeOverrides).toHaveProperty('allOf');
+  }, 45_000);
+
+  it('S1-09a (ADR 0044) Cases A-D: Matter evidence upload (/api/evidence/upload) and download (/api/evidence/download) enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000004', {
+      roles: ['admin', 'managing_partner', 'partner'],
+      mfaVerified: true,
+    });
+    const matterRepo = new TenantMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const uploadRoute = await import('@/app/api/evidence/upload/route');
+    const downloadRoute = await import('@/app/api/evidence/download/route');
+    const storage = getDocumentStorage(getActiveTenantConfiguration());
+
+    try {
+      const baseMatter = (await matterRepo.getMatterById<Matter>(ctx, 'M-000001'))!;
+      const barrierMatterId = 'M-S109A-EVD-B1';
+      const staffMatterId = 'M-S109A-EVD-S1';
+
+      await matterRepo.createMatter<Matter>(ctx, {
+        ...baseMatter,
+        id: barrierMatterId,
+        recordType: 'matter',
+        matterNumber: 'NLF-S109A-EVD-B1',
+        title: 'S1-09a Evidence Barrier Matter',
+        clientId: 'O-000001',
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        responsiblePartnerId: 'P-000002',
+        supervisingPartnerId: 'P-000002',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000002'],
+        restrictedAccessUserIds: [],
+      });
+      await matterRepo.createMatter<Matter>(ctx, {
+        ...baseMatter,
+        id: staffMatterId,
+        recordType: 'matter',
+        matterNumber: 'NLF-S109A-EVD-S1',
+        title: 'S1-09a Evidence Staff Matter',
+        clientId: 'P-000010',
+        isStaffMatter: true,
+        hasEthicalWall: false,
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        teamMemberIds: ['P-000001'],
+        restrictedAccessUserIds: ['P-000001'],
+      });
+      const staffSaved = (await matterRepo.getMatterById<Matter>(ctx, staffMatterId, {
+        includeRestricted: true,
+      }))!;
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...staffSaved,
+          isStaffMatter: true,
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: staffSaved.rowVersion ?? null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Evidence Allow B1',
+          reason: 'Cases A-C allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Evidence Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const uploadForMatter = async (
+        actorId: string,
+        roles: readonly string[],
+        matterId: string,
+        fileName: string,
+      ) => {
+        const pdfBytes = new TextEncoder().encode(`%PDF-1.4\n% ${fileName}\n`);
+        const form = new FormData();
+        form.set('subjectType', 'matter');
+        form.set('subjectId', matterId);
+        form.set('purpose', 'engagement_signed');
+        form.set('file', new File([pdfBytes], fileName, { type: 'application/pdf' }));
+        return runAsActionActor(
+          actorId,
+          async () => uploadRoute.POST(await buildMultipartUploadRequest(form)),
+          { roles: [...roles], mfaVerified: false },
+        );
+      };
+
+      const downloadArtifact = async (
+        actorId: string,
+        roles: readonly string[],
+        artifact: { id: string; blobKey: string; fileName: string },
+      ) => {
+        const vCtx = makeVerifiedTenantCtx('not-a-law-firm', actorId, roles, false);
+        const scoped = await storage.issueScopedDownloadToken(vCtx, {
+          blobKey: artifact.blobKey,
+          fileName: artifact.fileName,
+          documentId: artifact.id,
+        });
+        return runAsActionActor(
+          actorId,
+          () =>
+            downloadRoute.GET(
+              new Request(
+                `http://localhost/api/evidence/download?token=${encodeURIComponent(scoped.token)}`,
+                { method: 'GET' },
+              ),
+            ),
+          { roles: [...roles], mfaVerified: false },
+        );
+      };
+
+      // Positive control: P-000001 uploads and downloads on barrierMatter & staffMatter
+      const p1BarrierUp = await uploadForMatter('P-000001', ['partner'], barrierMatterId, 'b-evd.pdf');
+      expect(p1BarrierUp.status).toBe(200);
+      const bBody = (await p1BarrierUp.json()) as {
+        artifact: { id: string; blobKey: string; fileName: string };
+      };
+      expect((await downloadArtifact('P-000001', ['partner'], bBody.artifact)).status).toBe(200);
+
+      const p1StaffUp = await uploadForMatter('P-000001', ['partner'], staffMatterId, 's-evd.pdf');
+      expect(p1StaffUp.status).toBe(200);
+      const sBody = (await p1StaffUp.json()) as {
+        artifact: { id: string; blobKey: string; fileName: string };
+      };
+
+      // Case A (P-000006), Case B (P-000003), Case C (P-000002 B1 allow + B2 deny): 404 on upload & download of barrierMatter
+      for (const [actorId, roles] of [
+        ['P-000006', ['fee_earner']],
+        ['P-000003', ['risk_compliance']],
+        ['P-000002', ['partner', 'fee_earner']],
+      ] as const) {
+        const upRes = await uploadForMatter(actorId, roles, barrierMatterId, `blocked-${actorId}.pdf`);
+        expect(upRes.status).toBe(404);
+        const dlRes = await downloadArtifact(actorId, roles, bBody.artifact);
+        expect(dlRes.status).toBe(404);
+      }
+
+      // Case D pre-barrier: P-000003 (matter:restricted:access) uploads & downloads on pure HR staffMatter (200); P-000006 gets 404
+      expect(
+        (await uploadForMatter('P-000006', ['fee_earner'], staffMatterId, 'p6-staff.pdf')).status,
+      ).toBe(404);
+      expect(
+        (await downloadArtifact('P-000006', ['fee_earner'], sBody.artifact)).status,
+      ).toBe(404);
+
+      const p3StaffUpPre = await uploadForMatter(
+        'P-000003',
+        ['risk_compliance', 'fee_earner'],
+        staffMatterId,
+        'p3-staff-pre.pdf',
+      );
+      expect(p3StaffUpPre.status).toBe(200);
+      expect(
+        (await downloadArtifact('P-000003', ['risk_compliance'], sBody.artifact)).status,
+      ).toBe(200);
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 now receives 404 on upload & download
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Evidence Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      expect(
+        (
+          await uploadForMatter(
+            'P-000003',
+            ['risk_compliance', 'fee_earner'],
+            staffMatterId,
+            'p3-staff-post.pdf',
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (await downloadArtifact('P-000003', ['risk_compliance'], sBody.artifact)).status,
+      ).toBe(404);
+      expect((await downloadArtifact('P-000001', ['partner'], sBody.artifact)).status).toBe(200);
+    } finally {
+      setTestActorSession(null);
+      setActiveTenantConfigForTesting(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext());
+    }
   }, 45_000);
 });

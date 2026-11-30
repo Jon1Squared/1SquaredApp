@@ -32,6 +32,7 @@ import {
   runTenantSharePointHealthCheckJob,
   SharePointDocumentStoreProvider,
   TenantAuditRepository,
+  TenantInformationBarrierRepository,
   TenantMigrationRunner,
   TenantSearchRepository,
   TenantScopedEncryptedTokenCache,
@@ -7413,6 +7414,24 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
         testTenantCtx(namedPartner.id),
         wallMatter,
         { expectedRowVersion: null, sqlRestrictedAccessUserIds: [] },
+      );
+      const barrierRepo = new TenantInformationBarrierRepository();
+      await barrierRepo.withTenantTransaction(
+        testTenantCtx(namedPartner.id),
+        (tx) =>
+          barrierRepo.createBarrierInTx(
+            tx,
+            testTenantCtx(namedPartner.id),
+            {
+              name: 'S0-03 Test Barrier',
+              reason: 'Isolation test active barrier',
+              sourceKind: 'manual',
+              createdByPersonId: namedPartner.id,
+              approvedByPersonId: namedPartner.id,
+              targets: [{ targetType: 'matter', targetId: wallMatter.id }],
+              principals: [{ personId: namedPartner.id, effect: 'allow' }],
+            },
+          ),
       );
 
       // Create a key date and a sign-off linked to wallMatter

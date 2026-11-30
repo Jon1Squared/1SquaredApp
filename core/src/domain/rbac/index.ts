@@ -5,3 +5,4 @@
 export * from './registry';
 export * from './resolver';
 export * from './entra';
+export * from './barriers';

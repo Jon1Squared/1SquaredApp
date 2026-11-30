@@ -41,6 +41,10 @@ import {
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
+import {
+  buildMatterExplicitAllowJsonSql,
+  buildMatterHiddenFromViewerSql,
+} from './visibilitySql';
 
 export const MATTER_CONCURRENCY_CONFLICT_CODE = 'MATTER_CONCURRENCY_CONFLICT';
 export const MATTER_CONCURRENCY_CONFLICT_MESSAGE =
@@ -1940,21 +1944,8 @@ export class TenantMatterRepository extends TenantScopedRepository {
   }
 
   // ============================================================================
-  // Staff-Matter & Ethical-Wall Restricted Queries (`B12`)
+  // Staff-Matter & Information Barrier Restricted Queries (ADR 0044)
   // ============================================================================
-
-  private canViewerAccessMatterRow(row: DbMatterRow, viewerId: string): boolean {
-    const allowed = Array.isArray(row.restricted_access_user_ids_json)
-      ? row.restricted_access_user_ids_json
-      : [];
-    if (!row.is_staff_matter && !row.has_ethical_wall && allowed.length === 0) {
-      return true;
-    }
-    if (!viewerId) {
-      return false;
-    }
-    return allowed.includes(viewerId);
-  }
 
   public async existsMatterNumber(
     ctx: TenantContext,
@@ -1989,24 +1980,30 @@ export class TenantMatterRepository extends TenantScopedRepository {
     },
   ): Promise<TMatter | null> {
     const viewerId = options?.viewerUserId ?? options?.viewerId ?? ctx.actorId;
-    const includeRestricted =
-      options?.hasRestrictedMatterAccess ??
-      options?.hasRestrictedAccessPermission ??
-      options?.includeRestricted ??
-      false;
+    const includeRestricted = Boolean(options?.includeRestricted);
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess ?? options?.hasRestrictedAccessPermission,
+    );
     const canViewCdd = options?.canViewCdd !== false;
     const activeStatusIds = options?.activeStatusIds;
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbMatterRow>(
-        "SELECT * FROM public.matters WHERE tenant_id = $1 AND id = $2 AND client_id <> 'O-KEYDATE-STUB'",
-        [ctx.tenantId, id],
-      );
+      const res = includeRestricted
+        ? await tx.query<DbMatterRow>(
+            "SELECT * FROM public.matters WHERE tenant_id = $1 AND id = $2 AND client_id <> 'O-KEYDATE-STUB'",
+            [ctx.tenantId, id],
+          )
+        : await tx.query<DbMatterRow>(
+            `SELECT m.*
+             FROM public.matters m
+             WHERE m.tenant_id = $1
+               AND m.id = $2
+               AND m.client_id <> 'O-KEYDATE-STUB'
+               AND NOT ${buildMatterHiddenFromViewerSql('m', 3, 4)}`,
+            [ctx.tenantId, id, viewerId, hasRestrictedMatterAccess],
+          );
       const row = res.rows[0];
       if (!row) return null;
       this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-      if (!includeRestricted && !this.canViewerAccessMatterRow(row, viewerId)) {
-        return null;
-      }
       const partiesMap = await this.loadPartiesByMatterIdsInTx(tx, ctx, [
         row.id,
       ]);
@@ -2042,6 +2039,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
   ): {
     viewerId: string;
     includeRestricted: boolean;
+    hasRestrictedMatterAccess: boolean;
     canViewCdd: boolean;
     activeStatusIds: readonly string[] | undefined;
     limit: number | null;
@@ -2055,10 +2053,13 @@ export class TenantMatterRepository extends TenantScopedRepository {
           ctx.actorId;
     const includeRestricted =
       typeof viewerOrOptions === 'object' && viewerOrOptions !== null
+        ? Boolean(viewerOrOptions.includeRestricted)
+        : false;
+    const hasRestrictedMatterAccess =
+      typeof viewerOrOptions === 'object' && viewerOrOptions !== null
         ? Boolean(
             viewerOrOptions.hasRestrictedMatterAccess ??
-              viewerOrOptions.hasRestrictedAccessPermission ??
-              viewerOrOptions.includeRestricted,
+              viewerOrOptions.hasRestrictedAccessPermission,
           )
         : false;
     const canViewCdd =
@@ -2088,6 +2089,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
     return {
       viewerId,
       includeRestricted,
+      hasRestrictedMatterAccess,
       canViewCdd,
       activeStatusIds,
       limit,
@@ -2183,9 +2185,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
   }
 
   /**
-   * Lists visible tenant matters for a viewer.
-   * Note: SQL `LIMIT` / `OFFSET` runs BEFORE the TypeScript `canViewerAccessMatterRow` re-check,
-   * so the SQL WHERE visibility predicate and `canViewerAccessMatterRow` must remain identical.
+   * Lists visible tenant matters for a viewer using unified SQL visibility predicates (`visibilitySql.ts`).
    */
   public async listVisibleMatters<TMatter extends TenantMatterRecord = TenantMatterRecord>(
     ctx: TenantContext,
@@ -2207,6 +2207,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
     const {
       viewerId,
       includeRestricted,
+      hasRestrictedMatterAccess,
       canViewCdd,
       activeStatusIds,
       limit,
@@ -2218,29 +2219,24 @@ export class TenantMatterRepository extends TenantScopedRepository {
         : undefined;
     const mergedClause =
       includeMerged === false
-        ? "\n             AND NULLIF(COALESCE(opening_record_json->>'mergedIntoId', ''), '') IS NULL"
+        ? "\n             AND NULLIF(COALESCE(m.opening_record_json->>'mergedIntoId', ''), '') IS NULL"
         : '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const params: unknown[] = includeRestricted ? [ctx.tenantId] : [ctx.tenantId, viewerId];
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId]
+        : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
       let sql = includeRestricted
-        ? `SELECT *
-           FROM public.matters
-           WHERE tenant_id = $1
-             AND client_id <> 'O-KEYDATE-STUB'${mergedClause}
-           ORDER BY id ASC`
-        : `SELECT *
-           FROM public.matters
-           WHERE tenant_id = $1
-             AND client_id <> 'O-KEYDATE-STUB'${mergedClause}
-             AND (
-               (
-                 is_staff_matter = FALSE
-                 AND has_ethical_wall = FALSE
-                 AND jsonb_array_length(COALESCE(restricted_access_user_ids_json, '[]'::jsonb)) = 0
-               )
-               OR restricted_access_user_ids_json ? $2
-             )
-           ORDER BY id ASC`;
+        ? `SELECT m.*
+           FROM public.matters m
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'${mergedClause}
+           ORDER BY m.id ASC`
+        : `SELECT m.*
+           FROM public.matters m
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'${mergedClause}
+             AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
+           ORDER BY m.id ASC`;
       if (limit !== null) {
         params.push(limit);
         sql += ` LIMIT $${params.length}`;
@@ -2250,16 +2246,15 @@ export class TenantMatterRepository extends TenantScopedRepository {
         sql += ` OFFSET $${params.length}`;
       }
       const res = await tx.query<DbMatterRow>(sql, params);
-      const visibleRows = res.rows.filter((row) => {
+      for (const row of res.rows) {
         this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-        return includeRestricted || this.canViewerAccessMatterRow(row, viewerId);
-      });
+      }
       const partiesMap = await this.loadPartiesByMatterIdsInTx(
         tx,
         ctx,
-        visibleRows.map((r) => r.id),
+        res.rows.map((r) => r.id),
       );
-      return visibleRows.map((row) =>
+      return res.rows.map((row) =>
         this.applyMatterCddVisibility(
           mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
             activeStatusIds,
@@ -2381,7 +2376,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = resolved.includeRestricted
         ? [ctx.tenantId]
-        : [ctx.tenantId, resolved.viewerId];
+        : [ctx.tenantId, resolved.viewerId, resolved.hasRestrictedMatterAccess];
       const { orClauses, andClauses } = this.buildMatterEntityFilterClauses(
         filters,
         params,
@@ -2394,14 +2389,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
         ...andClauses,
       ];
       if (!resolved.includeRestricted) {
-        clauses.push(`(
-          (
-            m.is_staff_matter = FALSE
-            AND m.has_ethical_wall = FALSE
-            AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-          )
-          OR m.restricted_access_user_ids_json ? $2
-        )`);
+        clauses.push(`NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`);
       }
       let sql = `SELECT m.* FROM public.matters m
          WHERE ${clauses.join(' AND ')}
@@ -2411,19 +2399,15 @@ export class TenantMatterRepository extends TenantScopedRepository {
         sql += ` LIMIT $${params.length}`;
       }
       const res = await tx.query<DbMatterRow>(sql, params);
-      const visibleRows = res.rows.filter((row) => {
+      for (const row of res.rows) {
         this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-        return (
-          resolved.includeRestricted ||
-          this.canViewerAccessMatterRow(row, resolved.viewerId)
-        );
-      });
+      }
       const partiesMap = await this.loadPartiesByMatterIdsInTx(
         tx,
         ctx,
-        visibleRows.map((r) => r.id),
+        res.rows.map((r) => r.id),
       );
-      return visibleRows.map((row) =>
+      return res.rows.map((row) =>
         this.applyMatterCddVisibility(
           mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
             activeStatusIds: resolved.activeStatusIds,
@@ -2570,28 +2554,27 @@ export class TenantMatterRepository extends TenantScopedRepository {
     const excludeIds = Array.from(
       new Set((optsObj?.excludeIds ?? []).map((id) => id?.trim()).filter(Boolean) as string[]),
     );
-    const { viewerId, includeRestricted, canViewCdd, activeStatusIds, limit } =
-      this.resolveMatterViewerOptions(ctx, viewerOrOptions);
+    const {
+      viewerId,
+      includeRestricted,
+      hasRestrictedMatterAccess,
+      canViewCdd,
+      activeStatusIds,
+      limit,
+    } = this.resolveMatterViewerOptions(ctx, viewerOrOptions);
     if (!cleanQuery && excludeIds.length === 0 && optsObj?.includeMerged === undefined) {
       return this.listVisibleMatters<TMatter>(ctx, viewerOrOptions);
     }
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = includeRestricted
         ? [ctx.tenantId]
-        : [ctx.tenantId, viewerId];
+        : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
       const clauses = [
         'm.tenant_id = $1',
         "m.client_id <> 'O-KEYDATE-STUB'",
       ];
       if (!includeRestricted) {
-        clauses.push(`(
-          (
-            m.is_staff_matter = FALSE
-            AND m.has_ethical_wall = FALSE
-            AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-          )
-          OR m.restricted_access_user_ids_json ? $2
-        )`);
+        clauses.push(`NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`);
       }
       if (optsObj?.includeMerged === false) {
         clauses.push("NULLIF(COALESCE(m.opening_record_json->>'mergedIntoId', ''), '') IS NULL");
@@ -2626,16 +2609,15 @@ export class TenantMatterRepository extends TenantScopedRepository {
         sql += ` LIMIT $${params.length}`;
       }
       const res = await tx.query<DbMatterRow>(sql, params);
-      const visibleRows = res.rows.filter((row) => {
+      for (const row of res.rows) {
         this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-        return includeRestricted || this.canViewerAccessMatterRow(row, viewerId);
-      });
+      }
       const partiesMap = await this.loadPartiesByMatterIdsInTx(
         tx,
         ctx,
-        visibleRows.map((r) => r.id),
+        res.rows.map((r) => r.id),
       );
-      return visibleRows.map((row) =>
+      return res.rows.map((row) =>
         this.applyMatterCddVisibility(
           mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
             activeStatusIds,
@@ -2671,32 +2653,41 @@ export class TenantMatterRepository extends TenantScopedRepository {
       viewerOrOptions?.viewerUserId ??
       viewerOrOptions?.viewerId ??
       ctx.actorId;
-    const includeRestricted = Boolean(
+    const includeRestricted = Boolean(viewerOrOptions?.includeRestricted);
+    const hasRestrictedMatterAccess = Boolean(
       viewerOrOptions?.hasRestrictedMatterAccess ??
-        viewerOrOptions?.hasRestrictedAccessPermission ??
-        viewerOrOptions?.includeRestricted,
+        viewerOrOptions?.hasRestrictedAccessPermission,
     );
     const canViewCdd = viewerOrOptions?.canViewCdd !== false;
     const activeStatusIds = viewerOrOptions?.activeStatusIds;
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbMatterRow>(
-        `SELECT * FROM public.matters
-         WHERE tenant_id = $1
-           AND client_id <> 'O-KEYDATE-STUB'
-           AND id = ANY($2::text[])
-         ORDER BY id ASC`,
-        [ctx.tenantId, cleanIds],
-      );
-      const visibleRows = res.rows.filter((row) => {
+      const res = includeRestricted
+        ? await tx.query<DbMatterRow>(
+            `SELECT * FROM public.matters
+             WHERE tenant_id = $1
+               AND client_id <> 'O-KEYDATE-STUB'
+               AND id = ANY($2::text[])
+             ORDER BY id ASC`,
+            [ctx.tenantId, cleanIds],
+          )
+        : await tx.query<DbMatterRow>(
+            `SELECT m.* FROM public.matters m
+             WHERE m.tenant_id = $1
+               AND m.client_id <> 'O-KEYDATE-STUB'
+               AND m.id = ANY($2::text[])
+               AND NOT ${buildMatterHiddenFromViewerSql('m', 3, 4)}
+             ORDER BY m.id ASC`,
+            [ctx.tenantId, cleanIds, viewerId, hasRestrictedMatterAccess],
+          );
+      for (const row of res.rows) {
         this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-        return includeRestricted || this.canViewerAccessMatterRow(row, viewerId);
-      });
+      }
       const partiesMap = await this.loadPartiesByMatterIdsInTx(
         tx,
         ctx,
-        visibleRows.map((r) => r.id),
+        res.rows.map((r) => r.id),
       );
-      return visibleRows.map((row) =>
+      return res.rows.map((row) =>
         this.applyMatterCddVisibility(
           mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
             activeStatusIds,
@@ -2840,10 +2831,12 @@ export class TenantMatterRepository extends TenantScopedRepository {
     const leadFeeEarnerId =
       viewerOrOptions?.leadFeeEarnerId?.trim() || undefined;
     const staffRestrictedOnly = Boolean(viewerOrOptions?.staffRestrictedOnly);
-    const { viewerId, includeRestricted, canViewCdd } = this.resolveMatterViewerOptions(
-      ctx,
-      viewerOrOptions ?? ctx.actorId,
-    );
+    const {
+      viewerId,
+      includeRestricted,
+      hasRestrictedMatterAccess,
+      canViewCdd,
+    } = this.resolveMatterViewerOptions(ctx, viewerOrOptions ?? ctx.actorId);
     const limit =
       typeof viewerOrOptions?.limit === 'number' &&
       Number.isFinite(viewerOrOptions.limit)
@@ -2863,18 +2856,10 @@ export class TenantMatterRepository extends TenantScopedRepository {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = includeRestricted
         ? [ctx.tenantId]
-        : [ctx.tenantId, viewerId];
+        : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
       const clauses = ['m.tenant_id = $1', "m.client_id <> 'O-KEYDATE-STUB'"];
       if (!includeRestricted) {
-        // Must remain identical to canViewerAccessMatterRow (`Suggestion 2`).
-        clauses.push(`(
-          (
-            m.is_staff_matter = FALSE
-            AND m.has_ethical_wall = FALSE
-            AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-          )
-          OR m.restricted_access_user_ids_json ? $2
-        )`);
+        clauses.push(`NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`);
       }
       if (viewerOrOptions?.includeMerged === false) {
         clauses.push(
@@ -2939,7 +2924,21 @@ export class TenantMatterRepository extends TenantScopedRepository {
       }
       if (staffRestrictedOnly) {
         clauses.push(
-          `(m.is_staff_matter = TRUE OR m.has_ethical_wall = TRUE OR jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) > 0)`,
+          `(
+            m.is_staff_matter = TRUE
+            OR jsonb_array_length(${buildMatterExplicitAllowJsonSql('m')}) > 0
+            OR EXISTS (
+              SELECT 1
+                FROM public.information_barrier_targets ibt
+                JOIN public.information_barriers ib
+                  ON ib.tenant_id = ibt.tenant_id
+                 AND ib.id = ibt.barrier_id
+               WHERE ibt.tenant_id = m.tenant_id
+                 AND ib.status = 'active'
+                 AND ibt.target_type = 'matter'
+                 AND ibt.target_id = m.id
+            )
+          )`,
         );
       }
       if (cleanQuery) {
@@ -3020,17 +3019,16 @@ export class TenantMatterRepository extends TenantScopedRepository {
          LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
         pageParams,
       );
-      const visibleRows = res.rows.filter((row) => {
+      for (const row of res.rows) {
         this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-        return includeRestricted || this.canViewerAccessMatterRow(row, viewerId);
-      });
+      }
       const partiesMap = await this.loadPartiesByMatterIdsInTx(
         tx,
         ctx,
-        visibleRows.map((r) => r.id),
+        res.rows.map((r) => r.id),
       );
       return {
-        items: visibleRows.map((row) =>
+        items: res.rows.map((row) =>
           this.applyMatterCddVisibility(
             mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
               activeStatusIds,
@@ -3074,14 +3072,12 @@ export class TenantMatterRepository extends TenantScopedRepository {
           .filter((id): id is string => Boolean(id)),
       ),
     );
-    const { viewerId, includeRestricted } = this.resolveMatterViewerOptions(
-      ctx,
-      options ?? ctx.actorId,
-    );
+    const { viewerId, includeRestricted, hasRestrictedMatterAccess } =
+      this.resolveMatterViewerOptions(ctx, options ?? ctx.actorId);
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = includeRestricted
         ? [ctx.tenantId, cleanOrgIds]
-        : [ctx.tenantId, cleanOrgIds, viewerId];
+        : [ctx.tenantId, cleanOrgIds, viewerId, hasRestrictedMatterAccess];
       const clauses = [
         'm.tenant_id = $1',
         "m.client_id <> 'O-KEYDATE-STUB'",
@@ -3089,14 +3085,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
         "NULLIF(COALESCE(m.opening_record_json->>'mergedIntoId', ''), '') IS NULL",
       ];
       if (!includeRestricted) {
-        clauses.push(`(
-          (
-            m.is_staff_matter = FALSE
-            AND m.has_ethical_wall = FALSE
-            AND jsonb_array_length(COALESCE(m.restricted_access_user_ids_json, '[]'::jsonb)) = 0
-          )
-          OR m.restricted_access_user_ids_json ? $3
-        )`);
+        clauses.push(`NOT ${buildMatterHiddenFromViewerSql('m', 3, 4)}`);
       }
       if (closedStatusIds.length > 0) {
         params.push(closedStatusIds);
@@ -3470,23 +3459,16 @@ export class TenantMatterRepository extends TenantScopedRepository {
     viewerId: string,
     options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<string[]> {
-    if (options?.hasRestrictedMatterAccess) {
-      return [];
-    }
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<{ tenant_id: string; id: string }>(
-        `SELECT tenant_id, id
-         FROM public.matters
-         WHERE tenant_id = $1
-           AND client_id <> 'O-KEYDATE-STUB'
-           AND (
-             is_staff_matter = TRUE
-             OR has_ethical_wall = TRUE
-             OR jsonb_array_length(COALESCE(restricted_access_user_ids_json, '[]'::jsonb)) > 0
-           )
-           AND NOT (restricted_access_user_ids_json ? $2)
-         ORDER BY id ASC`,
-        [ctx.tenantId, viewerId],
+        `SELECT m.tenant_id, m.id
+         FROM public.matters m
+         WHERE m.tenant_id = $1
+           AND m.client_id <> 'O-KEYDATE-STUB'
+           AND ${buildMatterHiddenFromViewerSql('m', 2, 3)}
+         ORDER BY m.id ASC`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
       );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'Matter');
@@ -3502,19 +3484,14 @@ export class TenantMatterRepository extends TenantScopedRepository {
   ): Promise<boolean> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<{ tenant_id: string; id: string }>(
-        hasRestrictedMatterAccess
-          ? `SELECT tenant_id, id FROM public.matters
-             WHERE tenant_id = $1
-               AND client_id <> 'O-KEYDATE-STUB'
-               AND is_staff_matter = TRUE
-             LIMIT 1`
-          : `SELECT tenant_id, id FROM public.matters
-             WHERE tenant_id = $1
-               AND client_id <> 'O-KEYDATE-STUB'
-               AND is_staff_matter = TRUE
-               AND restricted_access_user_ids_json ? $2
-             LIMIT 1`,
-        hasRestrictedMatterAccess ? [ctx.tenantId] : [ctx.tenantId, viewerId],
+        `SELECT m.tenant_id, m.id
+         FROM public.matters m
+         WHERE m.tenant_id = $1
+           AND m.client_id <> 'O-KEYDATE-STUB'
+           AND m.is_staff_matter = TRUE
+           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
+         LIMIT 1`,
+        [ctx.tenantId, viewerId, Boolean(hasRestrictedMatterAccess)],
       );
       for (const r of res.rows) {
         this.assertRowTenant(ctx, r.tenant_id, 'Matter');
@@ -3958,6 +3935,21 @@ export class TenantMatterRepository extends TenantScopedRepository {
     options?: { resetMatterNumberSequences?: boolean },
   ): Promise<void> {
     await this.withTenantTransaction(ctx, async (tx) => {
+      const barrierTargetTblRes = await tx.query<{ reg: string | null; bar_reg: string | null }>(
+        "SELECT to_regclass('public.information_barrier_targets')::text AS reg, to_regclass('public.information_barriers')::text AS bar_reg",
+      );
+      if (barrierTargetTblRes.rows[0]?.reg) {
+        await tx.query(
+          "DELETE FROM public.information_barrier_targets WHERE tenant_id = $1 AND target_type = 'matter'",
+          [ctx.tenantId],
+        );
+      }
+      if (barrierTargetTblRes.rows[0]?.bar_reg) {
+        await tx.query(
+          'UPDATE public.information_barriers SET source_matter_id = NULL WHERE tenant_id = $1 AND source_matter_id IS NOT NULL',
+          [ctx.tenantId],
+        );
+      }
       await tx.query(
         'DELETE FROM public.money_on_account_receipts WHERE tenant_id = $1',
         [ctx.tenantId],

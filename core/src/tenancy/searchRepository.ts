@@ -15,6 +15,7 @@ import type { TenantContext } from '../api/index';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import { buildRegisterEmployeeClientVisibleSqlPredicate } from './registerRepository';
 import { TenantScopedRepository } from './tenantScopedRepository';
+import { buildMatterHiddenFromViewerSql } from './visibilitySql';
 
 export type GlobalSearchEntityType =
   | 'person'
@@ -131,42 +132,13 @@ function normalizeSearchQuery(rawQuery: string): {
 }
 
 /**
- * Resolves explicit allowlist JSONB for matter `alias` consistent with
- * `mattersRepository.buildMatterDbParameters`: if `opening_record_json->'restrictedAccessUserIdsFallback'`
- * is an array, use it instead of `restricted_access_user_ids_json` so revoked `matter:restricted:access`
- * permissions never linger in cached allowlist arrays.
- */
-function buildExplicitAllowJsonSql(alias: string): string {
-  return `(
-    CASE
-      WHEN jsonb_typeof(${alias}.opening_record_json->'restrictedAccessUserIdsFallback') = 'array'
-      THEN ${alias}.opening_record_json->'restrictedAccessUserIdsFallback'
-      ELSE COALESCE(${alias}.restricted_access_user_ids_json, '[]'::jsonb)
-    END
-  )`;
-}
-
-/**
- * Matches `canAccessMatter` semantics in `core/src/domain/rbac/resolver.ts` directly inside SQL.
+ * Matches `canAccessMatter` / ADR 0044 §3.1 semantics inside SQL (`R886`, `R891`, `R899`):
+ * - Active barriers (`matter` or client cascade) are never bypassed (`$3::boolean` only applies to non-barriered HR staff matters).
+ * - Non-empty explicit allow-list (`allowJson`) excludes omitted named participants (`R891`).
+ * - Single participant list via `buildMatterNamedParticipantSqlCondition` (excludes `relationshipPartnerId`).
  */
 function buildMatterAccessibleSql(alias: string): string {
-  const explicitAllowJson = buildExplicitAllowJsonSql(alias);
-  return `(
-    (
-      ${alias}.is_staff_matter = FALSE
-      AND ${alias}.has_ethical_wall = FALSE
-      AND jsonb_array_length(${explicitAllowJson}) = 0
-    )
-    OR ($3::boolean = TRUE)
-    OR COALESCE(${alias}.responsible_partner_id, '') = $2
-    OR COALESCE(${alias}.supervisor_id, '') = $2
-    OR COALESCE(${alias}.responsible_fee_earner_id, '') = $2
-    OR (
-      jsonb_typeof(${alias}.opening_record_json->'teamMemberIds') = 'array'
-      AND (${alias}.opening_record_json->'teamMemberIds') ? $2
-    )
-    OR (${explicitAllowJson} ? $2)
-  )`;
+  return `(NOT ${buildMatterHiddenFromViewerSql(alias, 2, 3)})`;
 }
 
 function buildEnquiryAccessibleSql(alias: string): string {

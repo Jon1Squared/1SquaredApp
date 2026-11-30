@@ -19,6 +19,7 @@ import {
   TenantEngagementRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
@@ -59,6 +60,7 @@ import {
   type TenantTeamRecord,
 } from '@platform/core';
 import { isMatterRestrictedForKeyDates } from '@/domain/keyDates';
+import { NO_BARRIERS_SYSTEM_CONTEXT } from '@platform/core';
 import { canPersonAccessMatter } from '@/domain/rbac';
 import type { Matter, Person, Team } from '@/domain/types';
 import { getActiveTenantConfiguration } from '@/platform/tenantRuntime';
@@ -185,11 +187,15 @@ export function computeMatterRestrictionMetadataForStore(
   teams: readonly Team[],
   tenantConfig?: TenantConfiguration,
 ): MatterRestrictionMetadata {
-  const isRestricted = isMatterRestrictedForKeyDates(matter);
-  if (!isRestricted) {
+  const isStaffOrExplicitRestricted = Boolean(
+    matter.isStaffMatter ||
+      (Array.isArray(matter.restrictedAccessUserIds) &&
+        matter.restrictedAccessUserIds.length > 0),
+  );
+  if (!isStaffOrExplicitRestricted) {
     return {
       matterId: matter.id,
-      isRestricted: false,
+      isRestricted: isMatterRestrictedForKeyDates(matter),
       restrictedAccessUserIds: [],
     };
   }
@@ -198,12 +204,18 @@ export function computeMatterRestrictionMetadataForStore(
   for (const person of people) {
     if (!person.isEmployee || person.mergedIntoId) continue;
     if (
-      canPersonAccessMatter(matter, person.id, person, {
-        allPeople: people,
-        teams,
-        config: effectiveTenantConfig,
-        tenantId: effectiveTenantConfig.tenantId,
-      })
+      canPersonAccessMatter(
+        matter,
+        person.id,
+        person,
+        {
+          allPeople: people,
+          teams,
+          config: effectiveTenantConfig,
+          tenantId: effectiveTenantConfig.tenantId,
+        },
+        NO_BARRIERS_SYSTEM_CONTEXT,
+      )
     ) {
       permittedIds.add(person.id);
     }
@@ -268,6 +280,9 @@ export async function clearMigratedPostgresModulesForTenant(options: {
       includeMatterOverrides:
         modules.includes('matters') || modules.includes('rate-overrides'),
     });
+  }
+  if (modules.includes('matters') || modules.includes('parties')) {
+    await new TenantInformationBarrierRepository().clearTenantData(ctx);
   }
   if (modules.includes('matters')) {
     await new TenantMoneyOnAccountRepository().clearTenantData(ctx);

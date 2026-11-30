@@ -37,6 +37,7 @@ export * from './keyDateRepository';
 export * from './auditRepository';
 export * from './partyRepository';
 export * from './matterRepository';
+export * from './visibilitySql';
 export * from './intakeQuoteRepository';
 export * from './taskWorkflowRepository';
 export * from './hrRbacRepository';
@@ -52,6 +53,7 @@ export * from './evidenceRepository';
 export * from './chasingRepository';
 export * from './engagementRepository';
 export * from './moneyOnAccountRepository';
+export * from './informationBarrierRepository';
 
 export {
   isEntraMfaVerified,

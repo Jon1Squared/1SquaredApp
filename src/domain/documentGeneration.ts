@@ -557,9 +557,6 @@ export function toMatterAccessSubject(
     hasEthicalWall: Boolean(matter.hasEthicalWall),
     restrictedAccessUserIds: matter.restrictedAccessUserIds ?? [],
     responsiblePartnerId: matter.responsiblePartnerId ?? undefined,
-    responsibleSolicitorId:
-      matter.leadFeeEarnerId ?? matter.responsiblePartnerId ?? undefined,
-    originatingSolicitorId: matter.relationshipPartnerId ?? undefined,
     supervisingPartnerId: matter.supervisingPartnerId ?? undefined,
     leadFeeEarnerId: matter.leadFeeEarnerId ?? undefined,
     teamMemberIds: matter.teamMemberIds ?? [],

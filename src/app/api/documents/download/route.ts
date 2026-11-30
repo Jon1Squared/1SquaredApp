@@ -6,6 +6,11 @@ import {
   toMatterAccessSubject,
 } from '@/domain/documentGeneration';
 import { AuthorisationError } from '@/domain/rbac';
+import type { Matter } from '@/domain/types';
+import {
+  getInformationBarrierRepository,
+  getMatterRepository,
+} from '@/platform/tenantRuntime';
 import { guardedRoute } from '@/server/authorize';
 import { getInitializedDocGenContext } from '@/server/documentGenerationServices';
 import { withAuthenticatedActor } from '@/server/services';
@@ -27,7 +32,7 @@ export const GET = guardedRoute(
       }
 
       return await withAuthenticatedActor(async (actor) => {
-        const { ctx, user, matters, config, repo, storage } =
+        const { ctx, user, config, repo, storage } =
           await getInitializedDocGenContext(actor.personId, actor.session);
         tenantIdForLog = ctx.tenantId;
         correlationIdForLog = ctx.correlationId;
@@ -55,24 +60,55 @@ export const GET = guardedRoute(
           );
         }
 
-        const linkedMatters = [];
-        if (doc.primaryMatterId) {
-          const m = matters.find((x) => x.id === doc.primaryMatterId);
-          if (m) linkedMatters.push(toMatterAccessSubject(m)!);
-        }
-        for (const link of await repo.listLinksForDocument(ctx, doc.id)) {
-          if (link.entityType === 'matter') {
-            const m = matters.find((x) => x.id === link.entityId);
-            if (m && !linkedMatters.some((x) => x.id === m.id)) {
-              linkedMatters.push(toMatterAccessSubject(m)!);
-            }
-          }
-        }
-        const docActor = buildDocumentActorFromPerson(user, ctx);
-        if (!canActorAccessGeneratedDocument(docActor, doc, linkedMatters, config)) {
+        const links = await repo.listLinksForDocument(ctx, doc.id);
+        const linkedMatterIds = Array.from(
+          new Set([
+            ...(doc.primaryMatterId ? [doc.primaryMatterId] : []),
+            ...links
+              .filter((link) => link.entityType === 'matter')
+              .map((link) => link.entityId),
+          ]),
+        );
+        const referencedMatters =
+          linkedMatterIds.length > 0
+            ? await getMatterRepository().listMattersByIds<Matter>(
+                ctx,
+                linkedMatterIds,
+                { includeRestricted: true },
+              )
+            : [];
+        const referencedMattersById = new Map(
+          referencedMatters.map((m) => [m.id, m]),
+        );
+        if (linkedMatterIds.some((id) => !referencedMattersById.has(id))) {
           return NextResponse.json(
-            { error: 'You do not have permission to download this document.' },
-            { status: 403 },
+            { error: 'Document not found.' },
+            { status: 404 },
+          );
+        }
+
+        const linkedMatters = linkedMatterIds
+          .map((id) => toMatterAccessSubject(referencedMattersById.get(id)!))
+          .filter((s): s is NonNullable<typeof s> => Boolean(s));
+        const barrierContext =
+          await getInformationBarrierRepository().listBarrierContextForTargets(
+            ctx,
+            user.id,
+            { matterIds: linkedMatterIds },
+          );
+        const docActor = buildDocumentActorFromPerson(user, ctx);
+        if (
+          !canActorAccessGeneratedDocument(
+            docActor,
+            doc,
+            linkedMatters,
+            config,
+            barrierContext,
+          )
+        ) {
+          return NextResponse.json(
+            { error: 'Document not found.' },
+            { status: 404 },
           );
         }
 

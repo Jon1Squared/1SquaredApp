@@ -89,6 +89,7 @@ export default async function AdminCatchAllPage({
         entraSession={actor.session}
         entraEnvStatus={data.entraEnvStatus}
         firmAuditPage={data.firmAuditPage}
+        activeBarrierCount={data.activeBarrierCount}
         firmName={shell.firm.name}
         authError={authError}
         authSuccess={authSuccess === '1'}

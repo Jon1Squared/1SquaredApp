@@ -17,6 +17,19 @@ import {
   reassignKeyDateTeamAndOwners,
   supersedeConfirmedKeyDate,
 } from '@/server/rbacRuntime';
+import { createViewerBarrierContextInternal, toBarrierTargetKey } from '@platform/core';
+
+const noBarriersRecipientLookup = (
+  matterIds: readonly string[] = ['MAT-000100', 'MAT-000101'],
+) => {
+  const coveredTargetKeys = matterIds.map((id) => toBarrierTargetKey('matter', id));
+  return (recipientPersonId: string) =>
+    createViewerBarrierContextInternal({
+      tenantId: 'tenant-nalf-test',
+      viewerId: recipientPersonId,
+      coveredTargetKeys,
+    });
+};
 
 const config = exampleConfig as unknown as KeyDatesConfig;
 
@@ -101,6 +114,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(kd.teamId).toBe('TM-LIT');
@@ -126,6 +140,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => 'AUD-1',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(kd.status).toBe('provisional');
@@ -148,6 +163,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(kd.status).toBe('awaiting_verification');
@@ -268,6 +284,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => 'AUD-UNREV',
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(kd.verification.required).toBe(true);
@@ -290,6 +307,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(original.status).toBe('confirmed');
 
@@ -308,6 +326,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/reason is required/i);
 
@@ -324,6 +343,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     expect(supersededKeyDate.id).toBe('KD-ORIG');
@@ -351,6 +371,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     // Fee earner cannot waive (requires keydate:waive)
@@ -429,6 +450,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     const keyDates = [enqKd];
@@ -531,6 +553,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     const closeBlocked = evaluateMatterKeyDateClosureGate(
@@ -596,6 +619,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor, partner],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(kdForgedStatus.calculation?.ruleSetReviewStatus).toBe('unreviewed');
     expect(kdForgedStatus.status).toBe('awaiting_verification');
@@ -624,6 +648,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_PERMISSION_ERROR/);
 
@@ -651,6 +676,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor, partner],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(partnerOverrideKd.calculation?.overridden).toBe(true);
     expect(
@@ -685,6 +711,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_VALIDATION_ERROR/);
 
@@ -717,6 +744,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_PERMISSION_ERROR/);
     expect(kdForgedStatus.status).toBe('confirmed');
@@ -737,6 +765,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor, partner],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     expect(partnerSupersededCalc.calculation?.overridden).toBe(true);
     expect(partnerSupersededCalc.calculation?.calculatedDate).toBe('2028-05-01');
@@ -772,6 +801,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_VALIDATION_ERROR/);
 
@@ -798,6 +828,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor, partner],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
     verifyProposedKeyDate({
       keyDate: kdForRemovedRuleSet,
@@ -831,6 +862,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_PERMISSION_ERROR/);
     expect(kdForRemovedRuleSet.status).toBe('confirmed');
@@ -851,6 +883,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       });
     expect(partnerReplacedAfterRuleRemoved.source).toBe('manual');
     expect(partnerReplacedAfterRuleRemoved.calculation).toBeUndefined();
@@ -886,6 +919,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_PERMISSION_ERROR/);
 
@@ -905,6 +939,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor, partner],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       });
     expect(legacyReplacedByPartner.source).toBe('manual');
     expect(legacyReplacedByPartner.calculation).toBeUndefined();
@@ -935,6 +970,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_VALIDATION_ERROR/);
 
@@ -950,6 +986,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
       people: [feeEarner, supervisor],
       audit,
       nextAuditId: () => `AUD-${seq++}`,
+      getRecipientBarrierContext: noBarriersRecipientLookup(),
     });
 
     // R38: Reassigning to TM-FORGED or P-FORGED throws KEY_DATE_VALIDATION_ERROR and leaves record unchanged
@@ -965,6 +1002,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_VALIDATION_ERROR/);
     expect(validKd.teamId).toBe('TM-LIT');
@@ -982,6 +1020,7 @@ describe('Key Dates Verification & Lifecycle (§1, §3, §9)', () => {
         people: [feeEarner, supervisor],
         audit,
         nextAuditId: () => `AUD-${seq++}`,
+        getRecipientBarrierContext: noBarriersRecipientLookup(),
       }),
     ).toThrow(/KEY_DATE_VALIDATION_ERROR/);
     expect(validKd.responsiblePersonIds).toEqual(

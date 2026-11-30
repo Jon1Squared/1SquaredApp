@@ -45,7 +45,7 @@ interface Props {
 interface SearchableRecordItem {
   recordType: TaskLinkedRecordType;
   recordId: string;
-  typeLabel: 'Matter' | 'Enquiry' | 'Quote' | 'Organisation' | 'Person';
+  typeLabel: 'Matter' | 'Enquiry' | 'Quote' | 'Organisation' | 'Person' | 'Information barrier';
   reference: string;
   title: string;
   subtitle: string;
@@ -62,6 +62,7 @@ const TASK_RECORD_TYPE_LABELS: Readonly<
   quote: 'Quote',
   organisation: 'Organisation',
   person: 'Person',
+  information_barrier: 'Information barrier',
 };
 
 export function TaskFormClient({

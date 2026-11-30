@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
+  createViewerBarrierContextInternal,
   KEY_DATES_MIGRATION_0003,
   KEY_DATES_REMINDER_LAST_SKIPPED_REASON_MIGRATION_0004,
   resolveTenantFromVerifiedToken,
   resolveTenantLocalDateAndHour,
   runTenantBackgroundJob,
+  TenantInformationBarrierRepository,
   TenantKeyDateRepository,
   TenantMigrationRunner,
+  toBarrierTargetKey,
   validateTenantRegistry,
   type KeyDate,
   type TenantContext,
@@ -19,10 +22,12 @@ import {
   executeKeyDateRemindersForTenant,
   getIntakeQuoteRepository,
   getKeyDatesConfig,
+  getKeyDateExceptionsReportRecord,
   getMatterRepository,
   getPartyRepository,
   getTaskWorkflowRepository,
   proposeProvisionalKeyDateRecord,
+  queryKeyDatesTeamDiaryRecord,
   reassignKeyDateTeamRecord,
   recordKeyDateNotApplicableRecord,
   rejectProposedKeyDateRecord,
@@ -618,6 +623,9 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
     expect(orphanResolve.ok).toBe(false);
     expect(orphanResolve.error).toMatch(/Matter not found or restricted/i);
 
+    const coveredKdKeys = store.matters.map((m) =>
+      toBarrierTargetKey('matter', m.id),
+    );
     const diaryEntries = queryTeamDiaryEntries({
       viewer: staffPartner,
       query: {},
@@ -627,6 +635,11 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       matters: store.matters,
       people: store.people,
       teams: store.teams,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: staffCtx.tenantId,
+        viewerId: staffPartner.id,
+        coveredTargetKeys: coveredKdKeys,
+      }),
     });
     expect(diaryEntries.some((e) => e.keyDateId === orphanKd.id)).toBe(false);
 
@@ -638,6 +651,11 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       matters: store.matters,
       people: store.people,
       teams: store.teams,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: staffCtx.tenantId,
+        viewerId: unpermittedPartner.id,
+        coveredTargetKeys: coveredKdKeys,
+      }),
     });
     expect(exceptions.some((e) => e.keyDateId === orphanKd.id)).toBe(false);
 
@@ -649,6 +667,11 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       matters: store.matters,
       people: store.people,
       teams: store.teams,
+      barrierContext: createViewerBarrierContextInternal({
+        tenantId: staffCtx.tenantId,
+        viewerId: staffPartner.id,
+        coveredTargetKeys: coveredKdKeys,
+      }),
     });
     const adminOrphanMatches = adminExceptions.filter(
       (e) => e.keyDateId === orphanKd.id,
@@ -3119,6 +3142,309 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       await kdRepo.clearTenantData(ctxBravo);
       await jobRunRepo.clearTenantJobRuns(ctx);
       await jobRunRepo.clearTenantJobRuns(ctxBravo);
+      await resetAllDemoData('P-000001', testDataResetContext());
+    }
+  });
+
+  it('S1-09a (ADR 0044) Cases A-D: Key Dates list/get, queryKeyDatesTeamDiaryRecord, getKeyDateExceptionsReportRecord, and createOrProposeKeyDateRecord enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const setupCtx = testTenantCtx('P-000001', {
+      roles: ['admin', 'managing_partner', 'partner'],
+      mfaVerified: true,
+    });
+    const matterRepo = getMatterRepository();
+    const kdRepo = getKeyDateRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    try {
+      const baseMatter = structuredClone(
+        loadCommittedSeedStore().matters.find((m) => !m.isStaffMatter)!,
+      );
+      const barrierMatterId = 'M-S109A-KD-B1';
+      const staffMatterId = 'M-S109A-KD-S1';
+
+      await matterRepo.putMatter(
+        setupCtx,
+        {
+          ...baseMatter,
+          id: barrierMatterId,
+          matterNumber: 'NLF-S109A-KD-B1',
+          title: 'S1-09a Key Dates Barrier Matter',
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000002',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000002',
+          teamMemberIds: ['P-000002'],
+          restrictedAccessUserIds: [],
+        },
+        { expectedRowVersion: null },
+      );
+      await matterRepo.putMatter(
+        setupCtx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109A-KD-S1',
+          title: 'S1-09a Key Dates Staff Matter',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(setupCtx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, setupCtx, {
+          name: 'S1-09a KD Allow B1',
+          reason: 'Cases A-C allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, setupCtx, {
+          name: 'S1-09a KD Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const ownerTeamId =
+        loadCommittedSeedStore().teams.find(
+          (t) =>
+            t.active &&
+            (t.memberIds.includes('P-000001') || t.leadIds.includes('P-000001')),
+        )?.id ?? 'TM-000001';
+
+      const barrierKdId = 'KD-S109A-B1';
+      const staffKdId = 'KD-S109A-S1';
+      const makeKd = (id: string, matterId: string, title: string): KeyDate => ({
+        id,
+        matterId,
+        keyDateTypeId: 'court_deadline',
+        category: 'court_deadline',
+        title,
+        dueDate: '2027-06-15',
+        isCritical: true,
+        status: 'awaiting_verification',
+        source: 'manual',
+        teamId: ownerTeamId,
+        responsiblePersonIds: ['P-000001'],
+        verification: {
+          required: true,
+          proposedById: 'P-000001',
+          proposedAt: '2027-06-01T09:00:00.000Z',
+        },
+        createdById: 'P-000001',
+        createdAt: '2027-06-01T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2027-06-01T09:00:00.000Z',
+        version: 1,
+      });
+      await kdRepo.putKeyDate(setupCtx, makeKd(barrierKdId, barrierMatterId, 'S1-09a Barriered Overdue'), {
+        expectedVersion: null,
+      });
+      await kdRepo.putKeyDate(setupCtx, makeKd(staffKdId, staffMatterId, 'S1-09a Staff Overdue'), {
+        expectedVersion: null,
+      });
+
+      const inspectKdSurface = async (
+        actorId: string,
+        roles: string[],
+        exceptionsRoles: string[],
+        hasRestrictedMatterAccess: boolean,
+        matterId: string,
+        kdId: string,
+      ) => {
+        const vCtx = createVerifiedTenantContext('not-a-law-firm', actorId, roles);
+        const visibleList = await kdRepo.listAllVisibleKeyDates(vCtx, actorId, {
+          hasRestrictedMatterAccess,
+        });
+        const byId = await kdRepo.getKeyDateById(vCtx, kdId, actorId, {
+          hasRestrictedMatterAccess,
+        });
+        const diaryEntries = await runAsTestActor(
+          actorId,
+          () =>
+            queryKeyDatesTeamDiaryRecord(
+              { from: '2027-06-01', to: '2027-06-30' },
+              actorId,
+              '2027-06-10',
+            ),
+          { roles, mfaVerified: false },
+        );
+        const exceptionRows = await runAsTestActor(
+          actorId,
+          () => getKeyDateExceptionsReportRecord({}, actorId, '2027-06-10'),
+          { roles: exceptionsRoles, mfaVerified: false },
+        );
+        const proposeRes = await runAsTestActor(
+          actorId,
+          () =>
+            createOrProposeKeyDateRecord(
+              {
+                matterId,
+                keyDateTypeId: 'court_deadline',
+                title: `Probe KD ${actorId}`,
+                dueDate: '2027-08-01',
+                intent: 'propose',
+                responsiblePersonIds: [actorId],
+              },
+              actorId,
+            ),
+          { roles, mfaVerified: false },
+        );
+        return {
+          inList: visibleList.some((k) => k.id === kdId),
+          hasById: byId !== null,
+          inDiary: diaryEntries.some((d) => d.keyDateId === kdId),
+          inExceptions: exceptionRows.some((e) => e.keyDateId === kdId),
+          proposeOk: proposeRes.ok === true,
+        };
+      };
+
+      const allTrue = {
+        inList: true,
+        hasById: true,
+        inDiary: true,
+        inExceptions: true,
+        proposeOk: true,
+      };
+      const allFalse = {
+        inList: false,
+        hasById: false,
+        inDiary: false,
+        inExceptions: false,
+        proposeOk: false,
+      };
+
+      // Positive control: P-000001 sees both barriered and staff key dates everywhere
+      expect(
+        await inspectKdSurface(
+          'P-000001',
+          ['partner'],
+          ['managing_partner', 'partner'],
+          false,
+          barrierMatterId,
+          barrierKdId,
+        ),
+      ).toEqual(allTrue);
+      expect(
+        await inspectKdSurface(
+          'P-000001',
+          ['partner'],
+          ['managing_partner', 'partner'],
+          false,
+          staffMatterId,
+          staffKdId,
+        ),
+      ).toEqual(allTrue);
+
+      // Case A (P-000006 fee_earner), Case B (P-000003 risk_compliance), Case C (P-000002 B1 allow + B2 deny)
+      expect(
+        await inspectKdSurface(
+          'P-000006',
+          ['fee_earner'],
+          ['fee_earner'],
+          false,
+          barrierMatterId,
+          barrierKdId,
+        ),
+      ).toEqual(allFalse);
+      expect(
+        await inspectKdSurface(
+          'P-000003',
+          ['risk_compliance', 'partner'],
+          ['risk_compliance', 'partner'],
+          true,
+          barrierMatterId,
+          barrierKdId,
+        ),
+      ).toEqual(allFalse);
+      expect(
+        await inspectKdSurface(
+          'P-000002',
+          ['partner', 'fee_earner'],
+          ['managing_partner', 'partner'],
+          false,
+          barrierMatterId,
+          barrierKdId,
+        ),
+      ).toEqual(allFalse);
+
+      // Case D pre-barrier: P-000003 CAN see pure HR staffMatter key dates everywhere; P-000006 cannot
+      expect(
+        await inspectKdSurface(
+          'P-000006',
+          ['fee_earner'],
+          ['fee_earner'],
+          false,
+          staffMatterId,
+          staffKdId,
+        ),
+      ).toEqual(allFalse);
+      expect(
+        await inspectKdSurface(
+          'P-000003',
+          ['risk_compliance', 'partner'],
+          ['risk_compliance', 'partner'],
+          true,
+          staffMatterId,
+          staffKdId,
+        ),
+      ).toEqual(allTrue);
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 now hidden everywhere
+      await barrierRepo.withTenantTransaction(setupCtx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, setupCtx, {
+          name: 'S1-09a KD Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      expect(
+        await inspectKdSurface(
+          'P-000003',
+          ['risk_compliance', 'partner'],
+          ['risk_compliance', 'partner'],
+          true,
+          staffMatterId,
+          staffKdId,
+        ),
+      ).toEqual(allFalse);
+      expect(
+        await inspectKdSurface(
+          'P-000001',
+          ['partner'],
+          ['managing_partner', 'partner'],
+          false,
+          staffMatterId,
+          staffKdId,
+        ),
+      ).toEqual(allTrue);
+    } finally {
+      await barrierRepo.clearTenantData(setupCtx).catch(() => undefined);
       await resetAllDemoData('P-000001', testDataResetContext());
     }
   });

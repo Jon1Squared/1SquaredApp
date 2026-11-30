@@ -252,61 +252,69 @@ Never let the previous web release serve traffic once `0027` has been applied.
   az containerapp job update --name "caj-seed-demo-demo" --resource-group $RG --remove-env-vars "SEED_DEMO_FORCE" | Out-Null
   ```
 
-### In-Place Upgrade & Rollback Rule for Migrations `0030` (`S1-08`), `0029` (`S1-07`), `0028` (`S1-06`) & `0027` (`S1-12`, `R821` Option B, `R853`)
+### In-Place Upgrade & Rollback Rule for Migrations `0031` (`S1-09a`), `0030` (`S1-08`), `0029` (`S1-07`), `0028` (`S1-06`) & `0027` (`S1-12`, `R821` Option B, `R853`, `R902`)
 
 - **In-place demo conversion (`S1-12`, `0027`):** Deploying `S1-12` upgrades the existing demo tenant in place via `caj-migrate-demo` (`0027_pms_money_and_retainer_pence_expand`, zero automatic re-seeding). After `caj-migrate-demo` finishes, inspect `ContainerAppConsoleLogs_CL` (and Application Insights) for `job.migrate.pms_pence_verified` and confirm `mismatchCount: 0` across all 21 verified monetary columns (`maxColumnTotalDiffPence: 0`; logs contain counts and per-column differences only). Re-seeding is used only as a manual fallback if conversion verification fails and only with owner approval.
-- **In-place engagement, quote & MOA schema expands (`0028`, `0029`, `0030`):** Deploying `S1-06` applies `0028_engagement_and_chasing_expand`, deploying `S1-07` applies `0029_quotes_poa_and_dispatch_expand` cleanly over `0028` with zero backfill onto pre-existing `'Sent'` quotes or matters, and deploying `S1-08` applies `0030_money_on_account_expand` (`money_on_account_requests`, `money_on_account_receipts`, and `uq_moa_receipts_tenant_pms_tx`) cleanly over `0029`.
-- **Mandatory newest-first rollback rule (`R828`, `R853`):** Because migrate-down executes strictly **newest first, one version at a time** (non-newest targets are refused) and earlier container images do not contain newer `downSql` scripts, **always run migrate-down using the newest deployed image (`S1-08` when deployed) before rolling back application containers**:
-  - **Rolling back only `S1-08` (to `S1-07`):** Run Step A (`0030 -> 0029`), confirm every tenant returns to schema version `0029`, then skip Steps B–D and roll containers back to `<s1-07-release-tag>`.
-  - **Rolling back `S1-08` and `S1-07` (to `S1-06`):** Run Step A (`0030 -> 0029`) then Step B (`0029 -> 0028`) on the newest (`S1-08`) image, confirm schema version `0028`, then skip Steps C–D and roll containers back to `<s1-06-release-tag>`.
-  - **Rolling back through `S1-06` (to `S1-12`):** Run Step A (`0030 -> 0029`), Step B (`0029 -> 0028`), and Step C (`0028 -> 0027`) on the newest (`S1-08`) image, confirm schema version `0027`, then skip Step D and roll containers back to `<s1-12-release-tag>`.
-  - **Rolling back through `S1-12` (to a pre-`S1-12` release):** Run Step A -> Step B -> Step C -> Step D (`0030 -> 0029 -> 0028 -> 0027 -> 0026`) sequentially on the newest (`S1-08`) image, confirming schema version after every step (`0029`, `0028`, `0027`, `0026`), before rolling containers back to `<pre-s1-12-release-tag>`. *(While `S1-12` reads solely from integer-pence columns, it still dual-writes legacy float columns so rolling back `0027 -> 0026` remains reversible.)*
+- **In-place engagement, quote, MOA & information-barriers schema expands (`0028`, `0029`, `0030`, `0031`):** Deploying `S1-06` applies `0028_engagement_and_chasing_expand`, deploying `S1-07` applies `0029_quotes_poa_and_dispatch_expand` cleanly over `0028` with zero backfill onto pre-existing `'Sent'` quotes or matters, deploying `S1-08` applies `0030_money_on_account_expand` (`money_on_account_requests`, `money_on_account_receipts`, and `uq_moa_receipts_tenant_pms_tx`) cleanly over `0029`, and deploying `S1-09a` applies `0031_information_barriers_expand` cleanly over `0030` (creating `information_barriers`, `information_barrier_targets`, `information_barrier_principals`, and outbox attribution columns, migrating legacy `has_ethical_wall = TRUE` matters using the single `R899` named-participant list without writing `restricted_access_user_ids_json`, and emitting counts-only `job.migrate.ethical_walls_migrated`).
+- **Mandatory newest-first rollback rule (`R828`, `R853`, `R902`):** Because migrate-down executes strictly **newest first, one version at a time** (non-newest targets are refused) and earlier container images do not contain newer `downSql` scripts, **always run migrate-down using the newest deployed image (`S1-09a` when deployed) before rolling back application containers**:
+  - **Rolling back only `S1-09a` (to `S1-08`):** Run Step 0 (`0031 -> 0030`), confirm every tenant returns to schema version `0030`, then skip Steps A–D and roll containers back to `<s1-08-release-tag>`.
+  - **Rolling back `S1-09a` and `S1-08` (to `S1-07`):** Run Step 0 (`0031 -> 0030`) then Step A (`0030 -> 0029`) on the newest (`S1-09a`) image, confirm schema version `0029`, then skip Steps B–D and roll containers back to `<s1-07-release-tag>`.
+  - **Rolling back `S1-09a` through `S1-07` (to `S1-06`):** Run Step 0 (`0031 -> 0030`), Step A (`0030 -> 0029`), and Step B (`0029 -> 0028`) on the newest (`S1-09a`) image, confirm schema version `0028`, then skip Steps C–D and roll containers back to `<s1-06-release-tag>`.
+  - **Rolling back `S1-09a` through `S1-06` (to `S1-12`):** Run Step 0 (`0031 -> 0030`), Step A (`0030 -> 0029`), Step B (`0029 -> 0028`), and Step C (`0028 -> 0027`) on the newest (`S1-09a`) image, confirm schema version `0027`, then skip Step D and roll containers back to `<s1-12-release-tag>`.
+  - **Rolling back `S1-09a` through `S1-12` (to a pre-`S1-12` release):** Run Step 0 -> Step A -> Step B -> Step C -> Step D (`0031 -> 0030 -> 0029 -> 0028 -> 0027 -> 0026`) sequentially on the newest (`S1-09a`) image, confirming schema version after every step (`0030`, `0029`, `0028`, `0027`, `0026`), before rolling containers back to `<pre-s1-12-release-tag>`. *(While `S1-12` reads solely from integer-pence columns, it still dual-writes legacy float columns so rolling back `0027 -> 0026` remains reversible.)*
 
-**Rolling back deletes data.** Undoing `0030` deletes every money on account request and receipt. Undoing `0029` removes the quote dispatch, price transparency snapshot and payment on account details recorded on quotes. Undoing `0028` deletes engagement dispatch records and chasing records and events (and removes the record links on queued emails, enquiry links on documents and stored purposes on evidence files). Only roll back these migrations before a tenant goes live, or on the demo tenant. After go-live, take a database export of the tenant first and agree the rollback with the firm, because the receipt ledger is a financial record. A forward fix is normally the better choice.
+**Rolling back deletes data and changes barrier behaviour (`R885`, `R902`).** Undoing `0031` maps `'dropped_barrier'` rows in `public.email_outbox` and `public.teams_activity_outbox` to `'dropped_allowlist'` rather than deleting them so delivery history is preserved (`R902`), drops `information_barriers`, `information_barrier_targets`, `information_barrier_principals`, and the outbox attribution columns, and leaves `public.matters.restricted_access_user_ids_json` untouched. Because `S1-09a` never writes `restricted_access_user_ids_json` (`R885`), **any newly walled matters created under `S1-09a` (`has_ethical_wall = TRUE` with an empty allow-list) revert after rolling back to `0030` (`S1-08`) to `has_ethical_wall = TRUE` with empty allow-lists visible to named matter participants and `matter:restricted:access` oversight holders under `0030` Rule A.** Undoing `0030` deletes every money on account request and receipt. Undoing `0029` removes the quote dispatch, price transparency snapshot and payment on account details recorded on quotes. Undoing `0028` deletes engagement dispatch records and chasing records and events (and removes the record links on queued emails, enquiry links on documents and stored purposes on evidence files). Only roll back these migrations before a tenant goes live, or on the demo tenant. After go-live, take a database export of the tenant first and agree the rollback with the firm, because information-barrier history and the receipt ledger are compliance and financial records. A forward fix is normally the better choice.
 
 Execute the rollback steps in this exact newest-first order (replace `<placeholders>` with the environment values):
   1. **Stop traffic or scale app containers to zero:**
      ```powershell
      az containerapp update --name <web-app-name> --resource-group <resource-group> --min-replicas 0 --max-replicas 0
      ```
-  2. **Step A — Undo `0030` (`0030 -> 0029`, when rolling back from `S1-08`):**
+  2. **Step 0 — Undo `0031` (`0031 -> 0030`, when rolling back from `S1-09a`):**
+     ```powershell
+     az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=0031" "PLATFORM_MIGRATE_DOWN_CONFIRM=true" | Out-Null
+     az containerapp job start --name <migrate-job-name> --resource-group <resource-group>
+     az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=" "PLATFORM_MIGRATE_DOWN_CONFIRM=false" | Out-Null
+     ```
+     Confirm execution status `Succeeded` and `job.migrate.down` log showing `"previousVersion":"0031"`, `"resultingVersion":"0030"`, `"outcome":"rolled_back"` across every tenant before continuing or rolling back to `<s1-08-release-tag>`.
+  3. **Step A — Undo `0030` (`0030 -> 0029`, when rolling back past `S1-08`):**
      ```powershell
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=0030" "PLATFORM_MIGRATE_DOWN_CONFIRM=true" | Out-Null
      az containerapp job start --name <migrate-job-name> --resource-group <resource-group>
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=" "PLATFORM_MIGRATE_DOWN_CONFIRM=false" | Out-Null
      ```
      Confirm execution status `Succeeded` and `job.migrate.down` log showing `"previousVersion":"0030"`, `"resultingVersion":"0029"`, `"outcome":"rolled_back"` across every tenant before continuing or rolling back to `<s1-07-release-tag>`.
-  3. **Step B — Undo `0029` (`0029 -> 0028`, when rolling back past `S1-07`):**
+  4. **Step B — Undo `0029` (`0029 -> 0028`, when rolling back past `S1-07`):**
      ```powershell
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=0029" "PLATFORM_MIGRATE_DOWN_CONFIRM=true" | Out-Null
      az containerapp job start --name <migrate-job-name> --resource-group <resource-group>
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=" "PLATFORM_MIGRATE_DOWN_CONFIRM=false" | Out-Null
      ```
      Confirm execution status `Succeeded` and `job.migrate.down` log showing `"previousVersion":"0029"`, `"resultingVersion":"0028"`, `"outcome":"rolled_back"` across every tenant before continuing or rolling back to `<s1-06-release-tag>`.
-  4. **Step C — Undo `0028` (`0028 -> 0027`, when rolling back past `S1-06`):**
+  5. **Step C — Undo `0028` (`0028 -> 0027`, when rolling back past `S1-06`):**
      ```powershell
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=0028" "PLATFORM_MIGRATE_DOWN_CONFIRM=true" | Out-Null
      az containerapp job start --name <migrate-job-name> --resource-group <resource-group>
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=" "PLATFORM_MIGRATE_DOWN_CONFIRM=false" | Out-Null
      ```
      Confirm `Succeeded` and `job.migrate.down` log showing `"previousVersion":"0028"`, `"resultingVersion":"0027"`, and `"outcome":"rolled_back"` for every tenant (`az containerapp job execution show ...` / `az containerapp job logs show ...`) before continuing or rolling back to `<s1-12-release-tag>`.
-  5. **Step D (only when rolling back past `S1-12` to a pre-`S1-12` release) — Undo `0027` (`0027 -> 0026`) still using the newest image and confirm schema version `0026`:**
+  6. **Step D (only when rolling back past `S1-12` to a pre-`S1-12` release) — Undo `0027` (`0027 -> 0026`) still using the newest image and confirm schema version `0026`:**
      ```powershell
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=0027" "PLATFORM_MIGRATE_DOWN_CONFIRM=true" | Out-Null
      az containerapp job start --name <migrate-job-name> --resource-group <resource-group>
      az containerapp job update --name <migrate-job-name> --resource-group <resource-group> --set-env-vars "PLATFORM_MIGRATE_DOWN_TARGET=" "PLATFORM_MIGRATE_DOWN_CONFIRM=false" | Out-Null
      ```
-     *(Direct CLI invocation on the newest image: `node dist/jobs/run-job.mjs migrate --down --target 0030 --confirm-rollback`, then `--target 0029 --confirm-rollback`, `--target 0028 --confirm-rollback`, and `--target 0027 --confirm-rollback`, verifying schema version after each step. The tenant list always comes from the tenant registry, never a free-text flag, and non-newest or unconfirmed rollbacks are refused.)*
+     *(Direct CLI invocation on the newest image: `node dist/jobs/run-job.mjs migrate --down --target 0031 --confirm-rollback`, then `--target 0030 --confirm-rollback`, `--target 0029 --confirm-rollback`, `--target 0028 --confirm-rollback`, and `--target 0027 --confirm-rollback`, verifying schema version after each step. The tenant list always comes from the tenant registry, never a free-text flag, and non-newest or unconfirmed rollbacks are refused.)*
      Confirm execution status `Succeeded` and the `job.migrate.down` log showing `"previousVersion":"0027"`, `"resultingVersion":"0026"`, and `"outcome":"rolled_back"` before rolling containers back:
      ```powershell
      az containerapp job execution show --name <migrate-job-name> --resource-group <resource-group> --job-execution-name <execution-name> --query "properties.status" -o tsv
      az containerapp job logs show --name <migrate-job-name> --resource-group <resource-group> --job-execution-name <execution-name>
      ```
-  6. **Roll application and scheduled-job containers back to the target release (`<s1-07-release-tag>`, `<s1-06-release-tag>`, `<s1-12-release-tag>`, or `<pre-s1-12-release-tag>`) and restore traffic:**
+  7. **Roll application and scheduled-job containers back to the target release (`<s1-08-release-tag>`, `<s1-07-release-tag>`, `<s1-06-release-tag>`, `<s1-12-release-tag>`, or `<pre-s1-12-release-tag>`) and restore traffic:**
      ```powershell
      az containerapp update --name <web-app-name> --resource-group <resource-group> --image <acr-login-server>/<web-image>:<target-release-tag> --min-replicas 1 --max-replicas <max-replicas>
      ```
-     Repeat for any scheduled-job Container Apps jobs on `<target-release-tag>`. Re-deploying later runs `0027` / `0028` / `0029` / `0030` up cleanly from live tables.
+     Repeat for any scheduled-job Container Apps jobs on `<target-release-tag>`. Re-deploying later runs `0027` / `0028` / `0029` / `0030` / `0031` up cleanly from live tables.
 
 ---
 

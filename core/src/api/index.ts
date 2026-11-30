@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.6.0';
+export const CORE_API_VERSION = '2.7.0';
 
 import type {
   FeeArrangementCapEntry,
@@ -105,6 +105,8 @@ export type PermissionKey =
   | 'matter:reassign_ownership'
   | 'matter:restricted:access'
   | 'matter:restriction:lift'
+  | 'barrier:view'
+  | 'barrier:manage'
   | 'matter:costs:sign_off'
   | 'matter:opening_gate:override'
   | 'task:claim_any'
@@ -2035,7 +2037,8 @@ export type FirmAuditRecordType =
   | 'money_on_account_receipt'
   | 'money_on_account_config'
   | 'notification_digest'
-  | 'notification_preferences';
+  | 'notification_preferences'
+  | 'information_barrier';
 
 export interface FirmAuditEntryRecord {
   id: string;
@@ -2188,6 +2191,7 @@ export type EmailOutboxStatus =
   | 'sending'
   | 'sent'
   | 'dropped_allowlist'
+  | 'dropped_barrier'
   | 'failed_permanent';
 
 export interface EmailOutboxRecord {
@@ -2214,6 +2218,10 @@ export interface EmailOutboxRecord {
   readonly matterId?: string | null;
   readonly quoteId?: string | null;
   readonly enquiryId?: string | null;
+  readonly recipientPersonId?: string | null;
+  readonly targetPersonId?: string | null;
+  readonly targetOrganisationId?: string | null;
+  readonly relatedMatterIds?: readonly string[] | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -2347,6 +2355,7 @@ export type TeamsActivityOutboxStatus =
   | 'sending'
   | 'sent'
   | 'dropped_allowlist'
+  | 'dropped_barrier'
   | 'dropped_unbound'
   | 'failed_permanent';
 
@@ -2371,6 +2380,12 @@ export interface TeamsActivityOutboxRecord {
   readonly lastErrorCode: string | null;
   readonly contentScrubbedAt: string | null;
   readonly createdByPersonId: string | null;
+  readonly matterId?: string | null;
+  readonly quoteId?: string | null;
+  readonly enquiryId?: string | null;
+  readonly targetPersonId?: string | null;
+  readonly targetOrganisationId?: string | null;
+  readonly relatedMatterIds?: readonly string[] | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -2926,6 +2941,71 @@ export interface TenantIntakeChecksIntegrationConfig {
   readonly eSignature: { readonly provider: IntakeCheckProviderMode };
   readonly payments: { readonly provider: IntakeCheckProviderMode };
 }
+
+// ------------------------------------------------------------------ Information Barriers (ADR 0044, S1-09a)
+
+export type InformationBarrierStatus = 'active' | 'lifted';
+
+export type InformationBarrierSourceKind =
+  | 'manual'
+  | 'conflict_decision'
+  | 'migrated_ethical_wall';
+
+export type InformationBarrierTargetType =
+  | 'matter'
+  | 'person'
+  | 'organisation'
+  | 'document';
+
+export type InformationBarrierPrincipalEffect = 'allow' | 'deny';
+
+export interface InformationBarrierTargetRef {
+  readonly targetType: InformationBarrierTargetType;
+  readonly targetId: string;
+}
+
+export interface InformationBarrierTargetRecord {
+  readonly tenantId: string;
+  readonly barrierId: string;
+  readonly targetType: InformationBarrierTargetType;
+  readonly targetId: string;
+  readonly addedByPersonId: string | null;
+  readonly addedAt: string;
+}
+
+export interface InformationBarrierPrincipalRecord {
+  readonly tenantId: string;
+  readonly barrierId: string;
+  readonly personId: string;
+  readonly effect: InformationBarrierPrincipalEffect;
+  readonly addedByPersonId: string | null;
+  readonly addedAt: string;
+  readonly note: string | null;
+}
+
+export interface InformationBarrierRecord {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly name: string;
+  readonly reason: string;
+  readonly status: InformationBarrierStatus;
+  readonly sourceKind: InformationBarrierSourceKind;
+  readonly sourceMatterId: string | null;
+  readonly sourceConflictMatchId: string | null;
+  readonly approvedByPersonId: string | null;
+  readonly approvedAt: string | null;
+  readonly createdByPersonId: string | null;
+  readonly createdAt: string;
+  readonly updatedByPersonId: string | null;
+  readonly updatedAt: string;
+  readonly liftedByPersonId: string | null;
+  readonly liftedAt: string | null;
+  readonly liftReason: string | null;
+  readonly rowVersion: number;
+  readonly targets: readonly InformationBarrierTargetRecord[];
+  readonly principals: readonly InformationBarrierPrincipalRecord[];
+}
+
 
 
 

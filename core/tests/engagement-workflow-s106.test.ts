@@ -8,6 +8,7 @@ import {
   TenantEngagementRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
   TenantJobRunRepository,
   TenantMatterRepository,
@@ -4791,9 +4792,286 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
         DROP TRIGGER IF EXISTS trg_test_fail_r850_task ON public.tasks;
         DROP FUNCTION IF EXISTS public.test_fail_r850_task_fn();
       `);
-      await direct.end();
-      setTestActorSession(null);
-      setActiveTenantConfigForTesting(null);
-    }
-  }, 60_000);
-});
+        await direct.end();
+        setTestActorSession(null);
+        setActiveTenantConfigForTesting(null);
+      }
+    }, 60_000);
+
+    it('S1-09a (ADR 0044) Cases A-D: sendEngagementLetterAction, sendNonEngagementLetterAction, and recordEngagementLetterSignedAction enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+      await resetAllDemoData('P-000004', testDataResetContext());
+      const adminCtx = makeVerifiedTenantCtx('not-a-law-firm', 'P-000001', ['partner', 'admin'], true);
+      const matterRepo = new TenantMatterRepository();
+      const intakeRepo = new (
+        await import('../src/tenancy/intakeQuoteRepository')
+      ).TenantIntakeQuoteRepository();
+      const engRepo = new TenantEngagementRepository();
+      const barrierRepo = new TenantInformationBarrierRepository();
+
+      const engRaw = {
+        ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+        tenantId: 'not-a-law-firm',
+        integrations: {
+          ...((notALawFirmBaseConfig as unknown as { integrations: Record<string, unknown> })
+            .integrations ?? {}),
+          email: { provider: 'disabled' },
+        },
+        chasing: {
+          engagementLetter: {
+            enabled: true,
+            sendEmails: true,
+            firstChaseDays: 7,
+            secondChaseDays: 14,
+            escalateTaskDays: 21,
+          },
+          quote: {
+            enabled: false,
+            sendEmails: false,
+            firstChaseDays: 7,
+            secondChaseDays: 14,
+            escalateTaskDays: 21,
+          },
+          moneyOnAccount: {
+            enabled: false,
+            sendEmails: false,
+            firstChaseDays: 7,
+            secondChaseDays: 14,
+            escalateTaskDays: 21,
+          },
+        },
+      };
+      setActiveTenantConfigForTesting(engRaw, {});
+
+      try {
+        const created = await runAsActionActor(
+          'P-000001',
+          async () => {
+            const b = await saveMatterRecord(
+              {
+                title: 'S1-09a Engagement Barrier Matter',
+                clientId: 'O-000001',
+                practiceAreaId: 'work_type.corporate_and_commercial',
+                workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+                responsiblePartnerId: 'P-000002',
+                supervisingPartnerId: 'P-000002',
+                leadFeeEarnerId: 'P-000002',
+                teamMemberIds: ['P-000002'],
+                conflictCheckRecord: makeConflictRecord('P-000001', 'Rhian Morgan'),
+                riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+              },
+              { byId: 'P-000001', saveMode: 'submit_cleared' },
+            );
+            const s = await saveMatterRecord(
+              {
+                title: 'S1-09a Engagement Staff Matter',
+                clientId: 'O-000001',
+                practiceAreaId: 'work_type.employment_and_hr',
+                workTypeSubcategoryId: 'work_type.employment_and_hr_employment_contracts',
+                responsiblePartnerId: 'P-000001',
+                supervisingPartnerId: 'P-000001',
+                leadFeeEarnerId: 'P-000001',
+                teamMemberIds: ['P-000001'],
+                conflictCheckRecord: makeConflictRecord('P-000001', 'Rhian Morgan'),
+                riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+              },
+              { byId: 'P-000001', saveMode: 'submit_cleared' },
+            );
+            return { b: b.matter!, s: s.matter! };
+          },
+          { roles: ['partner'], mfaVerified: false },
+        );
+
+        await matterRepo.putMatter(
+          adminCtx,
+          {
+            ...created.s,
+            isStaffMatter: true,
+            restrictedAccessUserIds: ['P-000001'],
+          },
+          { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+        );
+
+        const enqBarrier = {
+          ...(await intakeRepo.listVisibleEnquiries(adminCtx, 'P-000001', { includeRestricted: true }))[0]!,
+          id: 'ENQ-S109A-ENG-B1',
+          convertedMatterId: created.b.id,
+          createdById: 'P-000002',
+          assignedToId: 'P-000002',
+          status: 'Declined' as const,
+        };
+        const enqStaff = {
+          ...enqBarrier,
+          id: 'ENQ-S109A-ENG-S1',
+          convertedMatterId: created.s.id,
+          createdById: 'P-000001',
+          assignedToId: 'P-000001',
+          status: 'Declined' as const,
+        };
+        await intakeRepo.putEnquiry(adminCtx, enqBarrier);
+        await intakeRepo.putEnquiry(adminCtx, enqStaff);
+
+        await barrierRepo.withTenantTransaction(adminCtx, async (tx) => {
+          await barrierRepo.createBarrierInTx(tx, adminCtx, {
+            name: 'S1-09a Eng Allow B1',
+            reason: 'Allow P-000001 and P-000002',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000038',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: created.b.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'allow' },
+            ],
+          });
+          await barrierRepo.createBarrierInTx(tx, adminCtx, {
+            name: 'S1-09a Eng Deny B2',
+            reason: 'Case C deny P-000002',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000038',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: created.b.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+          });
+        });
+
+        const barrierPdf = await runAsActionActor(
+          'P-000001',
+          () => createSignedEngagementPdfArtifact(created.b.id, 'P-000001', adminCtx),
+          { roles: ['partner'], mfaVerified: false },
+        );
+        const staffPdf = await runAsActionActor(
+          'P-000001',
+          () => createSignedEngagementPdfArtifact(created.s.id, 'P-000001', adminCtx),
+          { roles: ['partner'], mfaVerified: false },
+        );
+        expect(barrierPdf.ok && staffPdf.ok).toBe(true);
+        if (!barrierPdf.ok || !staffPdf.ok) return;
+
+        // Cases A (P-000006), B (P-000003), C (P-000002) denied NOT_FOUND on barrierMatter
+        for (const [actorId, roles] of [
+          ['P-000006', ['fee_earner']],
+          ['P-000003', ['risk_compliance', 'partner']],
+          ['P-000002', ['partner', 'fee_earner']],
+        ] as const) {
+          const denied = await runAsActionActor(
+            actorId,
+            () =>
+              Promise.all([
+                sendEngagementLetterAction({
+                  matterId: created.b.id,
+                  recipientEmail: 's109a-blocked@example.test',
+                }),
+                sendNonEngagementLetterAction({
+                  enquiryId: enqBarrier.id,
+                  recipientEmail: 's109a-blocked@example.test',
+                }),
+                recordEngagementLetterSignedAction({
+                  matterId: created.b.id,
+                  evidenceArtifactId: barrierPdf.artifact.id,
+                  status: 'Signed & returned',
+                }),
+              ]),
+            { roles, mfaVerified: false },
+          );
+          const [sendRes, nonEngRes, signedRes] = denied;
+          expect(sendRes).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+          expect(nonEngRes).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+          expect(signedRes).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+        }
+        expect(await engRepo.listDispatchesForMatter(adminCtx, created.b.id)).toHaveLength(0);
+        expect(await engRepo.listDispatchesForEnquiry(adminCtx, enqBarrier.id)).toHaveLength(0);
+
+        // Positive control: P-000001 succeeds on barrierMatter
+        const p1Send = await runAsActionActor(
+          'P-000001',
+          () =>
+            sendEngagementLetterAction({
+              matterId: created.b.id,
+              recipientEmail: 's109a-p1@example.test',
+            }),
+          { roles: ['partner'], mfaVerified: false },
+        );
+        expect(p1Send.ok).toBe(true);
+
+        // Case D: pre-barrier pure HR staffMatter allows P-000003 (matter:restricted:access), excludes P-000006
+        const p6Staff = await runAsActionActor(
+          'P-000006',
+          () =>
+            sendEngagementLetterAction({
+              matterId: created.s.id,
+              recipientEmail: 's109a-p6@example.test',
+            }),
+          { roles: ['fee_earner'], mfaVerified: false },
+        );
+        expect(p6Staff).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+        const p3StaffPre = await runAsActionActor(
+          'P-000003',
+          () =>
+            sendEngagementLetterAction({
+              matterId: created.s.id,
+              recipientEmail: 's109a-p3-pre@example.test',
+            }),
+          { roles: ['risk_compliance', 'partner'], mfaVerified: false },
+        );
+        expect(p3StaffPre.ok).toBe(true);
+
+        // Place barrier B3 on staffMatter -> P-000003 now receives NOT_FOUND while P-000001 retains access
+        await barrierRepo.withTenantTransaction(adminCtx, (tx) =>
+          barrierRepo.createBarrierInTx(tx, adminCtx, {
+            name: 'S1-09a Eng Staff Wall B3',
+            reason: 'Case D blocks P-000003 once barrier active',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000038',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: created.s.id }],
+            principals: [{ personId: 'P-000001', effect: 'allow' }],
+          }),
+        );
+
+        const p3StaffPost = await runAsActionActor(
+          'P-000003',
+          () =>
+            Promise.all([
+              sendEngagementLetterAction({
+                matterId: created.s.id,
+                recipientEmail: 's109a-p3-post@example.test',
+              }),
+              sendNonEngagementLetterAction({
+                enquiryId: enqStaff.id,
+                recipientEmail: 's109a-p3-post@example.test',
+              }),
+              recordEngagementLetterSignedAction({
+                matterId: created.s.id,
+                evidenceArtifactId: staffPdf.artifact.id,
+                status: 'Signed & returned',
+              }),
+            ]),
+          { roles: ['risk_compliance', 'partner'], mfaVerified: false },
+        );
+        expect(p3StaffPost[0]).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+        expect(p3StaffPost[1]).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+        expect(p3StaffPost[2]).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+        const p1StaffPost = await runAsActionActor(
+          'P-000001',
+          () =>
+            recordEngagementLetterSignedAction({
+              matterId: created.s.id,
+              evidenceArtifactId: staffPdf.artifact.id,
+              status: 'Signed & returned',
+            }),
+          { roles: ['partner'], mfaVerified: false },
+        );
+        expect(p1StaffPost.ok).toBe(true);
+      } finally {
+        setTestActorSession(null);
+        setActiveTenantConfigForTesting(null);
+        await barrierRepo.clearTenantData(adminCtx).catch(() => undefined);
+        await resetAllDemoData('P-000004', testDataResetContext());
+      }
+    }, 60_000);
+  });

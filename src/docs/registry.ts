@@ -25,6 +25,7 @@ import { engagementLettersArticle } from './articles/engagement-letters';
 import { financeDataAndPermissionsArticle } from './articles/finance-data-and-permissions';
 import { globalSearchArticle } from './articles/global-search';
 import { homeAndProfileScreensArticle } from './articles/home-and-profile-screens';
+import { informationBarriersArticle } from './articles/information-barriers';
 import { keyDatesAdministrationArticle } from './articles/key-dates-administration';
 import { keyDatesCalendarSyncArticle } from './articles/key-dates-calendar-sync';
 import { keyDatesExceptionsArticle } from './articles/key-dates-exceptions';
@@ -79,6 +80,7 @@ export const ARTICLES: DocArticle[] = [
   aiMatterExtractionArticle,
   mattersEnquiriesTasksNavigationArticle,
   globalSearchArticle,
+  informationBarriersArticle,
   registersEngineArticle,
   signOffQueueArticle,
   deploymentAndSecurityArticle,

@@ -13,6 +13,7 @@ import {
   type GlobalSearchEntityType,
   type GlobalSearchResponse,
   type IdentityVerificationOutcome,
+  type InformationBarrierStatus,
   type IntakeEvidenceArtifactRef,
   type MatterNumberingConfig,
   type MoneyOnAccountConfiguration,
@@ -224,6 +225,16 @@ import {
   getPmsRepository,
   resolveCurrentTenantContext,
 } from '@/platform/tenantRuntime';
+import {
+  createInformationBarrierRecord,
+  getInformationBarrierDetailForActor,
+  liftInformationBarrierRecord,
+  listInformationBarriersForActor,
+  updateInformationBarrierRecord,
+  type CreateInformationBarrierInput,
+  type LiftInformationBarrierInput,
+  type UpdateInformationBarrierInput,
+} from '@/server/informationBarrierServices';
 import { guardedAction } from '@/server/authorize';
 import { createVerifiedSessionActorFromEntraSession } from '@/server/entraAuth';
 import type { PermissionKey, RbacConfiguration } from '@/domain/rbac';
@@ -413,7 +424,7 @@ export async function saveMatterAction(
     expectedRowVersion?: number;
   } = {},
 ) {
-  return guardedAction('saveMatterAction', async ({ personId: byId }) => {
+  return guardedAction('saveMatterAction', async ({ personId: byId, mfaVerified }) => {
     const expectedRowVersion =
       opts.expectedRowVersion !== undefined
         ? opts.expectedRowVersion
@@ -439,6 +450,7 @@ export async function saveMatterAction(
       saveMode: opts.saveMode,
       expectedRowVersion,
       byId,
+      mfaVerified,
     });
     revalidateAll();
     return res;
@@ -477,11 +489,16 @@ export async function updateMatterConflictRecordAction(
   matterId: string,
   record: ConflictCheckRecordInput,
 ) {
-  return guardedAction('updateMatterConflictRecordAction', async ({ personId: byId }) => {
-    const res = await updateMatterConflictRecord(matterId, record, byId);
-    revalidateAll();
-    return res;
-  });
+  return guardedAction(
+    'updateMatterConflictRecordAction',
+    async ({ personId: byId, mfaVerified }) => {
+      const res = await updateMatterConflictRecord(matterId, record, byId, {
+        mfaVerified,
+      });
+      revalidateAll();
+      return res;
+    },
+  );
 }
 
 export async function saveLinkAction(input: {
@@ -884,20 +901,29 @@ export async function linkPmsRecordAction(
   onesquaredId: string,
   pmsCode: string,
 ) {
-  return guardedAction('linkPmsRecordAction', async ({ personId: byId, tenantContext }) => {
-    const partyRepo = getPartyRepository();
-    const matterRepo = getMatterRepository();
-    const recordExists =
-      entityType === 'employee'
-        ? Boolean(
-            (await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
-              ?.isEmployee,
-          )
-        : entityType === 'person'
-          ? Boolean(await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
-          : entityType === 'organisation'
-            ? Boolean(await partyRepo.getOrganisationById(tenantContext, onesquaredId))
-            : Boolean(await matterRepo.getMatterById(tenantContext, onesquaredId));
+  return guardedAction(
+    'linkPmsRecordAction',
+    async ({ personId: byId, tenantContext, permissions }) => {
+      const partyRepo = getPartyRepository();
+      const matterRepo = getMatterRepository();
+      const recordExists =
+        entityType === 'employee'
+          ? Boolean(
+              (await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
+                ?.isEmployee,
+            )
+          : entityType === 'person'
+            ? Boolean(await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
+            : entityType === 'organisation'
+              ? Boolean(await partyRepo.getOrganisationById(tenantContext, onesquaredId))
+              : Boolean(
+                  await matterRepo.getMatterById(tenantContext, onesquaredId, {
+                    viewerId: byId,
+                    hasRestrictedMatterAccess: permissions.permissions.has(
+                      'matter:restricted:access',
+                    ),
+                  }),
+                );
     if (!recordExists) {
       return buildActionDenied(
         'FORBIDDEN',
@@ -2595,6 +2621,77 @@ export async function saveMoneyOnAccountConfigAction(
         tenantCtx: actor.tenantContext,
       },
     );
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function listInformationBarriersAction(options?: {
+  readonly status?: InformationBarrierStatus | 'all';
+  readonly limit?: number;
+}) {
+  return guardedAction('listInformationBarriersAction', async (actor) =>
+    listInformationBarriersForActor(actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+      ...(options?.status !== undefined ? { status: options.status } : {}),
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    }),
+  );
+}
+
+export async function getInformationBarrierDetailAction(barrierId: string) {
+  return guardedAction('getInformationBarrierDetailAction', async (actor) =>
+    getInformationBarrierDetailForActor(barrierId, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    }),
+  );
+}
+
+export async function createInformationBarrierAction(
+  input: CreateInformationBarrierInput,
+) {
+  return guardedAction('createInformationBarrierAction', async (actor) => {
+    const rawSourceKind = (input as { readonly sourceKind?: unknown }).sourceKind;
+    const sanitizedInput: CreateInformationBarrierInput = {
+      name: input.name,
+      reason: input.reason,
+      approvedByPersonId: input.approvedByPersonId,
+      targets: input.targets,
+      principals: input.principals,
+      ...(rawSourceKind !== undefined ? { sourceKind: rawSourceKind } : {}),
+    } as CreateInformationBarrierInput;
+    const res = await createInformationBarrierRecord(sanitizedInput, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function updateInformationBarrierAction(
+  input: UpdateInformationBarrierInput,
+) {
+  return guardedAction('updateInformationBarrierAction', async (actor) => {
+    const res = await updateInformationBarrierRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function liftInformationBarrierAction(
+  input: LiftInformationBarrierInput,
+) {
+  return guardedAction('liftInformationBarrierAction', async (actor) => {
+    const res = await liftInformationBarrierRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
     revalidateAll();
     return res;
   });

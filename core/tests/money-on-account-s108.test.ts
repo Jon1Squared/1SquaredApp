@@ -7,6 +7,7 @@ import {
   TenantCatalogueRepository,
   TenantChasingRepository,
   TenantEvidenceArtifactRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
@@ -3794,6 +3795,220 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
       setTestActorSession(null);
       setActiveTenantConfigForTesting(null);
       await poolManager.closeAllPools();
+    }
+  }, 60_000);
+
+  it('S1-09a (ADR 0044) Cases A-D: MOA request, receipt, cancel, and PMS client-ledger match enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = makeVerifiedTenantCtx('not-a-law-firm', 'P-000001', ['partner', 'admin'], true);
+    const matterRepo = new TenantMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const { raw } = makeMoaTestConfig();
+    setActiveTenantConfigForTesting(raw, {});
+
+    try {
+      const matters = await runAsActionActor(
+        'P-000001',
+        async () => {
+          const b = await saveMatterRecord(
+            {
+              title: 'S1-09a MOA Barrier Matter',
+              clientId: 'O-000001',
+              practiceAreaId: 'work_type.real_estate_and_property',
+              workTypeSubcategoryId: 'work_type.real_estate_and_property_residential_conveyancing',
+              responsiblePartnerId: 'P-000002',
+              supervisingPartnerId: 'P-000002',
+              leadFeeEarnerId: 'P-000002',
+              teamMemberIds: ['P-000002'],
+              conflictCheckRecord: makeConflictRecord('P-000001', 'Rhian Morgan', 'Cleared'),
+              riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+            },
+            { byId: 'P-000001', saveMode: 'submit_cleared' },
+          );
+          const s = await saveMatterRecord(
+            {
+              title: 'S1-09a MOA Pure Staff Matter',
+              clientId: 'O-000001',
+              practiceAreaId: 'work_type.real_estate_and_property',
+              workTypeSubcategoryId: 'work_type.real_estate_and_property_residential_conveyancing',
+              responsiblePartnerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              leadFeeEarnerId: 'P-000001',
+              teamMemberIds: ['P-000001'],
+              isStaffMatter: true,
+              restrictedAccessUserIds: ['P-000001'],
+              conflictCheckRecord: makeConflictRecord('P-000001', 'Rhian Morgan', 'Cleared'),
+              riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+            },
+            { byId: 'P-000001', saveMode: 'submit_cleared' },
+          );
+          return { b: b.matter!, s: s.matter! };
+        },
+        { roles: ['partner'], mfaVerified: false },
+      );
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...matters.s,
+          isStaffMatter: true,
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      const bReq = await runAsActionActor(
+        'P-000001',
+        () =>
+          createAndSendMoneyOnAccountRequestAction({
+            matterId: matters.b.id,
+            requestedAmountPence: 50_000,
+            recipientEmail: 's109a-moa-b@example.test',
+            idempotencyKey: 's109a-moa-b',
+          }),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      expect(bReq.ok).toBe(true);
+      if (!bReq.ok) return;
+
+      const sReq = await runAsActionActor(
+        'P-000001',
+        () =>
+          createAndSendMoneyOnAccountRequestAction({
+            matterId: matters.s.id,
+            requestedAmountPence: 60_000,
+            recipientEmail: 's109a-moa-s@example.test',
+            idempotencyKey: 's109a-moa-s',
+          }),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      expect(sReq.ok).toBe(true);
+      if (!sReq.ok) return;
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a MOA Allow B1',
+          reason: 'Allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: matters.b.id }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a MOA Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: matters.b.id }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const assertDeniedForMatterAndRequest = async (
+        actorId: string,
+        roles: readonly string[],
+        matterId: string,
+        requestId: string,
+      ) => {
+        const attempts: Array<() => Promise<unknown>> = [
+          () =>
+            createAndSendMoneyOnAccountRequestAction({
+              matterId,
+              requestedAmountPence: 10_000,
+              idempotencyKey: `denied-${actorId}-${matterId}`,
+            }),
+          () =>
+            recordMoneyOnAccountReceiptAction({
+              requestId,
+              amountPence: 10_000,
+              receivedDate: '2026-11-27',
+            }),
+          () =>
+            cancelMoneyOnAccountRequestAction({
+              requestId,
+              reason: 'Blocked',
+            }),
+          () =>
+            matchPmsClientLedgerReceiptAction({
+              requestId,
+              pmsTransactionId: 'TX-NONEXISTENT',
+            }),
+        ];
+        for (const fn of attempts) {
+          const res = await runAsActionActor(actorId, fn, { roles, mfaVerified: false });
+          expect(res).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+        }
+      };
+
+      // Case A (P-000006), Case B (P-000003), Case C (P-000002 B1 allow + B2 deny)
+      await assertDeniedForMatterAndRequest('P-000006', ['fee_earner', 'finance'], matters.b.id, bReq.request.id);
+      await assertDeniedForMatterAndRequest('P-000003', ['risk_compliance', 'finance'], matters.b.id, bReq.request.id);
+      await assertDeniedForMatterAndRequest('P-000002', ['partner', 'finance'], matters.b.id, bReq.request.id);
+
+      // Positive control: P-000001 succeeds on barrierMatter
+      const p1Rcpt = await runAsActionActor(
+        'P-000001',
+        () =>
+          recordMoneyOnAccountReceiptAction({
+            requestId: bReq.request.id,
+            amountPence: 10_000,
+            receivedDate: '2026-11-27',
+          }),
+        { roles: ['partner', 'finance'], mfaVerified: false },
+      );
+      expect(p1Rcpt.ok).toBe(true);
+
+      // Case D: pre-barrier pure HR staffMatter excludes P-000006, allows P-000003 (matter:restricted:access)
+      await assertDeniedForMatterAndRequest('P-000006', ['fee_earner', 'finance'], matters.s.id, sReq.request.id);
+      const p3StaffRcptPre = await runAsActionActor(
+        'P-000003',
+        () =>
+          recordMoneyOnAccountReceiptAction({
+            requestId: sReq.request.id,
+            amountPence: 5_000,
+            receivedDate: '2026-11-27',
+          }),
+        { roles: ['risk_compliance', 'finance'], mfaVerified: false },
+      );
+      expect(p3StaffRcptPre.ok).toBe(true);
+
+      // Place barrier B3 (allow P-000001) on staffMatter -> P-000003 now receives NOT_FOUND
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a MOA Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: matters.s.id }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+      await assertDeniedForMatterAndRequest('P-000003', ['risk_compliance', 'finance'], matters.s.id, sReq.request.id);
+
+      const p1StaffRcptPost = await runAsActionActor(
+        'P-000001',
+        () =>
+          recordMoneyOnAccountReceiptAction({
+            requestId: sReq.request.id,
+            amountPence: 5_000,
+            receivedDate: '2026-11-27',
+          }),
+        { roles: ['partner', 'finance'], mfaVerified: false },
+      );
+      expect(p1StaffRcptPost.ok).toBe(true);
+    } finally {
+      setTestActorSession(null);
+      setActiveTenantConfigForTesting(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext());
     }
   }, 60_000);
 });

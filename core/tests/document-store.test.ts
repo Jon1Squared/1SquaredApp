@@ -35,6 +35,7 @@ import {
   SHAREPOINT_ROLE_MAPPING,
   SharePointDocumentStoreProvider,
   TenantDocumentStoreRepository,
+  TenantInformationBarrierRepository,
   TenantMigrationRunner,
   TenantScopedEncryptedTokenCache,
   applyTemplateAdditionsToOpenMattersJob,
@@ -122,6 +123,7 @@ import {
   saveAdminDocumentStoreConfiguration,
   setBeforeMatterDocumentsCloseHookForTesting,
   syncMatterLifecycleOnSaveSync,
+  syncMatterLifecycleToDocumentStore,
   testAdminDocumentStoreConnection,
   uploadMatterStoreDocument,
 } from '@/server/documentStoreServices';
@@ -691,6 +693,43 @@ describe('External Document Store Integration (Sections 1–14)', () => {
         ),
       ).toBe(true);
 
+      // 3b. ADR 0044 Rule D -> Rule A: restricted matter omits team members excluded from non-empty restrictedAccessUserIds
+      const restrictedTeamSubsetPlan = compileMatterFolderPermissions({
+        accessConfig,
+        storeId,
+        subject: makeMatterSubject({
+          isRestricted: true,
+          restrictedAccessUserIds: ['user-1'],
+          matterTeamMemberIds: ['user-1', 'user-2'],
+        }),
+        resolveUserEntraObjectId: resolveUser,
+      });
+      expect(restrictedTeamSubsetPlan.grants.some((g) => g.principal.entraObjectId === 'oid-user-1')).toBe(true);
+      expect(restrictedTeamSubsetPlan.grants.some((g) => g.principal.entraObjectId === 'oid-user-2')).toBe(false);
+
+      // 3c. ADR 0019 §5 / Decision 10: active information barrier omits grp-risk-oversight AND unallowed team members
+      const barrierPlan = compileMatterFolderPermissions({
+        accessConfig,
+        storeId,
+        subject: makeMatterSubject({
+          hasActiveInformationBarrier: true,
+          barrierEffectiveAllowedUserIds: ['user-1'],
+          matterTeamMemberIds: ['user-1', 'user-2'],
+        }),
+        resolveUserEntraObjectId: resolveUser,
+      });
+      expect(barrierPlan.inherit).toBe(false);
+      expect(barrierPlan.reason).toBe('information_barrier');
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'grp-dept-prop')).toBe(false);
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'grp-team-res')).toBe(false);
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'grp-risk-oversight')).toBe(false);
+      expect(barrierPlan.grants.some((g) => g.principal.entraObjectId === 'oid-user-2')).toBe(false);
+      expect(
+        barrierPlan.grants.some(
+          (g) => g.principal.entraObjectId === 'oid-user-1' && g.level === 'edit',
+        ),
+      ).toBe(true);
+
       // 4. Closed matter -> downgrades write access to 'read'
       const closedPlan = compileMatterFolderPermissions({
         accessConfig,
@@ -1116,6 +1155,62 @@ describe('External Document Store Integration (Sections 1–14)', () => {
         ),
       ).rejects.toMatchObject({ code: 'access_denied' });
 
+      expect(registry.getMockBackend().getCallLog()).toHaveLength(0);
+
+      // Decision 10: matter:restricted:access does NOT bypass an active information barrier
+      registry.getMockBackend().clearCallLog();
+      await expect(
+        executeUserMatterDocumentOperation(
+          {
+            ctx,
+            requiredPermission: 'document:view',
+            grantedPermissions: ['document:view', 'matter:restricted:access'],
+            matterId: 'M-1001',
+            canAccessMatterIn1Squared: true,
+            hasActiveInformationBarrier: true,
+            isUserOnRestrictedAllowlist: false,
+            storeId: 'alpha-sp-primary',
+            libraryId: 'lib-matters',
+            location: {
+              id: 'loc-m1001',
+              tenantId: 'firm-alpha',
+              matterId: 'M-1001',
+              storeId: 'alpha-sp-primary',
+              libraryId: 'lib-matters',
+              providerSiteId: 'site-alpha-001',
+              providerDriveId: 'drive-alpha-matters',
+              providerFolderItemId: 'root',
+              relativePath: 'PROP/RES/NALF-2026-1001',
+              webUrl: 'https://contoso.sharepoint.com',
+              provisioningStatus: 'provisioned',
+              linkMode: 'provisioned',
+              routingMismatchNote: null,
+              hasUniquePermissions: false,
+              uniqueScopeCount: 0,
+              intendedGrants: [],
+              folderItemMap: {},
+              templateId: 'default',
+              templateVersion: 1,
+              lastJobId: null,
+              lastErrorCode: null,
+              lastErrorMessage: null,
+              provisionedAt: '2026-11-01T00:00:00Z',
+              updatedAt: '2026-11-01T00:00:00Z',
+            } satisfies MatterDocumentLocationRecord,
+            verifyItemInMatterTree: async () => true,
+            auditAction: 'document:listed',
+            repository: repo,
+          },
+          async (userCtx) =>
+            provider.listItems(userCtx, {
+              storeId: 'alpha-sp-primary',
+              libraryId: 'lib-matters',
+              siteId: 'site-alpha-001',
+              driveId: 'drive-alpha-matters',
+              folderItemId: 'root',
+            }),
+        ),
+      ).rejects.toMatchObject({ code: 'access_denied' });
       expect(registry.getMockBackend().getCallLog()).toHaveLength(0);
     });
 
@@ -4125,7 +4220,9 @@ describe('External Document Store Integration (Sections 1–14)', () => {
         expect(barrierRes.matter?.hasEthicalWall).toBe(true);
 
         // R136 (a2): updateMatterConflictRecord also requires canPersonAccessMatter even when the user holds matter:edit (P-000006 is a fee earner with matter:edit who is outside openMatter's ethical wall)
-        expect(barrierRes.matter?.restrictedAccessUserIds).not.toContain('P-000006');
+        expect(barrierRes.matter?.restrictedAccessUserIds ?? []).not.toContain(
+          'P-000006',
+        );
         const matterEditButNotOnRestrictedMatterRes = await runAsStoreEmployee(
           'P-000006',
           async () =>
@@ -4285,6 +4382,255 @@ describe('External Document Store Integration (Sections 1–14)', () => {
         );
         expect(newBarrierRes.matter?.hasEthicalWall).toBe(true);
       } finally {
+        await resetAllDemoData('P-000001', testDataResetContext());
+        resetDocumentStoreSingletonsForTesting();
+      }
+    });
+
+    it('S1-09a (ADR 0044) Decision 10 (ADR 0019 §5), Cases A-D (#20), and #31 Admin dashboard filtering: SharePoint folder permissions omit oversight groups and unallowed team members on barriered matters while hiding barriered items with hiddenRestrictedCount', async () => {
+      await resetAllDemoData('P-000001', testDataResetContext());
+      resetDocumentStoreSingletonsForTesting();
+      const barrierRepo = new TenantInformationBarrierRepository();
+      const ctx = testTenantCtx('P-000001');
+      await barrierRepo.clearTenantData(ctx);
+
+      const store = loadCommittedSeedStore();
+      const { asEmployee } = registerStoreEmployeeSessionsForTest(store);
+
+      try {
+        const baseAdmin = store.people.find((p) => p.id === 'P-000004')!;
+        const pureAdmin: typeof baseAdmin = {
+          ...structuredClone(baseAdmin),
+          id: 'P-PURE-ADMIN-SP',
+          firstName: 'Pure',
+          surname: 'AdminSharePoint',
+          roles: ['admin'],
+          appRole: 'admin' as const,
+          employeeRoleId: 'employee_role.system_administrator',
+          entraObjectId: '00000000-0000-4000-8000-980000000004',
+          emails: [
+            {
+              id: 'em-pure-admin-sp',
+              typeId: 'email_type.work',
+              address: 'pure.admin.sp@notalawfirm.example',
+              isPrimary: true,
+              active: true,
+            },
+          ],
+          permissionOverrides: undefined,
+        };
+        await getPartyRepository().putPerson(ctx, pureAdmin);
+
+        const mBarrier = structuredClone(store.matters.find((m) => m.id === 'M-000001')!);
+        mBarrier.isStaffMatter = false;
+        mBarrier.hasEthicalWall = false;
+        mBarrier.responsiblePartnerId = 'P-000001';
+        mBarrier.supervisingPartnerId = 'P-000006';
+        mBarrier.leadFeeEarnerId = 'P-000006';
+        mBarrier.teamMemberIds = ['P-000001', 'P-000006'];
+        mBarrier.restrictedAccessUserIds = [];
+        await getMatterRepository().putMatter(ctx, mBarrier, {
+          expectedRowVersion: null,
+          sqlRestrictedAccessUserIds: [],
+        });
+
+        const mStaff = structuredClone(store.matters.find((m) => m.id === 'M-000002')!);
+        mStaff.isStaffMatter = true;
+        mStaff.hasEthicalWall = false;
+        mStaff.responsiblePartnerId = 'P-000001';
+        mStaff.supervisingPartnerId = 'P-000001';
+        mStaff.leadFeeEarnerId = 'P-000001';
+        mStaff.teamMemberIds = ['P-000001'];
+        mStaff.restrictedAccessUserIds = ['P-000001'];
+        await getMatterRepository().putMatter(ctx, mStaff, {
+          expectedRowVersion: null,
+          sqlRestrictedAccessUserIds: ['P-000001'],
+        });
+
+        // Overlapping B1 (allow P1, P2) + B2 (allow P1, deny P2) on M-000001
+        await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+          await barrierRepo.createBarrierInTx(tx, ctx, {
+            name: 'SharePoint Barrier B1',
+            reason: 'Allow P1 and P2',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000003',
+            approvedByPersonId: 'P-000003',
+            targets: [{ targetType: 'matter', targetId: mBarrier.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'allow' },
+            ],
+          });
+          await barrierRepo.createBarrierInTx(tx, ctx, {
+            name: 'SharePoint Barrier B2',
+            reason: 'Deny P2 while preserving P1',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000003',
+            approvedByPersonId: 'P-000003',
+            targets: [{ targetType: 'matter', targetId: mBarrier.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+          });
+        });
+
+        // Provision BOTH matters and inspect MockSharePointGraphBackend permissions
+        const provBarrier = await asEmployee('P-000001', () =>
+          ensureMatterDocumentStoreProvisioned(mBarrier.id, 'P-000001'),
+        );
+        const provStaff = await asEmployee('P-000001', () =>
+          ensureMatterDocumentStoreProvisioned(mStaff.id, 'P-000001'),
+        );
+        const locBarrier = provBarrier.locations[0]!;
+        const locStaff = provStaff.locations[0]!;
+        const mockBackend = getRegistrySingleton().getMockBackend();
+
+        // Decision 10 (ADR 0019 §5) on mBarrier: zero group grants (oversight or dept/team), ONLY P-000001 user grant (omits P-000006 team member & P-000002 denied)
+        const spBarrierFolder = mockBackend.getItemOrThrow(
+          locBarrier.tenantId,
+          locBarrier.providerSiteId,
+          locBarrier.providerDriveId,
+          locBarrier.providerFolderItemId,
+        ).item;
+        expect(spBarrierFolder.inheritsFromParent).toBe(false);
+        expect(
+          spBarrierFolder.directGrants.some((g) => g.principal.principalType === 'group'),
+        ).toBe(false);
+        expect(
+          spBarrierFolder.directGrants.map((g) => g.principal.internalId),
+        ).toEqual(['P-000001']);
+
+        // ADR 0014 on pure HR mStaff pre-B3: retains oversight Entra group ('...0104') + P-000001
+        const spStaffFolderPre = mockBackend.getItemOrThrow(
+          locStaff.tenantId,
+          locStaff.providerSiteId,
+          locStaff.providerDriveId,
+          locStaff.providerFolderItemId,
+        ).item;
+        expect(spStaffFolderPre.inheritsFromParent).toBe(false);
+        expect(
+          spStaffFolderPre.directGrants.some(
+            (g) =>
+              g.principal.principalType === 'group' &&
+              g.principal.entraObjectId === '00000000-0000-0000-0000-000000000104',
+          ),
+        ).toBe(true);
+        expect(
+          spStaffFolderPre.directGrants.some(
+            (g) => g.principal.principalType === 'user' && g.principal.internalId === 'P-000001',
+          ),
+        ).toBe(true);
+
+        // #20 browseMatterDocumentStoreFolder across Cases A-D
+        const okBarrierBrowse = await asEmployee('P-000001', () =>
+          browseMatterDocumentStoreFolder({ matterId: mBarrier.id, userId: 'P-000001' }),
+        );
+        expect(okBarrierBrowse.errorCode).toBeUndefined();
+        expect(okBarrierBrowse.activeLocation?.id).toBe(locBarrier.id);
+
+        for (const blockedPid of ['P-000006', 'P-000003', 'P-000002'] as const) {
+          const deniedBrowse = await asEmployee(blockedPid, () =>
+            browseMatterDocumentStoreFolder({ matterId: mBarrier.id, userId: blockedPid }),
+          );
+          expect(deniedBrowse.errorCode, blockedPid).toBe('access_denied');
+          expect(deniedBrowse.locations, blockedPid).toEqual([]);
+          expect(deniedBrowse.activeLocation, blockedPid).toBeNull();
+          expect(deniedBrowse.jobs, blockedPid).toEqual([]);
+        }
+
+        // Case D pre-barrier on mStaff: P-000003 (matter:restricted:access) allowed, P-000006 denied
+        const staffPreP3 = await asEmployee('P-000003', () =>
+          browseMatterDocumentStoreFolder({ matterId: mStaff.id, userId: 'P-000003' }),
+        );
+        expect(staffPreP3.errorCode).toBeUndefined();
+        expect(staffPreP3.activeLocation?.id).toBe(locStaff.id);
+        const staffPreP6 = await asEmployee('P-000006', () =>
+          browseMatterDocumentStoreFolder({ matterId: mStaff.id, userId: 'P-000006' }),
+        );
+        expect(staffPreP6.errorCode).toBe('access_denied');
+
+        // #31 getDocumentStoresAdminDashboard filters barriered & unpermitted staff matters and increments hiddenRestrictedCount
+        const pureAdminSession = verifySignedEntraSessionCookie(
+          createSignedEntraSessionCookie({
+            personId: pureAdmin.id,
+            tenantId: 'not-a-law-firm',
+            oid: pureAdmin.entraObjectId!,
+            tid: '11111111-2222-3333-4444-000000000000',
+            sub: pureAdmin.id,
+            email: pureAdmin.emails[0]!.address,
+            displayName: 'Pure AdminSharePoint',
+            entraRoles: ['admin'],
+            mappedRoles: ['admin'],
+            entraGroups: [],
+            mfaVerified: true,
+            amr: ['pwd', 'mfa'],
+            authenticatedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          }),
+        )!;
+        const adminDash = await runWithActiveActorSession(
+          {
+            personId: pureAdmin.id,
+            tenantId: 'not-a-law-firm',
+            tokenRoles: ['admin'],
+            mfaVerified: true,
+            expiresAtMs: Date.parse(pureAdminSession.expiresAt),
+            verifiedSession: pureAdminSession,
+          },
+          () =>
+            getDocumentStoresAdminDashboard(pureAdmin.id, {
+              session: pureAdminSession,
+              mfaVerified: true,
+            }),
+        );
+        expect(adminDash.hiddenRestrictedCount).toBeGreaterThanOrEqual(1);
+        expect(adminDash.reconciliationFindings.some((f) => f.matterId === mBarrier.id)).toBe(false);
+        expect(adminDash.recentJobs.some((j) => j.matterId === mBarrier.id)).toBe(false);
+        expect(adminDash.recentAuditEvents.some((e) => e.matterId === mBarrier.id)).toBe(false);
+
+        // Case D post-B3: place B3 (allow P-000001) on mStaff & sync -> oversight Entra groups dropped + P-000003 denied!
+        await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.createBarrierInTx(tx, ctx, {
+            name: 'SharePoint Staff Barrier B3',
+            reason: 'Place active barrier on HR staff matter',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000003',
+            approvedByPersonId: 'P-000003',
+            targets: [{ targetType: 'matter', targetId: mStaff.id }],
+            principals: [{ personId: 'P-000001', effect: 'allow' }],
+          }),
+        );
+        await asEmployee('P-000001', () =>
+          syncMatterLifecycleToDocumentStore({
+            matterId: mStaff.id,
+            event: 'updated',
+            userId: 'P-000001',
+          }),
+        );
+
+        const spStaffFolderPost = mockBackend.getItemOrThrow(
+          locStaff.tenantId,
+          locStaff.providerSiteId,
+          locStaff.providerDriveId,
+          locStaff.providerFolderItemId,
+        ).item;
+        expect(spStaffFolderPost.inheritsFromParent).toBe(false);
+        expect(
+          spStaffFolderPost.directGrants.some((g) => g.principal.principalType === 'group'),
+        ).toBe(false);
+        expect(
+          spStaffFolderPost.directGrants.map((g) => g.principal.internalId),
+        ).toEqual(['P-000001']);
+
+        const staffPostP3 = await asEmployee('P-000003', () =>
+          browseMatterDocumentStoreFolder({ matterId: mStaff.id, userId: 'P-000003' }),
+        );
+        expect(staffPostP3.errorCode).toBe('access_denied');
+        expect(staffPostP3.locations).toEqual([]);
+      } finally {
+        setTestEntraSessionOverride(undefined);
+        await barrierRepo.clearTenantData(ctx).catch(() => undefined);
         await resetAllDemoData('P-000001', testDataResetContext());
         resetDocumentStoreSingletonsForTesting();
       }

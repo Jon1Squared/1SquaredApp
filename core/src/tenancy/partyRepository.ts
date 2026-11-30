@@ -5637,6 +5637,27 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
   public async clearTenantData(ctx: TenantContext): Promise<void> {
     await this.withTenantTransaction(ctx, async (tx) => {
+      const barrierTblRes = await tx.query<{ reg: string | null }>(
+        "SELECT to_regclass('public.information_barriers')::text AS reg",
+      );
+      if (barrierTblRes.rows[0]?.reg) {
+        await tx.query(
+          'DELETE FROM public.information_barrier_principals WHERE tenant_id = $1',
+          [ctx.tenantId],
+        );
+        await tx.query(
+          'DELETE FROM public.information_barrier_targets WHERE tenant_id = $1',
+          [ctx.tenantId],
+        );
+        await tx.query(
+          'DELETE FROM public.information_barriers WHERE tenant_id = $1',
+          [ctx.tenantId],
+        );
+        await tx.query(
+          "DELETE FROM public.tenant_record_sequences WHERE tenant_id = $1 AND counter_key = 'BAR'",
+          [ctx.tenantId],
+        );
+      }
       await tx.query('DELETE FROM public.merge_history WHERE tenant_id = $1', [
         ctx.tenantId,
       ]);

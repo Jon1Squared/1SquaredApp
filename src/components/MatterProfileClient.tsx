@@ -450,8 +450,12 @@ export function MatterProfileClient({
   const [noteText, setNoteText] = useState('');
   const [savingNote, setSavingNote] = useState(false);
   const [liftOpen, setLiftOpen] = useState(false);
+  const canLiftEthicalWall =
+    userPermissions.includes('barrier:manage') && Boolean(matter.hasEthicalWall);
+  const canLiftStaffMatter = canLiftRestriction && Boolean(matter.isStaffMatter);
+  const canLiftAnyRestriction = canLiftEthicalWall || canLiftStaffMatter;
   const [liftType, setLiftType] = useState<'ethical_wall' | 'staff_matter'>(
-    matter.hasEthicalWall ? 'ethical_wall' : 'staff_matter',
+    canLiftEthicalWall ? 'ethical_wall' : 'staff_matter',
   );
   const [liftReason, setLiftReason] = useState('');
   const [liftingRestriction, setLiftingRestriction] = useState(false);
@@ -1368,6 +1372,9 @@ export function MatterProfileClient({
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h1>{matter.title}</h1>
             <StatusPill label={statusPillLabel} tone={statusPillTone} />
+            {matter.hasEthicalWall ? (
+              <StatusPill label="Information barrier" tone="warning" />
+            ) : null}
           </div>
 
           <div className="summary-line" style={{ marginTop: 8 }}>
@@ -1406,12 +1413,12 @@ export function MatterProfileClient({
             <FileText size={16} />
             <span>Generate document</span>
           </button>
-          {canLiftRestriction && (matter.isStaffMatter || matter.hasEthicalWall) ? (
+          {canLiftAnyRestriction ? (
             <button
               type="button"
               className="btn btn--secondary"
               onClick={() => {
-                setLiftType(matter.hasEthicalWall ? 'ethical_wall' : 'staff_matter');
+                setLiftType(canLiftEthicalWall ? 'ethical_wall' : 'staff_matter');
                 setLiftError(null);
                 setLiftOpen((o) => !o);
               }}
@@ -1546,7 +1553,7 @@ export function MatterProfileClient({
       ) : null}
 
       {/* Lift Restriction Drawer */}
-      {liftOpen && canLiftRestriction && (matter.isStaffMatter || matter.hasEthicalWall) ? (
+      {liftOpen && canLiftAnyRestriction ? (
         <div
           className="home-panel"
           style={{ padding: '18px 22px', marginBottom: 22 }}
@@ -1554,7 +1561,7 @@ export function MatterProfileClient({
           <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 8 }}>
             Lift matter restriction
           </div>
-          {matter.isStaffMatter && matter.hasEthicalWall ? (
+          {canLiftStaffMatter && canLiftEthicalWall ? (
             <div style={{ marginBottom: 10 }}>
               <label className="field-label" htmlFor="lift-restriction-type">
                 Restriction to lift
@@ -1585,6 +1592,11 @@ export function MatterProfileClient({
             onChange={(e) => setLiftReason(e.target.value)}
             style={{ marginTop: 6, marginBottom: 10 }}
           />
+          {liftType === 'ethical_wall' ? (
+            <p className="muted" style={{ fontSize: 12, marginTop: -4, marginBottom: 10 }}>
+              Do not include confidential client or party names in the lift reason.
+            </p>
+          ) : null}
           {liftError ? (
             <div
               role="alert"
@@ -4370,6 +4382,26 @@ export function MatterProfileClient({
                                         : 'Declined'}
                                   </strong>
                                   {m.reviewerNote ? ` — ${m.reviewerNote}` : ''}
+                                  {userPermissions.includes('barrier:manage') &&
+                                  m.reviewerDecision === 'approve_with_conditions' &&
+                                  m.reviewerConditionType === 'information_barrier' &&
+                                  (m.barrierName ||
+                                    m.barrierApprovedByPersonId ||
+                                    (m.barrierAllowPersonIds?.length ?? 0) > 0 ||
+                                    (m.barrierDenyPersonIds?.length ?? 0) > 0) ? (
+                                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                                      {[
+                                        m.barrierName ? `Barrier: ${m.barrierName}` : null,
+                                        m.barrierApprovedByPersonId
+                                          ? `Approver: ${nameMap.get(m.barrierApprovedByPersonId) ?? m.barrierApprovedByPersonId}`
+                                          : null,
+                                        `Allow-list: ${m.barrierAllowPersonIds?.length ?? 0}`,
+                                        `Deny-list: ${m.barrierDenyPersonIds?.length ?? 0}`,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  ) : null}
                                 </div>
                               ) : null}
                             </div>

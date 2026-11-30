@@ -6,7 +6,7 @@ export const financeDataAndPermissionsArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'Which roles can view matter-level and firm-wide Practice Management System (PMS) finance figures, how unlinked and restricted matters are handled, how credit-control actions are gated, and how quotes, matter costs, and PMS figures reconcile to the exact penny.',
-  updated: '2026-11-27',
+  updated: '2026-11-30',
   body: `
 1Squared delivers Practice Management System (PMS) financial figures through dedicated, permission-checked views backed by your firm’s isolated database. Each firm’s database stores its own PMS extract datasets, credit-control history, and record links separately from every other firm; your 1Squared support contact can provide technical notes on the import tool. Financial figures are never loaded on unrelated pages or in the shared navigation bar, which checks only whether you hold permission to view firm finance, matter finance, or credit-control features.
 
@@ -34,8 +34,8 @@ Roles holding \`finance:view_matter\` without \`finance:view\` (\`fee_earner\`, 
 
 Restricted 1Squared matters checked by \`canPersonAccessMatter\` (\`src/server/rbacRuntime.ts\`) and \`canAccessMatter\` (\`@platform/core\`) are:
 
-- **Staff matters (\`isStaffMatter\`)**: visible only to users listed in \`restrictedAccessUserIds\` when populated (falling back to named participants only when \`restrictedAccessUserIds\` is empty), plus users holding \`matter:restricted:access\` when permitted by policy.
-- **Ethical walls (\`hasEthicalWall\`)**: visible only to users listed in \`restrictedAccessUserIds\` when populated (falling back to named participants only when \`restrictedAccessUserIds\` is empty), plus users holding \`matter:restricted:access\`. When \`restrictedAccessUserIds\` is populated on a staff or ethical-wall matter, a team member on \`teamMemberIds\` who is omitted from \`restrictedAccessUserIds\` is excluded from \`getMatterFinanceRows\`, \`getMatterPmsViewBundle\`, and all matter-level finance views (\`R546\`).
+- **Staff matters**: visible only to users listed in the matter's explicit allow-list when populated (falling back to named participants only when the allow-list is empty), plus senior oversight staff when no active information barrier applies.
+- **Active information barriers & ethical walls**: when an active information barrier protects a matter, senior oversight does **not** bypass the barrier. Only colleagues allowed by the barrier's strict allow/deny rules see the matter, its finance tabs, client financial bundles, and firm-wide financial roll-ups; any team member or relationship partner outside the allow-list (or anyone explicitly denied) is excluded from all matter-level and firm-wide finance views. When an administrator opens **Administration → PMS links**, links to restricted or barriered matters hidden from that administrator are replaced by a single masked summary line (*"N records linked to matters you can't see"*), without exposing matter IDs, numbers, or titles. See [Information barriers & ethical walls](/docs/information-barriers).
 
 When a user cannot access a restricted matter, all time entries, invoices, aged-debt balances, payments, disbursements, and client-account rows belonging to that matter are excluded before calculating:
 

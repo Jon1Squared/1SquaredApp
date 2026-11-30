@@ -68,6 +68,7 @@ import {
   type TemplateUsageReportResult,
   type TenantConfiguration,
   type TenantContext,
+  type ViewerBarrierContext,
 } from '@platform/core';
 import {
   buildDocumentActorFromPerson,
@@ -101,6 +102,7 @@ import {
   resolveVerifiedTenantConfiguration,
   getCatalogueRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getMatterRepository,
   getPartyRepository,
   isNonLiveDemoEnvironment,
@@ -1042,6 +1044,12 @@ export async function getDocumentGenerationSnapshotForUser(
     const mattersById = new Map(
       referencedMatters.map((m) => [m.id, toMatterAccessSubject(m)!]),
     );
+    const snapshotBarrierContext: ViewerBarrierContext =
+      await getInformationBarrierRepository().listBarrierContextForTargets(
+        ctx,
+        actor.id,
+        { matterIds: referencedMatterIds },
+      );
 
     const linksByDocId = new Map<string, DocumentLinkRecord[]>();
     for (const link of allLinks) {
@@ -1055,18 +1063,35 @@ export async function getDocumentGenerationSnapshotForUser(
 
     accessibleDocs = allDocs.filter((doc) => {
       const linkedMatters = [];
-      if (doc.primaryMatterId && mattersById.has(doc.primaryMatterId)) {
-        linkedMatters.push(mattersById.get(doc.primaryMatterId)!);
+      let missingReferencedMatter = false;
+      if (doc.primaryMatterId) {
+        const m = mattersById.get(doc.primaryMatterId);
+        if (!m) {
+          missingReferencedMatter = true;
+        } else {
+          linkedMatters.push(m);
+        }
       }
       for (const l of linksByDocId.get(doc.id) ?? []) {
-        if (l.entityType === 'matter' && mattersById.has(l.entityId)) {
-          const m = mattersById.get(l.entityId)!;
-          if (!linkedMatters.some((x) => x.id === m.id)) {
+        if (l.entityType === 'matter') {
+          const m = mattersById.get(l.entityId);
+          if (!m) {
+            missingReferencedMatter = true;
+          } else if (!linkedMatters.some((x) => x.id === m.id)) {
             linkedMatters.push(m);
           }
         }
       }
-      return canActorAccessGeneratedDocument(actor, doc, linkedMatters, config);
+      if (missingReferencedMatter) {
+        return false;
+      }
+      return canActorAccessGeneratedDocument(
+        actor,
+        doc,
+        linkedMatters,
+        config,
+        snapshotBarrierContext,
+      );
     });
 
     const accessibleDocIds = new Set(accessibleDocs.map((d) => d.id));
@@ -1521,13 +1546,25 @@ export async function previewTemplateService(
   const pdfConverter = selectDocumentPdfConverter(config, {
     converterUrl: process.env.DOC_CONVERTER_URL,
   });
+  const previewBarrierContext =
+    await getInformationBarrierRepository().listBarrierContextForTargets(
+      ctx,
+      user.id,
+      { matterIds: matters.map((m) => m.id) },
+    );
 
   const accessibleMatters = matters.filter((m) =>
-    canPersonAccessMatter(m, user.id, user, {
-      allPeople: people,
-      teams,
-      config,
-    }),
+    canPersonAccessMatter(
+      m,
+      user.id,
+      user,
+      {
+        allPeople: people,
+        teams,
+        config,
+      },
+      previewBarrierContext,
+    ),
   );
   if (input.matterId) {
     const requestedMatter = accessibleMatters.find(
@@ -1577,6 +1614,7 @@ export async function previewTemplateService(
     config,
     versionId: input.versionId,
     resolutionContext,
+    barrierContext: previewBarrierContext,
     matterAccessSubject: matter ? toMatterAccessSubject(matter) : null,
     outputFormat: input.outputFormat,
   });
@@ -1690,6 +1728,13 @@ export async function generateDocumentService(
     },
   });
 
+  const generateBarrierContext =
+    await getInformationBarrierRepository().listBarrierContextForTargets(
+      ctx,
+      user.id,
+      { matterIds: matter ? [matter.id] : [] },
+    );
+
   let res;
   try {
     res = await repo.withTenantTransaction(ctx, async () => {
@@ -1715,6 +1760,7 @@ export async function generateDocumentService(
         teamId: userTeam?.name ?? null,
         outputFormat: input.outputFormat,
         resolutionContext,
+        barrierContext: generateBarrierContext,
       });
 
       if (generated.status === 'generated' && generated.document) {
@@ -1735,10 +1781,16 @@ export async function generateDocumentService(
         if (
           matter &&
           generated.document.documentType === CLIENT_CARE_DOCUMENT_TYPE &&
-          canPersonAccessMatter(matter, user.id, user, {
-            allPeople: people,
-            teams,
-          }) &&
+          canPersonAccessMatter(
+            matter,
+            user.id,
+            user,
+            {
+              allPeople: people,
+              teams,
+            },
+            generateBarrierContext,
+          ) &&
           hasPersonPermission(user, 'matter:edit', {
             allPeople: people,
             teams,
@@ -1833,6 +1885,11 @@ export async function downloadGeneratedDocumentService(
         )
       : [];
   const referencedMattersById = new Map(referencedMatters.map((m) => [m.id, m]));
+  if (linkedMatterIds.some((id) => !referencedMattersById.has(id))) {
+    throw new Error(
+      'DOCUMENT_ACCESS_DENIED: You do not have permission to view or download this document.',
+    );
+  }
 
   const linkedMatters = [];
   if (doc.primaryMatterId) {
@@ -1848,7 +1905,22 @@ export async function downloadGeneratedDocumentService(
     }
   }
 
-  if (!canActorAccessGeneratedDocument(actor, doc, linkedMatters, config)) {
+  const downloadBarrierContext =
+    await getInformationBarrierRepository().listBarrierContextForTargets(
+      ctx,
+      actor.id,
+      { matterIds: linkedMatterIds },
+    );
+
+  if (
+    !canActorAccessGeneratedDocument(
+      actor,
+      doc,
+      linkedMatters,
+      config,
+      downloadBarrierContext,
+    )
+  ) {
     throw new Error(
       'DOCUMENT_ACCESS_DENIED: You do not have permission to view or download this document.',
     );
@@ -1900,6 +1972,12 @@ export async function deleteGeneratedDocumentService(
           { includeRestricted: true },
         )
       : [];
+  const deleteBarrierContext =
+    await getInformationBarrierRepository().listBarrierContextForTargets(
+      ctx,
+      actor.id,
+      { matterIds: referencedMatterIds },
+    );
 
   return repo.withTenantTransaction(ctx, async () => {
     const deleted = await deleteGeneratedDocument({
@@ -1909,6 +1987,7 @@ export async function deleteGeneratedDocumentService(
       actor,
       config,
       documentId,
+      barrierContext: deleteBarrierContext,
       resolveMatterSubject: (matterId) => {
         const m = referencedMatters.find((x) => x.id === matterId);
         return m ? toMatterAccessSubject(m) : null;
