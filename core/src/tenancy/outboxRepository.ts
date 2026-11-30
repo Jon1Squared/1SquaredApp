@@ -260,6 +260,14 @@ function normalizeDistinctStringArray(raw: unknown): string[] {
   return Array.from(seen);
 }
 
+export function isInternalOutboxTemplateKey(templateKey: string): boolean {
+  const normalized = templateKey.trim().toLowerCase();
+  return (
+    normalized.startsWith('notification.') ||
+    normalized.startsWith('notification-digest-')
+  );
+}
+
 function mapOutboxRow(row: DbEmailOutboxRow): EmailOutboxRecord {
   const relatedMatterIds =
     row.related_matter_ids_json !== null &&
@@ -405,6 +413,7 @@ interface DbTeamsOutboxRow {
   enquiry_id: string | null;
   target_person_id: string | null;
   target_organisation_id: string | null;
+  related_matter_ids_json: unknown;
   created_by_person_id: string | null;
   created_at: Date | string;
   updated_at: Date | string;
@@ -428,6 +437,11 @@ function normalizeTeamsTemplateParameters(
 }
 
 function mapTeamsOutboxRow(row: DbTeamsOutboxRow): TeamsActivityOutboxRecord {
+  const relatedMatterIds =
+    row.related_matter_ids_json !== null &&
+    row.related_matter_ids_json !== undefined
+      ? normalizeDistinctStringArray(row.related_matter_ids_json)
+      : null;
   return {
     tenantId: row.tenant_id,
     id: row.id,
@@ -467,6 +481,7 @@ function mapTeamsOutboxRow(row: DbTeamsOutboxRow): TeamsActivityOutboxRecord {
     row.target_organisation_id !== undefined
       ? { targetOrganisationId: row.target_organisation_id }
       : {}),
+    ...(relatedMatterIds !== null ? { relatedMatterIds } : {}),
     createdAt: toIsoString(row.created_at),
     updatedAt: toIsoString(row.updated_at),
   };
@@ -528,6 +543,7 @@ export interface EnqueueTeamsActivityOutboxInput {
   readonly enquiryId?: string | null;
   readonly targetPersonId?: string | null;
   readonly targetOrganisationId?: string | null;
+  readonly relatedMatterIds?: readonly string[] | null;
   readonly correlationId?: string;
   readonly createdByPersonId?: string | null;
   readonly nextAttemptAt?: string;
@@ -1863,6 +1879,11 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       const nextAttemptAt = input.nextAttemptAt?.trim() || nowIso;
       const correlationId = input.correlationId?.trim() || ctx.correlationId;
 
+      const relatedMatterIds =
+        input.relatedMatterIds !== undefined
+          ? normalizeDistinctStringArray(input.relatedMatterIds)
+          : null;
+
       const insertRes = await tx.query<DbTeamsOutboxRow>(
         `INSERT INTO public.teams_activity_outbox (
            tenant_id, id, idempotency_key, recipient_person_id, entra_object_id,
@@ -1870,7 +1891,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
            correlation_id, status, attempt_count, next_attempt_at, claimed_at,
            claim_token, sent_at, provider_request_id, last_error_code,
            content_scrubbed_at, matter_id, quote_id, enquiry_id,
-           target_person_id, target_organisation_id,
+           target_person_id, target_organisation_id, related_matter_ids_json,
            created_by_person_id, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5,
@@ -1878,8 +1899,8 @@ export class TenantOutboxRepository extends TenantScopedRepository {
            $10, 'pending', 0, $11::timestamptz, NULL,
            NULL, NULL, NULL, NULL,
            NULL, $12, $13, $14,
-           $15, $16,
-           $17, $18::timestamptz, $18::timestamptz
+           $15, $16, $17::jsonb,
+           $18, $19::timestamptz, $19::timestamptz
          )
          ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
          RETURNING *`,
@@ -1900,6 +1921,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
           input.enquiryId?.trim() || null,
           input.targetPersonId?.trim() || null,
           input.targetOrganisationId?.trim() || null,
+          relatedMatterIds !== null ? JSON.stringify(relatedMatterIds) : null,
           input.createdByPersonId ?? null,
           nowIso,
         ],
@@ -2540,6 +2562,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<{
         tenant_id: string;
+        template_key: string;
         recipient_person_id: string | null;
         matter_id: string | null;
         quote_id: string | null;
@@ -2551,6 +2574,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         target_organisation_id: string | null;
       }>(
         `SELECT eo.tenant_id,
+                eo.template_key,
                 eo.recipient_person_id,
                 eo.matter_id,
                 eo.quote_id,
@@ -2577,6 +2601,9 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, row.tenant_id, 'EmailOutbox');
       const recipientPersonId = row.recipient_person_id?.trim() || '';
       if (!recipientPersonId) {
+        if (isInternalOutboxTemplateKey(row.template_key)) {
+          return { blocked: true, recipientPersonId: null };
+        }
         return { blocked: false, recipientPersonId: null };
       }
       return this.evaluateOutboxRowBarrierAccessInTx(tx, ctx, {
@@ -2607,12 +2634,13 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<{
         tenant_id: string;
-        recipient_person_id: string;
+        recipient_person_id: string | null;
         matter_id: string | null;
         quote_id: string | null;
         quote_converted_matter_id: string | null;
         enquiry_id: string | null;
         enquiry_converted_matter_id: string | null;
+        related_matter_ids_json: unknown;
         target_person_id: string | null;
         target_organisation_id: string | null;
       }>(
@@ -2623,6 +2651,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 q.converted_matter_id AS quote_converted_matter_id,
                 tobox.enquiry_id,
                 e.converted_matter_id AS enquiry_converted_matter_id,
+                tobox.related_matter_ids_json,
                 tobox.target_person_id,
                 tobox.target_organisation_id
            FROM public.teams_activity_outbox tobox
@@ -2642,7 +2671,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
       const recipientPersonId = row.recipient_person_id?.trim() || '';
       if (!recipientPersonId) {
-        return { blocked: false, recipientPersonId: null };
+        return { blocked: true, recipientPersonId: null };
       }
       return this.evaluateOutboxRowBarrierAccessInTx(tx, ctx, {
         recipientPersonId,
@@ -2651,6 +2680,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         quoteConvertedMatterId: row.quote_converted_matter_id,
         enquiryId: row.enquiry_id,
         enquiryConvertedMatterId: row.enquiry_converted_matter_id,
+        relatedMatterIdsRaw: row.related_matter_ids_json,
         targetPersonId: row.target_person_id,
         targetOrganisationId: row.target_organisation_id,
       });

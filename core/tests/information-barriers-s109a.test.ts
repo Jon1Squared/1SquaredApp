@@ -8,11 +8,13 @@ import {
   CORE_TENANT_MIGRATIONS,
   INFORMATION_BARRIERS_MIGRATION_0031,
   MATTER_NAMED_PARTICIPANT_FIELDS,
+  TenantAuditRepository,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
+  TenantOutboxRepository,
   TenantPartyRepository,
   TenantSearchRepository,
   TenantTaskWorkflowRepository,
@@ -20,6 +22,8 @@ import {
   canAccessMatter,
   canActorAccessMatterRecord,
   compileMatterFolderPermissions,
+  drainEmailOutboxForTenant,
+  drainTeamsOutboxForTenant,
   evaluateMatterBarrierAccess,
   extractEffectiveBarrierAllowedUserIds,
   extractMatterNamedParticipantIds,
@@ -30,8 +34,11 @@ import {
   resolveTenantPostgresRoleName,
   type DocumentAccessConfig,
   type DocumentPermissionActor,
+  type EmailSender,
   type InformationBarrierRecord,
   type KeyDate,
+  type TeamsNotifier,
+  type TenantConfiguration,
   type TenantContext,
   type TenantRegistry,
   type ViewerBarrierContext,
@@ -79,6 +86,7 @@ import { loadAdminPageData, loadBarriersPageData } from '@/server/pageLoaders';
 import { canPersonAccessMatter } from '@/server/rbacRuntime';
 import {
   enqueueNotificationEmailIfImmediate,
+  enqueueNotificationTeamsActivityIfEnabled,
   executeNotificationDigestsForTenant,
   reassignLeaverOwnedRecords,
   resetAllDemoData,
@@ -3956,5 +3964,368 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
       },
       { roles: ['risk_compliance', 'partner'], mfaVerified: true },
     );
+  });
+
+  it('drain_drops_internal_notification_without_recipient', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const outboxRepo = new TenantOutboxRepository();
+    const auditRepo = new TenantAuditRepository();
+    const ctx = testTenantCtx('P-000003');
+    await outboxRepo.clearTenantData(ctx);
+
+    const tenantConfig = loadAndValidateTenantConfig(
+      notALawFirmConfig,
+      {
+        integrations: {
+          pmsConnectionSecretVaultRef:
+            'kv://kv-notalawfirm-test/pms-connection-string',
+          companiesHouseApiKeyVaultRef:
+            'kv://kv-notalawfirm-test/companies-house-api-key',
+          aiProviderChoice: 'disabled',
+          email: {
+            provider: 'dev_catcher',
+            senderAddress: 'noreply@notalawfirm.example',
+            recipientAllowList: ['@notalawfirm.example'],
+          },
+        },
+      },
+      'test',
+    ) as TenantConfiguration;
+
+    const notifNoRecipient = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r909-drop-internal-notif',
+      templateKey: 'notification.task_assigned',
+      recipients: { to: ['staff@notalawfirm.example'] },
+      subject: 'Internal Secret Matter Title R909',
+      htmlBody: '<p>Internal Secret Content</p>',
+      textBody: 'Internal Secret Content',
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const digestNoRecipient = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r909-drop-internal-digest',
+      templateKey: 'notification-digest-daily',
+      recipients: { to: ['staff@notalawfirm.example'] },
+      subject: 'Daily Digest Secret R909',
+      htmlBody: '<p>Internal Digest Secret</p>',
+      textBody: 'Internal Digest Secret',
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
+
+    const deliveredTo: string[] = [];
+    const emailSender: EmailSender = {
+      provider: 'dev_catcher',
+      send: async (_c, msg) => {
+        deliveredTo.push(...msg.recipients.to);
+        return { status: 'sent', provider: 'dev_catcher', providerMessageId: 'unexpected' };
+      },
+    };
+
+    const drainRes = await drainEmailOutboxForTenant(ctx, {
+      tenantConfig,
+      outboxRepository: outboxRepo,
+      emailSender,
+      actorId: 'system:outbox-drain',
+      now: new Date(Date.now() + 5_000),
+    });
+    expect(drainRes.sentCount).toBe(0);
+    expect(drainRes.droppedBarrierCount).toBe(2);
+    expect(deliveredTo).toEqual([]);
+
+    for (const id of [notifNoRecipient.record.id, digestNoRecipient.record.id]) {
+      const row = await outboxRepo.getOutboxRecordById(ctx, id);
+      expect(row?.status).toBe('dropped_barrier');
+      expect(row?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+      const audits = await auditRepo.listAuditEntriesForRecord(ctx, 'email_outbox', id, {
+        limit: 10,
+      });
+      expect(audits.some((a) => a.action === 'email-dropped-barrier')).toBe(true);
+      expect(JSON.stringify(audits)).not.toContain('Internal Secret');
+    }
+  });
+
+  it('drain_sends_client_email_without_recipient', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const outboxRepo = new TenantOutboxRepository();
+    const ctx = testTenantCtx('P-000003');
+    await outboxRepo.clearTenantData(ctx);
+
+    let walledMatterId = '';
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R909 Walled Client Email Matter',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        walledMatterId = res.matter!.id;
+        await createInformationBarrierAction({
+          name: 'R909 Client Email Wall',
+          reason: 'Restrict internal staff while external client mail continues',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: walledMatterId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const tenantConfig = loadAndValidateTenantConfig(
+      notALawFirmConfig,
+      {
+        integrations: {
+          pmsConnectionSecretVaultRef:
+            'kv://kv-notalawfirm-test/pms-connection-string',
+          companiesHouseApiKeyVaultRef:
+            'kv://kv-notalawfirm-test/companies-house-api-key',
+          aiProviderChoice: 'disabled',
+          email: {
+            provider: 'dev_catcher',
+            senderAddress: 'noreply@notalawfirm.example',
+            recipientAllowList: ['@external-client.example'],
+          },
+        },
+      },
+      'test',
+    ) as TenantConfiguration;
+
+    const clientMail = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r909-client-email-no-recipient-id',
+      templateKey: 'enquiry.email',
+      recipients: { to: ['client@external-client.example'] },
+      subject: 'Initial Client Correspondence',
+      htmlBody: '<p>Welcome</p>',
+      textBody: 'Welcome',
+      matterId: walledMatterId,
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
+
+    const delivered: string[] = [];
+    const emailSender: EmailSender = {
+      provider: 'dev_catcher',
+      send: async (_c, msg) => {
+        delivered.push(...msg.recipients.to);
+        return { status: 'sent', provider: 'dev_catcher', providerMessageId: 'msg-client-1' };
+      },
+    };
+
+    const drainRes = await drainEmailOutboxForTenant(ctx, {
+      tenantConfig,
+      outboxRepository: outboxRepo,
+      emailSender,
+      actorId: 'system:outbox-drain',
+      now: new Date(Date.now() + 5_000),
+    });
+    expect(drainRes.sentCount).toBe(1);
+    expect(drainRes.droppedBarrierCount).toBe(0);
+    expect(delivered).toEqual(['client@external-client.example']);
+
+    const after = await outboxRepo.getOutboxRecordById(ctx, clientMail.record.id);
+    expect(after?.status).toBe('sent');
+  });
+
+  it('teams_drain_checks_all_related_matters', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const outboxRepo = new TenantOutboxRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const ctx = testTenantCtx('P-000003');
+    await outboxRepo.clearTenantData(ctx);
+
+    let openMatterA = '';
+    let walledMatterB = '';
+    let futureWalledMatterC = '';
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const mA = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R909 Teams Open Matter A',
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const mB = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R909 Teams Walled Matter B',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const mC = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R909 Teams Future Walled Matter C',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        openMatterA = mA.matter!.id;
+        walledMatterB = mB.matter!.id;
+        futureWalledMatterC = mC.matter!.id;
+
+        await createInformationBarrierAction({
+          name: 'R909 Wall on Matter B Only',
+          reason: 'Blocks P-000002 on secondary linked matter B',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: walledMatterB }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const tenantConfig = loadAndValidateTenantConfig(
+      notALawFirmConfig,
+      {
+        integrations: {
+          pmsConnectionSecretVaultRef:
+            'kv://kv-notalawfirm-test/pms-connection-string',
+          companiesHouseApiKeyVaultRef:
+            'kv://kv-notalawfirm-test/companies-house-api-key',
+          aiProviderChoice: 'disabled',
+          teams: {
+            provider: 'dev_catcher',
+            recipientAllowList: ['P-000001', 'P-000002', 'P-000003'],
+            devCatcher: { endpointUrl: 'http://127.0.0.1:49999/teams-dev' },
+          },
+        },
+      },
+      'test',
+    ) as TenantConfiguration;
+
+    await outboxRepo.upsertNotificationPreference(ctx, {
+      personId: 'P-000001',
+      notificationKind: 'task_assigned',
+      teamsEnabled: true,
+    });
+    const stampedViaService = await enqueueNotificationTeamsActivityIfEnabled(
+      ctx,
+      {
+        id: 'NTF-R909-MULTI',
+        recipientId: 'P-000001',
+        kind: 'task_assigned',
+        title: 'Cross-matter task',
+        detail: 'Cross-matter task detail',
+        href: `/matters/${openMatterA}`,
+        recordId: openMatterA,
+        matterId: openMatterA,
+        byId: 'P-000003',
+        createdAt: new Date().toISOString(),
+        read: false,
+      },
+      {
+        tenantConfig,
+        accessAlreadyVerified: true,
+        knownMatterIds: [openMatterA, futureWalledMatterC],
+        drainImmediately: false,
+      },
+    );
+    expect(stampedViaService?.relatedMatterIds).toEqual([openMatterA, futureWalledMatterC]);
+
+    // Enqueue Teams activity directly for P-000002 with primary matterId=A (accessible),
+    // secondary relatedMatterIds=[A, B] (blocked on B), PLUS one for allowed P-000001
+    const dueAt = new Date(Date.now() - 1000).toISOString();
+    const blockedTeams = await outboxRepo.enqueueTeamsActivity(ctx, {
+      idempotencyKey: 'r909-teams-multi-blocked',
+      recipientPersonId: 'P-000002',
+      activityType: 'taskAssigned',
+      previewText: 'Shared task updated',
+      deepLinkPath: `/matters/${openMatterA}`,
+      matterId: openMatterA,
+      relatedMatterIds: [openMatterA, walledMatterB],
+      nextAttemptAt: dueAt,
+      correlationId: 'corr-r909-teams-1',
+    });
+    const allowedTeams = await outboxRepo.enqueueTeamsActivity(ctx, {
+      idempotencyKey: 'r909-teams-multi-allowed',
+      recipientPersonId: 'P-000001',
+      activityType: 'taskAssigned',
+      previewText: 'Shared task updated',
+      deepLinkPath: `/matters/${openMatterA}`,
+      matterId: openMatterA,
+      relatedMatterIds: [openMatterA, walledMatterB],
+      nextAttemptAt: dueAt,
+      correlationId: 'corr-r909-teams-2',
+    });
+
+    const sentTeamsRecipients: string[] = [];
+    const teamsNotifier: TeamsNotifier = {
+      provider: 'dev_catcher',
+      sendActivity: async (_c, act) => {
+        sentTeamsRecipients.push(act.recipientPersonId);
+        return { outcome: 'sent', providerRequestId: 'teams-ok-1' };
+      },
+    };
+
+    const drainRes = await drainTeamsOutboxForTenant(ctx, {
+      tenantConfig,
+      outboxRepository: outboxRepo,
+      teamsNotifier,
+      actorId: 'system:teams-drain',
+      now: new Date(Date.now() + 5_000),
+    });
+    expect(drainRes.droppedBarrierCount).toBe(1);
+    expect(drainRes.sentCount).toBe(2);
+    expect(sentTeamsRecipients).not.toContain('P-000002');
+    expect(sentTeamsRecipients).toContain('P-000001');
+
+    const blockedRow = await outboxRepo.getTeamsOutboxRecordById(ctx, blockedTeams.record.id);
+    expect(blockedRow?.status).toBe('dropped_barrier');
+    expect(blockedRow?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+
+    const allowedRow = await outboxRepo.getTeamsOutboxRecordById(ctx, allowedTeams.record.id);
+    expect(allowedRow?.status).toBe('sent');
+
+    // Now test barrier creation cancellation on pending Teams rows whose ONLY link to futureWalledMatterC
+    // is via related_matter_ids_json (`matter_id = openMatterA`)
+    const pendingRelOnly = await outboxRepo.enqueueTeamsActivity(ctx, {
+      idempotencyKey: 'r909-teams-pending-cancel-rel',
+      recipientPersonId: 'P-000002',
+      activityType: 'taskAssigned',
+      previewText: 'Pending task update',
+      deepLinkPath: `/matters/${openMatterA}`,
+      matterId: openMatterA,
+      relatedMatterIds: [openMatterA, futureWalledMatterC],
+      nextAttemptAt: new Date(Date.now() + 600_000).toISOString(),
+      correlationId: 'corr-r909-teams-3',
+    });
+
+    await runAsActionActor(
+      'P-000003',
+      () =>
+        createInformationBarrierAction({
+          name: 'R909 Cancel Pending Teams via relatedMatterIds',
+          reason: 'Verify dropPendingBlockedInternalOutboxItemsInTx scans related_matter_ids_json on Teams',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: futureWalledMatterC }],
+          principals: [
+            { personId: 'P-000003', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        }),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const cancelledPending = await outboxRepo.getTeamsOutboxRecordById(
+      ctx,
+      pendingRelOnly.record.id,
+    );
+    expect(cancelledPending?.status).toBe('dropped_barrier');
+    expect(cancelledPending?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+    expect(await barrierRepo.countActiveBarriers(ctx)).toBeGreaterThanOrEqual(2);
   });
 });

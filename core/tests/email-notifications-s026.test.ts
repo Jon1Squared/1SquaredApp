@@ -938,6 +938,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     const enq1 = await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'idem-001',
       templateKey: 'notification.task_assigned',
+      recipientPersonId: 'P-000001',
       recipients: { to: [piiRecipient] },
       subject: piiSubject,
       htmlBody: `<p>${piiBody}</p>`,
@@ -1091,6 +1092,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     const stillPending = await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'idem-pending-keep',
       templateKey: 'notification.general',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['keep@notalawfirm.example'] },
       subject: 'Keep Pending',
       htmlBody: '<p>Keep</p>',
@@ -1271,6 +1273,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'sweep-msg-1',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['approver@notalawfirm.example'] },
       subject: 'Approval Needed 1',
       htmlBody: '<p>Approve 1</p>',
@@ -1308,6 +1311,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
     await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'sweep-msg-2',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000002',
       recipients: { to: ['approver2@notalawfirm.example'] },
       subject: 'Approval Needed 2',
       htmlBody: '<p>Approve 2</p>',

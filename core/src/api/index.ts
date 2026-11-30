@@ -2385,6 +2385,7 @@ export interface TeamsActivityOutboxRecord {
   readonly enquiryId?: string | null;
   readonly targetPersonId?: string | null;
   readonly targetOrganisationId?: string | null;
+  readonly relatedMatterIds?: readonly string[] | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

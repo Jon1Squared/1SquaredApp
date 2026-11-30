@@ -1659,13 +1659,15 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       matter_id: string | null;
       quote_converted_matter_id: string | null;
       enq_converted_matter_id: string | null;
+      related_matter_ids_json: unknown;
     }>(
       `SELECT tobox.tenant_id,
               tobox.id,
               tobox.recipient_person_id,
               tobox.matter_id,
               q.converted_matter_id AS quote_converted_matter_id,
-              e.converted_matter_id AS enq_converted_matter_id
+              e.converted_matter_id AS enq_converted_matter_id,
+              tobox.related_matter_ids_json
          FROM public.teams_activity_outbox tobox
          LEFT JOIN public.quotes q
            ON q.tenant_id = tobox.tenant_id AND q.id = tobox.quote_id
@@ -1677,6 +1679,10 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
             tobox.matter_id = ANY($2::text[])
             OR q.converted_matter_id = ANY($2::text[])
             OR e.converted_matter_id = ANY($2::text[])
+            OR (
+              jsonb_typeof(tobox.related_matter_ids_json) = 'array'
+              AND tobox.related_matter_ids_json ?| $2::text[]
+            )
           )
         FOR UPDATE OF tobox`,
       [ctx.tenantId, cleanMatterIds],
@@ -1752,10 +1758,16 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     for (const row of teamsRows.rows) {
       this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
       const recipientId = row.recipient_person_id.trim();
+      const related = Array.isArray(row.related_matter_ids_json)
+        ? (row.related_matter_ids_json as unknown[]).filter(
+            (x): x is string => typeof x === 'string',
+          )
+        : [];
       const rowAffected = normalizeDistinctIds([
         ...(row.matter_id ? [row.matter_id] : []),
         ...(row.quote_converted_matter_id ? [row.quote_converted_matter_id] : []),
         ...(row.enq_converted_matter_id ? [row.enq_converted_matter_id] : []),
+        ...related,
       ]).filter((id) => affectedSet.has(id));
       if (rowAffected.length === 0) continue;
 

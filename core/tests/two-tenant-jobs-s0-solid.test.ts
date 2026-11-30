@@ -733,6 +733,7 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
     const emailRow = await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 'r587-outbox-alpha-email',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['alpha-user@alpha.example'] },
       subject: 'Alpha Outbox Positive Control',
       htmlBody: '<p>Alpha</p>',
@@ -977,6 +978,7 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
     await outboxRepo.enqueueEmail(ctxBravo, {
       idempotencyKey: 'r587-fault-iso-bravo',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['bravo-user@bravo.example'] },
       subject: 'Bravo Succeeds When Alpha Fails',
       htmlBody: '<p>Bravo</p>',
@@ -1059,6 +1061,7 @@ describe('Two-tenant scheduled jobs, per-tenant config, timeout abort & live gua
     await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 'r587-fault-iso-alpha',
       templateKey: 'notification.approval_requested',
+      recipientPersonId: 'P-000001',
       recipients: { to: ['alpha-user@alpha.example'] },
       subject: 'Alpha Throws Mid-Send',
       htmlBody: '<p>Alpha</p>',

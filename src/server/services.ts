@@ -13431,10 +13431,12 @@ export async function enqueueNotificationTeamsActivityIfEnabled(
     correlationId: ctx.correlationId,
   });
 
-  const resolvedTeamsMatterId =
-    item.matterId?.trim() ||
-    verifiedTeamsMatterIds.find((id) => Boolean(id?.trim()))?.trim() ||
-    null;
+  const resolvedTeamsMatterIds = Array.from(
+    new Set([
+      ...(item.matterId?.trim() ? [item.matterId.trim()] : []),
+      ...verifiedTeamsMatterIds.map((id) => id.trim()).filter(Boolean),
+    ]),
+  );
   const { record } = await outboxRepo.enqueueTeamsActivity(ctx, {
     idempotencyKey: scrubbedActivity.idempotencyKey,
     recipientPersonId: scrubbedActivity.recipientPersonId,
@@ -13442,7 +13444,15 @@ export async function enqueueNotificationTeamsActivityIfEnabled(
     previewText: scrubbedActivity.previewText,
     templateParameters: scrubbedActivity.templateParameters,
     deepLinkPath: scrubbedActivity.deepLinkPath,
-    ...(resolvedTeamsMatterId ? { matterId: resolvedTeamsMatterId } : {}),
+    ...(item.matterId?.trim() || resolvedTeamsMatterIds.length === 1
+      ? {
+          matterId:
+            item.matterId?.trim() || resolvedTeamsMatterIds[0] || undefined,
+        }
+      : {}),
+    ...(resolvedTeamsMatterIds.length > 0
+      ? { relatedMatterIds: resolvedTeamsMatterIds }
+      : {}),
     correlationId: scrubbedActivity.correlationId,
     createdByPersonId: options?.byId ?? item.byId ?? null,
   });
