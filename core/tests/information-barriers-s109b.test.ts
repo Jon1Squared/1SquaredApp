@@ -1994,9 +1994,92 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       }),
     );
 
-    // Tenant Bravo cannot read, update, or lift Tenant Alpha's barrier or read Alpha's protected doc/rates/context
+    // Positive control under Tenant Alpha BEFORE switching to Bravo
+    const alphaAllowCtx = await barrierRepo.listBarrierContextForTargets(ctxAlpha, 'P-ALPHA-RC', {
+      personIds: [pAlpha.id],
+      organisationIds: [orgAlpha.id],
+      documentIds: ['DOC-SHARED-99'],
+    });
+    expect(evaluateTargetBarrierAccess(alphaAllowCtx, 'person', pAlpha.id, 'P-ALPHA-RC')).toMatchObject({
+      hasActiveBarrier: true,
+      allowed: true,
+    });
+    expect(
+      evaluateTargetBarrierAccess(alphaAllowCtx, 'organisation', orgAlpha.id, 'P-ALPHA-RC'),
+    ).toMatchObject({ hasActiveBarrier: true, allowed: true });
+    expect(
+      evaluateTargetBarrierAccess(alphaAllowCtx, 'document', 'DOC-SHARED-99', 'P-ALPHA-RC'),
+    ).toMatchObject({ hasActiveBarrier: true, allowed: true });
+
+    const alphaBlockedCtx = await barrierRepo.listBarrierContextForTargets(
+      ctxAlpha,
+      'P-ALPHA-OTHER',
+      {
+        personIds: [pAlpha.id],
+        organisationIds: [orgAlpha.id],
+        documentIds: ['DOC-SHARED-99'],
+      },
+    );
+    expect(
+      evaluateTargetBarrierAccess(alphaBlockedCtx, 'person', pAlpha.id, 'P-ALPHA-OTHER'),
+    ).toMatchObject({ hasActiveBarrier: true, allowed: false });
+    expect(
+      evaluateTargetBarrierAccess(alphaBlockedCtx, 'organisation', orgAlpha.id, 'P-ALPHA-OTHER'),
+    ).toMatchObject({ hasActiveBarrier: true, allowed: false });
+    expect(
+      evaluateTargetBarrierAccess(alphaBlockedCtx, 'document', 'DOC-SHARED-99', 'P-ALPHA-OTHER'),
+    ).toMatchObject({ hasActiveBarrier: true, allowed: false });
+    expect(
+      (await docRepo.getDocumentById(ctxAlpha, 'DOC-SHARED-99', { viewerId: 'P-ALPHA-RC' }))?.id,
+    ).toBe('DOC-SHARED-99');
+    expect(
+      await docRepo.getDocumentById(ctxAlpha, 'DOC-SHARED-99', { viewerId: 'P-ALPHA-OTHER' }),
+    ).toBeNull();
+
+    // Tenant Bravo cannot read, update, or lift Tenant Alpha's barrier and sees only Bravo's own same-ID records
+    const bravoSamePerson = await partyRepo.getPersonById<Person>(ctxBravo, 'P-SHARED-CLIENT-99', {
+      viewerId: 'P-BRAVO-RC',
+    });
+    expect(bravoSamePerson?.firstName).toBe('Bravo');
+    const bravoSameOrg = await partyRepo.getOrganisationById<Organisation>(ctxBravo, 'ORG-SHARED-99', {
+      viewerId: 'P-BRAVO-RC',
+    });
+    expect(bravoSameOrg?.legalName).toBe('Bravo Sovereign Ltd');
     expect(await barrierRepo.getBarrierById(ctxBravo, alphaBarrier.id)).toBeNull();
     expect(await docRepo.getDocumentById(ctxBravo, 'DOC-SHARED-99', { viewerId: 'P-BRAVO-RC' })).toBeNull();
+    expect(
+      (await docRepo.listDocuments(ctxBravo, { viewerId: 'P-BRAVO-RC' })).some(
+        (d) => d.id === 'DOC-SHARED-99' || d.title === 'Alpha Secret Doc',
+      ),
+    ).toBe(false);
+
+    await expect(
+      barrierRepo.withTenantTransaction(ctxBravo, (tx) =>
+        barrierRepo.updateBarrierInTx(tx, ctxBravo, {
+          barrierId: alphaBarrier.id,
+          expectedRowVersion: alphaBarrier.rowVersion,
+          name: 'Tampered From Bravo',
+          reason: 'Cross-tenant mutation attempt',
+          updatedByPersonId: 'P-BRAVO-RC',
+          targets: [{ targetType: 'organisation', targetId: orgBravo.id }],
+          principals: [{ personId: 'P-BRAVO-RC', effect: 'allow' }],
+        }),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      barrierRepo.withTenantTransaction(ctxBravo, (tx) =>
+        barrierRepo.liftBarrierInTx(tx, ctxBravo, {
+          barrierId: alphaBarrier.id,
+          expectedRowVersion: alphaBarrier.rowVersion,
+          liftedByPersonId: 'P-BRAVO-RC',
+          liftReason: 'Cross-tenant lift attempt',
+        }),
+      ),
+    ).rejects.toThrow();
+    const alphaBarrierAfterTamper = await barrierRepo.getBarrierById(ctxAlpha, alphaBarrier.id);
+    expect(alphaBarrierAfterTamper?.status).toBe('active');
+    expect(alphaBarrierAfterTamper?.name).toBe('Alpha Multi-Target Barrier');
+    expect(alphaBarrierAfterTamper?.targets).toHaveLength(3);
 
     const bravoCtxCheck = await barrierRepo.listBarrierContextForTargets(ctxBravo, 'P-BRAVO-RC', {
       personIds: [pBravo.id],
@@ -2027,20 +2110,20 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         environment: 'test',
         hostingMode: 'multi_tenant',
       }),
-    ).toThrow();
+    ).toThrow('TENANCY_AUTH_ERROR: Tenant context can only be resolved from a verified OIDC token.');
 
-    // Tampered foreign personId/organisationId/documentId/barrierId fail closed in active Demo session
+    // Real Alpha IDs (ORG-SHARED-99, DOC-SHARED-99, alphaBarrier.id) fail closed in active Demo session
     await resetAllDemoData('P-000003', testDataResetContext());
     await runAsActionActor(
       'P-000003',
       async () => {
         const previewTampered = await previewClientBarrierImpactAction({
           targetType: 'organisation',
-          targetIds: ['O-FOREIGN-TENANT-999'],
+          targetIds: [orgAlpha.id],
         });
         expect((previewTampered as { ok: boolean }).ok).toBe(false);
 
-        const priorTampered = await listClientPriorMattersAction(['O-FOREIGN-TENANT-999']);
+        const priorTampered = await listClientPriorMattersAction([orgAlpha.id]);
         expect(isActionDenied(priorTampered)).toBe(false);
         if (!isActionDenied(priorTampered)) {
           expect(priorTampered.matters).toEqual([]);
@@ -2048,11 +2131,11 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
 
         const rateTampered = await listClientRateOverridesAction({
           clientType: 'organisation',
-          clientId: 'O-FOREIGN-TENANT-999',
+          clientId: orgAlpha.id,
         });
         expect((rateTampered as { overrides: unknown[] }).overrides).toEqual([]);
 
-        const detailTampered = await getInformationBarrierDetailAction('BAR-FOREIGN-999');
+        const detailTampered = await getInformationBarrierDetailAction(alphaBarrier.id);
         expect((detailTampered as { ok: boolean }).ok).toBe(false);
 
         const searchClean = await searchBarrierTargetsAction({
@@ -2147,7 +2230,10 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           { targetType: 'person', targetId: extPersonId },
           { targetType: 'organisation', targetId: walledOrgId },
         ],
-        principals: [{ personId: 'P-000002', effect: 'allow' }],
+        principals: [
+          { personId: 'P-000001', effect: 'allow' },
+          { personId: 'P-000002', effect: 'allow' },
+        ],
       }),
     );
 
@@ -2288,6 +2374,8 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         v.personId,
         bCtx,
       );
+      const expectedAllowed = v.key === 'allow';
+      expect(sqlPersonVisible).toBe(expectedAllowed);
       if (sqlPersonVisible !== tsPersonVisible) {
         mismatches.push(`person/${v.key}: sql=${sqlPersonVisible} ts=${tsPersonVisible}`);
       }
@@ -2300,6 +2388,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         v.personId,
         bCtx,
       );
+      expect(sqlOrgVisible).toBe(expectedAllowed);
       if (sqlOrgVisible !== tsOrgVisible) {
         mismatches.push(`organisation/${v.key}: sql=${sqlOrgVisible} ts=${tsOrgVisible}`);
       }
@@ -2326,6 +2415,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         { rbac: rbacCfg },
         bCtx,
       );
+      expect(sqlDocVisible).toBe(expectedAllowed);
       if (sqlDocVisible !== tsDocVisible) {
         mismatches.push(`document/${v.key}: sql=${sqlDocVisible} ts=${tsDocVisible}`);
       }
@@ -2355,6 +2445,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         if (sqlM !== tsM || sqlM !== vis.canViewMatter(mObj)) {
           mismatches.push(`matter(${mObj.id})/${v.key}: sql=${sqlM} ts=${tsM} vis=${vis.canViewMatter(mObj)}`);
         }
+        expect(sqlM).toBe(v.key === 'allow');
       }
 
       // 4. Enquiries & quotes pre- and post-conversion
@@ -2368,6 +2459,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         if (sqlEnq !== tsEnq) {
           mismatches.push(`enquiry(${enq.id})/${v.key}: sql=${sqlEnq} ts=${tsEnq}`);
         }
+        expect(sqlEnq).toBe(v.key === 'allow');
       }
       for (const q of [preQuote, postQuote]) {
         const sqlQ =
@@ -2379,6 +2471,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         if (sqlQ !== tsQ) {
           mismatches.push(`quote(${q.id})/${v.key}: sql=${sqlQ} ts=${tsQ}`);
         }
+        expect(sqlQ).toBe(v.key === 'allow');
       }
     }
 

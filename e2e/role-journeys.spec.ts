@@ -2513,6 +2513,9 @@ test.describe('S1-09a: Information barriers E2E journey', () => {
       await expect(rcPage.getByTestId('client-cascade-preview-banner')).toBeVisible({
         timeout: 10_000,
       });
+      await expect(
+        rcPage.getByRole('button', { name: 'Remove Rhian Morgan from allow-list' }),
+      ).toBeVisible();
       await rcPage.getByRole('button', { name: /Remove Penarth Estates Ltd/ }).click();
 
       await rcPage.getByTestId('barrier-target-type-select').selectOption('matter');
@@ -2525,10 +2528,13 @@ test.describe('S1-09a: Information barriers E2E journey', () => {
       await matterHit.click();
 
       const allowSelect = rcPage.getByLabel('Add colleague to allow-list');
-      if ((await allowSelect.locator('option[value="P-000001"]').count()) > 0) {
-        await allowSelect.selectOption('P-000001');
-        await rcPage.getByRole('button', { name: 'Allow', exact: true }).click();
-      }
+      await expect(allowSelect).toBeVisible();
+      await expect(allowSelect.locator('option[value="P-000006"]')).toHaveCount(1);
+      await allowSelect.selectOption('P-000006');
+      await rcPage.getByRole('button', { name: 'Allow', exact: true }).click();
+      await expect(
+        rcPage.getByRole('button', { name: 'Remove Owain Jenkins from allow-list' }),
+      ).toBeVisible();
       // Current user (P-000003 Bethan Rees) is pre-added to the allow-list when opening the create drawer
       await expect(
         rcPage.getByRole('button', { name: 'Remove Bethan Rees from allow-list' }),
@@ -2544,6 +2550,7 @@ test.describe('S1-09a: Information barriers E2E journey', () => {
       await expect(createdCard).toHaveCount(1, { timeout: 15_000 });
       await expect(createdCard).toContainText('Active');
       await expect(createdCard).toContainText('Bethan Rees');
+      await expect(createdCard).toContainText('Owain Jenkins');
       const cardTestId = await createdCard.getAttribute('data-testid');
       expect(cardTestId).toMatch(/^barrier-card-BAR-\d+$/);
 
