@@ -51,6 +51,14 @@ import { resolveRoutedTeam } from '@/domain/tasks';
 import * as corePkg from '@platform/core';
 import { loadPgModule } from '../src/tenancy/pgDriver';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
+import {
+  registerTenancyTelemetryEmitter,
+  registerTenancyTelemetrySanitizer,
+} from '../src/tenancy/telemetryBridge';
+import {
+  emitTenantTelemetryEvent,
+  sanitizeTelemetryProperties,
+} from '../src/observability/telemetry';
 import * as tenantRuntimePkg from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
@@ -5335,6 +5343,75 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
       expect(teamsColReup.rowCount).toBe(1);
     } finally {
+      await direct.end();
+    }
+  }, 45_000);
+
+  it('R913: 0031 checksum stays stable, post-COMMIT afterCommit fires only after COMMIT, and telemetry errors never roll back 0031', async () => {
+    expect(computeMigrationChecksum(INFORMATION_BARRIERS_MIGRATION_0031)).toBe(
+      '73fd2e972b0ecde740a54eabacb055b9f3c2b013029782e2f90885dc81a5131d',
+    );
+
+    const tenantId = 'mig-s109a-r913-alpha';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [{ tenantId, environment: 'test' }],
+    });
+    const ctx = makeTestTenantContext(tenantId);
+    const runner = new TenantMigrationRunner();
+    const direct = await createDirectMigrationClient({ ctx });
+
+    try {
+      await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
+      expect(await runner.rollbackVersion(ctx, '0031')).toBe(true);
+
+      // 1. Registered emitter throws synchronously inside afterCommit -> 0031 STILL commits!
+      let observedAfterCommitVersionRowCount: number | null = null;
+      const pendingVisibilityChecks: Promise<void>[] = [];
+      registerTenancyTelemetryEmitter((evt) => {
+        if (evt.eventName === 'job.migrate.ethical_walls_migrated') {
+          pendingVisibilityChecks.push(
+            direct
+              .query(
+                `SELECT 1 FROM public.tenant_schema_migrations WHERE tenant_id = $1 AND version = '0031'`,
+                [tenantId],
+              )
+              .then((res) => {
+                observedAfterCommitVersionRowCount = res.rowCount;
+              }),
+          );
+          throw new Error('TELEMETRY_SINK_DOWN_TEST');
+        }
+      });
+
+      const badCorrCtx: TenantContext = {
+        ...ctx,
+        correlationId: 'invalid correlation id !?',
+      };
+      const appliedWithThrowingEmitter = await runner.applyUp(
+        badCorrCtx,
+        CORE_TENANT_MIGRATIONS,
+      );
+      await Promise.all(pendingVisibilityChecks);
+      expect(appliedWithThrowingEmitter.map((m) => m.version)).toEqual(['0031']);
+      expect(observedAfterCommitVersionRowCount).toBe(1);
+
+      // 2. Restore real emitter and re-test malformed correlationId triggering TELEMETRY_CORRELATION_REQUIRED -> 0031 STILL commits!
+      registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
+      registerTenancyTelemetrySanitizer(sanitizeTelemetryProperties);
+      expect(await runner.rollbackVersion(ctx, '0031')).toBe(true);
+      const appliedWithBadCorrelation = await runner.applyUp(
+        badCorrCtx,
+        CORE_TENANT_MIGRATIONS,
+      );
+      expect(appliedWithBadCorrelation.map((m) => m.version)).toEqual(['0031']);
+      const rowAfterBadCorr = await direct.query(
+        `SELECT version FROM public.tenant_schema_migrations WHERE tenant_id = $1 AND version = '0031'`,
+        [tenantId],
+      );
+      expect(rowAfterBadCorr.rowCount).toBe(1);
+    } finally {
+      registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
+      registerTenancyTelemetrySanitizer(sanitizeTelemetryProperties);
       await direct.end();
     }
   }, 45_000);

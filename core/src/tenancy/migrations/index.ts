@@ -45,6 +45,15 @@ export interface TenantMigrationDefinition {
     ctx: TenantContext,
   ) => Promise<void | Record<string, unknown>>;
   /**
+   * Optional post-commit hook (such as zero-PII telemetry emission) run after `COMMIT`.
+   * Excluded from `computeMigrationChecksum` and isolated so post-commit failures never
+   * roll back or fail an already-committed migration (`R913`).
+   */
+  readonly afterCommit?: (
+    ctx: TenantContext,
+    verificationMetadata?: Readonly<Record<string, unknown>>,
+  ) => Promise<void> | void;
+  /**
    * Deterministic signature hashed into `computeMigrationChecksum` when `afterUpSql` is used,
    * leaving checksums for pure-SQL migrations untouched when `undefined`.
    */
@@ -4823,6 +4832,18 @@ END $$;
     const migratedWithoutPrincipalsCount = Number(
       countRes.rows[0]?.without_principals_cnt ?? 0,
     );
+    return {
+      migratedEthicalWallCount,
+      migratedWithoutPrincipalsCount,
+    };
+  },
+  afterCommit: (ctx, verificationMetadata) => {
+    const migratedEthicalWallCount = Number(
+      verificationMetadata?.migratedEthicalWallCount ?? 0,
+    );
+    const migratedWithoutPrincipalsCount = Number(
+      verificationMetadata?.migratedWithoutPrincipalsCount ?? 0,
+    );
     emitTenancyTelemetryEvent({
       eventName: 'job.migrate.ethical_walls_migrated',
       tenantId: ctx.tenantId,
@@ -4832,10 +4853,6 @@ END $$;
         migratedWithoutPrincipalsCount,
       },
     });
-    return {
-      migratedEthicalWallCount,
-      migratedWithoutPrincipalsCount,
-    };
   },
   downSql: `
 UPDATE public.email_outbox
@@ -5175,6 +5192,14 @@ export class TenantMigrationRunner {
             ],
           );
           await client.query('COMMIT');
+
+          if (migration.afterCommit) {
+            try {
+              await migration.afterCommit(ctx, verificationMetadata);
+            } catch {
+              // Post-commit telemetry/notification hooks must never fail a committed migration (R913).
+            }
+          }
 
           newlyApplied.push(
             Object.freeze({

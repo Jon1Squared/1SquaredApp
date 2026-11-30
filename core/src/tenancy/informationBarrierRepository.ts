@@ -467,15 +467,19 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       );
       for (const mRow of mismatchRes.rows) {
         this.assertRowTenant(ctx, mRow.tenant_id, 'Matter');
-        emitTenancyTelemetryEvent({
-          eventName: 'barrier.integrity_mismatch',
-          severity: 'error',
-          tenantId: ctx.tenantId,
-          correlationId: ctx.correlationId,
-          properties: {
-            matterId: mRow.id,
-          },
-        });
+        try {
+          emitTenancyTelemetryEvent({
+            eventName: 'barrier.integrity_mismatch',
+            severity: 'error',
+            tenantId: ctx.tenantId,
+            correlationId: ctx.correlationId,
+            properties: {
+              matterId: mRow.id,
+            },
+          });
+        } catch {
+          // R913: telemetry errors must never fail barrier-checked reads.
+        }
       }
     }
 

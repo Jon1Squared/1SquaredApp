@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BARRIER_CONCURRENCY_CONFLICT_CODE,
   BARRIER_NOT_FOUND_CODE,
@@ -45,6 +45,15 @@ import {
 } from '../src/index';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import { createDirectMigrationClient } from '../src/tenancy/postgresPoolManager';
+import {
+  emitTenancyTelemetryEvent,
+  registerTenancyTelemetryEmitter,
+  registerTenancyTelemetrySanitizer,
+} from '../src/tenancy/telemetryBridge';
+import {
+  emitTenantTelemetryEvent,
+  sanitizeTelemetryProperties,
+} from '../src/observability/telemetry';
 import { runMigrateJobSweep } from '../../scripts/run-job';
 import { isActionDenied } from '@/domain/actionResult';
 import {
@@ -4555,5 +4564,119 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
       },
       { roles: ['risk_compliance', 'partner'], mfaVerified: true },
     );
+  });
+
+  it('r913_barrier_integrity_mismatch_ignores_telemetry_failure_and_bad_correlation_id', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx = testTenantCtx('P-000003');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const matterRepo = new TenantMatterRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    let matterId = '';
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const draft = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R913 Integrity Mismatch Read Safety Matter',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        matterId = draft.matter!.id;
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    // Create integrity mismatch: has_ethical_wall = TRUE with zero active barriers
+    await matterRepo.withTenantTransaction(ctx, async (tx) => {
+      await tx.query(
+        `UPDATE public.matters SET has_ethical_wall = TRUE WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, matterId],
+      );
+    });
+
+    try {
+      // Case 1: invalid correlationId throws TELEMETRY_CORRELATION_REQUIRED inside real emitter
+      const badCorrCtx: TenantContext = {
+        ...ctx,
+        correlationId: 'invalid correlation id !?',
+      };
+      const bCtx1 = await barrierRepo.listBarrierContextForTargets(
+        badCorrCtx,
+        'P-000003',
+        { matterIds: [matterId] },
+      );
+      expect(bCtx1.viewerId).toBe('P-000003');
+
+      // Case 2: registered emitter throws synchronously
+      let mismatchSeen = 0;
+      registerTenancyTelemetryEmitter((evt) => {
+        if (evt.eventName === 'barrier.integrity_mismatch') {
+          mismatchSeen += 1;
+          throw new Error('TELEMETRY_EMITTER_FAILURE');
+        }
+      });
+      const bCtx2 = await barrierRepo.listBarrierContextForTargets(ctx, 'P-000003', {
+        matterIds: [matterId],
+      });
+      expect(bCtx2.viewerId).toBe('P-000003');
+      expect(mismatchSeen).toBe(1);
+    } finally {
+      registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
+      registerTenancyTelemetrySanitizer(sanitizeTelemetryProperties);
+    }
+  });
+
+  it('r913_telemetry_bridge_fallback_strips_pii_and_redacts_secrets', () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      registerTenancyTelemetryEmitter(undefined);
+      registerTenancyTelemetrySanitizer(undefined);
+
+      const syntheticApiKey = ['sk-', 'ant-testsecretvalue98765'].join('');
+      emitTenancyTelemetryEvent({
+        eventName: 'job.migrate.ethical_walls_migrated',
+        tenantId: 'not-a-law-firm',
+        correlationId: 'corr-r913-fallback',
+        properties: {
+          migratedEthicalWallCount: 2,
+          email: 'client.secret@notalawfirm.example',
+          title: 'Confidential Matter Title',
+          notes: 'Private compliance note',
+          personName: 'Ada Lovelace',
+          apiKey: syntheticApiKey,
+          safeNoteCount: 4,
+          diagSummaryCode: `Bearer abc.def.ghi email owner@client.example ${syntheticApiKey}`,
+        },
+      });
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const rawLine = String(logSpy.mock.calls[0]?.[0] ?? '');
+      const parsed = JSON.parse(rawLine) as {
+        event: string;
+        properties: Record<string, unknown>;
+      };
+      expect(parsed.event).toBe('job.migrate.ethical_walls_migrated');
+      expect(parsed.properties.migratedEthicalWallCount).toBe(2);
+      expect(parsed.properties.safeNoteCount).toBe(4);
+      expect(parsed.properties.email).toBeUndefined();
+      expect(parsed.properties.title).toBeUndefined();
+      expect(parsed.properties.notes).toBeUndefined();
+      expect(parsed.properties.personName).toBeUndefined();
+      expect(parsed.properties.apiKey).toBeUndefined();
+      expect(String(parsed.properties.diagSummaryCode)).not.toContain(
+        'owner@client.example',
+      );
+      expect(String(parsed.properties.diagSummaryCode)).not.toContain(syntheticApiKey);
+      expect(String(parsed.properties.diagSummaryCode)).toContain('[REDACTED_EMAIL]');
+      expect(String(parsed.properties.diagSummaryCode)).toContain('[REDACTED_TOKEN]');
+    } finally {
+      logSpy.mockRestore();
+      registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
+      registerTenancyTelemetrySanitizer(sanitizeTelemetryProperties);
+    }
   });
 });
