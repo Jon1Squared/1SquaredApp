@@ -6,7 +6,7 @@ export const quotesAndPricingArticle: DocArticle = {
   section: 'enquiries',
   summary:
     'How to include Price Transparency wording and an upfront Payment on Account on quotes, download or email quote PDFs, record quotes sent offline, and manage automated quote follow-ups.',
-  updated: '2026-11-28',
+  updated: '2026-11-30',
   body: `
 This guide explains how **fee quotes**, **Price Transparency disclosures**, **Payment on Account requests**, **quote PDFs**, and **automated quote follow-ups** work from initial draft through to matter conversion.
 
@@ -56,5 +56,9 @@ If your firm has turned on automated quote reminders, emailing a quote starts a 
 ## 5. Carrying Payment on Account into a new matter
 
 When an accepted quote is converted into a new matter, the requested Payment on Account amount carries over automatically into the **Costs & billing** section of the new matter form so finance and fee earners do not need to re-enter it.
+
+## 6. Client information barriers and quotes
+
+If an active information barrier protects the client linked to an enquiry or quote, colleagues outside that barrier cannot open the quote, download its PDF, email or resend it, or receive its negotiated client rate overrides or follow-up escalation tasks—both before and after the enquiry converts into a matter. See [Information barriers & ethical walls](/docs/information-barriers).
 `.trim(),
 };

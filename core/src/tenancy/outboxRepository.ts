@@ -261,12 +261,33 @@ function normalizeDistinctStringArray(raw: unknown): string[] {
   return Array.from(seen);
 }
 
+export const INTERNAL_OUTBOX_TEMPLATE_KEYS = [
+  ...ALL_NOTIFICATION_KINDS.map((kind) => `notification.${kind}` as const),
+  'notification-digest-daily',
+  'notification-digest-weekly',
+] as const;
+
+export const CLIENT_FACING_OUTBOX_TEMPLATE_KEYS = [
+  'enquiry.email',
+  'quote.send',
+  'engagement.client_care',
+  'engagement.non_engagement',
+  'money_on_account.request',
+  'communication.chase.engagement_letter.step1',
+  'communication.chase.engagement_letter.step2',
+  'communication.chase.quote.step1',
+  'communication.chase.quote.step2',
+  'communication.chase.money_on_account.step1',
+  'communication.chase.money_on_account.step2',
+] as const;
+
+const INTERNAL_OUTBOX_TEMPLATE_KEY_SET: ReadonlySet<string> = new Set(
+  INTERNAL_OUTBOX_TEMPLATE_KEYS.map((key) => key.trim().toLowerCase()),
+);
+
 export function isInternalOutboxTemplateKey(templateKey: string): boolean {
   const normalized = templateKey.trim().toLowerCase();
-  return (
-    normalized.startsWith('notification.') ||
-    normalized.startsWith('notification-digest-')
-  );
+  return INTERNAL_OUTBOX_TEMPLATE_KEY_SET.has(normalized);
 }
 
 function mapOutboxRow(row: DbEmailOutboxRow): EmailOutboxRecord {

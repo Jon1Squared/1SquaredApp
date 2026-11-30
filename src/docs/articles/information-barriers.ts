@@ -5,35 +5,52 @@ export const informationBarriersArticle: DocArticle = {
   title: 'Information barriers & ethical walls',
   section: 'architecture-security',
   summary:
-    'How matter-level information barriers protect confidential client work, who can create and lift them with multi-factor authentication, how allow-lists and explicit denials interact, and what happens during conflict decisions, document-folder updates, and leaver handovers.',
+    'How matter, client (person or organisation), and generated-document information barriers protect confidential work, how client barriers cascade across matters and quotes, who can preview, create, and lift barriers with multi-factor authentication, and what happens to conflict checks, folders, notifications, and leavers.',
   updated: '2026-11-30',
   body: `
-Information barriers (also known as ethical walls) restrict access to confidential matters so that only explicitly approved people in the firm can see the matter, its tasks, key dates, documents, financial summaries, notifications, and audit history.
+Information barriers (also known as ethical walls) restrict access to confidential matters, clients (people and organisations), and generated documents so that only explicitly approved colleagues in the firm can see the protected records and their related tasks, key dates, documents, financial figures, notifications, and audit history.
 
-> **Scope in this release:** Information barriers apply to **matters** only. Support for separate client (person or organisation) barriers and standalone generated-document barriers will be added in a later release.
+> **What document barriers cover:** Information barriers can protect **matters**, **individual clients or contacts (people)**, **organisations**, and **generated documents** created in 1Squared. Generated-document barriers restrict the generated document itself without hiding its parent matter, and they apply only to documents generated in 1Squared rather than files uploaded directly into SharePoint document folders. **To restrict a single uploaded file, put a barrier on the matter.**
 
 ## 1. Who can view and manage information barriers
 
 - **Risk & Compliance and Managing Partners only:** Only colleagues with Risk & Compliance or Managing Partner responsibilities see **Information barriers** in the left navigation rail and can open that screen.
-- **Multi-factor authentication (MFA) required for changes:** Signing in normally lets eligible Risk & Compliance officers and Managing Partners review barriers on their screen, whereas creating, editing, or lifting an information barrier requires an MFA-verified sign-in session.
-- **System Administrators cannot inspect or edit barriers:** System Administrators do not see **Information barriers** in the navigation rail and are refused access if they navigate there directly. Instead, **Administration** shows only a single summary count (**Active information barriers: N**) so technical administrators know barriers exist without seeing confidential matter titles, names, reasons, or participant lists.
+- **Multi-factor authentication (MFA) required for changes:** Signing in normally lets eligible Risk & Compliance officers and Managing Partners review barriers on their screen, whereas previewing impact, creating, editing, lifting a barrier, or merging duplicate parties subject to barriers requires an MFA-verified sign-in session.
+- **System Administrators cannot inspect or edit barriers:** System Administrators do not see **Information barriers** in the navigation rail and are refused access if they navigate there directly. Instead, **Administration** shows only a single summary count (**Active information barriers: N**) so technical administrators know barriers exist without seeing confidential client or matter names, reasons, or participant lists.
 
-## 2. Keeping barrier names and reasons non-confidential
+## 2. Barrier target types and client cascades
+
+You can place an active barrier on four kinds of target on the **Information barriers** screen (choosing records via live barrier-aware search):
+
+1. **Matters:** Restricts the matter, its tasks, key dates, generated documents, audit history, SharePoint folder access, and financial summaries to the barrier's allow-list.
+2. **People (external contacts and individual clients):** Protects the person's directory profile, notes, links, negotiated fee rate schedules, associated enquiries and quotes (both before and after conversion to a matter), and **cascades automatically** to every matter where that person is the primary client or a joint client. Firm employees and leavers (anyone who holds or held an employment record) **cannot** be targeted with a person barrier; put the barrier on the relevant matter instead.
+3. **Organisations:** Protects the organisation's profile, notes, links, corporate-group client rate schedules, associated enquiries and quotes, and **cascades automatically** to every matter where that organisation is the primary client or a joint client.
+4. **Generated documents:** Restricts a specific document produced by Document Generation (removing it from lists, search results, and downloads for excluded colleagues) while leaving the parent matter and its SharePoint folder visible to the matter team. To restrict a single uploaded file, put a barrier on the matter.
+
+### Previewing client barrier impact and pre-filling the team
+
+Before saving a **Person** or **Organisation** barrier, Risk & Compliance officers and Managing Partners see an **impact preview** showing:
+- how many linked matters (as primary or joint client) and open enquiries will be protected automatically; and
+- a suggested **Allow-list** pre-filled with the eligible firm colleagues currently working on those open matters (excluding anyone already blocked on the deny-list).
+
+The preview never reveals restricted titles, client names, or matters hidden from the reviewer by another barrier.
+
+## 3. Keeping barrier names and reasons non-confidential
 
 Barrier names, compliance reasons, and lift reasons are visible to authorised reviewers on the **Information barriers** screen and in barrier history. **Never enter client names, opposing party names, or sensitive factual details** in a barrier name or reason — use neutral internal reference descriptions (for example, *Project Harbour conflict screen* or *Corporate conflict separation 2026-11*).
 
 Historical ethical walls migrated from earlier matters appear as active barriers with the approver shown as **Migrated, no approver recorded** until an authorised reviewer records an approver when updating the barrier. If a migrated ethical wall has no resolvable employees on its allow-list, the matter stays hidden from everyone until Risk & Compliance adds authorised colleagues to the barrier.
 
-## 3. How allow-lists, explicit denials, and oversight work
+## 4. How allow-lists, explicit denials, and oversight work
 
-Unlike standard employee or staff matters (where senior oversight staff can still inspect the matter when needed), **an active information barrier overrides senior oversight completely**:
+Unlike standard employee or staff matters (where senior oversight staff can still inspect the matter when needed, unless an active barrier applies), **an active information barrier overrides senior oversight and staff-matter allow-lists completely**:
 
-1. **Strict allow-list:** Only active firm employees can be named on an allow-list or deny-list, and anyone who is not on an active barrier's allow-list is excluded from the matter everywhere in 1Squared — including Fee Earners, Partners, Finance staff, System Administrators, and even Risk & Compliance officers or Managing Partners who were left off the allow-list.
-2. **Explicit deny always wins:** Adding a colleague to the explicit **Deny-list** blocks them everywhere, overriding any allow entry — even if another overlapping barrier on the same matter allows them, and even if they are a Managing Partner or Risk & Compliance officer.
+1. **Strict allow-list:** Only active firm employees can be named on an allow-list or deny-list, and anyone who is not on an active barrier's allow-list is excluded from the matter, protected client, or generated document everywhere in 1Squared — including Fee Earners, Partners, Finance staff, System Administrators, and even Risk & Compliance officers or Managing Partners who were left off the allow-list.
+2. **Explicit deny always wins:** Adding a colleague to the explicit **Deny-list** blocks them everywhere, overriding any allow entry — even if another overlapping barrier on the same matter, client, or document allows them, and even if they are a Managing Partner or Risk & Compliance officer.
 3. **No self-denial:** You cannot add yourself to the explicit deny-list of a barrier you are creating or editing.
-4. **Masked targets for unallowed reviewers:** If a Risk & Compliance officer or Managing Partner is not on a barrier's allow-list (and is not explicitly denied), they can still see the barrier record on **Information barriers**, with the protected matter displayed as **Restricted target — outside your allow-list**. If they are explicitly denied on that barrier, the barrier itself is hidden from them.
+4. **Masked targets for unallowed reviewers:** If a Risk & Compliance officer or Managing Partner is not on a barrier's allow-list (and is not explicitly denied), they can still see the barrier record on **Information barriers**, with the protected matter, client, or generated document displayed as **Restricted target — outside your allow-list** and without exposing real target names or identifiers. If they are explicitly denied on that barrier, the barrier itself is hidden from them.
 
-## 4. Creating an information barrier from a conflict decision
+## 5. Creating an information barrier from a conflict decision
 
 When reviewing a matter's conflict check and choosing **Information barrier** as the outcome decision:
 
@@ -42,21 +59,30 @@ When reviewing a matter's conflict check and choosing **Information barrier** as
 3. Optionally add anyone who must be blocked across all overlapping barriers to the **Deny-list**.
 4. Provide a non-confidential barrier name and compliance reason.
 
-Saving the conflict decision creates the active information barrier at the same time and displays an **Information barrier** badge in the matter header.
+Saving the conflict decision creates the active matter barrier at the same time and displays an **Information barrier** badge in the matter header. Client and generated-document barriers are created and managed directly from **Information barriers**.
 
-## 5. Lifting an information barrier
+## 6. Conflict checks, duplicate checks, and merging protected records
 
-When a conflict or separation requirement ends, an MFA-verified Risk & Compliance officer or Managing Partner can lift the barrier either from **Information barriers** (selecting **Lift barrier**) or from **Lift restriction** in the matter header (providing a non-confidential lift reason). Lifting removes the active restriction immediately, synchronises connected document-folder permissions, and records the action in the audit trail.
+- **Redacted matches for excluded staff:** If a colleague who is excluded from a protected person or organisation runs a conflict check or a duplicate check that matches that client, 1Squared flags the match only as **Restricted record — refer to Risk & Compliance** without revealing the protected client's name, address, email address, phone number, or record link. Excluded colleagues cannot dismiss the warning or merge the record.
+- **Merging protected clients or contacts:** Merging duplicate people or organisations that are subject to an active information barrier (whether as the duplicate or the surviving record) requires barrier-management authority and verified MFA, and transfers active barrier targets cleanly onto the surviving record.
 
-## 6. Document folders, notifications, and leaver handovers
+## 7. Lifting an information barrier
 
-- **SharePoint matter folders:** While an information barrier is active on a matter, its SharePoint folder breaks permission inheritance and grants access only to the barrier's allowed users, omitting general firm oversight groups. (Staff matters without an active barrier continue to include oversight groups as normal.)
-- **Queued emails and alerts:** Automated digests, reminders, and queued outbound notifications re-check active barriers right before delivery so a colleague placed behind a barrier after an alert was queued never receives restricted details.
-- **Leaver reassignments:** Reassigning a leaver's work to a new owner **never** automatically adds that colleague to an active barrier's allow-list. Open tasks and enquiries on a barriered matter move to the new owner so work is not stranded, stay hidden from them unless they already have barrier access, and 1Squared creates a review task for **Risk & Compliance** showing **only the counts** of moved tasks and enquiries (never confidential titles or client names). Staff matters without an active barrier keep the normal direct handover.
+When a conflict or separation requirement ends, an MFA-verified Risk & Compliance officer or Managing Partner can lift the barrier either from **Information barriers** (selecting **Lift barrier**) or from **Lift restriction** in a protected matter's header (providing a non-confidential lift reason). Lifting removes the active restriction immediately, synchronises connected SharePoint folders, calendar entries, and notification rules for both direct matter barriers and every matter cascaded from a lifted client barrier, and records the action in the audit trail.
+
+## 8. Document folders, notifications, and leaver handovers
+
+- **SharePoint matter folders and uploaded files:** While an information barrier is active on a matter (either directly or cascaded from an active barrier on its primary or joint client), its SharePoint folder breaks permission inheritance and grants access only to the barrier's allowed users, omitting general firm oversight groups. Generated-document barriers apply only to generated documents created in 1Squared; to restrict a single uploaded file, put a barrier on the matter.
+- **Queued emails and alerts:** Automated digests, reminders, and queued outbound notifications re-check active matter, client, and document barriers right before delivery so a colleague placed behind a barrier after an alert was queued never receives restricted details.
+- **Leaver reassignments:** Reassigning a leaver's work to a new owner **never** automatically adds that colleague to an active barrier's allow-list. Open tasks and enquiries on a barriered matter or client move to the new owner so work is not stranded, stay hidden from them unless they already have barrier access, and 1Squared creates a review task for **Risk & Compliance** showing **only the counts** of moved tasks and enquiries (never confidential titles or client names). Staff matters without an active barrier keep the normal direct handover.
 
 ## Related guides
 
 - [Quick conflict checks & conflict decisions](/docs/quick-conflict-check)
+- [Clients, contacts & matter parties](/docs/clients-and-contacts)
+- [Duplicate checks on People and Organisations](/docs/duplicate-checks)
+- [Document generation, precedent templates & approval workflow](/docs/document-generation)
+- [Quotes, Price Transparency & automated follow-ups](/docs/quotes-and-pricing)
 - [Matters, enquiries, tasks & navigation](/docs/matters-enquiries-tasks-and-navigation)
 - [Authentication, roles & multi-factor authentication (MFA)](/docs/authentication-rbac-and-mfa)
 - [SharePoint document storage & folder permissions](/docs/sharepoint-document-store)

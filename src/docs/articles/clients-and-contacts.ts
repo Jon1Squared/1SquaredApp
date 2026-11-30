@@ -6,7 +6,7 @@ export const clientsAndContactsArticle: DocArticle = {
   section: 'people-organisations',
   summary:
     'How canonical Person and Organisation records work with multiple personas, person–organisation links, corporate groups, the two-field matter party model, conflict checks, and directory permissions.',
-  updated: '2026-11-21',
+  updated: '2026-11-30',
   body: `
 1Squared maintains **one canonical record per real-world person or organisation** in the **People** (\`/people\`) and **Organisations** (\`/organisations\`) directories. A single person or company can hold multiple relationship roles, connect to several organisations over time, and act in different capacities on different matters without creating duplicate directory records.
 
@@ -37,12 +37,13 @@ Rather than duplicating directory entries per matter role, each matter links peo
 
 ## 4. Profile screens, permissions & compliance states
 
-- **Permissions**:
-  - Viewing directory profiles follows firm access controls and restricted-matter filtering. Creating or updating external contacts and organisations requires \`contact:create\` or \`contact:edit\`.
-  - Viewing or editing negotiated client and corporate-group rate schedules on the **Finance** tab requires finance/matter access to view and \`matter:costs:sign_off\`, \`finance:credit_control\`, or \`admin:access\` alongside verified MFA to add, update, or remove overrides.
-  - Sensitive staff employment, payroll (\`employee:payroll\`), and HR records (\`employee:sensitive\`) are filtered out of directory lists and require dedicated HR permissions and explicit profile disclosure with audit logging.
-- **Honest compliance states**: Until a third-party e-ID or sanctions/PEP provider is integrated, Person and Organisation compliance pills report only factual stored state (**Not verified**, **Not checked**, **Checks pending**, **Manual check logged**, or **Review required**) and never fabricate cleared screening results.
-- **Audit and optimistic concurrency**: Directory saves, organisation link mutations, and merges record firm audit entries in the same transaction; merging duplicate contacts or organisations (for holders of \`record:merge\`) uses tombstone redirection (\`mergedIntoId\`) and preserves references across matters, enquiries, quotes, tasks, documents, registers, and rate schedules.
+- **Permissions and information barriers**:
+  - Viewing directory profiles follows firm access controls, restricted-matter filtering, and active client information barriers. When an active information barrier protects a person or organisation, colleagues outside that barrier are excluded from the person or organisation profile, its notes and links, negotiated client rate schedules, linked enquiries and quotes, and every linked matter (including joint-client matters). Creating or updating external contacts and organisations requires directory contact permissions.
+  - Viewing or editing negotiated client and corporate-group rate schedules on the **Finance** tab requires finance/matter access to view (plus access to the client) and partner/finance/admin cost sign-off permissions alongside verified MFA to add, update, or remove overrides.
+  - Sensitive staff employment and HR payroll or personnel records are filtered out of directory lists and require dedicated HR permissions and explicit profile disclosure with audit logging. Firm employees and leavers cannot be placed behind a person barrier (protect sensitive work by placing a barrier on the matter instead).
+- **Conflict and duplicate matches under barriers**: When an excluded colleague runs a duplicate check or conflict check that matches a protected client, 1Squared warns that a **restricted record** matched and refers the check to Risk & Compliance without revealing the protected client's name, contact details, or record reference. Excluded staff cannot dismiss or merge those matches.
+- **Merging protected records**: Repointing or merging duplicate people or organisations involved in an active information barrier requires verified MFA and Risk & Compliance or Managing Partner barrier-management approval; users without that authority cannot bypass barriers by merging records.
+- **Audit and optimistic concurrency**: Directory saves, organisation link mutations, and merges record firm audit entries in the same transaction; merging duplicate contacts or organisations redirects future lookups to the surviving record and preserves references across matters, enquiries, quotes, tasks, generated documents, registers, rate schedules, and active barriers.
 
 ## 5. Client Due Diligence (CDD) on profiles
 
