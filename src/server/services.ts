@@ -11113,17 +11113,18 @@ export async function dismissDuplicateMatch(
       ),
     ),
   );
+  const otherKnownCandidate =
+    !otherId || (rec.possibleMatchIds ?? []).includes(otherId);
+  // Reason: for known possibleMatchIds, return the Risk-referral error if barriered; for arbitrary IDs use viewer-scoped load to avoid an existence oracle (`R920`).
   const siblingRecordsUnfiltered: AnyRecord[] =
     siblingIdsToLoad.length > 0
       ? recordType === 'person'
-        ? await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad, {
-            includeRestricted: true,
-          })
-        : await partyRepo.listOrganisationsByIds<Organisation>(
-            dupCtx,
-            siblingIdsToLoad,
-            { includeRestricted: true },
-          )
+        ? otherKnownCandidate
+          ? await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad, { includeRestricted: true })
+          : await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad)
+        : otherKnownCandidate
+          ? await partyRepo.listOrganisationsByIds<Organisation>(dupCtx, siblingIdsToLoad, { includeRestricted: true })
+          : await partyRepo.listOrganisationsByIds<Organisation>(dupCtx, siblingIdsToLoad)
       : [];
   const siblingSplit =
     siblingRecordsUnfiltered.length > 0

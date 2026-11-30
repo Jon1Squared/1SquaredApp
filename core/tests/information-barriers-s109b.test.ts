@@ -4044,4 +4044,148 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       { roles: ['partner', 'fee_earner'] },
     );
   });
+
+  it('dismiss_duplicate_arbitrary_hidden_id_same_as_missing', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    let barrieredPersonId = '';
+    let barrieredOrgId = '';
+    let visibleUnmatchedPersonId = '';
+    let visibleUnmatchedOrgId = '';
+    let visibleKnownDupPersonId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const bPersonRes = await savePersonAction(
+          {
+            firstName: 'SecretDuplicate',
+            surname: 'TargetR920',
+            emails: [
+              {
+                id: 'EM-R920-B1',
+                address: 'secret-dup-r920@example.invalid',
+                typeId: 'email_type.work',
+                isPrimary: true,
+              },
+            ],
+          },
+          {},
+        );
+        barrieredPersonId = (bPersonRes as { person: Person }).person.id;
+
+        // Created before barrier so knownDupPersonId retains barrieredPersonId in possibleMatchIds
+        const kDupRes = await savePersonAction(
+          {
+            firstName: 'SecretDuplicate',
+            surname: 'TargetR920',
+            emails: [
+              {
+                id: 'EM-R920-D1',
+                address: 'secret-dup-r920@example.invalid',
+                typeId: 'email_type.work',
+                isPrimary: true,
+              },
+            ],
+          },
+          {},
+        );
+        visibleKnownDupPersonId = (kDupRes as { person: Person }).person.id;
+
+        const bOrgRes = await saveOrganisationAction(
+          { legalName: 'Restricted Oracle Corp R920 Ltd' },
+          {},
+        );
+        barrieredOrgId = (bOrgRes as { organisation: Organisation }).organisation.id;
+
+        const vPersonRes = await savePersonAction(
+          { firstName: 'UnrelatedClean', surname: 'PersonR920' },
+          {},
+        );
+        visibleUnmatchedPersonId = (vPersonRes as { person: Person }).person.id;
+
+        const vOrgRes = await saveOrganisationAction(
+          { legalName: 'Unrelated Clean Org R920 Ltd' },
+          {},
+        );
+        visibleUnmatchedOrgId = (vOrgRes as { organisation: Organisation }).organisation.id;
+
+        const bRes = await createInformationBarrierAction({
+          name: 'R920 Oracle Barrier',
+          reason: 'Block existence probing via dismissDuplicateMatch',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: barrieredPersonId },
+            { targetType: 'organisation', targetId: barrieredOrgId },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const missingPersonId = 'P-NONEXISTENT-920';
+        const hiddenPersonProbe = await dismissDuplicateAction(
+          'person',
+          visibleUnmatchedPersonId,
+          barrieredPersonId,
+        );
+        const missingPersonProbe = await dismissDuplicateAction(
+          'person',
+          visibleUnmatchedPersonId,
+          missingPersonId,
+        );
+        expect(isActionDenied(hiddenPersonProbe)).toBe(true);
+        expect(isActionDenied(missingPersonProbe)).toBe(true);
+        expect((hiddenPersonProbe as { code: string }).code).toBe(
+          (missingPersonProbe as { code: string }).code,
+        );
+        expect(
+          (hiddenPersonProbe as { message: string }).message.replace(barrieredPersonId, '<ID>'),
+        ).toBe(
+          (missingPersonProbe as { message: string }).message.replace(missingPersonId, '<ID>'),
+        );
+        expect((hiddenPersonProbe as { message: string }).message).toContain('not found');
+        expect((hiddenPersonProbe as { message: string }).message).not.toContain('Restricted');
+
+        const missingOrgId = 'O-NONEXISTENT-920';
+        const hiddenOrgProbe = await dismissDuplicateAction(
+          'organisation',
+          visibleUnmatchedOrgId,
+          barrieredOrgId,
+        );
+        const missingOrgProbe = await dismissDuplicateAction(
+          'organisation',
+          visibleUnmatchedOrgId,
+          missingOrgId,
+        );
+        expect(isActionDenied(hiddenOrgProbe)).toBe(true);
+        expect(isActionDenied(missingOrgProbe)).toBe(true);
+        expect((hiddenOrgProbe as { code: string }).code).toBe(
+          (missingOrgProbe as { code: string }).code,
+        );
+        expect(
+          (hiddenOrgProbe as { message: string }).message.replace(barrieredOrgId, '<ID>'),
+        ).toBe(
+          (missingOrgProbe as { message: string }).message.replace(missingOrgId, '<ID>'),
+        );
+        expect((hiddenOrgProbe as { message: string }).message).toContain('not found');
+
+        // Contrast: when barrieredPersonId IS an actual possibleMatchId on visibleKnownDupPersonId, keep restricted message
+        const knownDupRefusal = await dismissDuplicateAction(
+          'person',
+          visibleKnownDupPersonId,
+          barrieredPersonId,
+        );
+        expect(isActionDenied(knownDupRefusal)).toBe(true);
+        expect((knownDupRefusal as { message: string }).message).toBe(
+          'Restricted duplicate matches must be referred to Risk & Compliance.',
+        );
+      },
+      { roles: ['admin', 'partner'], mfaVerified: true },
+    );
+  });
 });
