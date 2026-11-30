@@ -895,20 +895,29 @@ export async function linkPmsRecordAction(
   onesquaredId: string,
   pmsCode: string,
 ) {
-  return guardedAction('linkPmsRecordAction', async ({ personId: byId, tenantContext }) => {
-    const partyRepo = getPartyRepository();
-    const matterRepo = getMatterRepository();
-    const recordExists =
-      entityType === 'employee'
-        ? Boolean(
-            (await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
-              ?.isEmployee,
-          )
-        : entityType === 'person'
-          ? Boolean(await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
-          : entityType === 'organisation'
-            ? Boolean(await partyRepo.getOrganisationById(tenantContext, onesquaredId))
-            : Boolean(await matterRepo.getMatterById(tenantContext, onesquaredId));
+  return guardedAction(
+    'linkPmsRecordAction',
+    async ({ personId: byId, tenantContext, permissions }) => {
+      const partyRepo = getPartyRepository();
+      const matterRepo = getMatterRepository();
+      const recordExists =
+        entityType === 'employee'
+          ? Boolean(
+              (await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
+                ?.isEmployee,
+            )
+          : entityType === 'person'
+            ? Boolean(await partyRepo.getPersonById<Person>(tenantContext, onesquaredId))
+            : entityType === 'organisation'
+              ? Boolean(await partyRepo.getOrganisationById(tenantContext, onesquaredId))
+              : Boolean(
+                  await matterRepo.getMatterById(tenantContext, onesquaredId, {
+                    viewerId: byId,
+                    hasRestrictedMatterAccess: permissions.permissions.has(
+                      'matter:restricted:access',
+                    ),
+                  }),
+                );
     if (!recordExists) {
       return buildActionDenied(
         'FORBIDDEN',

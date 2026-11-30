@@ -1239,11 +1239,13 @@ describe('R812: Shared CDD redaction choke point across all page loaders & serve
     },
     {
       name: 'liftMatterRestrictionAction',
+      // S1-09a Decision 7: admin is excluded from barrier:manage (ethical_wall lifts), so test
+      // R812 CDD redaction on staff_matter lift where admin holds matter:restriction:lift without cdd:view.
       run: () =>
         liftMatterRestrictionAction(
           fx.ethicalWallMatterId,
-          'ethical_wall',
-          'R812 barrier lift check',
+          'staff_matter',
+          'R812 staff restriction lift check',
         ),
       unpermittedActors: [
         { actorId: 'P-000009', roles: ['finance'], mfaVerified: false, expectReturned: false },

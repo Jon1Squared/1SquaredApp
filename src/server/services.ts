@@ -9657,7 +9657,7 @@ export async function markEngagementLetterDrafted(
   const matterRepo = getMatterRepository();
   const [people, existing, teams, engagementBarrierCtx] = await Promise.all([
     loadStaffPeople(ctx),
-    matterRepo.getMatterById<Matter>(ctx, matterId),
+    matterRepo.getMatterById<Matter>(ctx, matterId, { includeRestricted: true }),
     getHrAndRbacRepository().listAllTeams<Team>(ctx),
     hydrateViewerBarrierContext(ctx, byId, [matterId]),
   ]);
@@ -9758,7 +9758,7 @@ export async function liftMatterRestriction(
   const matterRepo = getMatterRepository();
   const [people, existing, teams, liftBarrierCtx] = await Promise.all([
     loadStaffPeople(prelimCtx),
-    matterRepo.getMatterById<Matter>(prelimCtx, matterId),
+    matterRepo.getMatterById<Matter>(prelimCtx, matterId, { includeRestricted: true }),
     getHrAndRbacRepository().listAllTeams<Team>(prelimCtx),
     hydrateViewerBarrierContext(prelimCtx, byId, [matterId]),
   ]);

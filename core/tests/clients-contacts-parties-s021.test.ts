@@ -6,6 +6,7 @@ import {
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
   TenantDocumentRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantPartyRepository,
@@ -1038,18 +1039,21 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
             { byId: 'P-000001', saveMode: 'draft' },
           )
         ).matter!;
-        const emptyWallMatter = await matterRepo.putMatter(
-          ctx,
-          {
-            ...emptyWallSaved,
-            hasEthicalWall: true,
-            restrictedAccessUserIds: [],
-          },
-          {
-            expectedRowVersion: emptyWallSaved.rowVersion,
-            sqlRestrictedAccessUserIds: [],
-          },
+        const barrierRepo = new TenantInformationBarrierRepository();
+        await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.createBarrierInTx(tx, ctx, {
+            name: 'S0-21 Ethical Wall Barrier',
+            reason: 'Conflict separation wall',
+            sourceKind: 'manual',
+            approvedByPersonId: 'P-000001',
+            createdByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: emptyWallSaved.id }],
+            principals: [{ personId: 'P-000001', effect: 'allow' }],
+          }),
         );
+        const emptyWallMatter = (await matterRepo.getMatterById<Matter>(ctx, emptyWallSaved.id, {
+          includeRestricted: true,
+        }))!;
 
         const latestMatters = await matterRepo.listAllMattersUnfiltered<Matter>(ctx);
 
@@ -1151,7 +1155,7 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
           ),
         ).toBe(true);
 
-        // Permitted oversight holder P-000001 (matter:restricted:access) sees unredacted matches
+        // Permitted viewer P-000001 (matter:restricted:access on staffMatter; barrier allow-list on emptyWallMatter) sees unredacted matches
         const permittedSearch = await runMatterConflictSearchRecord(
           {
             parties: [
