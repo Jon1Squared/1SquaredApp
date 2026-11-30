@@ -3555,4 +3555,310 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
       await partyRepo.putPerson(sysCtx, huwBefore!);
     }
   });
+
+  it('r898_lift_order_independent', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const matterRepo = new TenantMatterRepository();
+    const ctx = testTenantCtx('P-000003');
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const template = cloneSeedMatterTemplate();
+        const m1Res = await saveMatterRecord(
+          {
+            ...template,
+            title: 'R907 Lift M-First Matter',
+            isStaffMatter: false,
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const m2Res = await saveMatterRecord(
+          {
+            ...template,
+            title: 'R907 Lift B-First Matter',
+            isStaffMatter: false,
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const staffRes = await saveMatterRecord(
+          {
+            ...template,
+            title: 'R907 Staff Twin M+B Matter',
+            clientId: 'P-000002',
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const m1Id = m1Res.matter!.id;
+        const m2Id = m2Res.matter!.id;
+        const staffId = staffRes.matter!.id;
+
+        // Seed pre-0031 legacy allow-lists consistently on non-staff m1 & m2 and staff twin
+        await matterRepo.putMatter(
+          ctx,
+          {
+            ...m1Res.matter!,
+            isStaffMatter: false,
+            hasEthicalWall: true,
+            restrictedAccessUserIds: ['P-000001', 'P-000002'],
+          },
+          { expectedRowVersion: m1Res.matter!.rowVersion ?? 1 },
+        );
+        await matterRepo.putMatter(
+          ctx,
+          {
+            ...m2Res.matter!,
+            isStaffMatter: false,
+            hasEthicalWall: true,
+            restrictedAccessUserIds: ['P-000001', 'P-000003'],
+          },
+          { expectedRowVersion: m2Res.matter!.rowVersion ?? 1 },
+        );
+        await matterRepo.putMatter(
+          ctx,
+          {
+            ...staffRes.matter!,
+            isStaffMatter: true,
+            hasEthicalWall: true,
+            restrictedAccessUserIds: ['P-000001', 'P-000002', 'P-000003'],
+          },
+          { expectedRowVersion: staffRes.matter!.rowVersion ?? 1 },
+        );
+
+        const createPair = async (targetMatterId: string, label: string) =>
+          barrierRepo.withTenantTransaction(ctx, async (tx) => {
+            const migrated = await barrierRepo.createBarrierInTx(tx, ctx, {
+              name: `Migrated ${label}`,
+              reason: `Pre-0031 wall ${label}`,
+              sourceKind: 'migrated_ethical_wall',
+              sourceMatterId: targetMatterId,
+              createdByPersonId: 'P-000003',
+              approvedByPersonId: null,
+              targets: [{ targetType: 'matter', targetId: targetMatterId }],
+              principals: [
+                { personId: 'P-000001', effect: 'allow' },
+                { personId: 'P-000003', effect: 'allow' },
+              ],
+            });
+            const manual = await barrierRepo.createBarrierInTx(tx, ctx, {
+              name: `Manual ${label}`,
+              reason: `Subsequent manual wall ${label}`,
+              sourceKind: 'manual',
+              approvedByPersonId: 'P-000038',
+              createdByPersonId: 'P-000003',
+              targets: [{ targetType: 'matter', targetId: targetMatterId }],
+              principals: [
+                { personId: 'P-000001', effect: 'allow' },
+                { personId: 'P-000003', effect: 'allow' },
+              ],
+            });
+            return { migrated, manual };
+          });
+
+        const pairMFirst = await createPair(m1Id, 'MFirst');
+        const pairBFirst = await createPair(m2Id, 'BFirst');
+        const pairStaff = await createPair(staffId, 'StaffTwin');
+
+        // Case A: Lift migrated (M) first, then manual (B)
+        await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.liftBarrierInTx(tx, ctx, {
+            barrierId: pairMFirst.migrated.id,
+            expectedRowVersion: pairMFirst.migrated.rowVersion,
+            liftedByPersonId: 'P-000003',
+            liftReason: 'Lift migrated M first while B stays active',
+          }),
+        );
+        // While B is still active, legacy allow-list stays untouched
+        const midCheck = await barrierRepo.withTenantReadTransaction(ctx, (tx) =>
+          tx.query<{ restricted_access_user_ids_json: string[]; has_ethical_wall: boolean }>(
+            `SELECT restricted_access_user_ids_json, has_ethical_wall
+               FROM public.matters WHERE tenant_id = $1 AND id = $2`,
+            [ctx.tenantId, m1Id],
+          ),
+        );
+        expect(midCheck.rows[0]?.has_ethical_wall).toBe(true);
+        expect(midCheck.rows[0]?.restricted_access_user_ids_json).toEqual(['P-000001', 'P-000002']);
+
+        const mFirstFinalLift = await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.liftBarrierInTx(tx, ctx, {
+            barrierId: pairMFirst.manual.id,
+            expectedRowVersion: pairMFirst.manual.rowVersion,
+            liftedByPersonId: 'P-000003',
+            liftReason: 'Lift last active barrier B on matter that had M',
+          }),
+        );
+        expect(mFirstFinalLift.clearedLegacyAllowListMatters).toEqual([
+          {
+            matterId: m1Id,
+            previousRestrictedAccessUserIds: ['P-000001', 'P-000002'],
+          },
+        ]);
+
+        // Case B: Lift manual (B) first, then migrated (M)
+        await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.liftBarrierInTx(tx, ctx, {
+            barrierId: pairBFirst.manual.id,
+            expectedRowVersion: pairBFirst.manual.rowVersion,
+            liftedByPersonId: 'P-000003',
+            liftReason: 'Lift manual B first while M stays active',
+          }),
+        );
+        const bFirstFinalLift = await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.liftBarrierInTx(tx, ctx, {
+            barrierId: pairBFirst.migrated.id,
+            expectedRowVersion: pairBFirst.migrated.rowVersion,
+            liftedByPersonId: 'P-000003',
+            liftReason: 'Lift migrated M last',
+          }),
+        );
+        expect(bFirstFinalLift.clearedLegacyAllowListMatters).toEqual([
+          {
+            matterId: m2Id,
+            previousRestrictedAccessUserIds: ['P-000001', 'P-000003'],
+          },
+        ]);
+
+        // Case C: Staff matter twin keeps legacy allow-list even after both barriers lift
+        await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.liftBarrierInTx(tx, ctx, {
+            barrierId: pairStaff.migrated.id,
+            expectedRowVersion: pairStaff.migrated.rowVersion,
+            liftedByPersonId: 'P-000003',
+            liftReason: 'Lift migrated M on staff twin',
+          }),
+        );
+        const staffFinalLift = await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.liftBarrierInTx(tx, ctx, {
+            barrierId: pairStaff.manual.id,
+            expectedRowVersion: pairStaff.manual.rowVersion,
+            liftedByPersonId: 'P-000003',
+            liftReason: 'Lift manual B on staff twin',
+          }),
+        );
+        expect(staffFinalLift.clearedLegacyAllowListMatters).toEqual([]);
+
+        const finalDb = await barrierRepo.withTenantReadTransaction(ctx, (tx) =>
+          tx.query<{ id: string; has_ethical_wall: boolean; restricted_access_user_ids_json: string[] }>(
+            `SELECT id, has_ethical_wall, restricted_access_user_ids_json
+               FROM public.matters WHERE tenant_id = $1 AND id IN ($2, $3, $4)`,
+            [ctx.tenantId, m1Id, m2Id, staffId],
+          ),
+        );
+        expect(finalDb.rows.find((r) => r.id === m1Id)).toEqual({
+          id: m1Id,
+          has_ethical_wall: false,
+          restricted_access_user_ids_json: [],
+        });
+        expect(finalDb.rows.find((r) => r.id === m2Id)).toEqual({
+          id: m2Id,
+          has_ethical_wall: false,
+          restricted_access_user_ids_json: [],
+        });
+        expect(finalDb.rows.find((r) => r.id === staffId)?.restricted_access_user_ids_json).toEqual([
+          'P-000001',
+          'P-000002',
+          'P-000003',
+        ]);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
+
+  it('r898_respects_opening_record_fallback_list', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const ctx = testTenantCtx('P-000003');
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R907 Fallback Opening Record Matter',
+            isStaffMatter: false,
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const matterId = res.matter!.id;
+
+        // Simulate empty/differing restricted_access_user_ids_json while opening_record_json holds
+        // hasRestrictedAccessUserIds = true and restrictedAccessUserIdsFallback = ['P-000001', 'P-000004']
+        await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+          await tx.query(
+            `UPDATE public.matters
+                SET restricted_access_user_ids_json = '[]'::jsonb,
+                    opening_record_json = jsonb_set(
+                      jsonb_set(
+                        COALESCE(opening_record_json, '{}'::jsonb),
+                        '{hasRestrictedAccessUserIds}',
+                        'true'::jsonb,
+                        true
+                      ),
+                      '{restrictedAccessUserIdsFallback}',
+                      '["P-000001", "P-000004"]'::jsonb,
+                      true
+                    )
+              WHERE tenant_id = $1 AND id = $2`,
+            [ctx.tenantId, matterId],
+          );
+          const mig = await barrierRepo.createBarrierInTx(tx, ctx, {
+            name: 'Migrated Fallback Wall',
+            reason: 'Fallback allow list verification',
+            sourceKind: 'migrated_ethical_wall',
+            sourceMatterId: matterId,
+            createdByPersonId: 'P-000003',
+            approvedByPersonId: null,
+            targets: [{ targetType: 'matter', targetId: matterId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000003', effect: 'allow' },
+            ],
+          });
+          const liftRes = await barrierRepo.liftBarrierInTx(tx, ctx, {
+            barrierId: mig.id,
+            expectedRowVersion: mig.rowVersion,
+            liftedByPersonId: 'P-000003',
+            liftReason: 'Lift fallback-backed migrated wall',
+          });
+          expect(liftRes.clearedLegacyAllowListMatters).toEqual([
+            {
+              matterId,
+              previousRestrictedAccessUserIds: ['P-000001', 'P-000004'],
+            },
+          ]);
+        });
+
+        const afterRow = await barrierRepo.withTenantReadTransaction(ctx, (tx) =>
+          tx.query<{
+            has_ethical_wall: boolean;
+            restricted_access_user_ids_json: string[];
+            opening_has_restricted: string | null;
+            opening_fallback: string[];
+          }>(
+            `SELECT has_ethical_wall,
+                    restricted_access_user_ids_json,
+                    opening_record_json->>'hasRestrictedAccessUserIds' AS opening_has_restricted,
+                    opening_record_json->'restrictedAccessUserIdsFallback' AS opening_fallback
+               FROM public.matters
+              WHERE tenant_id = $1 AND id = $2`,
+            [ctx.tenantId, matterId],
+          ),
+        );
+        expect(afterRow.rows[0]).toEqual({
+          has_ethical_wall: false,
+          restricted_access_user_ids_json: [],
+          opening_has_restricted: 'false',
+          opening_fallback: [],
+        });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
 });

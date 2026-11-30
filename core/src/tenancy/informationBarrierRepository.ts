@@ -42,6 +42,7 @@ import {
   toNullableIsoString,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+import { buildMatterExplicitAllowJsonSql } from './visibilitySql';
 
 export const BARRIER_CONCURRENCY_CONFLICT_CODE =
   'BARRIER_CONCURRENCY_CONFLICT' as const;
@@ -1311,6 +1312,12 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       ...nextMatterIds,
     ]);
     await this.syncMatterDerivedEthicalWallFlagInTx(tx, ctx, affectedMatterIds);
+    const clearedLegacyAllowListMatters =
+      await this.clearMigratedLegacyAllowListsIfNoActiveBarrierInTx(
+        tx,
+        ctx,
+        affectedMatterIds,
+      );
 
     const auditEntries: readonly FirmAuditEntryInput[] =
       input.auditEntries ?? [
@@ -1324,6 +1331,13 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
           byId: input.updatedByPersonId,
           at: nowIso,
           reason: `Updated information barrier ${cleanId} (approver=${nextApproverId ?? 'none'}).`,
+          ...(clearedLegacyAllowListMatters.length > 0
+            ? {
+                snapshot: {
+                  clearedLegacyAllowListMatters,
+                },
+              }
+            : {}),
         },
       ];
     if (auditEntries.length > 0) {
@@ -1341,12 +1355,117 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
   }
 
   /**
+   * Implements the sole `R898` exception independently of barrier lift order (`R907`):
+   * whenever NO active barrier remains covering a non-staff (`is_staff_matter = FALSE`) matter
+   * AND at least one barrier (active or lifted) covering that matter had `source_kind = 'migrated_ethical_wall'`,
+   * clears both `restricted_access_user_ids_json` and `opening_record_json` fallback keys using
+   * the canonical `buildMatterExplicitAllowJsonSql('m')` reader.
+   */
+  private async clearMigratedLegacyAllowListsIfNoActiveBarrierInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    candidateMatterIds: readonly string[],
+  ): Promise<
+    Array<{
+      readonly matterId: string;
+      readonly previousRestrictedAccessUserIds: readonly string[];
+    }>
+  > {
+    const cleanIds = normalizeDistinctIds(candidateMatterIds);
+    if (cleanIds.length === 0) {
+      return [];
+    }
+
+    const mRes = await tx.query<{
+      tenant_id: string;
+      id: string;
+      is_staff_matter: boolean;
+      has_ethical_wall: boolean;
+      effective_allow_json: unknown;
+      had_migrated_wall: boolean;
+    }>(
+      `SELECT m.tenant_id,
+              m.id,
+              m.is_staff_matter,
+              m.has_ethical_wall,
+              ${buildMatterExplicitAllowJsonSql('m')} AS effective_allow_json,
+              EXISTS (
+                SELECT 1
+                  FROM public.information_barriers ib
+                  LEFT JOIN public.information_barrier_targets ibt
+                    ON ibt.tenant_id = ib.tenant_id
+                   AND ibt.barrier_id = ib.id
+                   AND ibt.target_type = 'matter'
+                 WHERE ib.tenant_id = m.tenant_id
+                   AND ib.source_kind = 'migrated_ethical_wall'
+                   AND (ib.source_matter_id = m.id OR ibt.target_id = m.id)
+              ) AS had_migrated_wall
+         FROM public.matters m
+        WHERE m.tenant_id = $1
+          AND m.id = ANY($2::text[])
+        FOR UPDATE`,
+      [ctx.tenantId, cleanIds],
+    );
+
+    const cleared: Array<{
+      readonly matterId: string;
+      readonly previousRestrictedAccessUserIds: readonly string[];
+    }> = [];
+
+    for (const m of mRes.rows) {
+      this.assertRowTenant(ctx, m.tenant_id, 'Matter');
+      const prevIds = Array.isArray(m.effective_allow_json)
+        ? (m.effective_allow_json as unknown[]).filter(
+            (x): x is string => typeof x === 'string',
+          )
+        : [];
+      if (
+        m.is_staff_matter === false &&
+        m.has_ethical_wall === false &&
+        m.had_migrated_wall === true &&
+        prevIds.length > 0
+      ) {
+        await tx.query(
+          `UPDATE public.matters
+              SET restricted_access_user_ids_json = '[]'::jsonb,
+                  opening_record_json = CASE
+                    WHEN COALESCE(opening_record_json, '{}'::jsonb) ? 'hasRestrictedAccessUserIds'
+                      OR COALESCE(opening_record_json, '{}'::jsonb) ? 'restrictedAccessUserIdsFallback'
+                      THEN jsonb_set(
+                        jsonb_set(
+                          COALESCE(opening_record_json, '{}'::jsonb),
+                          '{hasRestrictedAccessUserIds}',
+                          'false'::jsonb,
+                          true
+                        ),
+                        '{restrictedAccessUserIdsFallback}',
+                        '[]'::jsonb,
+                        true
+                      )
+                    ELSE opening_record_json
+                  END
+            WHERE tenant_id = $1
+              AND id = $2`,
+          [ctx.tenantId, m.id],
+        );
+        cleared.push({
+          matterId: m.id,
+          previousRestrictedAccessUserIds: prevIds,
+        });
+      }
+    }
+
+    return cleared;
+  }
+
+  /**
    * Lifts an active information barrier inside `tx`.
    *
-   * Implements `R885` and the sole `R898` exception: when lifting the last active barrier on a
-   * non-staff (`is_staff_matter = FALSE`) matter whose barrier came from `migrated_ethical_wall`,
-   * clears `matters.restricted_access_user_ids_json = '[]'::jsonb` in the same transaction and
-   * records the cleared person IDs in the `'barrier-lift'` audit entry (`snapshot` + `oldValue`).
+   * Implements `R885` and the lift-order-independent `R898` exception (`R907`): when lifting the last
+   * active barrier on a non-staff (`is_staff_matter = FALSE`) matter that ever had a
+   * `'migrated_ethical_wall'` barrier, clears `matters.restricted_access_user_ids_json` and
+   * `opening_record_json` fallback keys in the same transaction and records the cleared person IDs
+   * in the `'barrier-lift'` audit entry (`snapshot`).
    * Staff matters (`is_staff_matter = TRUE`) keep their `restricted_access_user_ids_json`.
    */
   public async liftBarrierInTx(
@@ -1438,72 +1557,12 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
 
     await this.syncMatterDerivedEthicalWallFlagInTx(tx, ctx, affectedMatterIds);
 
-    const clearedLegacyAllowListMatters: Array<{
-      readonly matterId: string;
-      readonly previousRestrictedAccessUserIds: readonly string[];
-    }> = [];
-
-    if (
-      existingRow.source_kind === 'migrated_ethical_wall' &&
-      affectedMatterIds.length > 0
-    ) {
-      const mRes = await tx.query<{
-        tenant_id: string;
-        id: string;
-        is_staff_matter: boolean;
-        has_ethical_wall: boolean;
-        restricted_access_user_ids_json: unknown;
-      }>(
-        `SELECT tenant_id, id, is_staff_matter, has_ethical_wall, restricted_access_user_ids_json
-           FROM public.matters
-          WHERE tenant_id = $1
-            AND id = ANY($2::text[])
-          FOR UPDATE`,
-        [ctx.tenantId, affectedMatterIds],
+    const clearedLegacyAllowListMatters =
+      await this.clearMigratedLegacyAllowListsIfNoActiveBarrierInTx(
+        tx,
+        ctx,
+        affectedMatterIds,
       );
-
-      for (const m of mRes.rows) {
-        this.assertRowTenant(ctx, m.tenant_id, 'Matter');
-        const prevIds = Array.isArray(m.restricted_access_user_ids_json)
-          ? (m.restricted_access_user_ids_json as unknown[]).filter(
-              (x): x is string => typeof x === 'string',
-            )
-          : [];
-        if (
-          m.is_staff_matter === false &&
-          m.has_ethical_wall === false &&
-          prevIds.length > 0
-        ) {
-          await tx.query(
-            `UPDATE public.matters
-                SET restricted_access_user_ids_json = '[]'::jsonb,
-                    opening_record_json = CASE
-                      WHEN COALESCE(opening_record_json, '{}'::jsonb) ? 'hasRestrictedAccessUserIds'
-                        OR COALESCE(opening_record_json, '{}'::jsonb) ? 'restrictedAccessUserIdsFallback'
-                        THEN jsonb_set(
-                          jsonb_set(
-                            COALESCE(opening_record_json, '{}'::jsonb),
-                            '{hasRestrictedAccessUserIds}',
-                            'false'::jsonb,
-                            true
-                          ),
-                          '{restrictedAccessUserIdsFallback}',
-                          '[]'::jsonb,
-                          true
-                        )
-                      ELSE opening_record_json
-                    END
-              WHERE tenant_id = $1
-                AND id = $2`,
-            [ctx.tenantId, m.id],
-          );
-          clearedLegacyAllowListMatters.push({
-            matterId: m.id,
-            previousRestrictedAccessUserIds: prevIds,
-          });
-        }
-      }
-    }
 
     await this.auditRepo.appendAuditEntriesInTx(tx, ctx, [
       {
