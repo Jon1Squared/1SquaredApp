@@ -107,8 +107,8 @@ export const GET = guardedRoute(
           )
         ) {
           return NextResponse.json(
-            { error: 'You do not have permission to download this document.' },
-            { status: 403 },
+            { error: 'Document not found.' },
+            { status: 404 },
           );
         }
 

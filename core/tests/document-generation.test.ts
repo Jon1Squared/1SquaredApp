@@ -3120,7 +3120,9 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         await expect(
           downloadGeneratedDocumentService(barrierDocId, pid, tok.session),
         ).rejects.toThrow(/DOCUMENT_ACCESS_DENIED/);
-        expect((await callDownloadRouteWithToken(tok.session, tok.token)).status).toBe(403);
+        const dlResp = await callDownloadRouteWithToken(tok.session, tok.token);
+        expect(dlResp.status).toBe(404);
+        await expect(dlResp.json()).resolves.toEqual({ error: 'Document not found.' });
       }
 
       // Case D pre-barrier on M-000002: P-000003 sees and downloads staffDoc; P-000006 is excluded
@@ -3141,7 +3143,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       if (isActionDenied(snapP6Pre)) throw new Error(snapP6Pre.message);
       expect(snapP6Pre.documents.some((d) => d.id === staffDocId)).toBe(false);
       expect((await callDownloadRouteWithToken(staffTokP6.session, staffTokP6.token)).status).toBe(
-        403,
+        404,
       );
 
       // Case D post-barrier: place B3 (allow P-000001) on M-000002 -> P-000003 loses access even with pre-minted token!
@@ -3168,7 +3170,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
         downloadGeneratedDocumentService(staffDocId, 'P-000003', staffTokP3.session),
       ).rejects.toThrow(/DOCUMENT_ACCESS_DENIED/);
       expect((await callDownloadRouteWithToken(staffTokP3.session, staffTokP3.token)).status).toBe(
-        403,
+        404,
       );
       expect((await callDownloadRouteWithToken(staffTokP1.session, staffTokP1.token)).status).toBe(
         200,

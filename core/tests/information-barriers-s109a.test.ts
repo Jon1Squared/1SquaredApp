@@ -9,6 +9,7 @@ import {
   INFORMATION_BARRIERS_MIGRATION_0031,
   MATTER_NAMED_PARTICIPANT_FIELDS,
   TenantAuditRepository,
+  TenantHrAndRbacRepository,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
@@ -68,6 +69,7 @@ import type {
   Organisation,
   Person,
   Task,
+  Team,
 } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
@@ -92,7 +94,14 @@ import {
   listFirmAuditEntriesPage,
 } from '@/server/informationBarrierServices';
 import { loadAdminPageData, loadBarriersPageData } from '@/server/pageLoaders';
-import { canPersonAccessMatter } from '@/server/rbacRuntime';
+import {
+  canPersonAccessMatter,
+  resolvePersonPermissionSet,
+} from '@/server/rbacRuntime';
+import {
+  loadEffectiveTenantRbacConfig,
+  loadStaffPeople,
+} from '@/server/serviceSupport';
 import {
   enqueueNotificationEmailIfImmediate,
   enqueueNotificationTeamsActivityIfEnabled,
@@ -4678,5 +4687,206 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
       registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
       registerTenancyTelemetrySanitizer(sanitizeTelemetryProperties);
     }
+  });
+
+  it('suggestion2_digest_fails_closed_when_linked_matter_is_missing', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx = testTenantCtx('P-000003');
+    const taskRepo = new TenantTaskWorkflowRepository();
+
+    await taskRepo.putNotification(ctx, {
+      id: 'N-SUGG2-MISSING-MATTER',
+      recipientId: 'P-000001',
+      kind: 'task_comment',
+      title: 'Missing matter digest notification',
+      detail: 'Must be suppressed fail-closed when matter is missing',
+      href: '/matters/M-DOES-NOT-EXIST-S2',
+      recordId: 'M-DOES-NOT-EXIST-S2',
+      matterId: 'M-DOES-NOT-EXIST-S2',
+      byId: 'P-000002',
+      createdAt: '2026-11-05T08:30:00Z',
+      read: false,
+      readAt: null,
+    });
+
+    const testCfgWithEmail = loadAndValidateTenantConfig(
+      {
+        ...notALawFirmConfig,
+        integrations: {
+          ...notALawFirmConfig.integrations,
+          email: {
+            provider: 'dev_catcher',
+            senderAddress: 'noreply@s109a-test.example',
+          },
+        },
+      },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    setActiveTenantConfigForTesting(
+      testCfgWithEmail as unknown as Record<string, unknown>,
+    );
+
+    const sentSubjects: string[] = [];
+    const sentBodies: string[] = [];
+    const digestOutcome = await executeNotificationDigestsForTenant(ctx, {
+      triggerSource: 'manual',
+      now: new Date('2026-11-05T09:00:00Z'),
+      tenantConfig: testCfgWithEmail,
+      drainAfterCommit: true,
+      emailSender: {
+        provider: 'dev_catcher',
+        send: async (_sendCtx, message) => {
+          sentSubjects.push(message.subject);
+          sentBodies.push(message.textBody ?? '');
+          return {
+            status: 'sent',
+            provider: 'dev_catcher',
+            providerMessageId: 'msg-sugg2',
+          };
+        },
+      },
+    });
+    expect(digestOutcome.outcome).not.toBe('failed');
+    expect(sentBodies.join('\n')).not.toContain('M-DOES-NOT-EXIST-S2');
+    expect(sentBodies.join('\n')).not.toContain(
+      'Missing matter digest notification',
+    );
+
+    const suppressedRow = await taskRepo.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ digest_sent_at: string | null }>(
+        `SELECT digest_sent_at FROM public.notifications WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, 'N-SUGG2-MISSING-MATTER'],
+      );
+      return res.rows[0] ?? null;
+    });
+    expect(suppressedRow?.digest_sent_at).toBeTruthy();
+  });
+
+  it('suggestion3_leaver_reassignment_raises_zero_pii_admin_alert_when_all_rc_reviewers_denied', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000003');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = new TenantPartyRepository();
+    const hrRepo = new TenantHrAndRbacRepository();
+    const taskRepo = new TenantTaskWorkflowRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    const secretMatterTitle = 'Suggestion 3 Confidential Acquisition Title';
+    let matterId = '';
+    let barrierId = '';
+
+    const [staffPeople, teams, rbacCfg] = await Promise.all([
+      loadStaffPeople(ctx),
+      hrRepo.listAllTeams<Team>(ctx),
+      loadEffectiveTenantRbacConfig(ctx),
+    ]);
+    const tenantCfg = getActiveTenantConfiguration();
+    const rcHolders = staffPeople
+      .filter((p) => {
+        if (!p.isEmployee || p.mergedIntoId) return false;
+        const permSet = resolvePersonPermissionSet(p, {
+          allPeople: staffPeople,
+          teams,
+          mfaVerified: true,
+          config: { ...tenantCfg, rbac: rbacCfg },
+        });
+        return permSet.permissions.has('barrier:manage');
+      })
+      .map((p) => p.id);
+    expect(rcHolders.length).toBeGreaterThan(0);
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const draft = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: secretMatterTitle,
+            responsiblePartnerId: 'P-000039',
+            leadFeeEarnerId: 'P-000039',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        matterId = draft.matter!.id;
+
+        const created = await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.createBarrierInTx(tx, ctx, {
+            name: 'Confidential Suggestion 3 Barrier',
+            reason: 'Deny all R&C holders to exercise unassigned leaver review fallback',
+            sourceKind: 'manual',
+            approvedByPersonId: 'P-000003',
+            createdByPersonId: 'P-000003',
+            targets: [{ targetType: 'matter', targetId: matterId }],
+            principals: rcHolders.map((personId) => ({
+              personId,
+              effect: 'deny' as const,
+            })),
+          }),
+        );
+        barrierId = created.id;
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const leaverBefore = await partyRepo.getPersonById<Person>(ctx, 'P-000039');
+    expect(leaverBefore).not.toBeNull();
+    await partyRepo.putPerson(ctx, {
+      ...leaverBefore!,
+      activeEmployee: false,
+      employment: {
+        ...leaverBefore!.employment,
+        status: 'Leaver',
+      },
+    });
+
+    getPlatformTelemetryRecorder().clearForTesting();
+    await runAsActionActor(
+      'P-000004',
+      async () => {
+        const reassignRes = await reassignLeaverOwnedRecords(
+          'P-000039',
+          'P-000040',
+          'P-000004',
+        );
+        expect(reassignRes.errors).toBeUndefined();
+        expect(reassignRes.reassignedCount).toBeGreaterThan(0);
+
+        const reviewTasks = await taskRepo.listTasksLinkedToRecord<Task>(
+          ctx,
+          'information_barrier',
+          barrierId,
+        );
+        const barrierTasks = reviewTasks.filter(
+          (t) => t.autoTrigger === 'barrier_leaver_reassignment',
+        );
+        expect(barrierTasks).toHaveLength(1);
+        expect(barrierTasks[0]!.assignedPersonId).toBeNull();
+        expect(barrierTasks[0]!.assignedPersonIds).toEqual([]);
+
+        const adminNotifs = await taskRepo.listNotificationsForUser(ctx, 'P-000004');
+        const alertNotif = adminNotifs.find(
+          (n) => n.recordId === 'ADMIN-BARRIER-REVIEW',
+        );
+        expect(alertNotif).toBeDefined();
+        expect(alertNotif!.href).toBe('/admin');
+        expect(alertNotif!.detail).toContain('1 information barrier review task');
+        expect(alertNotif!.detail).not.toContain(matterId);
+        expect(alertNotif!.detail).not.toContain(secretMatterTitle);
+        expect(alertNotif!.detail).not.toContain(barrierId);
+        expect(alertNotif!.detail).not.toContain('Confidential Suggestion 3 Barrier');
+
+        const events = getPlatformTelemetryRecorder()
+          .getRecentEntries({ tenantId: ctx.tenantId })
+          .filter(
+            (e) =>
+              e.eventName === 'barrier.leaver_reassignment.no_eligible_reviewer',
+          );
+        expect(events).toHaveLength(1);
+        expect(events[0]?.properties).toEqual({ unassignedReviewTaskCount: 1 });
+      },
+      { roles: ['admin', 'partner'], mfaVerified: true },
+    );
   });
 });

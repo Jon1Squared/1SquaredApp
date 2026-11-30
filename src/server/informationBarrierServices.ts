@@ -19,6 +19,7 @@ import 'server-only';
 
 import {
   createViewerBarrierContextInternal,
+  emitTenantTelemetryEvent,
   evaluateBarriersListForViewer,
   extractEffectiveBarrierAllowedUserIds,
   toBarrierTargetKey,
@@ -3277,6 +3278,172 @@ export async function listFirmAuditEntriesPage(
     ),
     nextBeforeSeq,
   };
+}
+
+/**
+ * Creates an idempotent Risk & Compliance review task inside a leaver reassignment transaction
+ * when a barriered matter is reassigned to an excluded colleague, returning whether no eligible
+ * `barrier:manage` reviewer could be assigned (`Suggestion 3`).
+ */
+export async function createLeaverBarrierReviewTaskInTx(
+  ctx: TenantContext,
+  params: {
+    readonly matterId: string;
+    readonly toEmployeeId: string;
+    readonly activeBarriersForMatter: readonly InformationBarrierRecord[];
+    readonly movedTaskCount: number;
+    readonly movedEnquiryCount: number;
+    readonly people: readonly Person[];
+    readonly teams: readonly Team[];
+    readonly rbacConfig: RbacConfiguration;
+    readonly tenantConfig: TenantConfiguration;
+    readonly reviewTaskTypeId: string;
+    readonly normalPriorityId: string;
+    readonly dueDateYmd: string;
+    readonly byId: string;
+    readonly nowIso: string;
+  },
+): Promise<'skipped' | 'created_assigned' | 'created_unassigned'> {
+  if (params.activeBarriersForMatter.length === 0) return 'skipped';
+  const evalNewOwner = evaluateBarriersListForViewer(
+    'matter',
+    params.matterId,
+    params.toEmployeeId,
+    params.activeBarriersForMatter,
+  );
+  if (evalNewOwner.allowed) return 'skipped';
+
+  const primaryActiveBarrier =
+    params.activeBarriersForMatter.find(
+      (b) =>
+        !evaluateBarriersListForViewer('matter', params.matterId, params.toEmployeeId, [b])
+          .allowed,
+    ) ?? params.activeBarriersForMatter[0]!;
+  const idempotencyKey = `barrier-leaver-reassignment:${primaryActiveBarrier.id}:${params.matterId}:${params.toEmployeeId}`;
+  const taskRepo = getTaskWorkflowRepository();
+  const existingBarrierTasks = await taskRepo.listTasksLinkedToRecord<Task>(
+    ctx,
+    'information_barrier',
+    primaryActiveBarrier.id,
+  );
+  if (existingBarrierTasks.some((bt) => bt.idempotencyKey === idempotencyKey)) {
+    return 'skipped';
+  }
+
+  const eligibleRcIds = params.people
+    .filter((p) => {
+      if (!p.isEmployee || p.mergedIntoId || !isWorkingAtFirm(p)) {
+        return false;
+      }
+      const pPerms = resolvePersonPermissionSet(p, {
+        allPeople: params.people,
+        teams: params.teams,
+        mfaVerified: true,
+        config: { ...params.tenantConfig, rbac: params.rbacConfig },
+      });
+      if (!pPerms.permissions.has('barrier:manage')) return false;
+      return !primaryActiveBarrier.principals.some(
+        (pr) => pr.personId === p.id && pr.effect === 'deny',
+      );
+    })
+    .map((p) => p.id);
+
+  const reviewTaskId = await taskRepo.allocateNextTaskId(ctx);
+  const taskLabel = params.movedTaskCount === 1 ? 'open task' : 'open tasks';
+  const enquiryLabel =
+    params.movedEnquiryCount === 1 ? 'open enquiry' : 'open enquiries';
+  const barrierReviewTask: Task = {
+    id: reviewTaskId,
+    reference: reviewTaskId,
+    title: `Review information barrier (${primaryActiveBarrier.id}) after leaver reassignment`,
+    description: `Matter ownership (along with ${params.movedTaskCount} ${taskLabel} and ${params.movedEnquiryCount} ${enquiryLabel}) was reassigned to a colleague who is not currently on the allow-list for information barrier ${primaryActiveBarrier.id}. The new owner cannot view them until Risk & Compliance approves adding them to ${primaryActiveBarrier.id}, adjusts the barrier, or reassigns ownership.`,
+    taskTypeId: params.reviewTaskTypeId,
+    priorityId: params.normalPriorityId,
+    dueAt: params.dueDateYmd,
+    assignedTeamId: null,
+    assignedPersonId: eligibleRcIds[0] ?? null,
+    assignedPersonIds: eligibleRcIds,
+    status: 'To do',
+    linkedRecords: [
+      {
+        recordType: 'information_barrier',
+        recordId: primaryActiveBarrier.id,
+      },
+    ],
+    autoTrigger: 'barrier_leaver_reassignment',
+    idempotencyKey,
+    createdById: params.byId,
+    createdAt: params.nowIso,
+    updatedById: params.byId,
+    updatedAt: params.nowIso,
+    completedById: null,
+    completedAt: null,
+    comments: [],
+  };
+  await taskRepo.putTask(ctx, barrierReviewTask);
+  return eligibleRcIds.length === 0 ? 'created_unassigned' : 'created_assigned';
+}
+
+/**
+ * Emits a zero-PII count-only Administration notification and telemetry alert when leaver
+ * reassignment creates barrier review tasks with zero eligible `barrier:manage` reviewers.
+ */
+export async function notifyUnassignedLeaverBarrierReviews(params: {
+  readonly ctx: TenantContext;
+  readonly people: readonly Person[];
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration;
+  readonly tenantConfig: TenantConfiguration;
+  readonly unassignedCount: number;
+  readonly byId: string;
+  readonly nowIso: string;
+}): Promise<void> {
+  if (params.unassignedCount <= 0) return;
+
+  const taskRepo = getTaskWorkflowRepository();
+  const adminRecipients = params.people.filter((p) => {
+    if (!p.isEmployee || p.mergedIntoId || !isWorkingAtFirm(p)) {
+      return false;
+    }
+    const pPerms = resolvePersonPermissionSet(p, {
+      allPeople: params.people,
+      teams: params.teams,
+      mfaVerified: true,
+      config: { ...params.tenantConfig, rbac: params.rbacConfig },
+    });
+    return pPerms.permissions.has('admin:access');
+  });
+
+  const taskNoun = params.unassignedCount === 1 ? 'task' : 'tasks';
+  for (const admin of adminRecipients) {
+    const id = await taskRepo.allocateNextNotificationId(params.ctx);
+    await taskRepo.putNotification(params.ctx, {
+      id,
+      recipientId: admin.id,
+      kind: 'general',
+      title: 'Unassigned information barrier review tasks',
+      detail: `${params.unassignedCount} information barrier review ${taskNoun} created during leaver reassignment could not be assigned because no eligible Risk & Compliance reviewer was available. Check Administration for pending unassigned reviews.`,
+      href: '/admin',
+      recordId: 'ADMIN-BARRIER-REVIEW',
+      createdAt: params.nowIso,
+      read: false,
+      byId: params.byId,
+    });
+  }
+
+  try {
+    emitTenantTelemetryEvent({
+      eventName: 'barrier.leaver_reassignment.no_eligible_reviewer',
+      severity: 'warn',
+      tenantId: params.ctx.tenantId,
+      correlationId: params.ctx.correlationId,
+      properties: {
+        unassignedReviewTaskCount: params.unassignedCount,
+      },
+    });
+  } catch {
+    // Telemetry errors must never fail completed leaver reassignments.
+  }
 }
 
 export {

@@ -14,6 +14,7 @@ import {
   authorizeAndValidateConflictBarrierWrites,
   buildPerPersonBarrierContextLookup,
   createEmptyViewerBarrierContext,
+  createLeaverBarrierReviewTaskInTx,
   hydrateViewerBarrierContext,
   liftInformationBarrierForMatterRecord,
   listAuditEntriesForRecord,
@@ -21,6 +22,7 @@ import {
   loadActiveBarrierLookupForMatters,
   mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
+  notifyUnassignedLeaverBarrierReviews,
   syncConflictBarrierMatchesInTx,
 } from './informationBarrierServices';
 export { listAuditEntriesForRecord, listFirmAuditEntriesPage };
@@ -399,7 +401,6 @@ import {
   CLIENT_CARE_DOCUMENT_TYPE,
   createDefaultFirmFeeArrangementCaps,
   createRegisterDomainError,
-  evaluateBarriersListForViewer,
   evaluateMatterBarrierAccess,
   isViewerNamedMatterParticipant,
   DEFAULT_MATTER_NUMBERING_CONFIG,
@@ -2073,6 +2074,7 @@ export async function reassignLeaverOwnedRecords(
   const fromName = personDisplayName(fromLeaver);
   const toName = personDisplayName(targetEmp);
   let count = 0;
+  let unassignedBarrierReviewCount = 0;
 
   await runWithAuditStagingScope(() =>
     partyRepo.withTenantTransaction(reassignCtx, async (tx) => {
@@ -2344,97 +2346,25 @@ export async function reassignLeaverOwnedRecords(
       ).localDate;
 
       for (const { matter: m } of changedMatters) {
-        const activeBarriersForMatter =
-          activeBarriersByMatterId.get(m.id) ?? [];
-        if (activeBarriersForMatter.length === 0) continue;
-        const evalNewOwner = evaluateBarriersListForViewer(
-          'matter',
-          m.id,
+        const reviewOutcome = await createLeaverBarrierReviewTaskInTx(reassignCtx, {
+          matterId: m.id,
           toEmployeeId,
-          activeBarriersForMatter,
-        );
-        if (evalNewOwner.allowed) continue;
-
-        const primaryActiveBarrier =
-          activeBarriersForMatter.find(
-            (b) =>
-              !evaluateBarriersListForViewer('matter', m.id, toEmployeeId, [b])
-                .allowed,
-          ) ?? activeBarriersForMatter[0]!;
-        const idempotencyKey = `barrier-leaver-reassignment:${primaryActiveBarrier.id}:${m.id}:${toEmployeeId}`;
-        const existingBarrierTasks = await taskRepo.listTasksLinkedToRecord<Task>(
-          reassignCtx,
-          'information_barrier',
-          primaryActiveBarrier.id,
-        );
-        if (
-          existingBarrierTasks.some(
-            (bt) => bt.idempotencyKey === idempotencyKey,
-          )
-        ) {
-          continue;
-        }
-
-        const movedTaskCount = changedTasks.filter(({ task: ct }) =>
-          ct.linkedRecords.some(
-            (lr) => lr.recordType === 'matter' && lr.recordId === m.id,
-          ),
-        ).length;
-        const movedEnquiryCount = changedEnquiries.filter(
-          ({ enquiry: ce }) => ce.convertedMatterId === m.id,
-        ).length;
-
-        const eligibleRcIds = people
-          .filter((p) => {
-            if (!p.isEmployee || p.mergedIntoId || !isWorkingAtFirm(p)) {
-              return false;
-            }
-            const pPerms = resolvePersonPermissionSet(p, {
-              allPeople: people,
-              teams,
-              mfaVerified: true,
-              config: { ...tenantCfgForReassign, rbac: rbacConfig },
-            });
-            if (!pPerms.permissions.has('barrier:manage')) return false;
-            return !primaryActiveBarrier.principals.some(
-              (pr) => pr.personId === p.id && pr.effect === 'deny',
-            );
-          })
-          .map((p) => p.id);
-
-        const reviewTaskId = await taskRepo.allocateNextTaskId(reassignCtx);
-        const taskLabel = movedTaskCount === 1 ? 'open task' : 'open tasks';
-        const enquiryLabel =
-          movedEnquiryCount === 1 ? 'open enquiry' : 'open enquiries';
-        const barrierReviewTask: Task = {
-          id: reviewTaskId,
-          reference: reviewTaskId,
-          title: `Review information barrier (${primaryActiveBarrier.id}) after leaver reassignment`,
-          description: `Matter ownership (along with ${movedTaskCount} ${taskLabel} and ${movedEnquiryCount} ${enquiryLabel}) was reassigned to a colleague who is not currently on the allow-list for information barrier ${primaryActiveBarrier.id}. The new owner cannot view them until Risk & Compliance approves adding them to ${primaryActiveBarrier.id}, adjusts the barrier, or reassigns ownership.`,
-          taskTypeId: reviewTaskTypeId,
-          priorityId: normalPriorityId,
-          dueAt: dueDateYmd,
-          assignedTeamId: null,
-          assignedPersonId: eligibleRcIds[0] ?? null,
-          assignedPersonIds: eligibleRcIds,
-          status: 'To do',
-          linkedRecords: [
-            {
-              recordType: 'information_barrier',
-              recordId: primaryActiveBarrier.id,
-            },
-          ],
-          autoTrigger: 'barrier_leaver_reassignment',
-          idempotencyKey,
-          createdById: byId,
-          createdAt: now,
-          updatedById: byId,
-          updatedAt: now,
-          completedById: null,
-          completedAt: null,
-          comments: [],
-        };
-        await taskRepo.putTask(reassignCtx, barrierReviewTask);
+          activeBarriersForMatter: activeBarriersByMatterId.get(m.id) ?? [],
+          movedTaskCount: changedTasks.filter(({ task: ct }) =>
+            ct.linkedRecords.some((lr) => lr.recordType === 'matter' && lr.recordId === m.id),
+          ).length,
+          movedEnquiryCount: changedEnquiries.filter(({ enquiry: ce }) => ce.convertedMatterId === m.id).length,
+          people,
+          teams,
+          rbacConfig,
+          tenantConfig: tenantCfgForReassign,
+          reviewTaskTypeId,
+          normalPriorityId,
+          dueDateYmd,
+          byId,
+          nowIso: now,
+        });
+        if (reviewOutcome === 'created_unassigned') unassignedBarrierReviewCount += 1;
       }
 
       await flushStagedAuditEntries(reassignCtx);
@@ -2471,6 +2401,22 @@ export async function reassignLeaverOwnedRecords(
       });
     } catch (err) {
       logDocumentLifecycleSyncError(err, syncCorrelationId);
+    }
+  }
+  if (unassignedBarrierReviewCount > 0) {
+    try {
+      await notifyUnassignedLeaverBarrierReviews({
+        ctx: reassignCtx,
+        people,
+        teams,
+        rbacConfig,
+        tenantConfig: getActiveTenantConfiguration(),
+        unassignedCount: unassignedBarrierReviewCount,
+        byId,
+        nowIso: now,
+      });
+    } catch {
+      // Operational admin alert failure must not fail committed leaver reassignment.
     }
   }
   return { reassignedCount: count };
@@ -34823,18 +34769,19 @@ export async function executeRegisterRemindersForTenant(
               if (!canSeeReg) return false;
             }
             if (
-              linkedMatter &&
-              !canPersonAccessMatter(
-                linkedMatter,
-                p.id,
-                p,
-                {
-                  allPeople: people,
-                  teams,
-                  config: { rbac: rbacConfig },
-                },
-                getRegRecipientBarrierCtx(p.id),
-              )
+              record.matterId &&
+              (!linkedMatter ||
+                !canPersonAccessMatter(
+                  linkedMatter,
+                  p.id,
+                  p,
+                  {
+                    allPeople: people,
+                    teams,
+                    config: { rbac: rbacConfig },
+                  },
+                  getRegRecipientBarrierCtx(p.id),
+                ))
             ) {
               return false;
             }
@@ -35875,7 +35822,7 @@ export async function executeNotificationDigestsForTenant(
             for (const mId of linked.matterIds) {
               const linkedMatter = matterById.get(mId);
               if (
-                linkedMatter &&
+                !linkedMatter ||
                 !canPersonAccessMatter(
                   linkedMatter,
                   person.id,
