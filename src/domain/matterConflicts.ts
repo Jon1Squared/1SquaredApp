@@ -44,6 +44,8 @@ export interface MatterConflictSearchDeps {
   tenantId: string;
   canView: (matter: Matter) => boolean;
   canViewEnquiry: (enquiry: Enquiry) => boolean;
+  canViewPerson?: (person: Person) => boolean;
+  canViewOrganisation?: (organisation: Organisation) => boolean;
 }
 
 const SHA256_K = new Uint32Array([
@@ -418,6 +420,8 @@ export function searchMatterConflicts(
 
   const normCompanyNo = (s: string | undefined | null): string =>
     (s ?? '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const canViewPerson = deps.canViewPerson ?? (() => true);
+  const canViewOrganisation = deps.canViewOrganisation ?? (() => true);
 
   const formatMatterPartyLabel = (mp: MatterParty): string => {
     if (mp.role && mp.role.trim()) return mp.role.trim();
@@ -583,6 +587,42 @@ export function searchMatterConflicts(
       );
     };
 
+    const emitRestrictedClientHit = (recordKey: string, exact: boolean) => {
+      const redactedId = `match-restricted-client-${party.id}-${redactRecordId(deps.tenantId, `${party.id}:${recordKey}`)}`;
+      const fallbackKey = `${lower}__match on a restricted client__restricted client: refer to risk`;
+      pushMatch(
+        {
+          id: redactedId,
+          partyId: party.id,
+          partyName: party.name,
+          matchedRecordId: '',
+          matchedRecordName: 'Match on a restricted client',
+          matchedRecordType: 'matter',
+          strength: exact ? 'Exact' : 'Close',
+          whereFound: 'Restricted client: refer to Risk',
+          matterId: null,
+          matterNumber: null,
+          responsiblePartnerId: null,
+          responsiblePartnerName: '',
+          dateLabel: '',
+          matchedOn: 'Restricted client: refer to Risk',
+          restricted: true,
+          disposition: 'potential_conflict',
+          note: 'Match on a restricted client — must be referred to Risk & Compliance.',
+        },
+        fallbackKey,
+      );
+    };
+
+    const isClientVisible = (recordId: string | null | undefined): boolean => {
+      if (!recordId) return true;
+      const p = personById.get(recordId);
+      if (p) return canViewPerson(p);
+      const o = orgById.get(recordId);
+      if (o) return canViewOrganisation(o);
+      return true;
+    };
+
     const isOrgPresentOnMatter = (m: Matter, orgId: string, org: Organisation): boolean => {
       const allMatterClientIds = [m.clientId, ...(m.additionalClientIds ?? [])].filter(Boolean);
       if (allMatterClientIds.includes(orgId)) return true;
@@ -697,35 +737,43 @@ export function searchMatterConflicts(
       const dateLabel = formatDate(m.openedAt || m.createdAt) || '';
 
       if (matchedClientRecord && !party.isClientFixed) {
-        const matchId = `match-${party.id}-${m.id}`;
-        const whereFound = `Client on ${m.matterNumber} (${m.title})`;
-        const fallbackKey = `${lower}__${matchedClientRecord.name.toLowerCase()}__${whereFound.toLowerCase()}`;
-        pushMatch(
-          {
-            id: matchId,
-            partyId: party.id,
-            partyName: party.name,
-            matchedRecordId: matchedClientRecord.id,
-            matchedRecordName: matchedClientRecord.name,
-            matchedRecordType: matchedClientRecord.type,
-            strength: matchedClientRecord.exact ? 'Exact' : 'Close',
-            whereFound,
-            matterId: m.id,
-            matterNumber: m.matterNumber,
-            responsiblePartnerId: m.responsiblePartnerId || null,
-            responsiblePartnerName: respPartnerName,
-            dateLabel,
-            matchedOn: matchedClientRecord.exact
-              ? 'Exact client name on matter'
-              : 'Similar client name on matter',
-            disposition: null,
-            note: '',
-          },
-          fallbackKey,
-        );
+        if (!isClientVisible(matchedClientRecord.id)) {
+          emitRestrictedClientHit(`client:${matchedClientRecord.id}`, matchedClientRecord.exact);
+        } else {
+          const matchId = `match-${party.id}-${m.id}`;
+          const whereFound = `Client on ${m.matterNumber} (${m.title})`;
+          const fallbackKey = `${lower}__${matchedClientRecord.name.toLowerCase()}__${whereFound.toLowerCase()}`;
+          pushMatch(
+            {
+              id: matchId,
+              partyId: party.id,
+              partyName: party.name,
+              matchedRecordId: matchedClientRecord.id,
+              matchedRecordName: matchedClientRecord.name,
+              matchedRecordType: matchedClientRecord.type,
+              strength: matchedClientRecord.exact ? 'Exact' : 'Close',
+              whereFound,
+              matterId: m.id,
+              matterNumber: m.matterNumber,
+              responsiblePartnerId: m.responsiblePartnerId || null,
+              responsiblePartnerName: respPartnerName,
+              dateLabel,
+              matchedOn: matchedClientRecord.exact
+                ? 'Exact client name on matter'
+                : 'Similar client name on matter',
+              disposition: null,
+              note: '',
+            },
+            fallbackKey,
+          );
+        }
       }
 
       for (const { mp: matchedParty, mpName, hit } of matchingMatterParties) {
+        if (matchedParty.linkedRecordId && !isClientVisible(matchedParty.linkedRecordId)) {
+          emitRestrictedClientHit(`party:${matchedParty.linkedRecordId}`, hit.exact);
+          continue;
+        }
         const isClientSideParty =
           matchedParty.relationshipCode === 'CL' ||
           matchedParty.relationshipCode === 'JC' ||
@@ -783,6 +831,10 @@ export function searchMatterConflicts(
         ),
       );
       for (const mc of matchingMatterContacts) {
+        if (!isClientVisible(mc.id)) {
+          emitRestrictedClientHit(`contact:${mc.id}`, mc.exact);
+          continue;
+        }
         if (
           mc.key !== 'referrer' &&
           party.isClientFixed &&
@@ -872,6 +924,14 @@ export function searchMatterConflicts(
           continue;
         }
 
+        if (!canViewPerson(linkPerson) || !canViewOrganisation(linkOrg)) {
+          emitRestrictedClientHit(
+            !canViewPerson(linkPerson) ? `person:${linkPerson.id}` : `org:${linkOrg.id}`,
+            isExact,
+          );
+          continue;
+        }
+
         const sameClientOnMatter =
           (bothFixedInInput && allMatterClientIds.includes(linkOrg.id)) ||
           Boolean(
@@ -931,6 +991,17 @@ export function searchMatterConflicts(
               emitRestrictedMatterHit(m, isExact);
               continue;
             }
+            if (!canViewPerson(linkPerson) || !canViewOrganisation(linkOrg) || !canViewOrganisation(groupOrg)) {
+              emitRestrictedClientHit(
+                !canViewPerson(linkPerson)
+                  ? `person:${linkPerson.id}`
+                  : !canViewOrganisation(linkOrg)
+                    ? `org:${linkOrg.id}`
+                    : `org:${groupOrg.id}`,
+                isExact,
+              );
+              continue;
+            }
             const respPartner = m.responsiblePartnerId
               ? personById.get(m.responsiblePartnerId)
               : undefined;
@@ -965,6 +1036,13 @@ export function searchMatterConflicts(
       }
 
       if (!bothFixedInInput) {
+        if (!canViewPerson(linkPerson) || !canViewOrganisation(linkOrg)) {
+          emitRestrictedClientHit(
+            !canViewPerson(linkPerson) ? `person:${linkPerson.id}` : `org:${linkOrg.id}`,
+            isExact,
+          );
+          continue;
+        }
         const ownerCandidateId = personMatched
           ? linkOrg.relationshipPartnerId || linkOrg.recordOwnerId
           : linkPerson.relationshipOwnerId || linkPerson.recordOwnerId;
@@ -1023,6 +1101,13 @@ export function searchMatterConflicts(
             emitRestrictedMatterHit(m, orgHit.exact);
             continue;
           }
+          if (!canViewOrganisation(org) || !canViewOrganisation(relatedOrg)) {
+            emitRestrictedClientHit(
+              !canViewOrganisation(org) ? `org:${org.id}` : `org:${relatedOrg.id}`,
+              orgHit.exact,
+            );
+            continue;
+          }
           const respPartner = m.responsiblePartnerId
             ? personById.get(m.responsiblePartnerId)
             : undefined;
@@ -1058,6 +1143,13 @@ export function searchMatterConflicts(
           party.isClientFixed &&
           input.parties.some((ip) => ip.isClientFixed && ip.linkedRecordId === relatedOrg.id);
         if (!bothFixedGroup) {
+          if (!canViewOrganisation(org) || !canViewOrganisation(relatedOrg)) {
+            emitRestrictedClientHit(
+              !canViewOrganisation(org) ? `org:${org.id}` : `org:${relatedOrg.id}`,
+              orgHit.exact,
+            );
+            continue;
+          }
           const ownerCandidateId = relatedOrg.relationshipPartnerId || relatedOrg.recordOwnerId;
           const ownerPerson = ownerCandidateId ? personById.get(ownerCandidateId) : undefined;
           const ownerName = ownerPerson ? personDisplayName(ownerPerson) : '';
@@ -1140,6 +1232,13 @@ export function searchMatterConflicts(
                 note: 'Match on a restricted enquiry — must be referred to Risk & Compliance.',
               },
               fallbackKey,
+            );
+            continue;
+          }
+          if (!isClientVisible(enq.linkedPersonId) || !isClientVisible(enq.linkedOrganisationId)) {
+            emitRestrictedClientHit(
+              `enq:${enq.id}`,
+              isExact,
             );
             continue;
           }
@@ -1248,6 +1347,15 @@ export function searchMatterConflicts(
         continue;
       }
 
+      if (!isClientVisible(enq.linkedPersonId) || !isClientVisible(enq.linkedOrganisationId)) {
+        const isExact =
+          (callerMatched && (callerHit.exact || callerEmailMatched)) ||
+          (behalfMatched && Boolean(behalfHit && behalfHit.exact)) ||
+          (matchedOther !== undefined && queryTermsLower.includes(matchedOther.toLowerCase()));
+        emitRestrictedClientHit(`enq:${enq.id}`, isExact);
+        continue;
+      }
+
       if (callerMatched) {
         const isExact = callerHit.exact || callerEmailMatched;
         const matchId = `match-${party.id}-${enq.id}-caller`;
@@ -1342,6 +1450,10 @@ export function searchMatterConflicts(
       if (matchedPerson.demo || matchedPerson.mergedIntoId) continue;
       const pHit = matchesPerson(matchedPerson);
       if (!pHit.matched) continue;
+      if (!canViewPerson(matchedPerson)) {
+        emitRestrictedClientHit(`person:${matchedPerson.id}`, pHit.exact);
+        continue;
+      }
       if (
         generated.some(
           (g) => g.partyId === party.id && g.matchedRecordId === matchedPerson.id,
@@ -1400,6 +1512,10 @@ export function searchMatterConflicts(
       if (matchedOrg.mergedIntoId) continue;
       const oHit = matchesOrg(matchedOrg);
       if (!oHit.matched) continue;
+      if (!canViewOrganisation(matchedOrg)) {
+        emitRestrictedClientHit(`org:${matchedOrg.id}`, oHit.exact);
+        continue;
+      }
       if (
         generated.some(
           (g) => g.partyId === party.id && g.matchedRecordId === matchedOrg.id,

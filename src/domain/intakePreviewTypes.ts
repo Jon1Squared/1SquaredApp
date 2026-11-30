@@ -76,6 +76,8 @@ export interface IntakePreviewResult {
   readonly activeLinkedEnquiries: Enquiry[];
   readonly possibleConflicts: ConflictHit[];
   readonly conflictSearch: IntakeConflictSearchPreview | null;
+  readonly hasRestrictedDuplicateMatch?: boolean;
+  readonly restrictedDuplicateWarning?: string;
 }
 
 export type EntityPickerType =

@@ -2738,9 +2738,9 @@ export class TenantPartyRepository extends TenantScopedRepository {
           }
           if (!params.barrierMergeAuth?.canManageBarriersWithMfa) {
             const err = new Error(
-              'FORBIDDEN: Merging a barriered client requires barrier:manage permission with MFA verification.',
+              'NOT_FOUND: One or more merge targets do not exist in this tenant.',
             ) as Error & { code: string };
-            err.code = 'FORBIDDEN';
+            err.code = 'NOT_FOUND';
             throw err;
           }
         }

@@ -1,5 +1,8 @@
 import type { RbacConfiguration, ViewerBarrierContext } from '@platform/core';
-import { canPersonAccessMatter } from './rbacRuntime';
+import {
+  canPersonAccessBarrierTarget,
+  canPersonAccessMatter,
+} from './rbacRuntime';
 import type { Enquiry, Matter, Person, Quote, Task, Team } from '@/domain/types';
 
 export interface RecordVisibility {
@@ -74,6 +77,22 @@ export function buildRecordVisibility(
     ) {
       return false;
     }
+    if (
+      !canPersonAccessBarrierTarget(
+        'person',
+        e.linkedPersonId,
+        userId,
+        opts.barrierContext,
+      ) ||
+      !canPersonAccessBarrierTarget(
+        'organisation',
+        e.linkedOrganisationId,
+        userId,
+        opts.barrierContext,
+      )
+    ) {
+      return false;
+    }
     if (e.convertedMatterId && hiddenMatterIds.has(e.convertedMatterId)) {
       return false;
     }
@@ -92,6 +111,22 @@ export function buildRecordVisibility(
 
   const canViewQuote = (q: Quote): boolean => {
     if (!userId) return false;
+    if (
+      !canPersonAccessBarrierTarget(
+        'person',
+        q.linkedPersonId,
+        userId,
+        opts.barrierContext,
+      ) ||
+      !canPersonAccessBarrierTarget(
+        'organisation',
+        q.linkedOrganisationId,
+        userId,
+        opts.barrierContext,
+      )
+    ) {
+      return false;
+    }
     if (q.convertedMatterId && hiddenMatterIds.has(q.convertedMatterId)) {
       return false;
     }
@@ -123,6 +158,27 @@ export function buildRecordVisibility(
         (lr.recordType === 'matter' && hiddenMatterIds.has(lr.recordId)) ||
         (lr.recordType === 'enquiry' && hiddenEnquiryIds.has(lr.recordId)) ||
         (lr.recordType === 'quote' && hiddenQuoteIds.has(lr.recordId)) ||
+        (lr.recordType === 'person' &&
+          !canPersonAccessBarrierTarget(
+            'person',
+            lr.recordId,
+            userId,
+            opts.barrierContext,
+          )) ||
+        (lr.recordType === 'organisation' &&
+          !canPersonAccessBarrierTarget(
+            'organisation',
+            lr.recordId,
+            userId,
+            opts.barrierContext,
+          )) ||
+        ((lr as { recordType: string }).recordType === 'document' &&
+          !canPersonAccessBarrierTarget(
+            'document',
+            lr.recordId,
+            userId,
+            opts.barrierContext,
+          )) ||
         ((lr as { recordType: string }).recordType === 'key_date' &&
           hiddenMatterKeyDateIds.has(lr.recordId)),
     );

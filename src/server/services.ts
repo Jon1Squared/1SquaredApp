@@ -13,16 +13,22 @@ export { CALENDAR_SYNC_WARNING_MESSAGE, getKeyDatesConfig };
 import {
   authorizeAndValidateConflictBarrierWrites,
   buildPerPersonBarrierContextLookup,
+  canActorManageBarriersWithMfa,
   createEmptyViewerBarrierContext,
   createLeaverBarrierReviewTaskInTx,
+  extractNotificationBarrierTargets,
   hydrateViewerBarrierContext,
   liftInformationBarrierForMatterRecord,
   listAuditEntriesForRecord,
   listFirmAuditEntriesPage,
   loadActiveBarrierLookupForMatters,
+  loadActiveBarrierLookupForTargets,
   mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
   notifyUnassignedLeaverBarrierReviews,
+  RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+  runPostMergeBarrierSideEffects,
+  splitPartiesByBarrierVisibility,
   syncConflictBarrierMatchesInTx,
 } from './informationBarrierServices';
 export { listAuditEntriesForRecord, listFirmAuditEntriesPage };
@@ -324,6 +330,7 @@ import {
 } from '@/domain/tasks';
 import {
   AuthorisationError,
+  canPersonAccessBarrierTarget,
   canPersonAccessMatter,
   canUserReassignTask,
   canUserReopenEnquiry,
@@ -598,6 +605,8 @@ export {
   loadPmsLinksAdminDataRecord,
   type PmsAdminSnapshot,
 } from './financeServices';
+import { loadScopedConflictSearchGraphForParity } from './conflictSearchGraphServices';
+export { loadScopedConflictSearchGraphForParity };
 import { buildRecordVisibility, EMPTY_HIDDEN_KEY_DATE_IDS } from './visibility';
 import type {
   Address,
@@ -768,15 +777,17 @@ export async function loadFullConflictSearchGraph(
   enquiries: Enquiry[];
   canViewMatter: (m: Matter) => boolean;
   canViewEnquiry: (e: Enquiry) => boolean;
+  canViewPerson: (p: Person) => boolean;
+  canViewOrganisation: (o: Organisation) => boolean;
 }> {
   const partyRepo = getPartyRepository();
   const matterRepo = getMatterRepository();
   const intakeRepo = getIntakeQuoteRepository();
 
   const [peopleRaw, organisations, links, matters, enquiries] = await Promise.all([
-    partyRepo.listAllPeople<Person>(ctx),
-    partyRepo.listAllOrganisations<Organisation>(ctx),
-    partyRepo.listAllLinks<PersonOrganisationLink>(ctx),
+    partyRepo.listAllPeople<Person>(ctx, { includeRestricted: true }),
+    partyRepo.listAllOrganisations<Organisation>(ctx, { includeRestricted: true }),
+    partyRepo.listAllLinks<PersonOrganisationLink>(ctx, { includeRestricted: true }),
     matterRepo.listAllMattersUnfiltered<Matter>(ctx),
     intakeRepo.listAllEnquiriesUnfiltered<Enquiry>(ctx),
   ]);
@@ -803,11 +814,11 @@ export async function loadFullConflictSearchGraph(
     intakeRepo.listHiddenEnquiryIds(ctx, viewerId, {
       hasRestrictedMatterAccess: hasRestrictedAccess,
     }),
-    hydrateViewerBarrierContext(
-      ctx,
-      viewerId,
-      matters.map((m) => m.id),
-    ),
+    hydrateViewerBarrierContext(ctx, viewerId, {
+      matterIds: matters.map((m) => m.id),
+      personIds: allPeopleOut.map((p) => p.id),
+      organisationIds: organisations.map((o) => o.id),
+    }),
   ]);
   const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
 
@@ -833,436 +844,21 @@ export async function loadFullConflictSearchGraph(
         matterBarrierCtx,
       ),
     canViewEnquiry: (e: Enquiry) =>
-      Boolean(viewerId) && !hiddenEnquiryIds.has(e.id),
-  };
-}
-
-export async function loadScopedConflictSearchGraphForParity(
-  ctx: TenantContext,
-  signals: ScopedConflictSignals,
-  viewerId: string,
-  staffPeople: readonly Person[],
-  teams: readonly Team[],
-  rbacConfig?: RbacConfiguration,
-) {
-  return loadScopedConflictSearchGraph(
-    ctx,
-    signals,
-    viewerId,
-    staffPeople,
-    teams,
-    rbacConfig,
-  );
-}
-
-async function loadScopedConflictSearchGraph(
-  ctx: TenantContext,
-  signals: {
-    readonly terms?: readonly string[];
-    readonly emails?: readonly string[];
-    readonly phones?: readonly string[];
-    readonly postcodes?: readonly string[];
-    readonly companyNumbers?: readonly string[];
-    readonly linkedPersonIds?: readonly string[];
-    readonly linkedOrganisationIds?: readonly string[];
-    readonly excludeEnquiryId?: string | null;
-  },
-  viewerId: string,
-  staffPeople: readonly Person[],
-  teams: readonly Team[],
-  rbacConfig?: RbacConfiguration,
-): Promise<{
-  people: Person[];
-  organisations: Organisation[];
-  links: PersonOrganisationLink[];
-  matters: Matter[];
-  enquiries: Enquiry[];
-  canViewMatter: (m: Matter) => boolean;
-  canViewEnquiry: (e: Enquiry) => boolean;
-}> {
-  const partyRepo = getPartyRepository();
-  const matterRepo = getMatterRepository();
-  const intakeRepo = getIntakeQuoteRepository();
-
-  const harvestPersonSignals = (
-    p: Person,
-    termSet: Set<string>,
-    emailSet: Set<string>,
-    phoneSet: Set<string>,
-    postcodeSet: Set<string>,
-  ) => {
-    for (const nm of [
-      personDisplayName(p),
-      `${p.firstName} ${p.surname}`,
-      p.preferredName ? `${p.preferredName} ${p.surname}` : '',
-      ...(p.otherNames ?? []).map((n) => n.name),
-    ]) {
-      const t = nm?.trim();
-      if (t) termSet.add(t);
-    }
-    for (const em of p.emails ?? []) {
-      const addr = em?.address?.trim().toLowerCase();
-      if (addr) emailSet.add(addr);
-    }
-    for (const ph of p.phones ?? []) {
-      const num = ph?.number?.trim();
-      if (num) phoneSet.add(num);
-    }
-    for (const a of p.addresses ?? []) {
-      const pc = a?.postcode?.trim();
-      if (pc) postcodeSet.add(pc);
-    }
-  };
-
-  const harvestOrgSignals = (
-    o: Organisation,
-    termSet: Set<string>,
-    emailSet: Set<string>,
-    phoneSet: Set<string>,
-    postcodeSet: Set<string>,
-    companySet: Set<string>,
-  ) => {
-    for (const nm of [o.legalName, ...(o.otherNames ?? []).map((n) => n.name)]) {
-      const t = nm?.trim();
-      if (t) termSet.add(t);
-    }
-    if (o.generalEmail?.trim()) emailSet.add(o.generalEmail.trim().toLowerCase());
-    if (o.mainPhone?.trim()) phoneSet.add(o.mainPhone.trim());
-    for (const a of [
-      o.registeredAddress,
-      o.correspondenceAddress,
-      o.billingAddress,
-    ]) {
-      const pc = a?.postcode?.trim();
-      if (pc) postcodeSet.add(pc);
-    }
-    if (o.companyNumber?.trim()) companySet.add(o.companyNumber.trim());
-  };
-
-  const seedTermSet = new Set((signals.terms ?? []).map((t) => t.trim()).filter(Boolean));
-  const seedEmailSet = new Set(
-    (signals.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean),
-  );
-  const seedPhoneSet = new Set((signals.phones ?? []).map((p) => p.trim()).filter(Boolean));
-  const seedPostcodeSet = new Set(
-    (signals.postcodes ?? []).map((pc) => pc.trim()).filter(Boolean),
-  );
-  const seedCompanySet = new Set(
-    (signals.companyNumbers ?? []).map((c) => c.trim()).filter(Boolean),
-  );
-
-  // Hydrate explicitly linked entities first so their otherNames, emails & company numbers seed candidate lookup
-  const [seedPeopleLoaded, seedOrgsLoaded] = await Promise.all([
-    (signals.linkedPersonIds ?? []).length > 0
-      ? partyRepo.listPeopleByIds<Person>(ctx, signals.linkedPersonIds ?? [])
-      : Promise.resolve<Person[]>([]),
-    (signals.linkedOrganisationIds ?? []).length > 0
-      ? partyRepo.listOrganisationsByIds<Organisation>(
-          ctx,
-          signals.linkedOrganisationIds ?? [],
-        )
-      : Promise.resolve<Organisation[]>([]),
-  ]);
-  for (const p of seedPeopleLoaded) {
-    harvestPersonSignals(p, seedTermSet, seedEmailSet, seedPhoneSet, seedPostcodeSet);
-  }
-  for (const o of seedOrgsLoaded) {
-    harvestOrgSignals(
-      o,
-      seedTermSet,
-      seedEmailSet,
-      seedPhoneSet,
-      seedPostcodeSet,
-      seedCompanySet,
-    );
-  }
-
-  const cand = await partyRepo.findSqlConflictCandidates<
-    Person,
-    Organisation,
-    PersonOrganisationLink
-  >(ctx, {
-    terms: Array.from(seedTermSet),
-    emails: Array.from(seedEmailSet),
-    phones: Array.from(seedPhoneSet),
-    postcodes: Array.from(seedPostcodeSet),
-    companyNumbers: Array.from(seedCompanySet),
-    linkedPersonIds: signals.linkedPersonIds,
-    linkedOrganisationIds: signals.linkedOrganisationIds,
-  });
-
-  const mergedOrganisationsMap = new Map<string, Organisation>();
-  for (const o of [...seedOrgsLoaded, ...cand.organisations]) {
-    if (o?.id && !mergedOrganisationsMap.has(o.id)) {
-      mergedOrganisationsMap.set(o.id, o);
-    }
-  }
-  const mergedPeopleMap = new Map<string, Person>();
-  for (const p of [...seedPeopleLoaded, ...cand.people]) {
-    if (p?.id && !mergedPeopleMap.has(p.id)) {
-      mergedPeopleMap.set(p.id, p);
-    }
-  }
-
-  const seedOrgIds = Array.from(
-    new Set(
-      [
-        ...(signals.linkedOrganisationIds ?? []),
-        ...mergedOrganisationsMap.keys(),
-        ...cand.links.map((l) => l.organisationId).filter(Boolean),
-      ].filter(Boolean),
-    ),
-  );
-  const corpGroupOrgs =
-    seedOrgIds.length > 0
-      ? await partyRepo.expandCorporateGroupOrganisationIds<Organisation>(
-          ctx,
-          seedOrgIds,
-        )
-      : [];
-  for (const o of corpGroupOrgs) {
-    if (o?.id && !mergedOrganisationsMap.has(o.id)) {
-      mergedOrganisationsMap.set(o.id, o);
-    }
-  }
-
-  const preLinkPersonIds = Array.from(
-    new Set(
-      [
-        ...(signals.linkedPersonIds ?? []),
-        ...mergedPeopleMap.keys(),
-        ...cand.links.map((l) => l.personId).filter(Boolean),
-      ].filter(Boolean),
-    ),
-  );
-  const preLinkOrgIds = Array.from(mergedOrganisationsMap.keys());
-  const graphLinks =
-    preLinkPersonIds.length > 0 || preLinkOrgIds.length > 0
-      ? await partyRepo.listLinksForEntities<PersonOrganisationLink>(ctx, {
-          personIds: preLinkPersonIds,
-          organisationIds: preLinkOrgIds,
-        })
-      : [];
-
-  // Hydrate all link & corporate-group counterparts before querying matters & enquiries
-  const expandedPersonIdSet = new Set<string>(preLinkPersonIds);
-  const expandedOrgIdSet = new Set<string>(preLinkOrgIds);
-  for (const l of [...cand.links, ...graphLinks]) {
-    if (l.personId) expandedPersonIdSet.add(l.personId);
-    if (l.organisationId) expandedOrgIdSet.add(l.organisationId);
-  }
-  const missingCounterpartPersonIds = Array.from(expandedPersonIdSet).filter(
-    (id) => !mergedPeopleMap.has(id),
-  );
-  const missingCounterpartOrgIds = Array.from(expandedOrgIdSet).filter(
-    (id) => !mergedOrganisationsMap.has(id),
-  );
-  if (
-    missingCounterpartPersonIds.length > 0 ||
-    missingCounterpartOrgIds.length > 0
-  ) {
-    const [cpPeople, cpOrgs, cpGroupOrgs] = await Promise.all([
-      missingCounterpartPersonIds.length > 0
-        ? partyRepo.listPeopleByIds<Person>(ctx, missingCounterpartPersonIds)
-        : Promise.resolve<Person[]>([]),
-      missingCounterpartOrgIds.length > 0
-        ? partyRepo.listOrganisationsByIds<Organisation>(
-            ctx,
-            missingCounterpartOrgIds,
-          )
-        : Promise.resolve<Organisation[]>([]),
-      missingCounterpartOrgIds.length > 0
-        ? partyRepo.expandCorporateGroupOrganisationIds<Organisation>(
-            ctx,
-            missingCounterpartOrgIds,
-          )
-        : Promise.resolve<Organisation[]>([]),
-    ]);
-    for (const p of cpPeople) mergedPeopleMap.set(p.id, p);
-    for (const o of [...cpOrgs, ...cpGroupOrgs]) {
-      mergedOrganisationsMap.set(o.id, o);
-      expandedOrgIdSet.add(o.id);
-    }
-  }
-
-  // Second-pass signal harvest across candidate + linked counterpart + corporate-group closure
-  const expandedTermSet = new Set<string>(seedTermSet);
-  const expandedEmailSet = new Set<string>(seedEmailSet);
-  const expandedPhoneSet = new Set<string>(seedPhoneSet);
-  const expandedPostcodeSet = new Set<string>(seedPostcodeSet);
-  const expandedCompanySet = new Set<string>(seedCompanySet);
-  for (const p of mergedPeopleMap.values()) {
-    harvestPersonSignals(
-      p,
-      expandedTermSet,
-      expandedEmailSet,
-      expandedPhoneSet,
-      expandedPostcodeSet,
-    );
-  }
-  for (const o of mergedOrganisationsMap.values()) {
-    harvestOrgSignals(
-      o,
-      expandedTermSet,
-      expandedEmailSet,
-      expandedPhoneSet,
-      expandedPostcodeSet,
-      expandedCompanySet,
-    );
-  }
-
-  const allOrgIds = Array.from(expandedOrgIdSet);
-  const allCandPersonIds = Array.from(expandedPersonIdSet);
-  const expandedTerms = Array.from(expandedTermSet);
-  const expandedEmails = Array.from(expandedEmailSet);
-  const expandedPhones = Array.from(expandedPhoneSet);
-
-  const [matchedMatterIds, matchedEnquiries] = await Promise.all([
-    matterRepo.listMatterIdsMatchingCandidateGraph(ctx, {
-      candidateEntityIds: [...allCandPersonIds, ...allOrgIds],
-      candidateTerms: expandedTerms,
-    }),
-    intakeRepo.findSqlConflictEnquiryCandidates<Enquiry>(ctx, {
-      terms: expandedTerms,
-      emails: expandedEmails,
-      phones: expandedPhones,
-      linkedPersonIds: allCandPersonIds,
-      linkedOrganisationIds: allOrgIds,
-      excludeEnquiryId: signals.excludeEnquiryId,
-      includeAll: true,
-      viewerId,
-    }),
-  ]);
-
-  // Expand links with any person/org IDs connected across matched matters/enquiries
-  const extraLinkPersonIds = new Set<string>(allCandPersonIds);
-  const extraLinkOrgIds = new Set<string>(allOrgIds);
-  for (const l of graphLinks) {
-    if (l.personId) extraLinkPersonIds.add(l.personId);
-    if (l.organisationId) extraLinkOrgIds.add(l.organisationId);
-  }
-  for (const e of matchedEnquiries) {
-    if (e.linkedPersonId) extraLinkPersonIds.add(e.linkedPersonId);
-    if (e.linkedOrganisationId) extraLinkOrgIds.add(e.linkedOrganisationId);
-    if (e.referrerPersonId) extraLinkPersonIds.add(e.referrerPersonId);
-  }
-
-  const matters =
-    matchedMatterIds.length > 0
-      ? await matterRepo.listMattersByIds<Matter>(ctx, matchedMatterIds, {
-          includeRestricted: true,
-        })
-      : [];
-  for (const m of matters) {
-    if (m.clientId) {
-      extraLinkOrgIds.add(m.clientId);
-      extraLinkPersonIds.add(m.clientId);
-    }
-    for (const ac of m.additionalClientIds ?? []) {
-      if (ac) {
-        extraLinkOrgIds.add(ac);
-        extraLinkPersonIds.add(ac);
-      }
-    }
-    if (m.instructingContactId) {
-      extraLinkPersonIds.add(m.instructingContactId);
-      extraLinkOrgIds.add(m.instructingContactId);
-    }
-    if (m.billingContactId) {
-      extraLinkPersonIds.add(m.billingContactId);
-      extraLinkOrgIds.add(m.billingContactId);
-    }
-    if (m.referrerContactId) {
-      extraLinkPersonIds.add(m.referrerContactId);
-      extraLinkOrgIds.add(m.referrerContactId);
-    }
-    if (m.responsiblePartnerId) extraLinkPersonIds.add(m.responsiblePartnerId);
-    for (const pt of m.parties ?? []) {
-      if (pt.linkedRecordId) {
-        if (pt.entityType === 'person') extraLinkPersonIds.add(pt.linkedRecordId);
-        else extraLinkOrgIds.add(pt.linkedRecordId);
-      }
-    }
-  }
-
-  const missingPersonIds = Array.from(extraLinkPersonIds).filter(
-    (id) => !mergedPeopleMap.has(id),
-  );
-  const missingOrgIds = Array.from(extraLinkOrgIds).filter(
-    (id) => !mergedOrganisationsMap.has(id),
-  );
-  const [missingPeople, missingOrgs] = await Promise.all([
-    missingPersonIds.length > 0
-      ? partyRepo.listPeopleByIds<Person>(ctx, missingPersonIds)
-      : Promise.resolve<Person[]>([]),
-    missingOrgIds.length > 0
-      ? partyRepo.listOrganisationsByIds<Organisation>(ctx, missingOrgIds)
-      : Promise.resolve<Organisation[]>([]),
-  ]);
-  for (const p of missingPeople) mergedPeopleMap.set(p.id, p);
-  for (const o of missingOrgs) mergedOrganisationsMap.set(o.id, o);
-
-  const actor = staffPeople.find((p) => p.id === viewerId) ?? null;
-  const activeSession = getActiveActorSession();
-  const effectiveTokenRoles =
-    actor && activeSession?.personId === actor.id
-      ? activeSession.tokenRoles
-      : undefined;
-  const hasRestrictedAccess = hasPersonPermission(
-    actor,
-    'matter:restricted:access',
-    {
-      allPeople: [...staffPeople],
-      teams: [...teams],
-      tokenRoles: effectiveTokenRoles,
-      tokenRolesActorId: viewerId,
-      ...(rbacConfig ? { config: { rbac: rbacConfig } } : {}),
-    },
-  );
-  const [hiddenEnquiryIdList, matterBarrierCtx] = await Promise.all([
-    intakeRepo.listHiddenEnquiryIds(ctx, viewerId, {
-      hasRestrictedMatterAccess: hasRestrictedAccess,
-    }),
-    hydrateViewerBarrierContext(
-      ctx,
-      viewerId,
-      matters.map((m) => m.id),
-    ),
-  ]);
-  const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
-
-  const allPeopleOut = dedupeById([
-    ...staffPeople,
-    ...Array.from(mergedPeopleMap.values()),
-  ]);
-  const allLinksMap = new Map<string, PersonOrganisationLink>();
-  for (const l of [...cand.links, ...graphLinks]) {
-    if (l?.id && !allLinksMap.has(l.id)) allLinksMap.set(l.id, l);
-  }
-
-  return {
-    people: allPeopleOut,
-    organisations: Array.from(mergedOrganisationsMap.values()),
-    links: Array.from(allLinksMap.values()),
-    matters,
-    enquiries: matchedEnquiries,
-    canViewMatter: (m: Matter) =>
       Boolean(viewerId) &&
-      canPersonAccessMatter(
-        m,
+      !hiddenEnquiryIds.has(e.id) &&
+      canPersonAccessBarrierTarget('person', e.linkedPersonId, viewerId, matterBarrierCtx) &&
+      canPersonAccessBarrierTarget(
+        'organisation',
+        e.linkedOrganisationId,
         viewerId,
-        actor,
-        {
-          allPeople: allPeopleOut,
-          teams: [...teams],
-          tokenRoles: effectiveTokenRoles,
-          tokenRolesActorId: viewerId,
-          ...(rbacConfig ? { config: { rbac: rbacConfig } } : {}),
-        },
         matterBarrierCtx,
       ),
-    canViewEnquiry: (e: Enquiry) =>
-      Boolean(viewerId) && !hiddenEnquiryIds.has(e.id),
+    canViewPerson: (p: Person) =>
+      Boolean(viewerId) &&
+      canPersonAccessBarrierTarget('person', p.id, viewerId, matterBarrierCtx),
+    canViewOrganisation: (o: Organisation) =>
+      Boolean(viewerId) &&
+      canPersonAccessBarrierTarget('organisation', o.id, viewerId, matterBarrierCtx),
   };
 }
 
@@ -2448,14 +2044,14 @@ export async function savePersonRecord(
       startDate?: string | null;
     } | null;
   },
-): Promise<({ person: Person; errors?: Record<string, string> } & Partial<ActionDenied>)> {
+): Promise<({ person: Person; restrictedDuplicateWarning?: string; errors?: Record<string, string> } & Partial<ActionDenied>)> {
   const pendingLifecycleSyncs: Array<{
     matter: Matter;
     previousMatter: Matter;
     store: FirmStore;
   }> = [];
   const res = await (async (): Promise<
-    ({ person: Person; errors?: Record<string, string> } & Partial<ActionDenied>)
+    ({ person: Person; restrictedDuplicateWarning?: string; errors?: Record<string, string> } & Partial<ActionDenied>)
   > => {
   const personCtx = resolveDefaultServiceTenantContext(null, opts?.byId);
   const store = await loadTenantCatalogueStoreView(personCtx);
@@ -3246,6 +2842,7 @@ export async function savePersonRecord(
 
   const changedMattersOnHire: Array<{ matter: Matter; prevMatter: Matter }> = [];
   const changedDuplicatePeople: Array<{ person: Person; prevPerson: Person }> = [];
+  let hasRestrictedPersonDupMatch = false;
 
   await runWithAuditStagingScope(() =>
     partyRepo.withTenantTransaction(personCtx, async () => {
@@ -3447,6 +3044,7 @@ export async function savePersonRecord(
           : person.possibleMatchIds ?? [],
       );
       let sqlPersonCandidates: Person[] = [];
+      hasRestrictedPersonDupMatch = false;
       if (!opts.internalSystemStep && !person.mergedIntoId) {
         const activeEmails = person.emails
           .filter((e) => e.active !== false && e.address.trim().length > 0)
@@ -3489,15 +3087,19 @@ export async function savePersonRecord(
         ).filter((m) =>
           m.reasons.some((r) => r !== 'address' && r !== 'postcode'),
         );
-        for (const match of serverPersonDups) {
-          combinedPersonDupIds.add(match.record.id);
+        const dupSplit = await splitPartiesByBarrierVisibility(personCtx, opts.byId, {
+          people: serverPersonDups.map((m) => m.record),
+        });
+        for (const p of dupSplit.visiblePeople) {
+          combinedPersonDupIds.add(p.id);
         }
+        hasRestrictedPersonDupMatch = dupSplit.hasRestrictedMatches;
       }
       const dismissedPersonSet = new Set(person.notDuplicateOf);
       const effectivePersonDupIds = Array.from(combinedPersonDupIds).filter(
         (id) => id !== person.id && !dismissedPersonSet.has(id),
       );
-      if (effectivePersonDupIds.length > 0 || opts.flagPossibleDuplicate) {
+      if (effectivePersonDupIds.length > 0 || opts.flagPossibleDuplicate || hasRestrictedPersonDupMatch) {
         person.duplicateStatusId = dupPossible;
         person.possibleMatchIds = effectivePersonDupIds;
       }
@@ -3749,7 +3351,12 @@ export async function savePersonRecord(
   ) {
     delete returnedPerson.dateOfBirth;
   }
-  return { person: returnedPerson };
+  return {
+    person: returnedPerson,
+    ...(hasRestrictedPersonDupMatch
+      ? { restrictedDuplicateWarning: RESTRICTED_DUPLICATE_WARNING_MESSAGE }
+      : {}),
+  };
   })();
   for (const syncItem of pendingLifecycleSyncs) {
     const syncCorrelationId = `corr-lifecycle-sync-${syncItem.matter.id}-${Date.now()}`;
@@ -3783,6 +3390,7 @@ export async function saveOrganisationRecord(
 ): Promise<
   {
     organisation: Organisation;
+    restrictedDuplicateWarning?: string;
     code?: ActionDenialCode | string;
     message?: string;
     errors?: Record<string, string>;
@@ -3906,6 +3514,7 @@ export async function saveOrganisationRecord(
     : existing?.possibleMatchIds ?? [];
 
   let organisation!: Organisation;
+  let hasRestrictedOrgDupMatch = false;
   try {
     await runWithAuditStagingScope(() =>
       partyRepo.withTenantTransaction(orgCtx, async (tx) => {
@@ -4024,6 +3633,7 @@ export async function saveOrganisationRecord(
         : organisation.possibleMatchIds ?? [],
     );
     let sqlOrgCandidates: Organisation[] = [];
+    hasRestrictedOrgDupMatch = false;
     if (!opts.internalSystemStep && !organisation.mergedIntoId) {
       const orgOtherNames = organisation.otherNames.map((n) => n.name);
       const orgEmails = organisation.generalEmail?.trim()
@@ -4074,15 +3684,19 @@ export async function saveOrganisationRecord(
       ).filter((m) =>
         m.reasons.some((r) => r !== 'address' && r !== 'postcode'),
       );
-      for (const match of serverOrgDups) {
-        combinedOrgDupIds.add(match.record.id);
+      const orgDupSplit = await splitPartiesByBarrierVisibility(orgCtx, opts.byId, {
+        organisations: serverOrgDups.map((m) => m.record),
+      });
+      for (const o of orgDupSplit.visibleOrganisations) {
+        combinedOrgDupIds.add(o.id);
       }
+      hasRestrictedOrgDupMatch = orgDupSplit.hasRestrictedMatches;
     }
     const dismissedOrgSet = new Set(organisation.notDuplicateOf);
     const effectiveOrgDupIds = Array.from(combinedOrgDupIds).filter(
       (id) => id !== organisation.id && !dismissedOrgSet.has(id),
     );
-    if (effectiveOrgDupIds.length > 0 || opts.flagPossibleDuplicate) {
+    if (effectiveOrgDupIds.length > 0 || opts.flagPossibleDuplicate || hasRestrictedOrgDupMatch) {
       organisation.duplicateStatusId = dupPossible;
       organisation.possibleMatchIds = effectiveOrgDupIds;
     }
@@ -4169,7 +3783,12 @@ export async function saveOrganisationRecord(
     throw err;
   }
 
-  return { organisation };
+  return {
+    organisation,
+    ...(hasRestrictedOrgDupMatch
+      ? { restrictedDuplicateWarning: RESTRICTED_DUPLICATE_WARNING_MESSAGE }
+      : {}),
+  };
 }
 
 export async function createOrUpdateLink(
@@ -4199,6 +3818,26 @@ export async function createOrUpdateLink(
       'FORBIDDEN',
       `Organisation link "${input.id}" not found.`,
     ) as unknown as PersonOrganisationLink & Partial<ActionDenied>;
+  }
+  if (existing && !opts?.internalSystemStep) {
+    const existingLinkBarrierCtx = await hydrateViewerBarrierContext(linkCtx, byId, {
+      personIds: [existing.personId],
+      organisationIds: [existing.organisationId],
+    });
+    if (
+      !canPersonAccessBarrierTarget('person', existing.personId, byId, existingLinkBarrierCtx) ||
+      !canPersonAccessBarrierTarget(
+        'organisation',
+        existing.organisationId,
+        byId,
+        existingLinkBarrierCtx,
+      )
+    ) {
+      return buildActionDenied(
+        'FORBIDDEN',
+        `Organisation link "${input.id}" not found.`,
+      ) as unknown as PersonOrganisationLink & Partial<ActionDenied>;
+    }
   }
   const person = people.find((p) => p.id === input.personId);
   if (!person || !org) {
@@ -4320,6 +3959,12 @@ export async function deleteLink(linkId: string, byId: string): Promise<{ ok: tr
     linkCtx,
     existing.organisationId,
   );
+  if (!person || !org) {
+    return buildActionDenied(
+      'FORBIDDEN',
+      'Linked person or organisation not found.',
+    );
+  }
   const label = `${person ? personDisplayName(person) : existing.personId} ↔ ${org ? org.legalName : existing.organisationId}`;
   await runWithAuditStagingScope(() =>
     partyRepo.withTenantTransaction(linkCtx, async () => {
@@ -4372,7 +4017,6 @@ export async function addNoteToRecord(
     ...staffPeople,
     ...(targetPersonDirect ? [targetPersonDirect] : []),
   ]);
-  const matters = targetMatter ? [targetMatter] : [];
   const actor = people.find((p) => p.id === byId) ?? null;
   const noteBarrierCtx = targetMatter
     ? await hydrateViewerBarrierContext(noteCtx, byId, [targetMatter.id])
@@ -7735,6 +7379,8 @@ export async function saveMatterRecord(
       tenantId: getActiveTenantConfiguration().tenantId,
       canView: conflictGraph.canViewMatter,
       canViewEnquiry: conflictGraph.canViewEnquiry,
+      canViewPerson: conflictGraph.canViewPerson,
+      canViewOrganisation: conflictGraph.canViewOrganisation,
     },
   );
   const reconciledConflictMatches = reconcileServerConflictMatches({
@@ -9928,6 +9574,8 @@ export async function runMatterConflictSearchRecord(
       tenantId: ctx.tenantId,
       canView: canViewMatterForSearch,
       canViewEnquiry,
+      canViewPerson: graph.canViewPerson,
+      canViewOrganisation: graph.canViewOrganisation,
     },
   );
   const displayNow = formatDateTime(nowIso) || nowIso;
@@ -10246,6 +9894,8 @@ export async function updateMatterConflictRecord(
       tenantId: getActiveTenantConfiguration().tenantId,
       canView: graph.canViewMatter,
       canViewEnquiry: graph.canViewEnquiry,
+      canViewPerson: graph.canViewPerson,
+      canViewOrganisation: graph.canViewOrganisation,
     },
   );
   const reconciledMatches = reconcileServerConflictMatches({
@@ -11417,6 +11067,12 @@ export async function dismissDuplicateMatch(
   if (!rec) {
     return buildActionDenied('FORBIDDEN', `Target ${recordType} "${recordId}" not found.`);
   }
+  if (otherId === 'restricted') {
+    return buildActionDenied(
+      'FORBIDDEN',
+      'Restricted duplicate matches must be referred to Risk & Compliance.',
+    );
+  }
   const siblingIdsToLoad = Array.from(
     new Set(
       (otherId ? [otherId] : rec.possibleMatchIds).filter(
@@ -11424,15 +11080,67 @@ export async function dismissDuplicateMatch(
       ),
     ),
   );
-  const siblingRecords: AnyRecord[] =
+  const siblingRecordsUnfiltered: AnyRecord[] =
     siblingIdsToLoad.length > 0
       ? recordType === 'person'
-        ? await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad)
+        ? await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad, {
+            includeRestricted: true,
+          })
         : await partyRepo.listOrganisationsByIds<Organisation>(
             dupCtx,
             siblingIdsToLoad,
+            { includeRestricted: true },
           )
       : [];
+  const siblingSplit =
+    siblingRecordsUnfiltered.length > 0
+      ? await splitPartiesByBarrierVisibility(
+          dupCtx,
+          byId,
+          recordType === 'person'
+            ? { people: siblingRecordsUnfiltered as Person[] }
+            : { organisations: siblingRecordsUnfiltered as Organisation[] },
+        )
+      : {
+          visiblePeople: [] as Person[],
+          visibleOrganisations: [] as Organisation[],
+          hiddenPersonIds: new Set<string>(),
+          hiddenOrganisationIds: new Set<string>(),
+          hasRestrictedMatches: false,
+        };
+  if (
+    siblingSplit.hasRestrictedMatches &&
+    (!otherId ||
+      siblingSplit.hiddenPersonIds.has(otherId) ||
+      siblingSplit.hiddenOrganisationIds.has(otherId))
+  ) {
+    return buildActionDenied(
+      'FORBIDDEN',
+      'Restricted duplicate matches must be referred to Risk & Compliance.',
+    );
+  }
+  if (
+    !otherId &&
+    systemKeyOf(store.values, rec.duplicateStatusId) === 'possible_match'
+  ) {
+    let hasRestrictedAutoDup = false;
+    await findCandidateDuplicatesForRecord(rec, {
+      ctx: dupCtx,
+      onRestrictedMatch: (hasRestricted) => {
+        if (hasRestricted) hasRestrictedAutoDup = true;
+      },
+    });
+    if (hasRestrictedAutoDup) {
+      return buildActionDenied(
+        'FORBIDDEN',
+        'Restricted duplicate matches must be referred to Risk & Compliance.',
+      );
+    }
+  }
+  const siblingRecords: AnyRecord[] =
+    recordType === 'person'
+      ? siblingSplit.visiblePeople
+      : siblingSplit.visibleOrganisations;
   const list: AnyRecord[] = dedupeById([rec, ...siblingRecords]);
   if (otherId && !list.some((r) => r.id === otherId)) {
     return buildActionDenied('FORBIDDEN', `Compared ${recordType} "${otherId}" not found.`);
@@ -11530,10 +11238,11 @@ export async function executeMerge(
     const prelimCtx = resolveDefaultServiceTenantContext(null, byId);
     const partyRepo = getPartyRepository();
     const matterRepo = getMatterRepository();
-    const [authStore, authPeople, teams] = await Promise.all([
+    const [authStore, authPeople, teams, rbacConfig] = await Promise.all([
       loadTenantCatalogueStoreView(prelimCtx),
       loadStaffPeople(prelimCtx),
       getHrAndRbacRepository().listAllTeams<Team>(prelimCtx),
+      loadEffectiveTenantRbacConfig(prelimCtx),
     ]);
     const actor = authPeople.find((p) => p.id === byId) ?? null;
     if (
@@ -11562,6 +11271,7 @@ export async function executeMerge(
     let history!: MergeHistory;
     let deniedResult: (MergeHistory & Partial<ActionDenied>) | null = null;
     let mergeSqlApplied = false;
+    let postMergeSurvivorId: string | null = null;
     try {
       await partyRepo.withTenantTransaction(activeMergeCtx, async () => {
         // Load only merge-affected records inside the transaction (ADR 0033 §3, S1-02a)
@@ -11985,6 +11695,16 @@ export async function executeMerge(
           repointedSubsidiaries,
           notesToRepoint,
           mergeHistory: history,
+          barrierMergeAuth: {
+            actorId: byId,
+            canManageBarriersWithMfa: canActorManageBarriersWithMfa(
+              actor,
+              activeMergeCtx,
+              authPeople,
+              teams,
+              rbacConfig,
+            ),
+          },
         });
         mergeSqlApplied = true;
         for (const m of repointedMatters) {
@@ -12017,8 +11737,21 @@ export async function executeMerge(
         });
 
         await flushStagedAuditEntries(activeMergeCtx);
+        postMergeSurvivorId = survivor.id;
       });
     } catch (mergeErr) {
+      if (
+        !mergeSqlApplied &&
+        (mergeErr as { code?: string })?.code === 'NOT_FOUND'
+      ) {
+        return {
+          ...buildActionDenied(
+            'FORBIDDEN',
+            'One or more merge targets do not exist in this tenant.',
+          ),
+          code: 'NOT_FOUND' as unknown as ActionDenialCode,
+        } as unknown as MergeHistory & Partial<ActionDenied>;
+      }
       if (mergeSqlApplied) {
         const session = getActiveActorSession();
         const tenantId =
@@ -12046,6 +11779,14 @@ export async function executeMerge(
     if (deniedResult) {
       return deniedResult;
     }
+    if (postMergeSurvivorId) {
+      await runPostMergeBarrierSideEffects(
+        activeMergeCtx,
+        byId,
+        recordType,
+        postMergeSurvivorId,
+      );
+    }
     return history;
   });
 }
@@ -12056,16 +11797,19 @@ export async function findCandidateDuplicatesForRecord(
     people?: readonly Person[];
     organisations?: readonly Organisation[];
     ctx?: TenantContext;
+    onRestrictedMatch?: (hasRestricted: boolean) => void;
   },
 ): Promise<AnyRecord[]> {
   // Same rules as the People / Organisation forms: a shared address alone isn't a duplicate.
   const notAddressOnly = (reasons: string[]) =>
     reasons.some((r) => r !== 'address' && r !== 'postcode');
+  const dupCtx = options?.ctx ?? resolveDefaultServiceTenantContext(null);
+  const viewerId = dupCtx.actorId?.trim() ?? '';
   if (record.recordType === 'person') {
     const candidatePeople = options?.people
       ? [...options.people]
       : await getPartyRepository().findSqlDuplicateCandidates<Person>(
-          options?.ctx ?? resolveDefaultServiceTenantContext(null),
+          dupCtx,
           {
             kind: 'person',
             id: record.id,
@@ -12079,7 +11823,7 @@ export async function findCandidateDuplicatesForRecord(
             fuzzy: true,
           },
         );
-    const matches = findPersonDuplicates(
+    const matched = findPersonDuplicates(
       {
         id: record.id,
         firstName: record.firstName,
@@ -12092,13 +11836,20 @@ export async function findCandidateDuplicatesForRecord(
       candidatePeople,
       record.notDuplicateOf,
       { fuzzy: true },
-    );
-    return matches.filter((m) => notAddressOnly(m.reasons)).map((m) => m.record);
+    )
+      .filter((m) => notAddressOnly(m.reasons))
+      .map((m) => m.record);
+    if (!viewerId || matched.length === 0) return matched;
+    const split = await splitPartiesByBarrierVisibility(dupCtx, viewerId, {
+      people: matched,
+    });
+    options?.onRestrictedMatch?.(split.hasRestrictedMatches);
+    return split.visiblePeople;
   }
   const candidateOrganisations = options?.organisations
     ? [...options.organisations]
     : await getPartyRepository().findSqlDuplicateCandidates<Organisation>(
-        options?.ctx ?? resolveDefaultServiceTenantContext(null),
+        dupCtx,
         {
           kind: 'organisation',
           id: record.id,
@@ -12118,7 +11869,7 @@ export async function findCandidateDuplicatesForRecord(
           fuzzy: true,
         },
       );
-  const matches = findOrganisationDuplicates(
+  const matchedOrgs = findOrganisationDuplicates(
     {
       id: record.id,
       legalName: record.legalName,
@@ -12135,8 +11886,15 @@ export async function findCandidateDuplicatesForRecord(
     candidateOrganisations,
     record.notDuplicateOf,
     { fuzzy: true },
-  );
-  return matches.filter((m) => notAddressOnly(m.reasons)).map((m) => m.record);
+  )
+    .filter((m) => notAddressOnly(m.reasons))
+    .map((m) => m.record);
+  if (!viewerId || matchedOrgs.length === 0) return matchedOrgs;
+  const split = await splitPartiesByBarrierVisibility(dupCtx, viewerId, {
+    organisations: matchedOrgs,
+  });
+  options?.onRestrictedMatch?.(split.hasRestrictedMatches);
+  return split.visibleOrganisations;
 }
 
 // ------------------------------------------------------------------ Admin: Choice lists
@@ -13113,7 +12871,7 @@ async function canRecipientReceiveNotification(
     }
   }
 
-  const extracted = extractNotificationMatterIds({
+  const extracted = extractNotificationBarrierTargets({
     item,
     matterById,
     taskById,
@@ -13139,17 +12897,43 @@ async function canRecipientReceiveNotification(
   }
 
   const resolvedMatterIds = Array.from(allMatterIds);
+  const hasEntityTargets =
+    extracted.personIds.length > 0 ||
+    extracted.organisationIds.length > 0 ||
+    extracted.documentIds.length > 0;
   const recipientBarrierCtx =
-    resolvedMatterIds.length === 0
+    resolvedMatterIds.length === 0 && !hasEntityTargets
       ? createEmptyViewerBarrierContext(recipient.id, ctx.tenantId)
-      : preloaded?.activeBarriers !== undefined &&
+      : !hasEntityTargets &&
+          preloaded?.activeBarriers !== undefined &&
           resolvedMatterIds.every((id) => preloaded.matterById.has(id))
         ? buildPerPersonBarrierContextLookup(
             ctx.tenantId,
             preloaded.activeBarriers,
             resolvedMatterIds,
           )(recipient.id)
-        : await hydrateViewerBarrierContext(ctx, recipient.id, resolvedMatterIds);
+        : await hydrateViewerBarrierContext(ctx, recipient.id, {
+            matterIds: resolvedMatterIds,
+            personIds: extracted.personIds,
+            organisationIds: extracted.organisationIds,
+            documentIds: extracted.documentIds,
+          });
+
+  for (const pId of extracted.personIds) {
+    if (!canPersonAccessBarrierTarget('person', pId, recipient.id, recipientBarrierCtx)) {
+      return deny('restricted_matter_denied');
+    }
+  }
+  for (const oId of extracted.organisationIds) {
+    if (!canPersonAccessBarrierTarget('organisation', oId, recipient.id, recipientBarrierCtx)) {
+      return deny('restricted_matter_denied');
+    }
+  }
+  for (const dId of extracted.documentIds) {
+    if (!canPersonAccessBarrierTarget('document', dId, recipient.id, recipientBarrierCtx)) {
+      return deny('restricted_matter_denied');
+    }
+  }
 
   for (const mId of resolvedMatterIds) {
     const matter = matterById.get(mId);
@@ -15864,6 +15648,9 @@ export async function saveEnquiryRecord(
       excludeEnquiryId: existing?.id ?? null,
       links: conflictGraph.links,
       canViewMatter: conflictGraph.canViewMatter,
+      canViewPerson: conflictGraph.canViewPerson,
+      canViewOrganisation: conflictGraph.canViewOrganisation,
+      canViewEnquiry: conflictGraph.canViewEnquiry,
       tenantId: getActiveTenantConfiguration().tenantId,
     },
   );
@@ -17240,6 +17027,11 @@ export async function prepareEnquiryConversion(
     links,
     canViewMatter,
     getActiveTenantConfiguration().tenantId,
+    {
+      canViewPerson: graph.canViewPerson,
+      canViewOrganisation: graph.canViewOrganisation,
+      canViewEnquiry,
+    },
   );
 
   const redactRestrictedMatterReasons = (rawReasons: string[]): string[] => {
@@ -18213,8 +18005,13 @@ export async function getClientPmsViewBundle(
       ].filter((code): code is string => Boolean(code)),
     ),
   );
+  const hiddenMatterCodes = visiblePmsLinks
+    .filter((l) => l.entityType === 'matter' && hiddenMatterIds.has(l.onesquaredId))
+    .map((l) => l.pmsCode);
   const [clientData, agedDebtList] = await Promise.all([
-    pmsRepo.getClientPmsDataByCodes(ctx, scopedClientCodes),
+    pmsRepo.getClientPmsDataByCodes(ctx, scopedClientCodes, {
+      hiddenMatterCodes,
+    }),
     pmsRepo.listAgedDebtByClientCodes(ctx, scopedClientCodes),
   ]);
   const allPmsClients = clientData.clients;
@@ -18510,6 +18307,18 @@ export async function unlinkPmsRecord(
             barrierCtx,
           )
         ) {
+          throw Object.assign(
+            new Error(`NOT_FOUND: PMS link "${linkId}" not found.`),
+            { code: 'NOT_FOUND' as const },
+          );
+        }
+      } else if (!byId.startsWith('system:')) {
+        const partyRepo = getPartyRepository();
+        const visible =
+          existing.entityType === 'organisation'
+            ? Boolean(await partyRepo.getOrganisationById(ctx, existing.onesquaredId))
+            : Boolean(await partyRepo.getPersonById(ctx, existing.onesquaredId));
+        if (!visible) {
           throw Object.assign(
             new Error(`NOT_FOUND: PMS link "${linkId}" not found.`),
             { code: 'NOT_FOUND' as const },
@@ -24720,6 +24529,8 @@ export async function prepareQuoteConversionRecord(
       tenantId: getActiveTenantConfiguration().tenantId,
       canView: graph.canViewMatter,
       canViewEnquiry: graph.canViewEnquiry,
+      canViewPerson: graph.canViewPerson,
+      canViewOrganisation: graph.canViewOrganisation,
     },
   );
   const reconciledMatches = reconcileServerConflictMatches({
@@ -24750,6 +24561,11 @@ export async function prepareQuoteConversionRecord(
     links,
     graph.canViewMatter,
     getActiveTenantConfiguration().tenantId,
+    {
+      canViewPerson: graph.canViewPerson,
+      canViewOrganisation: graph.canViewOrganisation,
+      canViewEnquiry: graph.canViewEnquiry,
+    },
   );
 
   const hasRestrictedMatch = hasUnapprovedRestrictedMatches(reconciledMatches, []);
@@ -29812,7 +29628,11 @@ export async function listClientRateOverridesRecord(
     return { overrides, parentChain: [], inheritedOverrides: [] };
   }
 
-  const parentChain = await repo.listActiveParentOrganisationChain(ctx, clientId);
+  const parentChain = await repo.listActiveParentOrganisationChain(
+    ctx,
+    clientId,
+    { viewerId: byId },
+  );
   const inheritedOverrides: InheritedParentRateOverrideView[] = [];
   for (const node of parentChain) {
     const parentRows = await repo.listClientRateOverrides(ctx, {
@@ -30018,6 +29838,14 @@ export async function deleteClientRateOverrideRecord(
   const outcome = await repo.withTenantTransaction(ctx, async () => {
     const existing = await repo.getClientRateOverrideById(ctx, trimmedId);
     if (!existing) {
+      return { deleted: false, existing: null as ClientRateOverrideRecord | null };
+    }
+    const partyRepo = getPartyRepository();
+    const visible =
+      existing.clientType === 'organisation'
+        ? Boolean(await partyRepo.getOrganisationById(ctx, existing.clientId))
+        : Boolean(await partyRepo.getPersonById(ctx, existing.clientId));
+    if (!visible) {
       return { deleted: false, existing: null as ClientRateOverrideRecord | null };
     }
     const deleted = await repo.deleteClientRateOverride(ctx, trimmedId);
@@ -30472,6 +30300,29 @@ export async function resolveApplicableRatesRecord(
     dbCostsOverride,
   );
 
+  if (!trimmedMatterId && params.clientId?.trim()) {
+    const cleanClientId = params.clientId.trim();
+    const partyRepo = getPartyRepository();
+    const clientVisible =
+      params.clientType === 'person'
+        ? Boolean(await partyRepo.getPersonById(ctx, cleanClientId))
+        : params.clientType === 'organisation'
+          ? Boolean(await partyRepo.getOrganisationById(ctx, cleanClientId))
+          : Boolean(
+              (await partyRepo.getOrganisationById(ctx, cleanClientId)) ??
+                (await partyRepo.getPersonById(ctx, cleanClientId)),
+            );
+    if (!clientVisible) {
+      const msg = `NOT_FOUND: Client "${cleanClientId}" was not found in this tenant.`;
+      return {
+        ...buildActionDenied('FORBIDDEN', msg),
+        code: 'NOT_FOUND',
+        message: msg,
+        error: msg,
+      };
+    }
+  }
+
   const resolved = await getRateOverrideRepository().resolveApplicableRates(ctx, {
     matterId: trimmedMatterId,
     clientId: params.clientId?.trim() || null,
@@ -30483,6 +30334,7 @@ export async function resolveApplicableRatesRecord(
     baseMatterCostsConfig: tenantCfg.matterCosts,
     fallbackRateCardConfig: effectiveCostsConfig,
     timeZone: tenantCfg.timeZone,
+    viewerId: byId,
   });
 
   return { resolved };
@@ -30558,8 +30410,11 @@ async function assertActorCanAccessClientCddSubject(params: {
     };
   }
 
+  const viewerCtx: TenantContext =
+    ctx.actorId === actor.id ? ctx : { ...ctx, actorId: actor.id };
+
   if (subjectType === 'organisation') {
-    const org = await getPartyRepository().getOrganisationById<Organisation>(ctx, cleanId);
+    const org = await getPartyRepository().getOrganisationById<Organisation>(viewerCtx, cleanId);
     if (!org || org.mergedIntoId) {
       return {
         ok: false,
@@ -30569,7 +30424,7 @@ async function assertActorCanAccessClientCddSubject(params: {
     return { ok: true, targetPerson: null, targetOrganisation: org, isEmployeeClient: false };
   }
 
-  const targetPerson = await getPartyRepository().getPersonById<Person>(ctx, cleanId);
+  const targetPerson = await getPartyRepository().getPersonById<Person>(viewerCtx, cleanId);
   if (!targetPerson || targetPerson.mergedIntoId) {
     return {
       ok: false,
@@ -34086,13 +33941,15 @@ async function assertActorCanAccessEvidenceSubject(params: {
       sourceEnquiryIds: [enq.id],
       sourceQuoteIds: [],
     });
+    const evEnqPersonIds = enq.linkedPersonId ? [enq.linkedPersonId] : [];
+    const evEnqOrgIds = enq.linkedOrganisationId ? [enq.linkedOrganisationId] : [];
     const evEnqBarrierCtx =
-      refMatters.length > 0
-        ? await hydrateViewerBarrierContext(
-            ctx,
-            actor.id,
-            refMatters.map((m) => m.id),
-          )
+      refMatters.length > 0 || evEnqPersonIds.length > 0 || evEnqOrgIds.length > 0
+        ? await hydrateViewerBarrierContext(ctx, actor.id, {
+            matterIds: refMatters.map((m) => m.id),
+            personIds: evEnqPersonIds,
+            organisationIds: evEnqOrgIds,
+          })
         : createEmptyViewerBarrierContext(actor.id, ctx.tenantId);
     const visibility = buildRecordVisibility({ teams }, actor, {
       people,
@@ -34166,13 +34023,27 @@ async function assertActorCanAccessEvidenceSubject(params: {
             sourceQuoteIds: [quote.id],
           })
         : [];
+    const evQuotePersonIds = Array.from(
+      new Set(
+        [quote.linkedPersonId, linkedEnq?.linkedPersonId].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
+    );
+    const evQuoteOrgIds = Array.from(
+      new Set(
+        [quote.linkedOrganisationId, linkedEnq?.linkedOrganisationId].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
+    );
     const evQuoteBarrierCtx =
-      refMatters.length > 0
-        ? await hydrateViewerBarrierContext(
-            ctx,
-            actor.id,
-            refMatters.map((m) => m.id),
-          )
+      refMatters.length > 0 || evQuotePersonIds.length > 0 || evQuoteOrgIds.length > 0
+        ? await hydrateViewerBarrierContext(ctx, actor.id, {
+            matterIds: refMatters.map((m) => m.id),
+            personIds: evQuotePersonIds,
+            organisationIds: evQuoteOrgIds,
+          })
         : createEmptyViewerBarrierContext(actor.id, ctx.tenantId);
     const visibility = buildRecordVisibility({ teams }, actor, {
       people,
@@ -34647,7 +34518,11 @@ export async function executeRegisterRemindersForTenant(
       );
       const candidateOrganisations =
         candidateOrgIds.length > 0
-          ? await partyRepo.listOrganisationsByIds<Organisation>(ctx, candidateOrgIds)
+          ? await partyRepo.listOrganisationsByIds<Organisation>(
+              ctx,
+              candidateOrgIds,
+              { includeRestricted: true },
+            )
           : [];
       const orgById = new Map(candidateOrganisations.map((o) => [o.id, o] as const));
 
@@ -34668,8 +34543,15 @@ export async function executeRegisterRemindersForTenant(
       const matterById = new Map(matters.map((m) => [m.id, m] as const));
       const personById = new Map(people.map((p) => [p.id, p] as const));
       const regJobMatterIds = matters.map((m) => m.id);
+      const regJobPersonIds = Array.from(
+        new Set(candidates.map((c) => c.personId).filter((id): id is string => Boolean(id))),
+      );
       const { getRecipientBarrierContext: getRegRecipientBarrierCtx } =
-        await loadActiveBarrierLookupForMatters(ctx, regJobMatterIds);
+        await loadActiveBarrierLookupForTargets(ctx, {
+          matterIds: regJobMatterIds,
+          personIds: regJobPersonIds,
+          organisationIds: candidateOrgIds,
+        });
       const rbacConfig = await loadEffectiveTenantRbacConfig(ctx, rbacOverride, tenantConfig);
       const permsByPersonId = new Map<string, ResolvedPermissionSet>();
       const getPermsForPerson = (p: Person): ResolvedPermissionSet => {
@@ -34758,6 +34640,20 @@ export async function executeRegisterRemindersForTenant(
             if (!pid || permittedRecipientIds.includes(pid)) return false;
             const p = personById.get(pid);
             if (!p || p.mergedIntoId || isLeaverPerson(p)) return false;
+            const pBarrierCtx = getRegRecipientBarrierCtx(p.id);
+            if (
+              (record.personId &&
+                !canPersonAccessBarrierTarget('person', record.personId, p.id, pBarrierCtx)) ||
+              (record.organisationId &&
+                !canPersonAccessBarrierTarget(
+                  'organisation',
+                  record.organisationId,
+                  p.id,
+                  pBarrierCtx,
+                ))
+            ) {
+              return false;
+            }
             const perms = getPermsForPerson(p);
             if (record.registerTypeKey === 'cdd') {
               if (!canPersonSeeCddCandidate(p, perms, record)) return false;
@@ -34780,7 +34676,7 @@ export async function executeRegisterRemindersForTenant(
                     teams,
                     config: { rbac: rbacConfig },
                   },
-                  getRegRecipientBarrierCtx(p.id),
+                  pBarrierCtx,
                 ))
             ) {
               return false;
@@ -35494,112 +35390,6 @@ export type NotificationDigestsJobOutcome =
       readonly isoWeekday: number;
     };
 
-function extractNotificationMatterIds(params: {
-  readonly item: NotificationItem;
-  readonly matterById: ReadonlyMap<string, Matter>;
-  readonly taskById: ReadonlyMap<string, Task>;
-  readonly keyDateById: ReadonlyMap<string, KeyDate>;
-  readonly enquiryById: ReadonlyMap<string, Enquiry>;
-  readonly quoteById: ReadonlyMap<string, Quote>;
-  readonly registerRecordById: ReadonlyMap<string, RegisterRecord>;
-}): {
-  readonly matterIds: readonly string[];
-  readonly hiddenDraftEnquiry: boolean;
-} {
-  const { item } = params;
-  const matterIds = new Set<string>();
-  let hiddenDraftEnquiry = false;
-
-  if (item.matterId?.trim()) {
-    matterIds.add(item.matterId.trim());
-  }
-  if (item.recordId && params.matterById.has(item.recordId)) {
-    matterIds.add(item.recordId);
-  }
-  const hrefMatch = /\/matters\/([^/?#]+)/.exec(item.href ?? '');
-  if (hrefMatch?.[1]) {
-    matterIds.add(hrefMatch[1]);
-  }
-
-  const addEnquiryMatters = (enq: Enquiry | undefined) => {
-    if (!enq) return;
-    if (
-      enq.status === 'Draft' &&
-      enq.createdById !== item.recipientId &&
-      enq.takenById !== item.recipientId
-    ) {
-      hiddenDraftEnquiry = true;
-    }
-    if (enq.convertedMatterId) {
-      matterIds.add(enq.convertedMatterId);
-    }
-    for (const m of params.matterById.values()) {
-      if (m.sourceEnquiryId === enq.id) {
-        matterIds.add(m.id);
-      }
-    }
-  };
-
-  const addQuoteMatters = (q: Quote | undefined) => {
-    if (!q) return;
-    if (q.convertedMatterId) matterIds.add(q.convertedMatterId);
-    for (const m of params.matterById.values()) {
-      if (m.sourceQuoteId === q.id) {
-        matterIds.add(m.id);
-      }
-    }
-    if (q.linkedEnquiryId) {
-      addEnquiryMatters(params.enquiryById.get(q.linkedEnquiryId));
-    }
-  };
-
-  const addKeyDateMatters = (kd: KeyDate | undefined) => {
-    if (!kd) return;
-    if (kd.matterId) matterIds.add(kd.matterId);
-    if (kd.enquiryId) {
-      addEnquiryMatters(params.enquiryById.get(kd.enquiryId));
-    }
-  };
-
-  const hrefKdMatch = /\/key-dates\/([^/?#]+)/.exec(item.href ?? '');
-  if (hrefKdMatch?.[1]) {
-    addKeyDateMatters(params.keyDateById.get(hrefKdMatch[1]));
-  }
-
-  const task = item.recordId ? params.taskById.get(item.recordId) : undefined;
-  if (task) {
-    for (const lr of task.linkedRecords ?? []) {
-      if (lr.recordType === 'matter' && lr.recordId) {
-        matterIds.add(lr.recordId);
-      } else if (lr.recordType === 'enquiry' && lr.recordId) {
-        addEnquiryMatters(params.enquiryById.get(lr.recordId));
-      } else if (lr.recordType === 'quote' && lr.recordId) {
-        addQuoteMatters(params.quoteById.get(lr.recordId));
-      } else if ((lr as { recordType: string }).recordType === 'key_date' && lr.recordId) {
-        addKeyDateMatters(params.keyDateById.get(lr.recordId));
-      }
-    }
-    if (task.linkedKeyDateId) {
-      addKeyDateMatters(params.keyDateById.get(task.linkedKeyDateId));
-    }
-  }
-
-  addKeyDateMatters(item.recordId ? params.keyDateById.get(item.recordId) : undefined);
-
-  addEnquiryMatters(item.recordId ? params.enquiryById.get(item.recordId) : undefined);
-  addQuoteMatters(item.recordId ? params.quoteById.get(item.recordId) : undefined);
-
-  const reg = item.recordId ? params.registerRecordById.get(item.recordId) : undefined;
-  if (reg?.matterId) {
-    matterIds.add(reg.matterId);
-  }
-
-  return {
-    matterIds: Array.from(matterIds),
-    hiddenDraftEnquiry,
-  };
-}
-
 function renderDigestEmailContent(params: {
   readonly tenantDisplayName: string;
   readonly localDate: string;
@@ -35776,9 +35566,37 @@ export async function executeNotificationDigestsForTenant(
           ]),
         );
 
-        const digestJobMatterIds = matters.map((m) => m.id);
+        const digestMatterIdSet = new Set(matters.map((m) => m.id));
+        const digestPersonIdSet = new Set<string>();
+        const digestOrgIdSet = new Set<string>();
+        const digestDocumentIdSet = new Set<string>();
+        const extractedByItem = new Map<
+          string,
+          ReturnType<typeof extractNotificationBarrierTargets>
+        >();
+        for (const item of undigested) {
+          const linked = extractNotificationBarrierTargets({
+            item,
+            matterById,
+            taskById,
+            keyDateById,
+            enquiryById,
+            quoteById,
+            registerRecordById,
+          });
+          extractedByItem.set(item.id, linked);
+          for (const mId of linked.matterIds) digestMatterIdSet.add(mId);
+          for (const pId of linked.personIds) digestPersonIdSet.add(pId);
+          for (const oId of linked.organisationIds) digestOrgIdSet.add(oId);
+          for (const dId of linked.documentIds) digestDocumentIdSet.add(dId);
+        }
         const { getRecipientBarrierContext: getDigestRecipientBarrierCtx } =
-          await loadActiveBarrierLookupForMatters(ctx, digestJobMatterIds);
+          await loadActiveBarrierLookupForTargets(ctx, {
+            matterIds: Array.from(digestMatterIdSet),
+            personIds: Array.from(digestPersonIdSet),
+            organisationIds: Array.from(digestOrgIdSet),
+            documentIds: Array.from(digestDocumentIdSet),
+          });
 
         const markDigestSentIds: string[] = [];
         let suppressedRevokedCount = 0;
@@ -35807,15 +35625,7 @@ export async function executeNotificationDigestsForTenant(
             continue;
           }
 
-          const linked = extractNotificationMatterIds({
-            item,
-            matterById,
-            taskById,
-            keyDateById,
-            enquiryById,
-            quoteById,
-            registerRecordById,
-          });
+          const linked = extractedByItem.get(item.id)!;
           let revoked = linked.hiddenDraftEnquiry;
           if (!revoked) {
             const personBarrierCtx = getDigestRecipientBarrierCtx(person.id);
@@ -35838,6 +35648,51 @@ export async function executeNotificationDigestsForTenant(
               ) {
                 revoked = true;
                 break;
+              }
+            }
+            if (!revoked) {
+              for (const pId of linked.personIds) {
+                if (
+                  !canPersonAccessBarrierTarget(
+                    'person',
+                    pId,
+                    person.id,
+                    personBarrierCtx,
+                  )
+                ) {
+                  revoked = true;
+                  break;
+                }
+              }
+            }
+            if (!revoked) {
+              for (const oId of linked.organisationIds) {
+                if (
+                  !canPersonAccessBarrierTarget(
+                    'organisation',
+                    oId,
+                    person.id,
+                    personBarrierCtx,
+                  )
+                ) {
+                  revoked = true;
+                  break;
+                }
+              }
+            }
+            if (!revoked) {
+              for (const dId of linked.documentIds) {
+                if (
+                  !canPersonAccessBarrierTarget(
+                    'document',
+                    dId,
+                    person.id,
+                    personBarrierCtx,
+                  )
+                ) {
+                  revoked = true;
+                  break;
+                }
               }
             }
           }
@@ -36697,7 +36552,7 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
     conflictSnapshot: undefined,
   }));
 
-  const duplicatePeople =
+  const duplicatePeopleRaw =
     input.kind === 'person' || input.kind === 'quick_enquiry'
       ? findPersonDuplicates(
           {
@@ -36729,7 +36584,7 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
           }))
       : [];
 
-  const duplicateOrganisations =
+  const duplicateOrganisationsRaw =
     input.kind === 'organisation' || (input.kind === 'quick_enquiry' && Boolean(behalfRaw))
       ? findOrganisationDuplicates(
           {
@@ -36781,12 +36636,44 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
     excludeEnquiryId,
   );
 
+  const matchedDupPeopleToSplit = [
+    ...duplicatePeopleRaw.map((m) => m.record),
+    ...entityMatchesRaw.people.map((entry) => entry.person),
+  ];
+  const matchedDupOrgsToSplit = [
+    ...duplicateOrganisationsRaw.map((m) => m.record),
+    ...entityMatchesRaw.organisations.map((entry) => entry.organisation),
+  ];
+  const dupSplit =
+    matchedDupPeopleToSplit.length > 0 || matchedDupOrgsToSplit.length > 0
+      ? await splitPartiesByBarrierVisibility(ctx, actor.id, {
+          people: matchedDupPeopleToSplit,
+          organisations: matchedDupOrgsToSplit,
+        })
+      : {
+          visiblePeople: [] as Person[],
+          visibleOrganisations: [] as Organisation[],
+          hiddenPersonIds: new Set<string>(),
+          hiddenOrganisationIds: new Set<string>(),
+          hasRestrictedMatches: false,
+        };
+  const duplicatePeople = duplicatePeopleRaw.filter(
+    (m) => !dupSplit.hiddenPersonIds.has(m.record.id),
+  );
+  const duplicateOrganisations = duplicateOrganisationsRaw.filter(
+    (m) => !dupSplit.hiddenOrganisationIds.has(m.record.id),
+  );
+
   const entityMatches = {
-    people: entityMatchesRaw.people.map((entry) => ({
-      ...entry,
-      person: sanitizePersonForClientPreview(entry.person),
-    })),
-    organisations: entityMatchesRaw.organisations,
+    people: entityMatchesRaw.people
+      .filter((entry) => !dupSplit.hiddenPersonIds.has(entry.person.id))
+      .map((entry) => ({
+        ...entry,
+        person: sanitizePersonForClientPreview(entry.person),
+      })),
+    organisations: entityMatchesRaw.organisations.filter(
+      (entry) => !dupSplit.hiddenOrganisationIds.has(entry.organisation.id),
+    ),
   };
 
   let activeLinkedEnquiries: Enquiry[] = [];
@@ -36909,6 +36796,11 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
       graph.links,
       graph.canViewMatter,
       ctx.tenantId,
+      {
+        canViewPerson: graph.canViewPerson,
+        canViewOrganisation: graph.canViewOrganisation,
+        canViewEnquiry: graph.canViewEnquiry,
+      },
     );
     conflictSearch = searchRes;
     possibleConflicts = searchRes.allConflicts;
@@ -36929,6 +36821,12 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
     activeLinkedEnquiries,
     possibleConflicts,
     conflictSearch,
+    ...(dupSplit.hasRestrictedMatches
+      ? {
+          hasRestrictedDuplicateMatch: true,
+          restrictedDuplicateWarning: RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+        }
+      : {}),
   };
 }
 
@@ -37010,6 +36908,9 @@ export async function searchEntityPickerRecord(
           })
         : Promise.resolve<PersonOrganisationLink[]>([]),
     ]);
+    if (!targetOrg) {
+      return { items: [] };
+    }
     const currentPersonIds = Array.from(
       new Set(orgLinks.filter((l) => l.isCurrent).map((l) => l.personId)),
     );
@@ -37166,12 +37067,25 @@ export async function searchEntityPickerRecord(
         ? await partyRepo.listOrganisationsByIds<Organisation>(ctx, missingOrgIds)
         : [];
     const allOrgs = dedupeById([...candOrgsDirect, ...linkedOrgsExtra]);
+    const pickerSplit =
+      mergedPeople.length > 0 || allOrgs.length > 0
+        ? await splitPartiesByBarrierVisibility(ctx, actor.id, {
+            people: mergedPeople,
+            organisations: allOrgs,
+          })
+        : {
+            visiblePeople: mergedPeople,
+            visibleOrganisations: allOrgs,
+            hiddenPersonIds: new Set<string>(),
+            hiddenOrganisationIds: new Set<string>(),
+            hasRestrictedMatches: false,
+          };
 
     return {
       items: scoreFuzzyPersonOrgQuery({
         personQuery: input.personQuery,
-        people: mergedPeople,
-        organisations: allOrgs,
+        people: pickerSplit.visiblePeople,
+        organisations: pickerSplit.visibleOrganisations,
         links,
         includePeople: wantPeople,
         includeOrganisations: wantOrgs,
@@ -37674,6 +37588,9 @@ export async function listClientPriorMattersRecord(
   const regRepo = getRegisterRepository();
   const partyRepo = getPartyRepository();
 
+  const viewerCtx: TenantContext =
+    ctx.actorId === actor.id ? ctx : { ...ctx, actorId: actor.id };
+
   // Suggestion 5: Resolve subject types from tenant DB tables instead of assuming ID prefixes (`O-`).
   const [visible, resolvedPeople, resolvedOrganisations] = await Promise.all([
     getMatterRepository().listVisibleMattersForEntity<Matter>(
@@ -37681,8 +37598,8 @@ export async function listClientPriorMattersRecord(
       { clientIds: cleanIds, includeMerged: false },
       { viewerId: actor.id, hasRestrictedMatterAccess, canViewCdd },
     ),
-    partyRepo.listPeopleByIds<Person>(ctx, cleanIds),
-    partyRepo.listOrganisationsByIds<Organisation>(ctx, cleanIds),
+    partyRepo.listPeopleByIds<Person>(viewerCtx, cleanIds),
+    partyRepo.listOrganisationsByIds<Organisation>(viewerCtx, cleanIds),
   ]);
 
   const personById = new Map(

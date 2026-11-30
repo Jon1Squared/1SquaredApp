@@ -14,7 +14,7 @@ import {
   type IntakeSourceDocument,
   type MatterAiExtractionResult,
 } from '@/domain/matterAiExtract';
-import { AuthorisationError } from '@/domain/rbac';
+import { AuthorisationError, evaluateTargetBarrierAccess } from '@platform/core';
 import {
   vid,
   type ChoiceValue,
@@ -27,6 +27,7 @@ import {
   getActiveTenantConfiguration,
   getCatalogueRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getIntakeQuoteRepository,
   getPartyRepository,
 } from '@/platform/tenantRuntime';
@@ -2314,13 +2315,31 @@ export const POST = guardedRoute(
       for (const p of [...staffPeople, ...candidateMatches.people]) {
         if (!candidatePeopleMap.has(p.id)) candidatePeopleMap.set(p.id, p);
       }
+      const extractBarrierCtx =
+        await getInformationBarrierRepository().listBarrierContextForTargets(
+          tenantContext,
+          byId,
+          {
+            personIds: Array.from(candidatePeopleMap.keys()),
+            organisationIds: candidateMatches.organisations.map((o) => o.id),
+          },
+        );
       const visiblePeople = Array.from(candidatePeopleMap.values()).filter(
         (p) =>
           !p.mergedIntoId &&
-          !(p.createdFromEnquiryId && hiddenEnquiryIds.has(p.createdFromEnquiryId)),
+          !(p.createdFromEnquiryId && hiddenEnquiryIds.has(p.createdFromEnquiryId)) &&
+          evaluateTargetBarrierAccess(extractBarrierCtx, 'person', p.id, byId)
+            .allowed,
       );
       const visibleOrganisations = candidateMatches.organisations.filter(
-        (o) => !o.mergedIntoId,
+        (o) =>
+          !o.mergedIntoId &&
+          evaluateTargetBarrierAccess(
+            extractBarrierCtx,
+            'organisation',
+            o.id,
+            byId,
+          ).allowed,
       );
 
       const enriched = enrichExtractionWithCrmMatches(rawExtraction, {

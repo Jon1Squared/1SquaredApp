@@ -119,7 +119,11 @@ import {
   resolveUserAppRole,
   runWithActiveActorSession,
 } from './rbacRuntime';
-import { getBarriersManagementBootstrapForActor } from './informationBarrierServices';
+import {
+  getBarriersManagementBootstrapForActor,
+  RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+  splitPartiesByBarrierVisibility,
+} from './informationBarrierServices';
 import {
   activeEmployees,
   buildPmsLinksAdminDataFromSnapshot,
@@ -1419,6 +1423,7 @@ export async function loadPersonDetailPageData(
       audit: AuditEntry[];
       merges: MergeHistory[];
       duplicateCandidates: Person[];
+      restrictedDuplicateWarning: string | null;
       pmsView?: ClientPmsViewBundle;
       canViewNegotiatedRates: boolean;
       canManageNegotiatedRates: boolean;
@@ -1493,6 +1498,7 @@ export async function loadPersonDetailPageData(
   );
   const canViewCdd = shell.currentUserPermissions.includes('cdd:view');
 
+  let hasRestrictedAutoDup = false;
   const [
     links,
     notes,
@@ -1501,7 +1507,7 @@ export async function loadPersonDetailPageData(
     tasks,
     enquiries,
     autoMatchesRaw,
-    explicitMatchesRaw,
+    explicitMatchesUnfiltered,
     audit,
     rateBundle,
     ownedPeopleRaw,
@@ -1535,9 +1541,16 @@ export async function loadPersonDetailPageData(
       relatedPersonId: person.id,
       hasRestrictedMatterAccess,
     }),
-    findCandidateDuplicatesForRecord(person, { ctx }) as Promise<Person[]>,
+    findCandidateDuplicatesForRecord(person, {
+      ctx,
+      onRestrictedMatch: (hasRestricted) => {
+        if (hasRestricted) hasRestrictedAutoDup = true;
+      },
+    }) as Promise<Person[]>,
     person.possibleMatchIds.length > 0
-      ? partyRepo.listPeopleByIds<Person>(ctx, person.possibleMatchIds)
+      ? partyRepo.listPeopleByIds<Person>(ctx, person.possibleMatchIds, {
+          includeRestricted: true,
+        })
       : Promise.resolve<Person[]>([]),
     listAuditEntriesForRecord('person', person.id, currentUserId, { limit: 200 }),
     canViewNegotiatedRates
@@ -1561,6 +1574,31 @@ export async function loadPersonDetailPageData(
         )
       : Promise.resolve(null),
   ]);
+  const explicitDupSplit =
+    explicitMatchesUnfiltered.length > 0
+      ? await splitPartiesByBarrierVisibility(ctx, currentUserId, {
+          people: explicitMatchesUnfiltered,
+        })
+      : {
+          visiblePeople: [] as Person[],
+          visibleOrganisations: [] as Organisation[],
+          hiddenPersonIds: new Set<string>(),
+          hiddenOrganisationIds: new Set<string>(),
+          hasRestrictedMatches: false,
+        };
+  const explicitMatchesRaw = explicitDupSplit.visiblePeople;
+  const sanitizedPerson: Person = explicitDupSplit.hasRestrictedMatches
+    ? {
+        ...person,
+        possibleMatchIds: explicitMatchesRaw
+          .filter((p) => !p.mergedIntoId)
+          .map((p) => p.id),
+      }
+    : person;
+  const restrictedDuplicateWarning =
+    hasRestrictedAutoDup || explicitDupSplit.hasRestrictedMatches
+      ? RESTRICTED_DUPLICATE_WARNING_MESSAGE
+      : null;
   const cddSummary: ClientCddSummary =
     cddRes && !isActionDenied(cddRes) && cddRes.ok
       ? cddRes.summary
@@ -1627,7 +1665,7 @@ export async function loadPersonDetailPageData(
     extraPersonIds: [person.id, ...duplicateCandidates.map((p) => p.id)],
     extraOrgIds,
   });
-  const allPeople = dedupeById([person, ...referencedPeople, ...safeOwnedPeople]);
+  const allPeople = dedupeById([sanitizedPerson, ...referencedPeople, ...safeOwnedPeople]);
   const organisations = dedupeById([...referencedOrgs, ...ownedOrgs]);
 
   const canTakeByTaskId: Record<string, boolean> = {};
@@ -1651,7 +1689,7 @@ export async function loadPersonDetailPageData(
   );
 
   const isOwnEmployeeProfile =
-    person.id === currentUserId && Boolean(person.isEmployee);
+    sanitizedPerson.id === currentUserId && Boolean(sanitizedPerson.isEmployee);
   const canViewOwnNotificationPreferences =
     isOwnEmployeeProfile &&
     shell.currentUserPermissions.includes('notification:view_own');
@@ -1660,14 +1698,14 @@ export async function loadPersonDetailPageData(
     shell.currentUserPermissions.includes('notification:manage_own_preferences');
   const canViewPayroll = shell.currentUserPermissions.includes('employee:payroll');
   const initialNotificationPreferences = canViewOwnNotificationPreferences
-    ? await getMyNotificationPreferences(person.id, {
+    ? await getMyNotificationPreferences(sanitizedPerson.id, {
         actorPersonId: currentUserId,
       }).catch(() => undefined)
     : undefined;
 
   return {
     shell,
-    person,
+    person: sanitizedPerson,
     allPeople,
     organisations,
     links,
@@ -1678,6 +1716,7 @@ export async function loadPersonDetailPageData(
     audit,
     merges,
     duplicateCandidates,
+    restrictedDuplicateWarning,
     pmsView,
     canViewNegotiatedRates,
     canManageNegotiatedRates,
@@ -2045,6 +2084,7 @@ export async function loadOrganisationDetailPageData(
       audit: AuditEntry[];
       merges: MergeHistory[];
       duplicateCandidates: Organisation[];
+      restrictedDuplicateWarning: string | null;
       pmsView?: ClientPmsViewBundle;
       canViewNegotiatedRates: boolean;
       canManageNegotiatedRates: boolean;
@@ -2083,6 +2123,7 @@ export async function loadOrganisationDetailPageData(
   );
   const canViewCdd = shell.currentUserPermissions.includes('cdd:view');
 
+  let hasRestrictedAutoDup = false;
   const [
     groupOrgs,
     links,
@@ -2092,7 +2133,7 @@ export async function loadOrganisationDetailPageData(
     tasks,
     enquiries,
     autoMatchesRaw,
-    explicitMatchesRaw,
+    explicitMatchesUnfiltered,
     audit,
     pmsViewRes,
     rateBundle,
@@ -2127,9 +2168,18 @@ export async function loadOrganisationDetailPageData(
       relatedOrganisationId: organisation.id,
       hasRestrictedMatterAccess,
     }),
-    findCandidateDuplicatesForRecord(organisation, { ctx }) as Promise<Organisation[]>,
+    findCandidateDuplicatesForRecord(organisation, {
+      ctx,
+      onRestrictedMatch: (hasRestricted) => {
+        if (hasRestricted) hasRestrictedAutoDup = true;
+      },
+    }) as Promise<Organisation[]>,
     organisation.possibleMatchIds.length > 0
-      ? partyRepo.listOrganisationsByIds<Organisation>(ctx, organisation.possibleMatchIds)
+      ? partyRepo.listOrganisationsByIds<Organisation>(
+          ctx,
+          organisation.possibleMatchIds,
+          { includeRestricted: true },
+        )
       : Promise.resolve<Organisation[]>([]),
     listAuditEntriesForRecord('organisation', organisation.id, currentUserId, {
       limit: 200,
@@ -2155,6 +2205,32 @@ export async function loadOrganisationDetailPageData(
         )
       : Promise.resolve(null),
   ]);
+  const explicitDupSplit =
+    explicitMatchesUnfiltered.length > 0
+      ? await splitPartiesByBarrierVisibility(ctx, currentUserId, {
+          organisations: explicitMatchesUnfiltered,
+        })
+      : {
+          visiblePeople: [] as Person[],
+          visibleOrganisations: [] as Organisation[],
+          hiddenPersonIds: new Set<string>(),
+          hiddenOrganisationIds: new Set<string>(),
+          hasRestrictedMatches: false,
+        };
+  const explicitMatchesRaw = explicitDupSplit.visibleOrganisations;
+  const sanitizedOrganisation: Organisation =
+    explicitDupSplit.hasRestrictedMatches
+      ? {
+          ...organisation,
+          possibleMatchIds: explicitMatchesRaw
+            .filter((o) => !o.mergedIntoId)
+            .map((o) => o.id),
+        }
+      : organisation;
+  const restrictedDuplicateWarning =
+    hasRestrictedAutoDup || explicitDupSplit.hasRestrictedMatches
+      ? RESTRICTED_DUPLICATE_WARNING_MESSAGE
+      : null;
   const cddSummary: ClientCddSummary =
     cddRes && !isActionDenied(cddRes) && cddRes.ok
       ? cddRes.summary
@@ -2167,8 +2243,8 @@ export async function loadOrganisationDetailPageData(
     ...autoMatchesRaw,
   ]);
   const extraOrgIds = [
-    organisation.id,
-    organisation.parentOrganisationId,
+    sanitizedOrganisation.id,
+    sanitizedOrganisation.parentOrganisationId,
     ...(pmsView?.link?.entityType === 'organisation' ? [pmsView.link.onesquaredId] : []),
   ];
   const { people, organisations: refOrgs } = await collectReferencedParties({
@@ -2179,14 +2255,14 @@ export async function loadOrganisationDetailPageData(
     tasks,
     links,
     extraPersonIds: [
-      organisation.relationshipPartnerId,
-      organisation.recordOwnerId,
-      organisation.reviewerId,
+      sanitizedOrganisation.relationshipPartnerId,
+      sanitizedOrganisation.recordOwnerId,
+      sanitizedOrganisation.reviewerId,
     ],
     extraOrgIds,
   });
   const allOrganisations = dedupeById([
-    organisation,
+    sanitizedOrganisation,
     ...groupOrgs,
     ...duplicateCandidates,
     ...refOrgs,
@@ -2213,7 +2289,7 @@ export async function loadOrganisationDetailPageData(
 
   return {
     shell,
-    organisation,
+    organisation: sanitizedOrganisation,
     allOrganisations,
     people,
     links,
@@ -2224,6 +2300,7 @@ export async function loadOrganisationDetailPageData(
     audit,
     merges,
     duplicateCandidates,
+    restrictedDuplicateWarning,
     pmsView,
     canViewNegotiatedRates,
     canManageNegotiatedRates,

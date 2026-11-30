@@ -116,6 +116,7 @@ interface Props {
   audit: AuditEntry[];
   merges: MergeHistory[];
   duplicateCandidates: Person[];
+  restrictedDuplicateWarning?: string | null;
   mergedFromId?: string | null;
   initialTab?: string;
   firmName?: string;
@@ -221,6 +222,7 @@ export function PersonProfileClient({
   audit,
   merges,
   duplicateCandidates,
+  restrictedDuplicateWarning,
   mergedFromId,
   initialTab,
   firmName = 'Firm',
@@ -748,11 +750,12 @@ export function PersonProfileClient({
           </div>
         ) : null}
 
-        {isPossibleDuplicate ? (
+        {isPossibleDuplicate || Boolean(restrictedDuplicateWarning) ? (
           <PossibleDuplicateBanner
             record={person}
             candidates={duplicateCandidates}
             allSameType={allPeople}
+            restrictedDuplicateWarning={restrictedDuplicateWarning}
           />
         ) : null}
 
@@ -2207,11 +2210,12 @@ export function PersonProfileClient({
         </div>
       ) : null}
 
-      {isPossibleDuplicate ? (
+      {isPossibleDuplicate || Boolean(restrictedDuplicateWarning) ? (
         <PossibleDuplicateBanner
           record={person}
           candidates={duplicateCandidates}
           allSameType={allPeople}
+          restrictedDuplicateWarning={restrictedDuplicateWarning}
         />
       ) : null}
 

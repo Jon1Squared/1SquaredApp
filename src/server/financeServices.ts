@@ -10,6 +10,7 @@ import 'server-only';
 
 import {
   assertValidPostgresTenantContext,
+  evaluateTargetBarrierAccess,
   type PermissionKey,
   type TenantContext,
   type ViewerBarrierContext,
@@ -161,6 +162,7 @@ export async function verifyFinanceActorAndPermission(
       barrierContext: ViewerBarrierContext;
       hiddenMatterIds: ReadonlySet<string>;
       hiddenPmsMatterCodes: Set<string>;
+      hiddenPmsClientCodes: Set<string>;
       accessibleLinkedPmsMatterCodes: Set<string>;
       visiblePmsLinks: PmsLink[];
       tenantPmsLinks: PmsLink[];
@@ -302,11 +304,34 @@ export async function verifyFinanceActorAndPermission(
       tenantCfg,
     );
 
+  const matterClientIds = matters.flatMap((m) =>
+    [m.clientId, ...(m.additionalClientIds ?? [])].filter((id): id is string => Boolean(id)),
+  );
+  const linkedPersonIds = Array.from(
+    new Set([
+      ...tenantPmsLinks
+        .filter((l) => l.entityType === 'person')
+        .map((l) => l.onesquaredId),
+      ...matterClientIds,
+    ].filter(Boolean)),
+  );
+  const linkedOrganisationIds = Array.from(
+    new Set([
+      ...tenantPmsLinks
+        .filter((l) => l.entityType === 'organisation')
+        .map((l) => l.onesquaredId),
+      ...matterClientIds,
+    ].filter(Boolean)),
+  );
   const barrierContext =
     await getInformationBarrierRepository().listBarrierContextForTargets(
       tenantContext,
       actor.id,
-      { matterIds: matters.map((m) => m.id) },
+      {
+        matterIds: matters.map((m) => m.id),
+        personIds: linkedPersonIds,
+        organisationIds: linkedOrganisationIds,
+      },
     );
 
   const visibility = buildRecordVisibility(null, actor, {
@@ -318,6 +343,20 @@ export async function verifyFinanceActorAndPermission(
     barrierContext,
   });
   const hiddenMatterIds = visibility.hiddenMatterIds;
+  const hiddenPmsClientCodes = new Set(
+    tenantPmsLinks
+      .filter(
+        (l) =>
+          (l.entityType === 'person' || l.entityType === 'organisation') &&
+          !evaluateTargetBarrierAccess(
+            barrierContext,
+            l.entityType,
+            l.onesquaredId,
+            actor.id,
+          ).allowed,
+      )
+      .map((l) => l.pmsCode),
+  );
   const hiddenPmsMatterCodes = new Set(
     tenantPmsLinks
       .filter((l) => l.entityType === 'matter' && hiddenMatterIds.has(l.onesquaredId))
@@ -334,7 +373,12 @@ export async function verifyFinanceActorAndPermission(
       .map((l) => l.pmsCode),
   );
   const visiblePmsLinks = tenantPmsLinks.filter(
-    (l) => !(l.entityType === 'matter' && hiddenMatterIds.has(l.onesquaredId)),
+    (l) =>
+      !(l.entityType === 'matter' && hiddenMatterIds.has(l.onesquaredId)) &&
+      !(
+        (l.entityType === 'person' || l.entityType === 'organisation') &&
+        hiddenPmsClientCodes.has(l.pmsCode)
+      ),
   );
   const effectiveWorkPerson: Person =
     isNonLiveDemoEnvironment() && actor.demo && actor.showsWorkOfId
@@ -357,6 +401,7 @@ export async function verifyFinanceActorAndPermission(
     barrierContext,
     hiddenMatterIds,
     hiddenPmsMatterCodes,
+    hiddenPmsClientCodes,
     accessibleLinkedPmsMatterCodes,
     visiblePmsLinks,
     tenantPmsLinks,
@@ -694,6 +739,7 @@ export async function getFirmFinance(
     ctx,
     isCleanDeployment,
     hiddenPmsMatterCodes,
+    hiddenPmsClientCodes,
     visiblePmsLinks,
     tenantPmsLinks,
   } = auth;
@@ -733,6 +779,7 @@ export async function getFirmFinance(
 
   const sqlRollups = await getPmsRepository().getFirmFinanceRollupsSql(ctx, {
     hiddenMatterCodes: Array.from(hiddenPmsMatterCodes),
+    hiddenClientCodes: Array.from(hiddenPmsClientCodes),
   });
   const extractInfo = sqlRollups.extractInfo;
   if (!isValidPmsAsAtDate(extractInfo.asAtDate)) {
@@ -810,7 +857,7 @@ function buildPmsAdminSnapshotFromVerifiedAuth(
   storeValues: Awaited<ReturnType<typeof loadTenantCatalogueStoreView>>['values'],
   pmsSnap: Awaited<ReturnType<ReturnType<typeof getPmsRepository>['getPmsAdminSummarySnapshot']>>,
 ): PmsAdminSnapshot {
-  const { isCleanDeployment, people, matters, teams, actor, tokenRoles, tenantPmsLinks, barrierContext } =
+  const { isCleanDeployment, people, matters, teams, actor, tokenRoles, tenantPmsLinks, barrierContext, hiddenPmsClientCodes } =
     auth;
   if (isCleanDeployment && tenantPmsLinks.length === 0) {
     return {
@@ -847,13 +894,22 @@ function buildPmsAdminSnapshotFromVerifiedAuth(
       .map((l) => l.pmsCode),
   );
   const visiblePmsLinks = tenantPmsLinks.filter(
-    (l) => !(l.entityType === 'matter' && !visibleMatterIdSet.has(l.onesquaredId)),
+    (l) =>
+      !(l.entityType === 'matter' && !visibleMatterIdSet.has(l.onesquaredId)) &&
+      !(
+        (l.entityType === 'person' || l.entityType === 'organisation') &&
+        hiddenPmsClientCodes.has(l.pmsCode)
+      ),
   );
   const extractInfo = pmsSnap.extractInfo as unknown as PmsExtractInfo;
   const pmsFeeEarners = pmsSnap.feeEarners as unknown as PmsFeeEarner[];
-  const pmsClients = pmsSnap.clients as unknown as PmsClient[];
+  const pmsClients = (pmsSnap.clients as unknown as PmsClient[]).filter(
+    (pc) => !hiddenPmsClientCodes.has(pc.client_code),
+  );
   const pmsMatters = (pmsSnap.matters as unknown as PmsMatter[]).filter(
-    (pm) => !hiddenPmsCodes.has(pm.matter_code),
+    (pm) =>
+      !hiddenPmsCodes.has(pm.matter_code) &&
+      !hiddenPmsClientCodes.has(pm.client_code),
   );
   const suggestedMatterMatches = suggestMatterMatches(
     visiblePmsLinks,
@@ -966,22 +1022,38 @@ export async function buildPmsLinksAdminDataFromSnapshot(
 
   const partyRepo = getPartyRepository();
   const matterRepo = getMatterRepository();
-  const allPmsLinks = await getPmsRepository().listPmsLinks<PmsLink>(ctx);
+  const viewerCtx: TenantContext =
+    ctx.actorId === actorId ? ctx : { ...ctx, actorId };
+  const allPmsLinks = await getPmsRepository().listPmsLinks<PmsLink>(viewerCtx);
 
+  const orgLinksSnapshot = pmsAdmin.pmsLinks.filter(
+    (l) => l.entityType === 'organisation',
+  );
+  const allOrgPmsLinks = allPmsLinks.filter(
+    (l) => l.entityType === 'organisation',
+  );
+  const effectiveOrgLinks =
+    allOrgPmsLinks.length >= orgLinksSnapshot.length
+      ? allOrgPmsLinks
+      : orgLinksSnapshot;
   const linkedOrgIds = Array.from(
-    new Set(
-      pmsAdmin.pmsLinks
-        .filter((l) => l.entityType === 'organisation')
-        .map((l) => l.onesquaredId),
-    ),
+    new Set(effectiveOrgLinks.map((l) => l.onesquaredId)),
   );
+
+  const personLinksSnapshot = pmsAdmin.pmsLinks.filter(
+    (l) => l.entityType === 'person',
+  );
+  const allPersonPmsLinks = allPmsLinks.filter(
+    (l) => l.entityType === 'person',
+  );
+  const effectivePersonLinks =
+    allPersonPmsLinks.length >= personLinksSnapshot.length
+      ? allPersonPmsLinks
+      : personLinksSnapshot;
   const linkedPersonIds = Array.from(
-    new Set(
-      pmsAdmin.pmsLinks
-        .filter((l) => l.entityType === 'person')
-        .map((l) => l.onesquaredId),
-    ),
+    new Set(effectivePersonLinks.map((l) => l.onesquaredId)),
   );
+
   const linkedEmployeeIds = Array.from(
     new Set(
       pmsAdmin.pmsLinks
@@ -1004,39 +1076,60 @@ export async function buildPmsLinksAdminDataFromSnapshot(
 
   const [linkedOrgs, linkedPeople, linkedMatters] = await Promise.all([
     linkedOrgIds.length > 0
-      ? partyRepo.listOrganisationsByIds<Organisation>(ctx, linkedOrgIds)
+      ? partyRepo.listOrganisationsByIds<Organisation>(viewerCtx, linkedOrgIds)
       : Promise.resolve<Organisation[]>([]),
     linkedPersonIds.length > 0 || linkedEmployeeIds.length > 0
-      ? partyRepo.listPeopleByIds<Person>(ctx, [
+      ? partyRepo.listPeopleByIds<Person>(viewerCtx, [
           ...linkedPersonIds,
           ...linkedEmployeeIds,
         ])
       : Promise.resolve<Person[]>([]),
     allMatterLinkIds.length > 0
-      ? matterRepo.listMattersByIds<Matter>(ctx, allMatterLinkIds, {
+      ? matterRepo.listMattersByIds<Matter>(viewerCtx, allMatterLinkIds, {
           viewerId: actorId,
           hasRestrictedMatterAccess,
         })
       : Promise.resolve<Matter[]>([]),
   ]);
+  const visibleOrgIdSet = new Set(linkedOrgs.map((o) => o.id));
+  const visiblePersonIdSet = new Set(linkedPeople.map((p) => p.id));
   const visibleMatterIdSet = new Set(linkedMatters.map((m) => m.id));
+  const hiddenClientLinks = [
+    ...effectiveOrgLinks.filter((l) => !visibleOrgIdSet.has(l.onesquaredId)),
+    ...effectivePersonLinks.filter((l) => !visiblePersonIdSet.has(l.onesquaredId)),
+  ];
+  const hiddenClientPmsCodes = new Set(hiddenClientLinks.map((l) => l.pmsCode));
   const hiddenMatterLinks = effectiveMatterLinks.filter(
     (l) => !visibleMatterIdSet.has(l.onesquaredId),
   );
   const hiddenRestrictedMatterLinksCount = hiddenMatterLinks.length;
   const hiddenMatterPmsCodes = new Set(hiddenMatterLinks.map((l) => l.pmsCode));
   const visiblePmsLinks = pmsAdmin.pmsLinks.filter(
-    (l) => l.entityType !== 'matter' || visibleMatterIdSet.has(l.onesquaredId),
+    (l) =>
+      !(l.entityType === 'matter' && !visibleMatterIdSet.has(l.onesquaredId)) &&
+      !(l.entityType === 'organisation' && !visibleOrgIdSet.has(l.onesquaredId)) &&
+      !(l.entityType === 'person' && !visiblePersonIdSet.has(l.onesquaredId)) &&
+      !(
+        (l.entityType === 'organisation' || l.entityType === 'person') &&
+        hiddenClientPmsCodes.has(l.pmsCode)
+      ),
+  );
+  const visiblePmsClients = pmsAdmin.pmsClients.filter(
+    (pc) => !hiddenClientPmsCodes.has(pc.client_code),
   );
   const visiblePmsMatters = pmsAdmin.pmsMatters.filter(
-    (pm) => !hiddenMatterPmsCodes.has(pm.matter_code),
+    (pm) =>
+      !hiddenMatterPmsCodes.has(pm.matter_code) &&
+      !hiddenClientPmsCodes.has(pm.client_code),
   );
   const filteredPmsAdmin: PmsAdminSnapshot =
     visiblePmsLinks.length !== pmsAdmin.pmsLinks.length ||
+    visiblePmsClients.length !== pmsAdmin.pmsClients.length ||
     visiblePmsMatters.length !== pmsAdmin.pmsMatters.length
       ? {
           ...pmsAdmin,
           pmsLinks: visiblePmsLinks,
+          pmsClients: visiblePmsClients,
           pmsMatters: visiblePmsMatters,
         }
       : pmsAdmin;
@@ -1089,7 +1182,7 @@ export async function buildPmsLinksAdminDataFromSnapshot(
 
   if (subTab === 'organisations') {
     const res = await partyRepo.listOrganisationsPageWithCount<Organisation>(
-      ctx,
+      viewerCtx,
       {
         includeMerged: false,
         excludeIds: linkedOrgIds,
@@ -1108,7 +1201,7 @@ export async function buildPmsLinksAdminDataFromSnapshot(
       totalCount: res.totalCount,
     };
   } else if (subTab === 'people') {
-    const res = await partyRepo.listPeoplePageWithCount<Person>(ctx, {
+    const res = await partyRepo.listPeoplePageWithCount<Person>(viewerCtx, {
       includeMerged: false,
       nonEmployeesOnly: true,
       excludeIds: linkedPersonIds,
@@ -1125,7 +1218,7 @@ export async function buildPmsLinksAdminDataFromSnapshot(
       totalCount: res.totalCount,
     };
   } else if (subTab === 'employees') {
-    const res = await partyRepo.listPeoplePageWithCount<Person>(ctx, {
+    const res = await partyRepo.listPeoplePageWithCount<Person>(viewerCtx, {
       includeMerged: false,
       employeesOnly: true,
       excludeIds: linkedEmployeeIds,
@@ -1143,7 +1236,7 @@ export async function buildPmsLinksAdminDataFromSnapshot(
       totalCount: res.totalCount,
     };
   } else {
-    const res = await matterRepo.listVisibleMattersPageWithCount<Matter>(ctx, {
+    const res = await matterRepo.listVisibleMattersPageWithCount<Matter>(viewerCtx, {
       viewerId: actorId,
       hasRestrictedMatterAccess,
       includeMerged: false,

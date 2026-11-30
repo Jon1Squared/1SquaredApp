@@ -929,9 +929,12 @@ export async function importFirmStoreModulesToPostgres(
       }
 
       const validDocIds = new Set(
-        (await docRepo.listDocuments(ctx, { includeDeleted: true })).map(
-          (d) => d.id,
-        ),
+        (
+          await docRepo.listDocuments(ctx, {
+            includeDeleted: true,
+            includeRestricted: true,
+          })
+        ).map((d) => d.id),
       );
       const links = (store.documentLinks ?? []).filter(
         (l) =>
@@ -972,7 +975,10 @@ export async function importFirmStoreModulesToPostgres(
     ] = await Promise.all([
       verifyDocRepo.listTemplates(ctx),
       verifyDocRepo.listAllTemplateVersions(ctx),
-      verifyDocRepo.listDocuments(ctx, { includeDeleted: true }),
+      verifyDocRepo.listDocuments(ctx, {
+        includeDeleted: true,
+        includeRestricted: true,
+      }),
       verifyDocRepo.listAllDocumentLinks(ctx),
       verifyDocRepo.listUsageEvents(ctx),
     ]);

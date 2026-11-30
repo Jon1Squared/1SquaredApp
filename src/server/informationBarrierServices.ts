@@ -10,28 +10,36 @@ import 'server-only';
  * - Decision 7 strict separation: `admin` is refused (`FORBIDDEN`) on all barrier reads/writes and
  *   receives only the masked aggregate `{ activeBarrierCount }` on Administration.
  * - Decision 9 single compliance approver validation (`barrier:manage` active employee, self-approval allowed).
- * - Explicit `S1-09a` matter-only target gate (`BARRIER_TARGET_TYPE_NOT_ENABLED_YET`).
- * - `#21` conflict-decision transactional barrier creation/sync.
+ * - Multi-target S1-09b support across `'matter'`, `'person'`, `'organisation'`, and `'document'`
+ *   with Decision 5 client-to-matter cascades and Decision 6 employee-person refusal (`BARRIER_EMPLOYEE_TARGET_FORBIDDEN`).
+ * - `#21` conflict-decision transactional barrier creation/sync (source matter only).
  * - `#23` legacy `liftMatterRestriction(..., 'ethical_wall')` delegation + `R898` migrated-wall cleanup.
  * - `#24` pending internal email/Teams outbox cancellation in-TX, Decision 10 SharePoint lifecycle sync,
- *   and `#35` immediate post-commit Outlook calendar event removal.
+ *   and `#35` immediate post-commit Outlook calendar event removal across direct & cascaded matters.
  */
 
 import {
+  BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+  BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
+  TenantDocumentRepository,
   createViewerBarrierContextInternal,
   emitTenantTelemetryEvent,
   evaluateBarriersListForViewer,
   extractEffectiveBarrierAllowedUserIds,
   toBarrierTargetKey,
+  type BarrierTargetLookupInput,
   type FirmAuditEntryInput,
   type FirmAuditEntryRecord,
+  type GeneratedDocumentRecord,
   type InformationBarrierPrincipalEffect,
   type InformationBarrierRecord,
   type InformationBarrierSourceKind,
   type InformationBarrierStatus,
   type InformationBarrierTargetRef,
   type InformationBarrierTargetType,
+  type KeyDate,
   type RbacConfiguration,
+  type RegisterRecord,
   type ResolvedPermissionSet,
   type TenantConfiguration,
   type TenantContext,
@@ -47,6 +55,8 @@ import type {
   ConflictCheckMatch,
   Enquiry,
   Matter,
+  NotificationItem,
+  Organisation,
   Person,
   Quote,
   Task,
@@ -66,6 +76,7 @@ import {
   getMatterRepository,
   getMoneyOnAccountRepository,
   getOutboxRepository,
+  getPartyRepository,
   getRateOverrideRepository,
   getRegisterRepository,
   getTaskWorkflowRepository,
@@ -78,6 +89,7 @@ import {
 import { syncKeyDateCalendarsForMatterIds } from './keyDateCalendarSyncService';
 import {
   AuthorisationError,
+  canPersonAccessBarrierTarget,
   canPersonAccessMatter,
   getActiveActorSession,
   hasEmployeePermission,
@@ -89,16 +101,29 @@ import {
   resolveDefaultServiceTenantContext,
 } from './serviceSupport';
 
-export const BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE =
-  'BARRIER_TARGET_TYPE_NOT_ENABLED_YET' as const;
-export const BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE =
-  'Client (person or organisation) and document information barriers will be enabled in S1-09b. Place barriers on matters only.';
 export const SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE =
   'SELF_DENIAL_OVERRIDE_FORBIDDEN' as const;
 export const BARRIER_MASKED_TARGET_LABEL =
   'Restricted target — outside your allow-list' as const;
 export const MIGRATED_NO_APPROVER_LABEL =
   'Migrated, no approver recorded' as const;
+export const RESTRICTED_DUPLICATE_WARNING_MESSAGE =
+  'Possible duplicate: restricted record, refer to Risk & Compliance' as const;
+
+export interface ClientBarrierImpactPreview {
+  readonly ok: true;
+  readonly targetType: 'person' | 'organisation';
+  readonly targetIds: readonly string[];
+  readonly matterCount: number;
+  readonly enquiryCount: number;
+  readonly quoteCount: number;
+  readonly suggestAllowPersonIds: readonly string[];
+}
+
+export {
+  BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+  BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
+};
 
 export interface BarrierServiceCallOptions {
   readonly tenantCtx?: TenantContext | null;
@@ -274,12 +299,15 @@ function failBarrierService(
 export async function hydrateViewerBarrierContext(
   ctx: TenantContext,
   viewerId: string,
-  matterIds: readonly string[],
+  targets: readonly string[] | BarrierTargetLookupInput,
 ): Promise<ViewerBarrierContext> {
+  const input: BarrierTargetLookupInput = Array.isArray(targets)
+    ? { matterIds: targets }
+    : (targets as BarrierTargetLookupInput);
   return getInformationBarrierRepository().listBarrierContextForTargets(
     ctx,
     viewerId,
-    { matterIds },
+    input,
   );
 }
 
@@ -290,38 +318,48 @@ export async function hydrateViewerBarrierContextInTx(
   tx: TenantSqlClient,
   ctx: TenantContext,
   viewerId: string,
-  matterIds: readonly string[],
+  targets: readonly string[] | BarrierTargetLookupInput,
 ): Promise<ViewerBarrierContext> {
+  const input: BarrierTargetLookupInput = Array.isArray(targets)
+    ? { matterIds: targets }
+    : (targets as BarrierTargetLookupInput);
   return getInformationBarrierRepository().listBarrierContextForTargetsInTx(
     tx,
     ctx,
     viewerId,
-    { matterIds },
+    input,
   );
 }
 
+const VALID_BARRIER_TARGET_TYPES = new Set<InformationBarrierTargetType>([
+  'matter',
+  'person',
+  'organisation',
+  'document',
+]);
+
 /**
- * Explicit `S1-09a` scope gate: only `'matter'` targets are permitted in this slice.
- * Refuses `'person'`, `'organisation'`, `'document'` (or unknown target types) with
- * `BARRIER_TARGET_TYPE_NOT_ENABLED_YET`.
+ * Multi-target validation for `S1-09b`: permits `'matter'`, `'person'`, `'organisation'`,
+ * and `'document'` (generated documents). Refuses empty target sets, unknown target types,
+ * or empty IDs with `BARRIER_TARGET_INVALID`.
  */
-export function validateMatterOnlyBarrierTargets(
+export function validateBarrierTargets(
   targets: readonly InformationBarrierTargetRef[],
 ): InformationBarrierTargetRef[] {
   if (!Array.isArray(targets) || targets.length === 0) {
     throw makeCodedBarrierError(
       'BARRIER_TARGET_INVALID',
-      'At least one matter target is required for an information barrier.',
+      'At least one target is required for an information barrier.',
       400,
     );
   }
   const seen = new Set<string>();
   const cleaned: InformationBarrierTargetRef[] = [];
   for (const target of targets) {
-    if (!target || target.targetType !== 'matter') {
+    if (!target || !VALID_BARRIER_TARGET_TYPES.has(target.targetType)) {
       throw makeCodedBarrierError(
-        BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
-        BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE,
+        'BARRIER_TARGET_INVALID',
+        'Information barrier targets must be a matter, person, organisation, or generated document.',
         400,
       );
     }
@@ -329,16 +367,38 @@ export function validateMatterOnlyBarrierTargets(
     if (!cleanId) {
       throw makeCodedBarrierError(
         'BARRIER_TARGET_INVALID',
-        'Every matter target must supply a valid matter ID.',
+        `Every ${target.targetType} target must supply a valid ID.`,
         400,
       );
     }
-    if (!seen.has(cleanId)) {
-      seen.add(cleanId);
-      cleaned.push({ targetType: 'matter', targetId: cleanId });
+    const key = `${target.targetType}:${cleanId}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      cleaned.push({ targetType: target.targetType, targetId: cleanId });
     }
   }
   return cleaned;
+}
+
+function assertNoEmployeePersonBarrierTargets(
+  targets: readonly InformationBarrierTargetRef[],
+  people: readonly Person[],
+): void {
+  const personTargetIds = targets
+    .filter((t) => t.targetType === 'person')
+    .map((t) => t.targetId);
+  if (personTargetIds.length === 0) return;
+  const peopleById = new Map(people.map((p) => [p.id, p]));
+  for (const pid of personTargetIds) {
+    const p = peopleById.get(pid);
+    if (p && (p.isEmployee || Boolean(p.employment))) {
+      throw makeCodedBarrierError(
+        BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+        BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
+        400,
+      );
+    }
+  }
 }
 
 function validateConflictBarrierTargetScope(
@@ -348,9 +408,12 @@ function validateConflictBarrierTargetScope(
   if (!targets || targets.length === 0) {
     return undefined;
   }
-  const validated = validateMatterOnlyBarrierTargets(targets);
+  const validated = validateBarrierTargets(targets);
   const cleanSourceId = sourceMatterId?.trim() || '';
-  if (!cleanSourceId || validated.some((t) => t.targetId !== cleanSourceId)) {
+  if (
+    !cleanSourceId ||
+    validated.some((t) => t.targetType !== 'matter' || t.targetId !== cleanSourceId)
+  ) {
     throw makeCodedBarrierError(
       'VALIDATION_ERROR',
       'A conflict-decision information barrier can only target its source matter. Additional targets can be added later on Information Barriers.',
@@ -670,7 +733,7 @@ export function mapConflictBarrierError(err: unknown): {
     };
   }
   if (
-    errCode === BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE ||
+    errCode === BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE ||
     errCode === 'BARRIER_APPROVER_INVALID' ||
     errCode === 'BARRIER_VALIDATION_ERROR' ||
     errCode === 'BARRIER_PRINCIPAL_INVALID' ||
@@ -877,6 +940,7 @@ async function buildBarrierViewsForViewer(params: {
   teams: readonly Team[];
   rbacConfig: RbacConfiguration;
   tokenRoles?: readonly string[];
+  hasRestrictedMatterAccess?: boolean;
   barriers: readonly InformationBarrierRecord[];
 }): Promise<InformationBarrierView[]> {
   const { ctx, actor, people, teams, rbacConfig, tokenRoles, barriers } = params;
@@ -892,24 +956,88 @@ async function buildBarrierViewsForViewer(params: {
       ),
     ),
   );
+  const referencedPersonIds = Array.from(
+    new Set(
+      barriers.flatMap((b) =>
+        b.targets
+          .filter((t) => t.targetType === 'person')
+          .map((t) => t.targetId),
+      ),
+    ),
+  );
+  const referencedOrgIds = Array.from(
+    new Set(
+      barriers.flatMap((b) =>
+        b.targets
+          .filter((t) => t.targetType === 'organisation')
+          .map((t) => t.targetId),
+      ),
+    ),
+  );
+  const referencedDocIds = Array.from(
+    new Set(
+      barriers.flatMap((b) =>
+        b.targets
+          .filter((t) => t.targetType === 'document')
+          .map((t) => t.targetId),
+      ),
+    ),
+  );
+  const hasRestrictedMatterAccess =
+    params.hasRestrictedMatterAccess ??
+    resolvePersonPermissionSet(actor, {
+      allPeople: people,
+      teams,
+      tokenRoles,
+      tokenRolesActorId: actor.id,
+      config: { rbac: rbacConfig },
+      context: ctx,
+    }).permissions.has('matter:restricted:access');
 
-  const [matters, viewerBarrierCtx] = await Promise.all([
-    referencedMatterIds.length > 0
-      ? getMatterRepository().listMattersByIds<Matter>(ctx, referencedMatterIds, {
-          includeRestricted: true,
-        })
-      : Promise.resolve([] as Matter[]),
-    referencedMatterIds.length > 0
-      ? hydrateViewerBarrierContext(ctx, actor.id, referencedMatterIds)
-      : Promise.resolve(
-          getInformationBarrierRepository().listBarrierContextForTargets(
-            ctx,
-            actor.id,
-            {},
-          ),
-        ),
-  ]);
+  const partyRepo = getPartyRepository();
+  const docRepo = new TenantDocumentRepository();
+  const [matters, targetPeople, targetOrgs, docsAll, docsVisible, viewerBarrierCtx] =
+    await Promise.all([
+      referencedMatterIds.length > 0
+        ? getMatterRepository().listMattersByIds<Matter>(ctx, referencedMatterIds, {
+            includeRestricted: true,
+          })
+        : Promise.resolve([] as Matter[]),
+      referencedPersonIds.length > 0
+        ? partyRepo.listPeopleByIds<Person>(ctx, referencedPersonIds, {
+            includeRestricted: true,
+          })
+        : Promise.resolve([] as Person[]),
+      referencedOrgIds.length > 0
+        ? partyRepo.listOrganisationsByIds<Organisation>(ctx, referencedOrgIds, {
+            includeRestricted: true,
+          })
+        : Promise.resolve([] as Organisation[]),
+      referencedDocIds.length > 0
+        ? docRepo.listDocumentsByIds(ctx, referencedDocIds, {
+            includeRestricted: true,
+          })
+        : Promise.resolve([] as GeneratedDocumentRecord[]),
+      referencedDocIds.length > 0
+        ? docRepo.listDocumentsByIds(ctx, referencedDocIds, {
+            viewerId: actor.id,
+            hasRestrictedMatterAccess,
+          })
+        : Promise.resolve([] as GeneratedDocumentRecord[]),
+      hydrateViewerBarrierContext(ctx, actor.id, {
+        matterIds: referencedMatterIds,
+        personIds: referencedPersonIds,
+        organisationIds: referencedOrgIds,
+        documentIds: referencedDocIds,
+      }),
+    ]);
+
   const matterById = new Map(matters.map((m) => [m.id, m]));
+  const targetPersonById = new Map<string, Person>(peopleById);
+  for (const tp of targetPeople) targetPersonById.set(tp.id, tp);
+  const targetOrgById = new Map(targetOrgs.map((o) => [o.id, o]));
+  const docById = new Map(docsAll.map((d) => [d.id, d]));
+  const visibleDocIds = new Set(docsVisible.map((d) => d.id));
   const formatPerson = (personId: string | null | undefined): string => {
     if (!personId) return '';
     const p = peopleById.get(personId);
@@ -918,52 +1046,120 @@ async function buildBarrierViewsForViewer(params: {
 
   return barriers.map((b) => {
     const targets: InformationBarrierTargetView[] = b.targets.map((t) => {
-      if (t.targetType !== 'matter') {
+      if (t.targetType === 'matter') {
+        const m = matterById.get(t.targetId);
+        const isAccessible = Boolean(
+          m &&
+            canPersonAccessMatter(
+              m,
+              actor.id,
+              actor,
+              {
+                allPeople: people,
+                teams,
+                tokenRoles,
+                tokenRolesActorId: actor.id,
+                config: { rbac: rbacConfig },
+              },
+              viewerBarrierCtx,
+            ),
+        );
+        if (!isAccessible || !m) {
+          return {
+            targetType: t.targetType,
+            targetId: t.targetId,
+            isAccessible: false,
+            displayLabel: BARRIER_MASKED_TARGET_LABEL,
+            matterNumber: null,
+            addedByPersonId: t.addedByPersonId,
+            addedAt: t.addedAt,
+          };
+        }
         return {
           targetType: t.targetType,
           targetId: t.targetId,
-          isAccessible: false,
-          displayLabel: BARRIER_MASKED_TARGET_LABEL,
+          isAccessible: true,
+          displayLabel:
+            [m.matterNumber, m.title].filter(Boolean).join(' — ') || m.id,
+          matterNumber: m.matterNumber ?? null,
+          addedByPersonId: t.addedByPersonId,
+          addedAt: t.addedAt,
+        };
+      }
+
+      if (t.targetType === 'person') {
+        const p = targetPersonById.get(t.targetId);
+        const isAccessible = Boolean(
+          p &&
+            canPersonAccessBarrierTarget(
+              'person',
+              p.id,
+              actor.id,
+              viewerBarrierCtx,
+            ),
+        );
+        return {
+          targetType: t.targetType,
+          targetId: t.targetId,
+          isAccessible,
+          displayLabel:
+            isAccessible && p
+              ? `${personDisplayName(p)} (${p.id})`
+              : BARRIER_MASKED_TARGET_LABEL,
           matterNumber: null,
           addedByPersonId: t.addedByPersonId,
           addedAt: t.addedAt,
         };
       }
-      const m = matterById.get(t.targetId);
+
+      if (t.targetType === 'organisation') {
+        const o = targetOrgById.get(t.targetId);
+        const isAccessible = Boolean(
+          o &&
+            canPersonAccessBarrierTarget(
+              'organisation',
+              o.id,
+              actor.id,
+              viewerBarrierCtx,
+            ),
+        );
+        return {
+          targetType: t.targetType,
+          targetId: t.targetId,
+          isAccessible,
+          displayLabel:
+            isAccessible && o
+              ? `${o.legalName || o.id} (${o.id})`
+              : BARRIER_MASKED_TARGET_LABEL,
+          matterNumber: null,
+          addedByPersonId: t.addedByPersonId,
+          addedAt: t.addedAt,
+        };
+      }
+
+      const d = docById.get(t.targetId);
       const isAccessible = Boolean(
-        m &&
-          canPersonAccessMatter(
-            m,
+        d &&
+          visibleDocIds.has(d.id) &&
+          canPersonAccessBarrierTarget(
+            'document',
+            d.id,
             actor.id,
-            actor,
-            {
-              allPeople: people,
-              teams,
-              tokenRoles,
-              tokenRolesActorId: actor.id,
-              config: { rbac: rbacConfig },
-            },
             viewerBarrierCtx,
           ),
       );
-      if (!isAccessible || !m) {
-        return {
-          targetType: t.targetType,
-          targetId: t.targetId,
-          isAccessible: false,
-          displayLabel: BARRIER_MASKED_TARGET_LABEL,
-          matterNumber: null,
-          addedByPersonId: t.addedByPersonId,
-          addedAt: t.addedAt,
-        };
-      }
       return {
         targetType: t.targetType,
         targetId: t.targetId,
-        isAccessible: true,
+        isAccessible,
         displayLabel:
-          [m.matterNumber, m.title].filter(Boolean).join(' — ') || m.id,
-        matterNumber: m.matterNumber ?? null,
+          isAccessible && d
+            ? [d.title, d.fileName].filter(Boolean).join(' — ') ||
+              d.title ||
+              d.fileName ||
+              d.id
+            : BARRIER_MASKED_TARGET_LABEL,
+        matterNumber: null,
         addedByPersonId: t.addedByPersonId,
         addedAt: t.addedAt,
       };
@@ -1114,7 +1310,7 @@ function mapBarrierWriteErrorToFailure(err: unknown): BarrierServiceFailure {
     );
   }
   const knownCodes = new Set([
-    BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
+    BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
     SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
     'BARRIER_CONCURRENCY_CONFLICT',
     'BARRIER_ALREADY_LIFTED',
@@ -1316,7 +1512,8 @@ export async function createInformationBarrierRecord(
       );
     }
 
-    const targets = validateMatterOnlyBarrierTargets(input.targets);
+    const targets = validateBarrierTargets(input.targets);
+    assertNoEmployeePersonBarrierTargets(targets, actorCtx.people);
     const principals = validateAndNormalisePrincipals(
       input.principals,
       actorCtx.people,
@@ -1338,16 +1535,27 @@ export async function createInformationBarrierRecord(
       );
     }
 
-    const targetMatterIds = targets.map((t) => t.targetId);
+    const repo = getInformationBarrierRepository();
+    const directMatterIds = targets
+      .filter((t) => t.targetType === 'matter')
+      .map((t) => t.targetId);
+    const targetPersonIds = targets
+      .filter((t) => t.targetType === 'person')
+      .map((t) => t.targetId);
+    const targetOrgIds = targets
+      .filter((t) => t.targetType === 'organisation')
+      .map((t) => t.targetId);
+    const preAffectedMatterIds = (
+      await repo.resolveCascadedMatterIdsForTargets(actorCtx.ctx, targets)
+    ).allAffectedMatterIds;
     const prevMatters = await getMatterRepository().listMattersByIds<Matter>(
       actorCtx.ctx,
-      targetMatterIds,
+      Array.from(new Set([...directMatterIds, ...preAffectedMatterIds])),
       { includeRestricted: true },
     );
     const prevMattersById = new Map(prevMatters.map((m) => [m.id, m]));
 
-    const repo = getInformationBarrierRepository();
-    const created = await repo.withTenantTransaction(actorCtx.ctx, async (tx) => {
+    const txCreated = await repo.withTenantTransaction(actorCtx.ctx, async (tx) => {
       const record = await repo.createBarrierInTx(tx, actorCtx.ctx, {
         name: cleanName,
         reason: cleanReason,
@@ -1359,19 +1567,31 @@ export async function createInformationBarrierRecord(
         targets,
         principals,
       });
+      const cascadedInTx = await repo.resolveCascadedMatterIdsForClientsInTx(
+        tx,
+        actorCtx.ctx,
+        targets,
+      );
+      const affectedMatterIds = Array.from(
+        new Set([...directMatterIds, ...cascadedInTx]),
+      );
       await repo.dropPendingBlockedInternalOutboxItemsInTx(
         tx,
         actorCtx.ctx,
-        targetMatterIds,
+        {
+          matterIds: affectedMatterIds,
+          personIds: targetPersonIds,
+          organisationIds: targetOrgIds,
+        },
         actorCtx.actor.id,
       );
-      return record;
+      return { record, affectedMatterIds };
     });
 
     const sideEffectResult = await triggerPostCommitBarrierSideEffects({
       ctx: actorCtx.ctx,
       actorId: actorCtx.actor.id,
-      affectedMatterIds: targetMatterIds,
+      affectedMatterIds: txCreated.affectedMatterIds,
       previousMattersById: prevMattersById,
       options,
     });
@@ -1383,7 +1603,10 @@ export async function createInformationBarrierRecord(
       teams: actorCtx.teams,
       rbacConfig: actorCtx.rbacConfig,
       tokenRoles: actorCtx.tokenRoles,
-      barriers: [created],
+      hasRestrictedMatterAccess: actorCtx.permSet.permissions.has(
+        'matter:restricted:access',
+      ),
+      barriers: [txCreated.record],
     });
     return {
       ok: true,
@@ -1398,8 +1621,8 @@ export async function createInformationBarrierRecord(
 }
 
 /**
- * Updates an active matter barrier (`barrier:manage` + MFA), enforcing Decision 8 self-denial,
- * `row_version` concurrency, and matter-only target validation (`S1-09a`).
+ * Updates an active information barrier (`barrier:manage` + MFA), enforcing Decision 8 self-denial,
+ * `row_version` concurrency, Decision 6 employee-person refusal, and client-to-matter cascades (`S1-09b`).
  */
 export async function updateInformationBarrierRecord(
   input: UpdateInformationBarrierInput,
@@ -1431,7 +1654,8 @@ export async function updateInformationBarrierRecord(
       );
     }
 
-    const targets = validateMatterOnlyBarrierTargets(input.targets);
+    const targets = validateBarrierTargets(input.targets);
+    assertNoEmployeePersonBarrierTargets(targets, actorCtx.people);
     const principals = validateAndNormalisePrincipals(
       input.principals,
       actorCtx.people,
@@ -1475,14 +1699,19 @@ export async function updateInformationBarrierRecord(
       );
     }
 
-    const candidateMatterIds = Array.from(
-      new Set([
-        ...preLoad.targets
-          .filter((t) => t.targetType === 'matter')
-          .map((t) => t.targetId),
-        ...targets.map((t) => t.targetId),
-      ]),
-    );
+    const combinedPreAndPostTargets: InformationBarrierTargetRef[] = [
+      ...preLoad.targets.map((t) => ({
+        targetType: t.targetType,
+        targetId: t.targetId,
+      })),
+      ...targets,
+    ];
+    const candidateMatterIds = (
+      await repo.resolveCascadedMatterIdsForTargets(
+        actorCtx.ctx,
+        combinedPreAndPostTargets,
+      )
+    ).allAffectedMatterIds;
     const prevMatters = await getMatterRepository().listMattersByIds<Matter>(
       actorCtx.ctx,
       candidateMatterIds,
@@ -1523,7 +1752,11 @@ export async function updateInformationBarrierRecord(
       await repo.dropPendingBlockedInternalOutboxItemsInTx(
         tx,
         actorCtx.ctx,
-        updated.affectedMatterIds,
+        {
+          matterIds: updated.affectedMatterIds,
+          personIds: updated.affectedPersonIds,
+          organisationIds: updated.affectedOrganisationIds,
+        },
         actorCtx.actor.id,
       );
       return updated;
@@ -1618,9 +1851,15 @@ export async function liftInformationBarrierRecord(
       );
     }
 
-    const candidateMatterIds = preLoad.targets
-      .filter((t) => t.targetType === 'matter')
-      .map((t) => t.targetId);
+    const candidateMatterIds = (
+      await repo.resolveCascadedMatterIdsForTargets(
+        actorCtx.ctx,
+        preLoad.targets.map((t) => ({
+          targetType: t.targetType,
+          targetId: t.targetId,
+        })),
+      )
+    ).allAffectedMatterIds;
     const prevMatters = await getMatterRepository().listMattersByIds<Matter>(
       actorCtx.ctx,
       candidateMatterIds,
@@ -1702,7 +1941,7 @@ export async function createOrSyncConflictInformationBarrierInTx(
   const targets =
     scopedTargets && scopedTargets.length > 0
       ? scopedTargets
-      : validateMatterOnlyBarrierTargets([
+      : validateBarrierTargets([
           { targetType: 'matter', targetId: input.sourceMatterId },
         ]);
   const approverId = validateApproverIdOrThrow(
@@ -2215,6 +2454,319 @@ export async function getBarriersManagementBootstrapForActor(
 }
 
 /**
+ * Previews client-to-matter cascade counts and pre-filled team allow-list (`R897`)
+ * without exposing restricted matter/enquiry/quote titles or IDs. Requires `barrier:manage` + MFA.
+ */
+export async function previewClientBarrierImpactRecord(
+  input: {
+    readonly targetType: 'person' | 'organisation';
+    readonly targetIds: readonly string[];
+    readonly excludeDenyPersonIds?: readonly string[];
+  },
+  actorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<ClientBarrierImpactPreview | BarrierServiceFailure> {
+  try {
+    const actorCtx = await loadBarrierActorContext(actorId, options);
+    if (!actorCtx.permSet.permissions.has('barrier:manage')) {
+      return buildActionDenied(
+        'FORBIDDEN',
+        'You do not have permission (barrier:manage) to preview information barrier cascade impact.',
+      );
+    }
+    if (
+      actorCtx.permSet.mfaPendingPermissions.has('barrier:manage') ||
+      !actorCtx.mfaVerified
+    ) {
+      return buildActionDenied(
+        'MFA_REQUIRED',
+        'Multi-factor authentication (MFA) is required to preview information barrier cascade impact.',
+      );
+    }
+    if (input.targetType !== 'person' && input.targetType !== 'organisation') {
+      return failBarrierService(
+        'BARRIER_TARGET_INVALID',
+        'Client impact preview only supports "person" or "organisation" targets.',
+        400,
+      );
+    }
+    if (
+      !Array.isArray(input.targetIds) ||
+      input.targetIds.length === 0 ||
+      input.targetIds.length > 50
+    ) {
+      return failBarrierService(
+        'BARRIER_TARGET_INVALID',
+        'Supply between 1 and 50 client IDs to preview cascade impact.',
+        400,
+      );
+    }
+
+    const cleanIds = Array.from(
+      new Set(
+        input.targetIds
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter(Boolean),
+      ),
+    );
+    if (cleanIds.length === 0 || cleanIds.length !== input.targetIds.length) {
+      return failBarrierService(
+        'BARRIER_TARGET_INVALID',
+        'Every client target ID must be a non-empty string.',
+        400,
+      );
+    }
+
+    const partyRepo = getPartyRepository();
+    if (input.targetType === 'person') {
+      assertNoEmployeePersonBarrierTargets(
+        cleanIds.map((targetId) => ({ targetType: 'person' as const, targetId })),
+        actorCtx.people,
+      );
+      const found = await partyRepo.listPeopleByIds<Person>(actorCtx.ctx, cleanIds, {
+        includeRestricted: true,
+      });
+      if (found.length !== cleanIds.length) {
+        return failBarrierService(
+          'BARRIER_TARGET_INVALID',
+          'One or more person targets could not be found in this tenant.',
+          404,
+        );
+      }
+      for (const p of found) {
+        if (p.isEmployee || Boolean(p.employment)) {
+          return failBarrierService(
+            BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+            BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
+            400,
+          );
+        }
+      }
+    } else {
+      const found = await partyRepo.listOrganisationsByIds<Organisation>(
+        actorCtx.ctx,
+        cleanIds,
+        { includeRestricted: true },
+      );
+      if (found.length !== cleanIds.length) {
+        return failBarrierService(
+          'BARRIER_TARGET_INVALID',
+          'One or more organisation targets could not be found in this tenant.',
+          404,
+        );
+      }
+    }
+
+    const repo = getInformationBarrierRepository();
+    const impact = await repo.withTenantReadTransaction(actorCtx.ctx, (tx) =>
+      repo.previewClientCascadeImpactInTx(tx, actorCtx.ctx, {
+        targetType: input.targetType,
+        targetIds: cleanIds,
+      }),
+    );
+
+    const denySet = new Set(
+      (input.excludeDenyPersonIds ?? [])
+        .map((id) => id?.trim())
+        .filter((id): id is string => Boolean(id)),
+    );
+    const activeEmployeeIds = new Set(
+      actorCtx.people
+        .filter((p) => p.isEmployee && !p.mergedIntoId && isWorkingAtFirm(p))
+        .map((p) => p.id),
+    );
+    const suggestSet = new Set<string>();
+    for (const row of impact.matterTeamRows) {
+      if (!row.isOpen) continue;
+      const candidates =
+        row.isStaffMatter || row.restrictedAccessUserIds.length > 0
+          ? row.restrictedAccessUserIds
+          : [
+              row.responsiblePartnerId,
+              row.supervisingPartnerId,
+              row.leadFeeEarnerId,
+              ...row.teamMemberIds,
+            ];
+      for (const pid of candidates) {
+        const cleanPid = pid?.trim() ?? '';
+        if (cleanPid && activeEmployeeIds.has(cleanPid) && !denySet.has(cleanPid)) {
+          suggestSet.add(cleanPid);
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      targetType: input.targetType,
+      targetIds: cleanIds,
+      matterCount: impact.matterCount,
+      enquiryCount: impact.enquiryCount,
+      quoteCount: impact.quoteCount,
+      suggestAllowPersonIds: Array.from(suggestSet).sort(),
+    };
+  } catch (err) {
+    return mapBarrierWriteErrorToFailure(err);
+  }
+}
+
+/**
+ * Splits a batch of person and/or organisation candidates into visible vs barrier-hidden IDs
+ * for `R900` duplicate handling and strict picker filtering (`#29`, `#40`).
+ */
+export async function splitPartiesByBarrierVisibility(
+  ctx: TenantContext,
+  viewerId: string,
+  input: {
+    readonly people?: readonly Person[];
+    readonly organisations?: readonly Organisation[];
+  },
+): Promise<{
+  readonly visiblePeople: Person[];
+  readonly visibleOrganisations: Organisation[];
+  readonly hiddenPersonIds: Set<string>;
+  readonly hiddenOrganisationIds: Set<string>;
+  readonly hasRestrictedMatches: boolean;
+}> {
+  const peopleList = input.people ?? [];
+  const orgList = input.organisations ?? [];
+  const personIds = Array.from(new Set(peopleList.map((p) => p.id).filter(Boolean)));
+  const orgIds = Array.from(new Set(orgList.map((o) => o.id).filter(Boolean)));
+  if (personIds.length === 0 && orgIds.length === 0) {
+    return {
+      visiblePeople: [],
+      visibleOrganisations: [],
+      hiddenPersonIds: new Set(),
+      hiddenOrganisationIds: new Set(),
+      hasRestrictedMatches: false,
+    };
+  }
+  const barrierCtx = await hydrateViewerBarrierContext(ctx, viewerId, {
+    personIds,
+    organisationIds: orgIds,
+  });
+  const hiddenPersonIds = new Set<string>();
+  const visiblePeople: Person[] = [];
+  for (const p of peopleList) {
+    if (canPersonAccessBarrierTarget('person', p.id, viewerId, barrierCtx)) {
+      visiblePeople.push(p);
+    } else {
+      hiddenPersonIds.add(p.id);
+    }
+  }
+  const hiddenOrganisationIds = new Set<string>();
+  const visibleOrganisations: Organisation[] = [];
+  for (const o of orgList) {
+    if (canPersonAccessBarrierTarget('organisation', o.id, viewerId, barrierCtx)) {
+      visibleOrganisations.push(o);
+    } else {
+      hiddenOrganisationIds.add(o.id);
+    }
+  }
+  return {
+    visiblePeople,
+    visibleOrganisations,
+    hiddenPersonIds,
+    hiddenOrganisationIds,
+    hasRestrictedMatches: hiddenPersonIds.size > 0 || hiddenOrganisationIds.size > 0,
+  };
+}
+
+/**
+ * Computes whether an actor holds `barrier:manage` with MFA verified (for merge repointing auth).
+ */
+export function canActorManageBarriersWithMfa(
+  actor: Person | null,
+  ctx: TenantContext,
+  people: readonly Person[],
+  teams: readonly Team[],
+  rbacConfig: RbacConfiguration,
+  tenantCfg?: TenantConfiguration,
+): boolean {
+  if (!actor) return false;
+  const activeSession = getActiveActorSession();
+  const verifiedActorSession = activeSession?.verifiedSession as
+    | VerifiedEntraSessionPayload
+    | undefined;
+  const effectiveTokenRoles =
+    ctx.actorId === actor.id && ctx.actorRoles
+      ? ctx.actorRoles
+      : activeSession?.personId === actor.id
+        ? activeSession.tokenRoles
+        : undefined;
+  const effectiveMfa =
+    ctx.mfaVerified === true ||
+    (activeSession?.personId === actor.id &&
+      (activeSession.mfaVerified ?? verifiedActorSession?.mfaVerified ?? false) === true);
+  if (!effectiveMfa) return false;
+  const permSet = resolvePersonPermissionSet(actor, {
+    allPeople: people,
+    teams,
+    tokenRoles: effectiveTokenRoles,
+    tokenRolesActorId: actor.id,
+    mfaVerified: effectiveMfa,
+    config: { ...(tenantCfg ?? getActiveTenantConfiguration()), rbac: rbacConfig },
+    context: ctx,
+  });
+  return (
+    permSet.permissions.has('barrier:manage') &&
+    !permSet.mfaPendingPermissions.has('barrier:manage')
+  );
+}
+
+/**
+ * Triggers outbox sweeps, SharePoint permission recalculation, and calendar sync for
+ * matters affected by a survivor party whose merged record carried active barrier targets.
+ */
+export async function runPostMergeBarrierSideEffects(
+  ctx: TenantContext,
+  actorId: string,
+  recordType: 'person' | 'organisation',
+  survivorId: string,
+  options?: BarrierServiceCallOptions,
+): Promise<void> {
+  const repo = getInformationBarrierRepository();
+  const activeBarriers = await repo.listActiveBarriersForTargets(
+    ctx,
+    recordType === 'person'
+      ? { personIds: [survivorId] }
+      : { organisationIds: [survivorId] },
+  );
+  if (activeBarriers.length === 0) return;
+
+  const targetRef: InformationBarrierTargetRef = {
+    targetType: recordType,
+    targetId: survivorId,
+  };
+  const affectedMatterIds = await repo.withTenantTransaction(ctx, async (tx) => {
+    const cascaded = await repo.resolveCascadedMatterIdsForClientsInTx(tx, ctx, [
+      targetRef,
+    ]);
+    await repo.dropPendingBlockedInternalOutboxItemsInTx(
+      tx,
+      ctx,
+      {
+        matterIds: cascaded,
+        ...(recordType === 'person'
+          ? { personIds: [survivorId] }
+          : { organisationIds: [survivorId] }),
+      },
+      actorId,
+    );
+    return cascaded;
+  });
+
+  if (affectedMatterIds.length > 0) {
+    await triggerPostCommitBarrierSideEffects({
+      ctx,
+      actorId,
+      affectedMatterIds,
+      options,
+    });
+  }
+}
+
+/**
  * Builds an empty `ViewerBarrierContext` when zero matter IDs are in scope or no actor exists.
  */
 export function createEmptyViewerBarrierContext(
@@ -2226,7 +2778,7 @@ export function createEmptyViewerBarrierContext(
 
 /**
  * Builds a memoized per-person `ViewerBarrierContext` lookup over preloaded active barriers
- * for a bounded set of matter IDs (used by schedulers and notification/task routing loops).
+ * for a bounded set of matter, person, organisation, and document IDs (used by schedulers and notification/task routing loops).
  */
 export function buildPerPersonBarrierContextLookup(
   tenantId: string,
@@ -2234,35 +2786,85 @@ export function buildPerPersonBarrierContextLookup(
     | ReadonlyMap<string, readonly InformationBarrierRecord[]>
     | readonly InformationBarrierRecord[],
   matterIds: readonly string[],
+  extraTargets?: {
+    readonly personIds?: readonly string[];
+    readonly organisationIds?: readonly string[];
+    readonly documentIds?: readonly string[];
+    readonly extraBarriers?: readonly InformationBarrierRecord[];
+  },
 ): (personId: string) => ViewerBarrierContext {
   const cleanMatterIds = Array.from(
     new Set(matterIds.map((id) => id.trim()).filter(Boolean)),
   );
+  const cleanPersonIds = Array.from(
+    new Set((extraTargets?.personIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  const cleanOrgIds = Array.from(
+    new Set(
+      (extraTargets?.organisationIds ?? []).map((id) => id.trim()).filter(Boolean),
+    ),
+  );
+  const cleanDocIds = Array.from(
+    new Set(
+      (extraTargets?.documentIds ?? []).map((id) => id.trim()).filter(Boolean),
+    ),
+  );
   const barriersByMatterId = new Map<string, InformationBarrierRecord[]>();
+  const barriersByTargetKey = new Map<string, InformationBarrierRecord[]>();
+  const addBarrierForKey = (key: string, barrier: InformationBarrierRecord) => {
+    const bucket = barriersByTargetKey.get(key) ?? [];
+    if (!bucket.some((b) => b.id === barrier.id)) {
+      bucket.push(barrier);
+    }
+    barriersByTargetKey.set(key, bucket);
+  };
   if (activeBarriers instanceof Map) {
     for (const [mId, list] of activeBarriers.entries()) {
       const cleanMId = mId.trim();
       if (cleanMId && list.length > 0) {
         barriersByMatterId.set(cleanMId, [...list]);
+        for (const b of list) {
+          addBarrierForKey(toBarrierTargetKey('matter', cleanMId), b);
+          for (const target of b.targets) {
+            if (target.targetType !== 'matter') {
+              addBarrierForKey(
+                toBarrierTargetKey(target.targetType, target.targetId.trim()),
+                b,
+              );
+            }
+          }
+        }
       }
     }
   } else {
     for (const barrier of activeBarriers as readonly InformationBarrierRecord[]) {
       for (const target of barrier.targets) {
-        if (target.targetType !== 'matter') continue;
-        const cleanMId = target.targetId.trim();
-        if (!cleanMId) continue;
-        const bucket = barriersByMatterId.get(cleanMId) ?? [];
-        if (!bucket.some((b) => b.id === barrier.id)) {
-          bucket.push(barrier);
+        const cleanTId = target.targetId.trim();
+        if (!cleanTId) continue;
+        addBarrierForKey(toBarrierTargetKey(target.targetType, cleanTId), barrier);
+        if (target.targetType === 'matter') {
+          const bucket = barriersByMatterId.get(cleanTId) ?? [];
+          if (!bucket.some((b) => b.id === barrier.id)) {
+            bucket.push(barrier);
+          }
+          barriersByMatterId.set(cleanTId, bucket);
         }
-        barriersByMatterId.set(cleanMId, bucket);
       }
     }
   }
-  const coveredTargetKeys = cleanMatterIds.map((id) =>
-    toBarrierTargetKey('matter', id),
-  );
+  for (const barrier of extraTargets?.extraBarriers ?? []) {
+    for (const target of barrier.targets) {
+      const cleanTId = target.targetId.trim();
+      if (!cleanTId) continue;
+      addBarrierForKey(toBarrierTargetKey(target.targetType, cleanTId), barrier);
+    }
+  }
+  const coveredTargetKeys = [
+    ...cleanMatterIds.map((id) => toBarrierTargetKey('matter', id)),
+    ...cleanPersonIds.map((id) => toBarrierTargetKey('person', id)),
+    ...cleanOrgIds.map((id) => toBarrierTargetKey('organisation', id)),
+    ...cleanDocIds.map((id) => toBarrierTargetKey('document', id)),
+  ];
 
   const cache = new Map<string, ViewerBarrierContext>();
   return (personId: string): ViewerBarrierContext => {
@@ -2281,6 +2883,30 @@ export function buildPerPersonBarrierContextLookup(
           );
         }
       }
+      for (const pId of cleanPersonIds) {
+        const list = barriersByTargetKey.get(toBarrierTargetKey('person', pId));
+        if (list && list.length > 0) {
+          evaluations.push(
+            evaluateBarriersListForViewer('person', pId, cleanId, list),
+          );
+        }
+      }
+      for (const oId of cleanOrgIds) {
+        const list = barriersByTargetKey.get(toBarrierTargetKey('organisation', oId));
+        if (list && list.length > 0) {
+          evaluations.push(
+            evaluateBarriersListForViewer('organisation', oId, cleanId, list),
+          );
+        }
+      }
+      for (const dId of cleanDocIds) {
+        const list = barriersByTargetKey.get(toBarrierTargetKey('document', dId));
+        if (list && list.length > 0) {
+          evaluations.push(
+            evaluateBarriersListForViewer('document', dId, cleanId, list),
+          );
+        }
+      }
     }
     const built = createViewerBarrierContextInternal({
       tenantId,
@@ -2290,6 +2916,84 @@ export function buildPerPersonBarrierContextLookup(
     });
     cache.set(cleanId, built);
     return built;
+  };
+}
+
+/**
+ * Loads active barriers once for bounded matter, person, organisation, and document IDs
+ * (including Decision 5 client-to-matter cascades) and builds a memoized per-person lookup (`R894`).
+ */
+export async function loadActiveBarrierLookupForTargets(
+  ctx: TenantContext,
+  targets: BarrierTargetLookupInput,
+): Promise<{
+  readonly activeBarriers: readonly InformationBarrierRecord[];
+  readonly activeBarriersByMatterId: ReadonlyMap<
+    string,
+    readonly InformationBarrierRecord[]
+  >;
+  readonly activeBarrierMatterIds: ReadonlySet<string>;
+  readonly getRecipientBarrierContext: (personId: string) => ViewerBarrierContext;
+}> {
+  const cleanMatterIds = Array.from(
+    new Set((targets.matterIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  const cleanPersonIds = Array.from(
+    new Set((targets.personIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  const cleanOrgIds = Array.from(
+    new Set(
+      (targets.organisationIds ?? []).map((id) => id.trim()).filter(Boolean),
+    ),
+  );
+  const cleanDocIds = Array.from(
+    new Set((targets.documentIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  const repo = getInformationBarrierRepository();
+  const [barriersMap, nonMatterBarriers] = await Promise.all([
+    cleanMatterIds.length > 0
+      ? repo.listActiveBarriersForMatterIds(ctx, cleanMatterIds)
+      : Promise.resolve(new Map<string, InformationBarrierRecord[]>()),
+    cleanPersonIds.length > 0 || cleanOrgIds.length > 0 || cleanDocIds.length > 0
+      ? repo.listActiveBarriersForTargets(ctx, {
+          personIds: cleanPersonIds,
+          organisationIds: cleanOrgIds,
+          documentIds: cleanDocIds,
+        })
+      : Promise.resolve([] as InformationBarrierRecord[]),
+  ]);
+  const dedupedBarriers = new Map<string, InformationBarrierRecord>();
+  const activeBarrierMatterIds = new Set<string>();
+  for (const [mId, list] of barriersMap.entries()) {
+    if (list.length > 0) {
+      activeBarrierMatterIds.add(mId);
+      for (const b of list) {
+        if (!dedupedBarriers.has(b.id)) {
+          dedupedBarriers.set(b.id, b);
+        }
+      }
+    }
+  }
+  for (const b of nonMatterBarriers) {
+    if (!dedupedBarriers.has(b.id)) {
+      dedupedBarriers.set(b.id, b);
+    }
+  }
+  return {
+    activeBarriers: Array.from(dedupedBarriers.values()),
+    activeBarriersByMatterId: barriersMap,
+    activeBarrierMatterIds,
+    getRecipientBarrierContext: buildPerPersonBarrierContextLookup(
+      ctx.tenantId,
+      barriersMap,
+      cleanMatterIds,
+      {
+        personIds: cleanPersonIds,
+        organisationIds: cleanOrgIds,
+        documentIds: cleanDocIds,
+        extraBarriers: nonMatterBarriers,
+      },
+    ),
   };
 }
 
@@ -2410,6 +3114,10 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     }
   }
 
+  const personAuditIds = uniqIds('person');
+  const orgAuditIds = uniqIds('organisation');
+  const docAuditIds = uniqIds('document');
+  const clientOverrideIds = uniqIds('client_rate_override');
   const registerIds = uniqIds('register_record');
   const chaseIds = uniqIds('communication_chase').filter(
     (id) => id !== 'FIRM-CHASING-JOB',
@@ -2430,6 +3138,7 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
   const evidenceRepo = getEvidenceArtifactRepository();
   const outboxRepo = getOutboxRepository();
   const intakeCheckRepo = getIntakeCheckRepository();
+  const docRepo = new TenantDocumentRepository();
 
   const attachmentOutboxIdByKey = new Map<string, string>();
   const neededOutboxIds = new Set<string>(outboxIds);
@@ -2440,6 +3149,8 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
   }
 
   const [
+    visibleDocsForAudit,
+    clientOverrideRecs,
     registerRecs,
     chaseRecs,
     moaReqRecs,
@@ -2450,6 +3161,15 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     teamsOutboxRecs,
     intakeCheckRecs,
   ] = await Promise.all([
+    docAuditIds.length > 0
+      ? docRepo.listDocumentsByIds(ctx, docAuditIds, {
+          viewerId: viewer.id,
+          hasRestrictedMatterAccess: hasRestrictedAccess,
+        })
+      : Promise.resolve([] as GeneratedDocumentRecord[]),
+    Promise.all(
+      clientOverrideIds.map((id) => rateRepo.getClientRateOverrideById(ctx, id)),
+    ),
     Promise.all(registerIds.map((id) => registerRepo.getRegisterRecordById(ctx, id))),
     Promise.all(chaseIds.map((id) => chasingRepo.getChaseById(ctx, id))),
     Promise.all(moaReqIds.map((id) => moaRepo.getRequestById(ctx, id))),
@@ -2468,6 +3188,12 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       intakeCheckIds.map((id) => intakeCheckRepo.getCheckById(ctx, id)),
     ),
   ]);
+  const visibleDocIdSet = new Set(visibleDocsForAudit.map((d) => d.id));
+  for (const dId of docAuditIds) {
+    if (!visibleDocIdSet.has(dId)) {
+      hiddenKeys.add(buildAuditRowKey('document', dId));
+    }
+  }
 
   const moaChaseRequestIds = chaseRecs
     .filter((c) => c?.entityKind === 'money_on_account' && !c.matterId && c.entityId)
@@ -2491,16 +3217,55 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     matterIds: string[];
     enquiryIds: string[];
     quoteIds: string[];
+    personIds: string[];
+    organisationIds: string[];
   };
   const evaluated: RecordLinks[] = [];
+
+  personAuditIds.forEach((id) => {
+    evaluated.push({
+      key: buildAuditRowKey('person', id),
+      matterIds: [],
+      enquiryIds: [],
+      quoteIds: [],
+      personIds: [id],
+      organisationIds: [],
+    });
+  });
+
+  orgAuditIds.forEach((id) => {
+    evaluated.push({
+      key: buildAuditRowKey('organisation', id),
+      matterIds: [],
+      enquiryIds: [],
+      quoteIds: [],
+      personIds: [],
+      organisationIds: [id],
+    });
+  });
+
+  clientOverrideIds.forEach((id, idx) => {
+    const ov = clientOverrideRecs[idx];
+    evaluated.push({
+      key: buildAuditRowKey('client_rate_override', id),
+      matterIds: [],
+      enquiryIds: [],
+      quoteIds: [],
+      personIds: ov?.clientType === 'person' && ov.clientId ? [ov.clientId] : [],
+      organisationIds:
+        ov?.clientType === 'organisation' && ov.clientId ? [ov.clientId] : [],
+    });
+  });
 
   registerIds.forEach((id, idx) => {
     const rec = registerRecs[idx];
     evaluated.push({
       key: buildAuditRowKey('register_record', id),
       matterIds: rec?.matterId ? [rec.matterId] : [],
-      enquiryIds: [],
+      enquiryIds: rec?.enquiryId ? [rec.enquiryId] : [],
       quoteIds: [],
+      personIds: rec?.personId ? [rec.personId] : [],
+      organisationIds: rec?.organisationId ? [rec.organisationId] : [],
     });
   });
 
@@ -2522,6 +3287,8 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       matterIds,
       enquiryIds: [],
       quoteIds,
+      personIds: [],
+      organisationIds: [],
     });
   });
 
@@ -2532,6 +3299,8 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       matterIds: req?.matterId ? [req.matterId] : [],
       enquiryIds: [],
       quoteIds: req?.quoteId ? [req.quoteId] : [],
+      personIds: [],
+      organisationIds: [],
     });
   });
 
@@ -2542,6 +3311,8 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       matterIds: rec?.matterId ? [rec.matterId] : [],
       enquiryIds: [],
       quoteIds: [],
+      personIds: [],
+      organisationIds: [],
     });
   });
 
@@ -2552,6 +3323,8 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       matterIds: ov?.matterId ? [ov.matterId] : [],
       enquiryIds: [],
       quoteIds: [],
+      personIds: [],
+      organisationIds: [],
     });
   });
 
@@ -2560,8 +3333,11 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     evaluated.push({
       key: buildAuditRowKey('evidence_artifact', id),
       matterIds: art?.subjectType === 'matter' && art.subjectId ? [art.subjectId] : [],
-      enquiryIds: [],
+      enquiryIds: art?.subjectType === 'enquiry' && art.subjectId ? [art.subjectId] : [],
       quoteIds: [],
+      personIds: art?.subjectType === 'person' && art.subjectId ? [art.subjectId] : [],
+      organisationIds:
+        art?.subjectType === 'organisation' && art.subjectId ? [art.subjectId] : [],
     });
   });
 
@@ -2570,7 +3346,14 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     o: (typeof outboxRecs)[number] | null | undefined,
   ) => {
     if (!o) {
-      evaluated.push({ key: auditKey, matterIds: [], enquiryIds: [], quoteIds: [] });
+      evaluated.push({
+        key: auditKey,
+        matterIds: [],
+        enquiryIds: [],
+        quoteIds: [],
+        personIds: [],
+        organisationIds: [],
+      });
       return;
     }
     evaluated.push({
@@ -2583,6 +3366,13 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       ),
       enquiryIds: o.enquiryId ? [o.enquiryId] : [],
       quoteIds: o.quoteId ? [o.quoteId] : [],
+      personIds: (o as { targetPersonId?: string | null }).targetPersonId
+        ? [(o as { targetPersonId: string }).targetPersonId]
+        : [],
+      organisationIds: (o as { targetOrganisationId?: string | null })
+        .targetOrganisationId
+        ? [(o as { targetOrganisationId: string }).targetOrganisationId]
+        : [],
     });
   };
   for (const id of outboxIds) {
@@ -2603,6 +3393,14 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       matterIds: t?.matterId ? [t.matterId] : [],
       enquiryIds: t?.enquiryId ? [t.enquiryId] : [],
       quoteIds: t?.quoteId ? [t.quoteId] : [],
+      personIds: (t as { targetPersonId?: string | null } | null)?.targetPersonId
+        ? [(t as { targetPersonId: string }).targetPersonId]
+        : [],
+      organisationIds: (
+        t as { targetOrganisationId?: string | null } | null
+      )?.targetOrganisationId
+        ? [(t as { targetOrganisationId: string }).targetOrganisationId]
+        : [],
     });
   });
 
@@ -2613,20 +3411,44 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       matterIds: ic?.subjectType === 'matter' && ic.subjectId ? [ic.subjectId] : [],
       enquiryIds: [],
       quoteIds: ic?.subjectType === 'quote' && ic.subjectId ? [ic.subjectId] : [],
+      personIds:
+        (ic?.subjectType as string) === 'person' && ic?.subjectId
+          ? [ic.subjectId]
+          : [],
+      organisationIds:
+        (ic?.subjectType as string) === 'organisation' && ic?.subjectId
+          ? [ic.subjectId]
+          : [],
     });
   });
 
   const allMatterIds = Array.from(
     new Set(evaluated.flatMap((e) => e.matterIds).filter(Boolean)),
   );
+  const allPersonIds = Array.from(
+    new Set(evaluated.flatMap((e) => e.personIds).filter(Boolean)),
+  );
+  const allOrgIds = Array.from(
+    new Set(evaluated.flatMap((e) => e.organisationIds).filter(Boolean)),
+  );
   const needDirectMatterCheck = allMatterIds.filter((id) => !hiddenMatterIds.has(id));
   const [loadedMatters, barrierCtx] =
-    needDirectMatterCheck.length > 0
+    needDirectMatterCheck.length > 0 || allPersonIds.length > 0 || allOrgIds.length > 0
       ? await Promise.all([
-          getMatterRepository().listMattersByIds<Matter>(ctx, needDirectMatterCheck, {
-            includeRestricted: true,
+          needDirectMatterCheck.length > 0
+            ? getMatterRepository().listMattersByIds<Matter>(
+                ctx,
+                needDirectMatterCheck,
+                {
+                  includeRestricted: true,
+                },
+              )
+            : Promise.resolve([] as Matter[]),
+          hydrateViewerBarrierContext(ctx, viewer.id, {
+            matterIds: needDirectMatterCheck,
+            personIds: allPersonIds,
+            organisationIds: allOrgIds,
           }),
-          hydrateViewerBarrierContext(ctx, viewer.id, needDirectMatterCheck),
         ])
       : [[] as Matter[], null];
   const matterById = new Map(loadedMatters.map((m) => [m.id, m]));
@@ -2682,7 +3504,23 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     const blockedByEnquiry = e.enquiryIds.some((enqId) =>
       extraHiddenEnquiryIds.has(enqId),
     );
-    if (blockedByMatter || blockedByQuote || blockedByEnquiry) {
+    const blockedByPerson = e.personIds.some(
+      (pId) =>
+        !barrierCtx ||
+        !canPersonAccessBarrierTarget('person', pId, viewer.id, barrierCtx),
+    );
+    const blockedByOrganisation = e.organisationIds.some(
+      (oId) =>
+        !barrierCtx ||
+        !canPersonAccessBarrierTarget('organisation', oId, viewer.id, barrierCtx),
+    );
+    if (
+      blockedByMatter ||
+      blockedByQuote ||
+      blockedByEnquiry ||
+      blockedByPerson ||
+      blockedByOrganisation
+    ) {
       hiddenKeys.add(e.key);
     }
   }
@@ -2924,6 +3762,34 @@ export async function listAuditEntriesForRecord(
     }
     const prefix = recordId.split(':')[0];
     if (prefix && hiddenMatterIds.has(prefix)) {
+      return [];
+    }
+  } else if (recordType === 'person') {
+    const p = await getPartyRepository().getPersonById<Person>(ctx, recordId, {
+      viewerId: viewer.id,
+    });
+    if (!p) {
+      return [];
+    }
+  } else if (recordType === 'organisation') {
+    const o = await getPartyRepository().getOrganisationById<Organisation>(
+      ctx,
+      recordId,
+      { viewerId: viewer.id },
+    );
+    if (!o) {
+      return [];
+    }
+  } else if ((recordType as string) === 'document') {
+    const d = await new TenantDocumentRepository().getDocumentById(
+      ctx,
+      recordId,
+      {
+        viewerId: viewer.id,
+        hasRestrictedMatterAccess: hasRestrictedAccess,
+      },
+    );
+    if (!d) {
       return [];
     }
   } else if (recordType === 'employee_payroll') {
@@ -3444,6 +4310,126 @@ export async function notifyUnassignedLeaverBarrierReviews(params: {
   } catch {
     // Telemetry errors must never fail completed leaver reassignments.
   }
+}
+
+/**
+ * Extracts all barrier-relevant target IDs (matters, people, organisations, generated documents)
+ * referenced directly or transitively by a `NotificationItem` (`#45` / `R894`).
+ */
+export function extractNotificationBarrierTargets(params: {
+  readonly item: NotificationItem;
+  readonly matterById: ReadonlyMap<string, Matter>;
+  readonly taskById: ReadonlyMap<string, Task>;
+  readonly keyDateById: ReadonlyMap<string, KeyDate>;
+  readonly enquiryById: ReadonlyMap<string, Enquiry>;
+  readonly quoteById: ReadonlyMap<string, Quote>;
+  readonly registerRecordById: ReadonlyMap<string, RegisterRecord>;
+}): {
+  readonly matterIds: readonly string[];
+  readonly personIds: readonly string[];
+  readonly organisationIds: readonly string[];
+  readonly documentIds: readonly string[];
+  readonly hiddenDraftEnquiry: boolean;
+} {
+  const { item } = params;
+  const matterIds = new Set<string>();
+  const personIds = new Set<string>();
+  const organisationIds = new Set<string>();
+  const documentIds = new Set<string>();
+  let hiddenDraftEnquiry = false;
+
+  if (item.matterId?.trim()) matterIds.add(item.matterId.trim());
+  if (item.recordId && params.matterById.has(item.recordId)) matterIds.add(item.recordId);
+
+  const href = item.href ?? '';
+  const mHref = /\/matters\/([^/?#]+)/.exec(href);
+  if (mHref?.[1]) matterIds.add(mHref[1]);
+  const pHref = /\/people\/([^/?#]+)/.exec(href);
+  if (pHref?.[1]) personIds.add(pHref[1]);
+  const oHref = /\/organisations\/([^/?#]+)/.exec(href);
+  if (oHref?.[1]) organisationIds.add(oHref[1]);
+  const dHref = /\/documents\/([^/?#]+)/.exec(href);
+  if (dHref?.[1]) documentIds.add(dHref[1]);
+
+  const addEnquiryMatters = (enq: Enquiry | undefined) => {
+    if (!enq) return;
+    if (
+      enq.status === 'Draft' &&
+      enq.createdById !== item.recipientId &&
+      enq.takenById !== item.recipientId
+    ) {
+      hiddenDraftEnquiry = true;
+    }
+    if (enq.linkedPersonId) personIds.add(enq.linkedPersonId);
+    if (enq.linkedOrganisationId) organisationIds.add(enq.linkedOrganisationId);
+    if (enq.convertedMatterId) matterIds.add(enq.convertedMatterId);
+    for (const m of params.matterById.values()) {
+      if (m.sourceEnquiryId === enq.id) matterIds.add(m.id);
+    }
+  };
+
+  const addQuoteMatters = (q: Quote | undefined) => {
+    if (!q) return;
+    if (q.linkedPersonId) personIds.add(q.linkedPersonId);
+    if (q.linkedOrganisationId) organisationIds.add(q.linkedOrganisationId);
+    if (q.convertedMatterId) matterIds.add(q.convertedMatterId);
+    for (const m of params.matterById.values()) {
+      if (m.sourceQuoteId === q.id) matterIds.add(m.id);
+    }
+    if (q.linkedEnquiryId) {
+      addEnquiryMatters(params.enquiryById.get(q.linkedEnquiryId));
+    }
+  };
+
+  const addKeyDateMatters = (kd: KeyDate | undefined) => {
+    if (!kd) return;
+    if (kd.matterId) matterIds.add(kd.matterId);
+    if (kd.enquiryId) addEnquiryMatters(params.enquiryById.get(kd.enquiryId));
+  };
+
+  const hrefKdMatch = /\/key-dates\/([^/?#]+)/.exec(href);
+  if (hrefKdMatch?.[1]) addKeyDateMatters(params.keyDateById.get(hrefKdMatch[1]));
+
+  const task = item.recordId ? params.taskById.get(item.recordId) : undefined;
+  if (task) {
+    for (const lr of task.linkedRecords ?? []) {
+      const rType = lr.recordType as string;
+      if (rType === 'matter' && lr.recordId) matterIds.add(lr.recordId);
+      else if (rType === 'enquiry' && lr.recordId) {
+        addEnquiryMatters(params.enquiryById.get(lr.recordId));
+      } else if (rType === 'quote' && lr.recordId) {
+        addQuoteMatters(params.quoteById.get(lr.recordId));
+      } else if (rType === 'key_date' && lr.recordId) {
+        addKeyDateMatters(params.keyDateById.get(lr.recordId));
+      } else if (rType === 'person' && lr.recordId) {
+        personIds.add(lr.recordId);
+      } else if (rType === 'organisation' && lr.recordId) {
+        organisationIds.add(lr.recordId);
+      } else if (rType === 'document' && lr.recordId) {
+        documentIds.add(lr.recordId);
+      }
+    }
+    if (task.linkedKeyDateId) {
+      addKeyDateMatters(params.keyDateById.get(task.linkedKeyDateId));
+    }
+  }
+
+  addKeyDateMatters(item.recordId ? params.keyDateById.get(item.recordId) : undefined);
+  addEnquiryMatters(item.recordId ? params.enquiryById.get(item.recordId) : undefined);
+  addQuoteMatters(item.recordId ? params.quoteById.get(item.recordId) : undefined);
+
+  const reg = item.recordId ? params.registerRecordById.get(item.recordId) : undefined;
+  if (reg?.matterId) matterIds.add(reg.matterId);
+  if (reg?.personId) personIds.add(reg.personId);
+  if (reg?.organisationId) organisationIds.add(reg.organisationId);
+
+  return {
+    matterIds: Array.from(matterIds),
+    personIds: Array.from(personIds),
+    organisationIds: Array.from(organisationIds),
+    documentIds: Array.from(documentIds),
+    hiddenDraftEnquiry,
+  };
 }
 
 export {

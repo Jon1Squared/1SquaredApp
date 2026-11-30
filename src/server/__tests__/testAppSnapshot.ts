@@ -116,10 +116,18 @@ async function getAppSnapshotInScope(
     dbEmployeeMigrationReport,
     dbRbacOverride,
   ] = await Promise.all([
-    partyRepo.listAllPeople<Person>(snapshotTenantCtx),
-    partyRepo.listAllOrganisations<Organisation>(snapshotTenantCtx),
-    partyRepo.listAllLinks<PersonOrganisationLink>(snapshotTenantCtx),
-    partyRepo.listAllNotes<Note>(snapshotTenantCtx),
+    partyRepo.listAllPeople<Person>(snapshotTenantCtx, {
+      includeRestricted: true,
+    }),
+    partyRepo.listAllOrganisations<Organisation>(snapshotTenantCtx, {
+      includeRestricted: true,
+    }),
+    partyRepo.listAllLinks<PersonOrganisationLink>(snapshotTenantCtx, {
+      includeRestricted: true,
+    }),
+    partyRepo.listAllNotes<Note>(snapshotTenantCtx, {
+      includeRestricted: true,
+    }),
     partyRepo.listAllMergeHistory<MergeHistory>(snapshotTenantCtx),
     hrRepo.listAllTeams<Team>(snapshotTenantCtx),
     hrRepo.getEmployeeMigrationReport<

@@ -230,6 +230,7 @@ import {
   getInformationBarrierDetailForActor,
   liftInformationBarrierRecord,
   listInformationBarriersForActor,
+  previewClientBarrierImpactRecord,
   updateInformationBarrierRecord,
   type CreateInformationBarrierInput,
   type LiftInformationBarrierInput,
@@ -2694,6 +2695,19 @@ export async function liftInformationBarrierAction(
     });
     revalidateAll();
     return res;
+  });
+}
+
+export async function previewClientBarrierImpactAction(input: {
+  readonly targetType: 'person' | 'organisation';
+  readonly targetIds: readonly string[];
+  readonly excludeDenyPersonIds?: readonly string[];
+}) {
+  return guardedAction('previewClientBarrierImpactAction', async (actor) => {
+    return previewClientBarrierImpactRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
   });
 }
 
