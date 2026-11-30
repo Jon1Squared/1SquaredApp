@@ -2935,8 +2935,18 @@ export class TenantMatterRepository extends TenantScopedRepository {
                  AND ib.id = ibt.barrier_id
                WHERE ibt.tenant_id = m.tenant_id
                  AND ib.status = 'active'
-                 AND ibt.target_type = 'matter'
-                 AND ibt.target_id = m.id
+                 AND (
+                   (ibt.target_type = 'matter' AND ibt.target_id = m.id)
+                   OR (
+                     ibt.target_type = CASE WHEN m.client_type = 'organisation' THEN 'organisation' ELSE 'person' END
+                     AND ibt.target_id = m.client_id
+                   )
+                   OR (
+                     ibt.target_type IN ('person', 'organisation')
+                     AND jsonb_typeof(m.additional_client_ids_json) = 'array'
+                     AND m.additional_client_ids_json ? ibt.target_id
+                   )
+                 )
             )
           )`,
         );

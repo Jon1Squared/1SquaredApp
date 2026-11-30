@@ -56,6 +56,7 @@ import {
   buildEnquiryVisibleSqlPredicate,
   buildMatterHiddenFromViewerSql,
   buildQuoteVisibleSqlPredicate,
+  buildTargetBarrierHiddenSql,
 } from './visibilitySql';
 
 export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 5;
@@ -357,6 +358,14 @@ function buildAdminOutboxVisibleWhereSql(): string {
            AND e.id = eo.enquiry_id
            AND ${buildEnquiryVisibleSqlPredicate(2, 'FALSE', 'e')}
       )
+    )
+    AND (
+      eo.target_person_id IS NULL
+      OR NOT ${buildTargetBarrierHiddenSql('person', 'eo.target_person_id', 2, 'eo.tenant_id')}
+    )
+    AND (
+      eo.target_organisation_id IS NULL
+      OR NOT ${buildTargetBarrierHiddenSql('organisation', 'eo.target_organisation_id', 2, 'eo.tenant_id')}
     )
     AND (
       eo.related_matter_ids_json IS NULL
@@ -2444,8 +2453,14 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       readonly matterId: string | null;
       readonly quoteId: string | null;
       readonly quoteConvertedMatterId: string | null;
+      readonly quoteClientPersonId?: string | null;
+      readonly quoteClientOrganisationId?: string | null;
+      readonly quoteEnquiryLinkedPersonId?: string | null;
+      readonly quoteEnquiryLinkedOrganisationId?: string | null;
       readonly enquiryId: string | null;
       readonly enquiryConvertedMatterId: string | null;
+      readonly enquiryLinkedPersonId?: string | null;
+      readonly enquiryLinkedOrganisationId?: string | null;
       readonly relatedMatterIdsRaw?: unknown;
       readonly targetPersonId: string | null;
       readonly targetOrganisationId: string | null;
@@ -2490,10 +2505,32 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     }
 
     const matterIds = Array.from(matterIdSet);
-    const targetPersonId = params.targetPersonId?.trim() || null;
-    const targetOrganisationId = params.targetOrganisationId?.trim() || null;
-    const personIds = targetPersonId ? [targetPersonId] : [];
-    const organisationIds = targetOrganisationId ? [targetOrganisationId] : [];
+    const personIdSet = new Set<string>();
+    for (const candidate of [
+      params.targetPersonId,
+      params.quoteClientPersonId,
+      params.enquiryLinkedPersonId,
+      params.quoteEnquiryLinkedPersonId,
+    ]) {
+      const trimmed = candidate?.trim();
+      if (trimmed) {
+        personIdSet.add(trimmed);
+      }
+    }
+    const organisationIdSet = new Set<string>();
+    for (const candidate of [
+      params.targetOrganisationId,
+      params.quoteClientOrganisationId,
+      params.enquiryLinkedOrganisationId,
+      params.quoteEnquiryLinkedOrganisationId,
+    ]) {
+      const trimmed = candidate?.trim();
+      if (trimmed) {
+        organisationIdSet.add(trimmed);
+      }
+    }
+    const personIds = Array.from(personIdSet);
+    const organisationIds = Array.from(organisationIdSet);
 
     if (
       matterIds.length === 0 &&
@@ -2524,24 +2561,28 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       return { blocked: true, recipientPersonId };
     }
     if (
-      targetPersonId &&
-      !evaluateTargetBarrierAccess(
-        barrierCtx,
-        'person',
-        targetPersonId,
-        recipientPersonId,
-      ).allowed
+      personIds.some(
+        (pId) =>
+          !evaluateTargetBarrierAccess(
+            barrierCtx,
+            'person',
+            pId,
+            recipientPersonId,
+          ).allowed,
+      )
     ) {
       return { blocked: true, recipientPersonId };
     }
     if (
-      targetOrganisationId &&
-      !evaluateTargetBarrierAccess(
-        barrierCtx,
-        'organisation',
-        targetOrganisationId,
-        recipientPersonId,
-      ).allowed
+      organisationIds.some(
+        (oId) =>
+          !evaluateTargetBarrierAccess(
+            barrierCtx,
+            'organisation',
+            oId,
+            recipientPersonId,
+          ).allowed,
+      )
     ) {
       return { blocked: true, recipientPersonId };
     }
@@ -2567,8 +2608,14 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         matter_id: string | null;
         quote_id: string | null;
         quote_converted_matter_id: string | null;
+        quote_client_person_id: string | null;
+        quote_client_organisation_id: string | null;
+        quote_enquiry_linked_person_id: string | null;
+        quote_enquiry_linked_organisation_id: string | null;
         enquiry_id: string | null;
         enquiry_converted_matter_id: string | null;
+        enquiry_linked_person_id: string | null;
+        enquiry_linked_organisation_id: string | null;
         related_matter_ids_json: unknown;
         target_person_id: string | null;
         target_organisation_id: string | null;
@@ -2579,8 +2626,14 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 eo.matter_id,
                 eo.quote_id,
                 q.converted_matter_id AS quote_converted_matter_id,
+                q.client_person_id AS quote_client_person_id,
+                q.client_organisation_id AS quote_client_organisation_id,
+                qe.linked_person_id AS quote_enquiry_linked_person_id,
+                qe.linked_organisation_id AS quote_enquiry_linked_organisation_id,
                 eo.enquiry_id,
                 e.converted_matter_id AS enquiry_converted_matter_id,
+                e.linked_person_id AS enquiry_linked_person_id,
+                e.linked_organisation_id AS enquiry_linked_organisation_id,
                 eo.related_matter_ids_json,
                 eo.target_person_id,
                 eo.target_organisation_id
@@ -2589,6 +2642,8 @@ export class TenantOutboxRepository extends TenantScopedRepository {
              ON q.tenant_id = eo.tenant_id AND q.id = eo.quote_id
            LEFT JOIN public.enquiries e
              ON e.tenant_id = eo.tenant_id AND e.id = eo.enquiry_id
+           LEFT JOIN public.enquiries qe
+             ON qe.tenant_id = q.tenant_id AND qe.id = q.source_enquiry_id
           WHERE eo.tenant_id = $1
             AND eo.id = $2
           LIMIT 1`,
@@ -2611,8 +2666,15 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         matterId: row.matter_id,
         quoteId: row.quote_id,
         quoteConvertedMatterId: row.quote_converted_matter_id,
+        quoteClientPersonId: row.quote_client_person_id,
+        quoteClientOrganisationId: row.quote_client_organisation_id,
+        quoteEnquiryLinkedPersonId: row.quote_enquiry_linked_person_id,
+        quoteEnquiryLinkedOrganisationId:
+          row.quote_enquiry_linked_organisation_id,
         enquiryId: row.enquiry_id,
         enquiryConvertedMatterId: row.enquiry_converted_matter_id,
+        enquiryLinkedPersonId: row.enquiry_linked_person_id,
+        enquiryLinkedOrganisationId: row.enquiry_linked_organisation_id,
         relatedMatterIdsRaw: row.related_matter_ids_json,
         targetPersonId: row.target_person_id,
         targetOrganisationId: row.target_organisation_id,
@@ -2638,8 +2700,14 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         matter_id: string | null;
         quote_id: string | null;
         quote_converted_matter_id: string | null;
+        quote_client_person_id: string | null;
+        quote_client_organisation_id: string | null;
+        quote_enquiry_linked_person_id: string | null;
+        quote_enquiry_linked_organisation_id: string | null;
         enquiry_id: string | null;
         enquiry_converted_matter_id: string | null;
+        enquiry_linked_person_id: string | null;
+        enquiry_linked_organisation_id: string | null;
         related_matter_ids_json: unknown;
         target_person_id: string | null;
         target_organisation_id: string | null;
@@ -2649,8 +2717,14 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 tobox.matter_id,
                 tobox.quote_id,
                 q.converted_matter_id AS quote_converted_matter_id,
+                q.client_person_id AS quote_client_person_id,
+                q.client_organisation_id AS quote_client_organisation_id,
+                qe.linked_person_id AS quote_enquiry_linked_person_id,
+                qe.linked_organisation_id AS quote_enquiry_linked_organisation_id,
                 tobox.enquiry_id,
                 e.converted_matter_id AS enquiry_converted_matter_id,
+                e.linked_person_id AS enquiry_linked_person_id,
+                e.linked_organisation_id AS enquiry_linked_organisation_id,
                 tobox.related_matter_ids_json,
                 tobox.target_person_id,
                 tobox.target_organisation_id
@@ -2659,6 +2733,8 @@ export class TenantOutboxRepository extends TenantScopedRepository {
              ON q.tenant_id = tobox.tenant_id AND q.id = tobox.quote_id
            LEFT JOIN public.enquiries e
              ON e.tenant_id = tobox.tenant_id AND e.id = tobox.enquiry_id
+           LEFT JOIN public.enquiries qe
+             ON qe.tenant_id = q.tenant_id AND qe.id = q.source_enquiry_id
           WHERE tobox.tenant_id = $1
             AND tobox.id = $2
           LIMIT 1`,
@@ -2678,8 +2754,15 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         matterId: row.matter_id,
         quoteId: row.quote_id,
         quoteConvertedMatterId: row.quote_converted_matter_id,
+        quoteClientPersonId: row.quote_client_person_id,
+        quoteClientOrganisationId: row.quote_client_organisation_id,
+        quoteEnquiryLinkedPersonId: row.quote_enquiry_linked_person_id,
+        quoteEnquiryLinkedOrganisationId:
+          row.quote_enquiry_linked_organisation_id,
         enquiryId: row.enquiry_id,
         enquiryConvertedMatterId: row.enquiry_converted_matter_id,
+        enquiryLinkedPersonId: row.enquiry_linked_person_id,
+        enquiryLinkedOrganisationId: row.enquiry_linked_organisation_id,
         relatedMatterIdsRaw: row.related_matter_ids_json,
         targetPersonId: row.target_person_id,
         targetOrganisationId: row.target_organisation_id,

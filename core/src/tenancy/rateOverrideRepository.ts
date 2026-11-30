@@ -40,6 +40,7 @@ import {
   toIsoString,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+import { buildOrganisationVisibleSql } from './visibilitySql';
 
 export const ORGANISATION_PARENT_CYCLE_CODE = 'ORGANISATION_PARENT_CYCLE' as const;
 export const INVALID_PARENT_ORGANISATION_CODE = 'INVALID_PARENT_ORGANISATION' as const;
@@ -847,17 +848,26 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     ctx: TenantContext,
     organisationId: string,
+    options?: { readonly viewerId?: string; readonly includeRestricted?: boolean },
   ): Promise<ParentChainNodeSummary[]> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
+    const visClause = includeRestricted
+      ? ''
+      : ` AND ${buildOrganisationVisibleSql('o', 3)}`;
+    const startParams: unknown[] = includeRestricted
+      ? [ctx.tenantId, organisationId]
+      : [ctx.tenantId, organisationId, viewerId];
     const startRes = await tx.query<{
       tenant_id: string;
       id: string;
       legal_name: string;
       parent_organisation_id: string | null;
     }>(
-      `SELECT tenant_id, id, legal_name, parent_organisation_id
-       FROM public.organisations
-       WHERE tenant_id = $1 AND id = $2 AND merged_into_id IS NULL`,
-      [ctx.tenantId, organisationId],
+      `SELECT o.tenant_id, o.id, o.legal_name, o.parent_organisation_id
+       FROM public.organisations o
+       WHERE o.tenant_id = $1 AND o.id = $2 AND o.merged_into_id IS NULL${visClause}`,
+      startParams,
     );
     const startRow = startRes.rows[0];
     if (!startRow) {
@@ -873,20 +883,23 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
     while (nextParentId && !visited.has(nextParentId) && hops < 20) {
       visited.add(nextParentId);
       hops += 1;
+      const parentParams: unknown[] = includeRestricted
+        ? [ctx.tenantId, nextParentId]
+        : [ctx.tenantId, nextParentId, viewerId];
       const parentRes = await tx.query<{
         tenant_id: string;
         id: string;
         legal_name: string;
         parent_organisation_id: string | null;
       }>(
-        `SELECT tenant_id, id, legal_name, parent_organisation_id
-         FROM public.organisations
-         WHERE tenant_id = $1 AND id = $2 AND merged_into_id IS NULL`,
-        [ctx.tenantId, nextParentId],
+        `SELECT o.tenant_id, o.id, o.legal_name, o.parent_organisation_id
+         FROM public.organisations o
+         WHERE o.tenant_id = $1 AND o.id = $2 AND o.merged_into_id IS NULL${visClause}`,
+        parentParams,
       );
       const parentRow = parentRes.rows[0];
       if (!parentRow) {
-        // Parent missing, soft-deleted, or merged (`merged_into_id IS NOT NULL`) -> stop cleanly
+        // Parent missing, soft-deleted, merged (`merged_into_id IS NOT NULL`), or barrier-hidden -> stop cleanly
         break;
       }
       this.assertRowTenant(ctx, parentRow.tenant_id, 'organisations.parentChainHop');
@@ -904,10 +917,11 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
   public async listActiveParentOrganisationChain(
     ctx: TenantContext,
     organisationId: string,
+    options?: { readonly viewerId?: string; readonly includeRestricted?: boolean },
   ): Promise<ParentChainNodeSummary[]> {
     if (!organisationId?.trim()) return [];
     return this.withTenantReadTransaction(ctx, (tx) =>
-      this.listActiveParentChainInTx(tx, ctx, organisationId.trim()),
+      this.listActiveParentChainInTx(tx, ctx, organisationId.trim(), options),
     );
   }
 
@@ -1019,7 +1033,11 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
    */
   public async resolveApplicableRates(
     ctx: TenantContext,
-    params: ResolveApplicableRatesParams & { timeZone?: string } = {},
+    params: ResolveApplicableRatesParams & {
+      timeZone?: string;
+      viewerId?: string;
+      includeRestricted?: boolean;
+    } = {},
   ): Promise<ResolvedApplicableRatesResult> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const asAtDate =
@@ -1105,7 +1123,10 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
         const parentChain =
           params.clientType === 'person'
             ? []
-            : await this.listActiveParentChainInTx(tx, ctx, clientId);
+            : await this.listActiveParentChainInTx(tx, ctx, clientId, {
+                viewerId: params.viewerId,
+                includeRestricted: params.includeRestricted,
+              });
         if (parentChain.length > 0) {
           const parentIds = parentChain.map((p) => p.id);
           const parentOverridesRes = await tx.query<DbClientRateOverrideRow>(

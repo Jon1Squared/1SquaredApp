@@ -65,6 +65,7 @@ export async function evaluateTeamsRecipientAllowList(
   const person = await partyRepo.getPersonById<TenantPersonRecord>(
     ctx,
     cleanPersonId,
+    { includeRestricted: true },
   );
   const entraObjectId = person?.entraObjectId?.trim() ?? '';
   const employmentStatus =

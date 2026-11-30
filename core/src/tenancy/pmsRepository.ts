@@ -3628,6 +3628,7 @@ export class TenantPmsRepository extends TenantScopedRepository {
   public async getClientPmsDataByCodes(
     ctx: TenantContext,
     clientCodes: readonly string[],
+    options?: { readonly hiddenMatterCodes?: readonly string[] },
   ): Promise<{
     readonly extractInfo: TenantPmsExtractInfo;
     readonly clients: TenantPmsClient[];
@@ -3636,6 +3637,9 @@ export class TenantPmsRepository extends TenantScopedRepository {
   }> {
     const cleanCodes = Array.from(
       new Set(clientCodes.map((c) => c?.trim()).filter(Boolean) as string[]),
+    );
+    const hiddenMatters = Array.from(
+      new Set((options?.hiddenMatterCodes ?? []).filter(Boolean)),
     );
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const extractInfo = await this.getExtractInfoInTx(tx, ctx);
@@ -3647,6 +3651,12 @@ export class TenantPmsRepository extends TenantScopedRepository {
           invoiceBalances: [],
         };
       }
+      const matterFilterSql =
+        hiddenMatters.length > 0 ? ' AND NOT (matter_code = ANY($3::text[]))' : '';
+      const matterArgs =
+        hiddenMatters.length > 0
+          ? [ctx.tenantId, cleanCodes, hiddenMatters]
+          : [ctx.tenantId, cleanCodes];
       const [feRes, cRes, mRes] = await Promise.all([
         tx.query<DbGenericPayloadRow>(
           `SELECT ${PMS_FEE_EARNERS_SELECT} FROM public.pms_fee_earners WHERE tenant_id = $1 ORDER BY fee_earner_id ASC`,
@@ -3657,8 +3667,8 @@ export class TenantPmsRepository extends TenantScopedRepository {
           [ctx.tenantId, cleanCodes],
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1 AND client_code = ANY($2::text[]) ORDER BY matter_code ASC`,
-          [ctx.tenantId, cleanCodes],
+          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1 AND client_code = ANY($2::text[])${matterFilterSql} ORDER BY matter_code ASC`,
+          matterArgs,
         ),
       ]);
       const clients = this.mapClientRows(ctx, cRes.rows);
@@ -3733,7 +3743,10 @@ export class TenantPmsRepository extends TenantScopedRepository {
 
   public async getFirmFinanceRollupsSql(
     ctx: TenantContext,
-    options?: { readonly hiddenMatterCodes?: readonly string[] },
+    options?: {
+      readonly hiddenMatterCodes?: readonly string[];
+      readonly hiddenClientCodes?: readonly string[];
+    },
   ): Promise<{
     readonly extractInfo: TenantPmsExtractInfo;
     readonly feeEarners: TenantPmsFeeEarner[];
@@ -3743,13 +3756,42 @@ export class TenantPmsRepository extends TenantScopedRepository {
     readonly timeEntries: TenantPmsTimeEntry[];
     readonly payments: TenantPmsPayment[];
   }> {
-    const hidden = Array.from(
+    const hiddenMatters = Array.from(
       new Set((options?.hiddenMatterCodes ?? []).filter(Boolean)),
     );
-    const excludeClause =
-      hidden.length > 0 ? ' AND NOT (matter_code = ANY($2::text[]))' : '';
+    const hiddenClients = Array.from(
+      new Set((options?.hiddenClientCodes ?? []).filter(Boolean)),
+    );
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const args = hidden.length > 0 ? [ctx.tenantId, hidden] : [ctx.tenantId];
+      const clientArgs: unknown[] = [ctx.tenantId];
+      let clientExcludeClause = '';
+      if (hiddenClients.length > 0) {
+        clientArgs.push(hiddenClients);
+        clientExcludeClause = ' AND NOT (client_code = ANY($2::text[]))';
+      }
+
+      const childArgs: unknown[] = [ctx.tenantId];
+      const matterExcludes: string[] = [];
+      const childExcludes: string[] = [];
+      if (hiddenMatters.length > 0) {
+        childArgs.push(hiddenMatters);
+        const idx = childArgs.length;
+        matterExcludes.push(`NOT (matter_code = ANY($${idx}::text[]))`);
+        childExcludes.push(`NOT (matter_code = ANY($${idx}::text[]))`);
+      }
+      if (hiddenClients.length > 0) {
+        childArgs.push(hiddenClients);
+        const idx = childArgs.length;
+        matterExcludes.push(`NOT (client_code = ANY($${idx}::text[]))`);
+        childExcludes.push(
+          `matter_code NOT IN (SELECT pm.matter_code FROM public.pms_matters pm WHERE pm.tenant_id = $1 AND pm.client_code = ANY($${idx}::text[]))`,
+        );
+      }
+      const matterExcludeClause =
+        matterExcludes.length > 0 ? ` AND ${matterExcludes.join(' AND ')}` : '';
+      const childExcludeClause =
+        childExcludes.length > 0 ? ` AND ${childExcludes.join(' AND ')}` : '';
+
       const [
         extractInfo,
         feRes,
@@ -3768,36 +3810,36 @@ export class TenantPmsRepository extends TenantScopedRepository {
           [ctx.tenantId],
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients WHERE tenant_id = $1 ORDER BY client_code ASC`,
-          [ctx.tenantId],
+          `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients WHERE tenant_id = $1${clientExcludeClause} ORDER BY client_code ASC`,
+          clientArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1${excludeClause} ORDER BY matter_code ASC`,
-          args,
+          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1${matterExcludeClause} ORDER BY matter_code ASC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_FEE_ESTIMATES_SELECT} FROM public.pms_fee_estimates WHERE tenant_id = $1${excludeClause} ORDER BY estimate_date ASC, estimate_id ASC`,
-          args,
+          `SELECT ${PMS_FEE_ESTIMATES_SELECT} FROM public.pms_fee_estimates WHERE tenant_id = $1${childExcludeClause} ORDER BY estimate_date ASC, estimate_id ASC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_INVOICES_SELECT} FROM public.pms_invoices WHERE tenant_id = $1${excludeClause} ORDER BY invoice_date DESC, invoice_number DESC`,
-          args,
+          `SELECT ${PMS_INVOICES_SELECT} FROM public.pms_invoices WHERE tenant_id = $1${childExcludeClause} ORDER BY invoice_date DESC, invoice_number DESC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT * FROM public.pms_payments WHERE tenant_id = $1${excludeClause} ORDER BY payment_date ASC, receipt_id ASC`,
-          args,
+          `SELECT * FROM public.pms_payments WHERE tenant_id = $1${childExcludeClause} ORDER BY payment_date ASC, receipt_id ASC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_TIME_ENTRIES_SELECT} FROM public.pms_time_entries WHERE tenant_id = $1${excludeClause} ORDER BY entry_date DESC, time_id DESC`,
-          args,
+          `SELECT ${PMS_TIME_ENTRIES_SELECT} FROM public.pms_time_entries WHERE tenant_id = $1${childExcludeClause} ORDER BY entry_date DESC, time_id DESC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_DISBURSEMENTS_SELECT} FROM public.pms_disbursements WHERE tenant_id = $1${excludeClause} ORDER BY entry_date DESC, disbursement_id DESC`,
-          args,
+          `SELECT ${PMS_DISBURSEMENTS_SELECT} FROM public.pms_disbursements WHERE tenant_id = $1${childExcludeClause} ORDER BY entry_date DESC, disbursement_id DESC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT * FROM public.pms_client_account_entries WHERE tenant_id = $1${excludeClause} ORDER BY matter_code ASC, entry_date ASC, transaction_id ASC`,
-          args,
+          `SELECT * FROM public.pms_client_account_entries WHERE tenant_id = $1${childExcludeClause} ORDER BY matter_code ASC, entry_date ASC, transaction_id ASC`,
+          childArgs,
         ),
       ]);
 

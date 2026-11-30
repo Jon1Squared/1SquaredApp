@@ -389,6 +389,27 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     return Boolean(row.visible);
   }
 
+  private async checkEnquiryVisibleInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    enquiryId: string | undefined,
+    viewerId: string,
+    hasRestrictedMatterAccess = false,
+  ): Promise<boolean> {
+    if (!enquiryId) return true;
+    const res = await tx.query<{ tenant_id: string; visible: boolean }>(
+      `SELECT e.tenant_id,
+              ${buildEnquiryVisibleSqlPredicate(3, 4, 'e')} AS visible
+       FROM public.enquiries e
+       WHERE e.tenant_id = $1 AND e.id = $2`,
+      [ctx.tenantId, enquiryId, viewerId, Boolean(hasRestrictedMatterAccess)],
+    );
+    const row = res.rows[0];
+    if (!row) return true;
+    this.assertRowTenant(ctx, row.tenant_id, 'Enquiry');
+    return Boolean(row.visible);
+  }
+
   public async setMatterRestriction(
     ctx: TenantContext,
     metadata: MatterRestrictionMetadata,
@@ -568,6 +589,21 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       ) {
         throw new Error(
           `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to write key dates for matter "${keyDate.matterId}".`,
+        );
+      }
+
+      if (
+        keyDate.enquiryId &&
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          keyDate.enquiryId,
+          ctx.actorId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
+        throw new Error(
+          `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to write key dates for enquiry "${keyDate.enquiryId}".`,
         );
       }
 
@@ -889,11 +925,18 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
          FROM key_dates kd
          LEFT JOIN matters m
            ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         LEFT JOIN enquiries e
+           ON e.tenant_id = kd.tenant_id AND e.id = kd.enquiry_id
          WHERE kd.tenant_id = $1
            AND (
              kd.matter_id IS NULL
              OR m.id IS NULL
              OR NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
+           )
+           AND (
+             kd.enquiry_id IS NULL
+             OR e.id IS NULL
+             OR ${buildEnquiryVisibleSqlPredicate(2, 3, 'e')}
            )
          ORDER BY kd.due_date ASC, kd.id ASC`,
         [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
@@ -935,6 +978,19 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       ) {
         return null;
       }
+      if (
+        !options?.includeRestricted &&
+        row.enquiry_id &&
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          row.enquiry_id,
+          viewerId,
+          Boolean(options?.hasRestrictedMatterAccess),
+        ))
+      ) {
+        return null;
+      }
       return mapKeyDateRow(row);
     });
   }
@@ -963,6 +1019,19 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           tx,
           ctx,
           row.matter_id,
+          viewerId,
+          Boolean(options?.hasRestrictedMatterAccess),
+        ))
+      ) {
+        return null;
+      }
+      if (
+        !options?.includeRestricted &&
+        row.enquiry_id &&
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          row.enquiry_id,
           viewerId,
           Boolean(options?.hasRestrictedMatterAccess),
         ))
@@ -1024,10 +1093,26 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     ctx: TenantContext,
     enquiryId: string,
     viewerId: string = ctx.actorId,
-    options?: { forUpdate?: boolean },
+    options?: {
+      forUpdate?: boolean;
+      hasRestrictedMatterAccess?: boolean;
+    },
   ): Promise<KeyDate[]> {
-    void viewerId;
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
     const run = async (tx: TenantSqlClient): Promise<KeyDate[]> => {
+      if (
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          enquiryId,
+          viewerId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
+        return [];
+      }
       const res = await tx.query<DbKeyDateRow>(
         options?.forUpdate
           ? 'SELECT * FROM key_dates WHERE tenant_id = $1 AND enquiry_id = $2 ORDER BY id ASC FOR UPDATE'
@@ -1104,6 +1189,8 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
          FROM key_dates kd
          LEFT JOIN matters m
            ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         LEFT JOIN enquiries e
+           ON e.tenant_id = kd.tenant_id AND e.id = kd.enquiry_id
          WHERE kd.tenant_id = $1
            AND (
              kd.matter_id IS NULL
@@ -1111,6 +1198,11 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
                m.id IS NOT NULL
                AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
              )
+           )
+           AND (
+             kd.enquiry_id IS NULL
+             OR e.id IS NULL
+             OR ${buildEnquiryVisibleSqlPredicate(2, 3, 'e')}
            )
          ORDER BY kd.due_date ASC, kd.id ASC`,
         [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
@@ -1457,6 +1549,21 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to write reminder state for matter "${kdRow.matter_id}".`,
         );
       }
+      if (
+        !bypassMatterCheck &&
+        kdRow.enquiry_id &&
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          kdRow.enquiry_id,
+          ctx.actorId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
+        throw new Error(
+          `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to write reminder state for enquiry "${kdRow.enquiry_id}".`,
+        );
+      }
 
       const rowId = `${ctx.tenantId}:REM:${state.keyDateId}`;
       const res = await tx.query<DbReminderStateRow>(
@@ -1530,8 +1637,12 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       options?.hasRestrictedMatterAccess,
     );
     const run = async (tx: TenantSqlClient): Promise<KeyDateReminderState | null> => {
-      const kdRes = await tx.query<{ tenant_id: string; matter_id: string | null }>(
-        'SELECT tenant_id, matter_id FROM key_dates WHERE id = $1 AND tenant_id = $2',
+      const kdRes = await tx.query<{
+        tenant_id: string;
+        matter_id: string | null;
+        enquiry_id: string | null;
+      }>(
+        'SELECT tenant_id, matter_id, enquiry_id FROM key_dates WHERE id = $1 AND tenant_id = $2',
         [keyDateId, ctx.tenantId],
       );
       const kdRow = kdRes.rows[0];
@@ -1543,6 +1654,18 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           tx,
           ctx,
           kdRow.matter_id,
+          viewerId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
+        return null;
+      }
+      if (
+        kdRow.enquiry_id &&
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          kdRow.enquiry_id,
           viewerId,
           hasRestrictedMatterAccess,
         ))
@@ -1818,6 +1941,21 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
           `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to write calendar sync state for matter "${kdRow.matter_id}".`,
         );
       }
+      if (
+        !bypassMatterCheck &&
+        kdRow.enquiry_id &&
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          kdRow.enquiry_id,
+          ctx.actorId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
+        throw new Error(
+          `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to write calendar sync state for enquiry "${kdRow.enquiry_id}".`,
+        );
+      }
 
       const rowId = `${ctx.tenantId}:CAL:${sync.keyDateId}`;
       const res = await tx.query<DbCalendarSyncRow>(
@@ -1890,6 +2028,21 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       ) {
         throw new Error(
           `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to access calendar sync state for matter "${kdRow.matter_id}".`,
+        );
+      }
+      if (
+        !bypassMatterCheck &&
+        kdRow.enquiry_id &&
+        !(await this.checkEnquiryVisibleInTx(
+          tx,
+          ctx,
+          kdRow.enquiry_id,
+          ctx.actorId,
+          hasRestrictedMatterAccess,
+        ))
+      ) {
+        throw new Error(
+          `KEY_DATE_ACCESS_DENIED: Viewer "${ctx.actorId}" is not permitted to access calendar sync state for enquiry "${kdRow.enquiry_id}".`,
         );
       }
       const syncRes = await tx.query<DbCalendarSyncRow>(
@@ -2130,6 +2283,18 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
             tx,
             ctx,
             row.matter_id,
+            viewerId,
+            hasRestrictedMatterAccess,
+          ))
+        ) {
+          continue;
+        }
+        if (
+          row.enquiry_id &&
+          !(await this.checkEnquiryVisibleInTx(
+            tx,
+            ctx,
+            row.enquiry_id,
             viewerId,
             hasRestrictedMatterAccess,
           ))

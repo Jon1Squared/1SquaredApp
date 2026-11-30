@@ -32,13 +32,17 @@ import {
 } from './registry';
 import {
   evaluateMatterBarrierAccess,
+  evaluateTargetBarrierAccess,
   isViewerNamedMatterParticipant,
+  toBarrierTargetKey,
   type ViewerBarrierContext,
 } from './barriers';
 
 export interface MatterAccessRecord {
   readonly id: string;
   readonly clientId?: string | null;
+  readonly clientType?: 'person' | 'organisation' | null;
+  readonly additionalClientIds?: readonly string[];
   readonly isStaffMatter?: boolean;
   readonly hasEthicalWall?: boolean;
   readonly restrictedAccessUserIds?: readonly string[];
@@ -647,7 +651,7 @@ export function canAccessMatter(
     return false;
   }
 
-  // 1. Active Information Barriers (`S1-D12`, zero bypass)
+  // 1. Active Information Barriers (`S1-D12`, zero bypass — direct matter + cascaded clients)
   const barrierEval = evaluateMatterBarrierAccess(
     barrierContext,
     matter.id,
@@ -655,6 +659,52 @@ export function canAccessMatter(
   );
   if (barrierEval.hasActiveBarrier && !barrierEval.allowed) {
     return false;
+  }
+  if (!barrierContext.isSystemNoBarriers) {
+    const cleanClientId =
+      typeof matter.clientId === 'string' ? matter.clientId.trim() : '';
+    if (cleanClientId) {
+      const clientTypesToCheck: Array<'person' | 'organisation'> =
+        matter.clientType === 'organisation'
+          ? ['organisation']
+          : matter.clientType === 'person'
+            ? ['person']
+            : ['person', 'organisation'];
+      for (const clientType of clientTypesToCheck) {
+        const key = toBarrierTargetKey(clientType, cleanClientId);
+        if (barrierContext.coveredTargetKeys.has(key)) {
+          const clientEval = evaluateTargetBarrierAccess(
+            barrierContext,
+            clientType,
+            cleanClientId,
+            resolved.actorUserId,
+          );
+          if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+            return false;
+          }
+        }
+      }
+    }
+    if (Array.isArray(matter.additionalClientIds)) {
+      for (const rawAddId of matter.additionalClientIds) {
+        const cleanAddId = typeof rawAddId === 'string' ? rawAddId.trim() : '';
+        if (!cleanAddId) continue;
+        for (const clientType of ['person', 'organisation'] as const) {
+          const key = toBarrierTargetKey(clientType, cleanAddId);
+          if (barrierContext.coveredTargetKeys.has(key)) {
+            const clientEval = evaluateTargetBarrierAccess(
+              barrierContext,
+              clientType,
+              cleanAddId,
+              resolved.actorUserId,
+            );
+            if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+              return false;
+            }
+          }
+        }
+      }
+    }
   }
 
   // 2. HR Staff Matter / explicit allow-list (`ADR 0014`; zero runtime `hasEthicalWall` fallback, `R885`)

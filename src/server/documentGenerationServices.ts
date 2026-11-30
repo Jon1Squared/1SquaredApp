@@ -103,6 +103,7 @@ import {
   getCatalogueRepository,
   getHrAndRbacRepository,
   getInformationBarrierRepository,
+  getIntakeQuoteRepository,
   getMatterRepository,
   getPartyRepository,
   isNonLiveDemoEnvironment,
@@ -1862,7 +1863,9 @@ export async function downloadGeneratedDocumentService(
     await getInitializedDocGenContext(userId, session);
   const actor = buildDocumentActorFromPerson(user, ctx);
 
-  const doc = await repo.getDocumentById(ctx, documentId);
+  const doc = await repo.getDocumentById(ctx, documentId, {
+    includeRestricted: true,
+  });
   if (!doc || doc.isDeleted) {
     throw new Error('DOCUMENT_NOT_FOUND: Document not found.');
   }
@@ -1874,6 +1877,39 @@ export async function downloadGeneratedDocumentService(
       ...docLinks
         .filter((link) => link.entityType === 'matter')
         .map((link) => link.entityId),
+    ]),
+  );
+  const untypedDocClientIds = Array.from(
+    new Set(
+      [doc.primaryClientId, doc.recipientPartyId]
+        .map((x) => x?.trim())
+        .filter(Boolean) as string[],
+    ),
+  );
+  const linkedClients = docLinks
+    .filter(
+      (link): link is DocumentLinkRecord & {
+        entityType: 'person' | 'organisation';
+      } => link.entityType === 'person' || link.entityType === 'organisation',
+    )
+    .map((link) => ({
+      entityType: link.entityType,
+      entityId: link.entityId,
+    }));
+  const personIdsForBarrier = Array.from(
+    new Set([
+      ...untypedDocClientIds,
+      ...linkedClients
+        .filter((c) => c.entityType === 'person')
+        .map((c) => c.entityId),
+    ]),
+  );
+  const organisationIdsForBarrier = Array.from(
+    new Set([
+      ...untypedDocClientIds,
+      ...linkedClients
+        .filter((c) => c.entityType === 'organisation')
+        .map((c) => c.entityId),
     ]),
   );
   const referencedMatters =
@@ -1909,8 +1945,40 @@ export async function downloadGeneratedDocumentService(
     await getInformationBarrierRepository().listBarrierContextForTargets(
       ctx,
       actor.id,
-      { matterIds: linkedMatterIds },
+      {
+        matterIds: linkedMatterIds,
+        documentIds: [doc.id],
+        personIds: personIdsForBarrier,
+        organisationIds: organisationIdsForBarrier,
+      },
     );
+
+  const referencedEnquiryIds = Array.from(
+    new Set([
+      ...(doc.primaryEnquiryId ? [doc.primaryEnquiryId] : []),
+      ...docLinks
+        .filter((link) => link.entityType === 'enquiry')
+        .map((link) => link.entityId),
+    ]),
+  );
+  if (referencedEnquiryIds.length > 0) {
+    const hasRestrictedMatterAccess = await hasPersonPermission(
+      user,
+      'matter:restricted:access',
+    );
+    const intakeQuoteRepo = getIntakeQuoteRepository();
+    for (const enqId of referencedEnquiryIds) {
+      const enq = await intakeQuoteRepo.getEnquiryById(ctx, enqId, {
+        viewerId: actor.id,
+        hasRestrictedMatterAccess,
+      });
+      if (!enq) {
+        throw new Error(
+          'DOCUMENT_ACCESS_DENIED: You do not have permission to view or download this document.',
+        );
+      }
+    }
+  }
 
   if (
     !canActorAccessGeneratedDocument(
@@ -1919,6 +1987,7 @@ export async function downloadGeneratedDocumentService(
       linkedMatters,
       config,
       downloadBarrierContext,
+      { linkedClients },
     )
   ) {
     throw new Error(

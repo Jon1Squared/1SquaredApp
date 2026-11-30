@@ -24,9 +24,11 @@ import { ALL_HOME_ROLE_KEYS } from '../../config-engine/index';
 import {
   ALL_DOCUMENT_PERMISSIONS,
   canAccessMatter,
+  createDefaultRbacConfig,
+  evaluateTargetBarrierAccess,
   resolveAuthoritativeRoles,
   resolvePermissions,
-  createDefaultRbacConfig,
+  toBarrierTargetKey,
   type ViewerBarrierContext,
 } from '../rbac/index';
 
@@ -61,6 +63,8 @@ export interface DocumentPermissionActor {
 export interface MatterAccessSubject {
   readonly id: string;
   readonly clientId?: string | null;
+  readonly clientType?: 'person' | 'organisation' | null;
+  readonly additionalClientIds?: readonly string[];
   readonly isStaffMatter?: boolean;
   readonly hasEthicalWall?: boolean;
   readonly restrictedAccessUserIds?: readonly string[];
@@ -258,6 +262,8 @@ export function canActorAccessMatterRecord(
     {
       id: matter.id,
       clientId: matter.clientId,
+      clientType: matter.clientType,
+      additionalClientIds: matter.additionalClientIds,
       isStaffMatter: matter.isStaffMatter,
       hasEthicalWall: matter.hasEthicalWall,
       restrictedAccessUserIds: matter.restrictedAccessUserIds,
@@ -272,19 +278,62 @@ export function canActorAccessMatterRecord(
   );
 }
 
+function isCoveredClientOrUntypedIdBlocked(
+  barrierContext: ViewerBarrierContext,
+  actorId: string,
+  targetId: string | null | undefined,
+  knownTypes: readonly ('person' | 'organisation')[],
+): boolean {
+  const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
+  if (!cleanId || barrierContext.isSystemNoBarriers) return false;
+  for (const targetType of knownTypes) {
+    const key = toBarrierTargetKey(targetType, cleanId);
+    if (barrierContext.coveredTargetKeys.has(key)) {
+      const ev = evaluateTargetBarrierAccess(
+        barrierContext,
+        targetType,
+        cleanId,
+        actorId,
+      );
+      if (ev.hasActiveBarrier && !ev.allowed) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Evaluates whether an actor can view a generated document.
  *
  * Crucial Rule (ADR-0004 & ADR-0014 & ADR 0044):
- * A document linked to a restricted or barriered matter inherits that matter's restriction,
+ * A document enforces its own active `'document'` barrier plus linked/cascaded matter, enquiry,
+ * client (`primaryClientId`), and recipient (`recipientPartyId`) restrictions,
  * including where the document is also linked to and shown on the Client screen.
  */
 export function canActorAccessGeneratedDocument(
   actor: DocumentPermissionActor | null | undefined,
-  document: Pick<GeneratedDocumentRecord, 'primaryMatterId' | 'isDeleted'>,
+  document: Pick<GeneratedDocumentRecord, 'primaryMatterId' | 'isDeleted'> &
+    Partial<
+      Pick<
+        GeneratedDocumentRecord,
+        'id' | 'primaryClientId' | 'primaryEnquiryId' | 'recipientPartyId'
+      >
+    >,
   linkedMatters: readonly MatterAccessSubject[],
   config: DocumentRbacConfigInput | undefined,
   barrierContext: ViewerBarrierContext,
+  options?: {
+    readonly linkedClients?: ReadonlyArray<{
+      readonly entityType: 'person' | 'organisation';
+      readonly entityId: string;
+    }>;
+    readonly linkedEnquiries?: ReadonlyArray<{
+      readonly id: string;
+      readonly linkedPersonId?: string | null;
+      readonly linkedOrganisationId?: string | null;
+    }>;
+  },
 ): boolean {
   if (!actor?.id || document.isDeleted) {
     return false;
@@ -292,6 +341,83 @@ export function canActorAccessGeneratedDocument(
 
   if (!hasDocumentPermission(actor, 'document:view', config)) {
     return false;
+  }
+
+  if (!barrierContext.isSystemNoBarriers) {
+    const docId = typeof document.id === 'string' ? document.id.trim() : '';
+    if (
+      docId &&
+      (barrierContext.coveredTargetKeys.has(
+        toBarrierTargetKey('document', docId),
+      ) ||
+        barrierContext.coveredTargetKeys.size === 0)
+    ) {
+      const docEval = evaluateTargetBarrierAccess(
+        barrierContext,
+        'document',
+        docId,
+        actor.id,
+      );
+      if (docEval.hasActiveBarrier && !docEval.allowed) {
+        return false;
+      }
+    }
+
+    if (
+      isCoveredClientOrUntypedIdBlocked(
+        barrierContext,
+        actor.id,
+        document.primaryClientId,
+        ['person', 'organisation'],
+      ) ||
+      isCoveredClientOrUntypedIdBlocked(
+        barrierContext,
+        actor.id,
+        document.recipientPartyId,
+        ['person', 'organisation'],
+      )
+    ) {
+      return false;
+    }
+
+    for (const linkedClient of options?.linkedClients ?? []) {
+      const cleanId = linkedClient.entityId?.trim() ?? '';
+      if (!cleanId) continue;
+      if (
+        barrierContext.coveredTargetKeys.has(
+          toBarrierTargetKey(linkedClient.entityType, cleanId),
+        )
+      ) {
+        const ev = evaluateTargetBarrierAccess(
+          barrierContext,
+          linkedClient.entityType,
+          cleanId,
+          actor.id,
+        );
+        if (ev.hasActiveBarrier && !ev.allowed) {
+          return false;
+        }
+      }
+    }
+
+    for (const enq of options?.linkedEnquiries ?? []) {
+      if (
+        isCoveredClientOrUntypedIdBlocked(
+          barrierContext,
+          actor.id,
+          enq.linkedPersonId,
+          ['person'],
+        ) ||
+        isCoveredClientOrUntypedIdBlocked(
+          barrierContext,
+          actor.id,
+          enq.linkedOrganisationId,
+          ['organisation'],
+        )
+      ) {
+        return false;
+      }
+    }
   }
 
   if (
