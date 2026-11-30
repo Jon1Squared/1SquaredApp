@@ -376,9 +376,11 @@ describe('S1-09a R909 AST guard: internal outbox enqueue recipient attribution',
       expect(isInternalOutboxTemplateKey(clientKey)).toBe(false);
     }
 
-    expect(isInternalOutboxTemplateKey('notification.unlisted_kind')).toBe(false);
-    expect(isInternalOutboxTemplateKey('notification-digest-monthly')).toBe(false);
-    expect(isInternalOutboxTemplateKey('custom.unknown_template')).toBe(false);
+    expect(isInternalOutboxTemplateKey('notification.unlisted_kind')).toBe(true);
+    expect(isInternalOutboxTemplateKey('notification-digest-monthly')).toBe(true);
+    expect(isInternalOutboxTemplateKey('custom.unknown_template')).toBe(true);
+    expect(isInternalOutboxTemplateKey('internal_custom_template')).toBe(true);
+    expect(isInternalOutboxTemplateKey('')).toBe(true);
   });
 
   it('flags synthetic internal enqueue sites that omit recipientPersonId or use unlisted template keys', () => {

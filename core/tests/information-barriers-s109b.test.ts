@@ -22,7 +22,9 @@ import {
   canAccessMatter,
   canActorAccessGeneratedDocument,
   createViewerBarrierContextInternal,
+  drainEmailOutboxForTenant,
   toBarrierTargetKey,
+  type EmailSender,
   evaluateTargetBarrierAccess,
   loadAndValidateTenantConfig,
   resolveTenantFromVerifiedToken,
@@ -3326,5 +3328,109 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         expect(commentOk.task?.comments.some((c) => c.text === 'Permitted allow-listed comment')).toBe(true);
       }
     });
+  });
+
+  it('unknown_outbox_template_without_recipient_fails_closed', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const outboxRepo = new TenantOutboxRepository();
+    const ctx = testTenantCtx('P-000003');
+    await outboxRepo.clearTenantData(ctx);
+
+    const tenantConfig = loadAndValidateTenantConfig(
+      notALawFirmConfig,
+      {
+        integrations: {
+          pmsConnectionSecretVaultRef: 'kv://kv-notalawfirm-test/pms-connection-string',
+          companiesHouseApiKeyVaultRef: 'kv://kv-notalawfirm-test/companies-house-api-key',
+          aiProviderChoice: 'disabled',
+          email: {
+            provider: 'dev_catcher',
+            senderAddress: 'noreply@notalawfirm.example',
+            recipientAllowList: ['@notalawfirm.example', '@external-client.example'],
+          },
+        },
+      },
+      'test',
+    ) as TenantConfiguration;
+
+    const unknownTemplate = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r916-unknown-template',
+      templateKey: 'custom.unlisted_r916',
+      recipients: { to: ['staff@notalawfirm.example'] },
+      subject: 'Unlisted R916 Secret',
+      htmlBody: '<p>Unlisted secret body</p>',
+      textBody: 'Unlisted secret body',
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const internalPrefix = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r916-internal-prefix',
+      templateKey: 'internal_custom_r916',
+      recipients: { to: ['staff@notalawfirm.example'] },
+      subject: 'Internal Prefix R916 Secret',
+      htmlBody: '<p>Internal prefix body</p>',
+      textBody: 'Internal prefix body',
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const emptyTemplate = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r916-empty-template',
+      templateKey: 'custom.blank_to_clear_r916',
+      recipients: { to: ['staff@notalawfirm.example'] },
+      subject: 'Empty Template R916 Secret',
+      htmlBody: '<p>Empty template body</p>',
+      textBody: 'Empty template body',
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    await outboxRepo.withTenantTransaction(ctx, (tx) =>
+      tx.query(
+        `UPDATE public.email_outbox SET template_key = '' WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, emptyTemplate.record.id],
+      ),
+    );
+    const clientFacingAllowed = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r916-client-facing-allowed',
+      templateKey: 'communication.chase.quote.step1',
+      recipients: { to: ['client@external-client.example'] },
+      subject: 'Your quote from Pembroke Vaughan',
+      htmlBody: '<p>Client quote body</p>',
+      textBody: 'Client quote body',
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
+
+    const deliveredSubjects: string[] = [];
+    const emailSender: EmailSender = {
+      provider: 'dev_catcher',
+      send: async (_c, msg) => {
+        deliveredSubjects.push(msg.subject);
+        return { status: 'sent', provider: 'dev_catcher', providerMessageId: 'r916-sent' };
+      },
+    };
+
+    const drainRes = await drainEmailOutboxForTenant(ctx, {
+      tenantConfig,
+      outboxRepository: outboxRepo,
+      emailSender,
+      actorId: 'system:outbox-drain',
+      now: new Date(Date.now() + 5_000),
+    });
+
+    expect(drainRes.sentCount).toBe(1);
+    expect(drainRes.droppedBarrierCount).toBe(3);
+    expect(deliveredSubjects).toEqual(['Your quote from Pembroke Vaughan']);
+
+    for (const blockedId of [
+      unknownTemplate.record.id,
+      internalPrefix.record.id,
+      emptyTemplate.record.id,
+    ]) {
+      const row = await outboxRepo.getOutboxRecordById(ctx, blockedId);
+      expect(row?.status).toBe('dropped_barrier');
+      expect(row?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+    }
+    const allowedRow = await outboxRepo.getOutboxRecordById(ctx, clientFacingAllowed.record.id);
+    expect(allowedRow?.status).toBe('sent');
   });
 });

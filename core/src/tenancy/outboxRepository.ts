@@ -65,21 +65,25 @@ export const DEFAULT_OUTBOX_RETENTION_DAYS = 30;
 export const DEFAULT_OUTBOX_BASE_BACKOFF_SECONDS = 60;
 export const MAX_OUTBOX_BACKOFF_SECONDS = 3600;
 
-export const ALL_NOTIFICATION_KINDS: readonly NotificationKind[] = Object.freeze([
-  'task_assigned',
-  'team_task_arrived',
-  'task_comment',
-  'enquiry_assigned',
-  'task_due_soon',
-  'task_overdue',
-  'approval_requested',
-  'approval_decided',
-  'key_date_approaching',
-  'credit_control_escalation',
-  'register_review_assigned',
-  'register_reminder',
-  'general',
-]);
+const NOTIFICATION_KIND_EXHAUSTIVE: Record<NotificationKind, true> = {
+  task_assigned: true,
+  team_task_arrived: true,
+  task_comment: true,
+  enquiry_assigned: true,
+  task_due_soon: true,
+  task_overdue: true,
+  approval_requested: true,
+  approval_decided: true,
+  key_date_approaching: true,
+  credit_control_escalation: true,
+  register_review_assigned: true,
+  register_reminder: true,
+  general: true,
+};
+
+export const ALL_NOTIFICATION_KINDS: readonly NotificationKind[] = Object.freeze(
+  Object.keys(NOTIFICATION_KIND_EXHAUSTIVE) as NotificationKind[],
+);
 
 export const DEFAULT_NOTIFICATION_PREFERENCES_BY_KIND: Readonly<
   Record<
@@ -285,9 +289,16 @@ const INTERNAL_OUTBOX_TEMPLATE_KEY_SET: ReadonlySet<string> = new Set(
   INTERNAL_OUTBOX_TEMPLATE_KEYS.map((key) => key.trim().toLowerCase()),
 );
 
+const CLIENT_FACING_OUTBOX_TEMPLATE_KEY_SET: ReadonlySet<string> = new Set(
+  CLIENT_FACING_OUTBOX_TEMPLATE_KEYS.map((key) => key.trim().toLowerCase()),
+);
+
 export function isInternalOutboxTemplateKey(templateKey: string): boolean {
   const normalized = templateKey.trim().toLowerCase();
-  return INTERNAL_OUTBOX_TEMPLATE_KEY_SET.has(normalized);
+  if (!normalized) return true;
+  if (INTERNAL_OUTBOX_TEMPLATE_KEY_SET.has(normalized)) return true;
+  if (normalized.startsWith('internal_')) return true;
+  return !CLIENT_FACING_OUTBOX_TEMPLATE_KEY_SET.has(normalized);
 }
 
 function mapOutboxRow(row: DbEmailOutboxRow): EmailOutboxRecord {
@@ -2677,7 +2688,11 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, row.tenant_id, 'EmailOutbox');
       const recipientPersonId = row.recipient_person_id?.trim() || '';
       if (!recipientPersonId) {
-        if (isInternalOutboxTemplateKey(row.template_key)) {
+        const normalizedTemplateKey = row.template_key?.trim().toLowerCase() || '';
+        if (
+          !CLIENT_FACING_OUTBOX_TEMPLATE_KEY_SET.has(normalizedTemplateKey) ||
+          isInternalOutboxTemplateKey(row.template_key ?? '')
+        ) {
           return { blocked: true, recipientPersonId: null };
         }
         return { blocked: false, recipientPersonId: null };
