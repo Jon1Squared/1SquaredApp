@@ -454,8 +454,13 @@ export function searchMatterConflicts(
     const lower = party.name.trim().toLowerCase();
     if (!lower && !party.linkedRecordId) continue;
 
-    const queryLinkedPerson = party.linkedRecordId ? personById.get(party.linkedRecordId) : undefined;
-    const queryLinkedOrg = party.linkedRecordId ? orgById.get(party.linkedRecordId) : undefined;
+    const queryLinkedPersonRaw = party.linkedRecordId ? personById.get(party.linkedRecordId) : undefined;
+    const queryLinkedOrgRaw = party.linkedRecordId ? orgById.get(party.linkedRecordId) : undefined;
+    // Never harvest private aliases, emails, or company numbers from a barriered linked party (`R918`).
+    const queryLinkedPerson =
+      queryLinkedPersonRaw && canViewPerson(queryLinkedPersonRaw) ? queryLinkedPersonRaw : undefined;
+    const queryLinkedOrg =
+      queryLinkedOrgRaw && canViewOrganisation(queryLinkedOrgRaw) ? queryLinkedOrgRaw : undefined;
     const extraPrevNames = (party.identifiers?.previousNames ?? '')
       .split(/[,;/\n]+/)
       .map((s) => s.trim().toLowerCase())

@@ -153,18 +153,30 @@ export async function loadScopedConflictSearchGraph(
         )
       : Promise.resolve<Organisation[]>([]),
   ]);
+  const seedBarrierCtx = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    viewerId,
+    {
+      people: seedPeopleLoaded,
+      organisations: seedOrgsLoaded,
+    },
+  );
   for (const p of seedPeopleLoaded) {
-    harvestPersonSignals(p, seedTermSet, seedEmailSet, seedPhoneSet, seedPostcodeSet);
+    if (canPersonAccessBarrierTarget('person', p.id, viewerId, seedBarrierCtx)) {
+      harvestPersonSignals(p, seedTermSet, seedEmailSet, seedPhoneSet, seedPostcodeSet);
+    }
   }
   for (const o of seedOrgsLoaded) {
-    harvestOrgSignals(
-      o,
-      seedTermSet,
-      seedEmailSet,
-      seedPhoneSet,
-      seedPostcodeSet,
-      seedCompanySet,
-    );
+    if (canPersonAccessBarrierTarget('organisation', o.id, viewerId, seedBarrierCtx)) {
+      harvestOrgSignals(
+        o,
+        seedTermSet,
+        seedEmailSet,
+        seedPhoneSet,
+        seedPostcodeSet,
+        seedCompanySet,
+      );
+    }
   }
 
   const cand = await partyRepo.findSqlConflictCandidates<
@@ -194,15 +206,83 @@ export async function loadScopedConflictSearchGraph(
     }
   }
 
-  const seedOrgIds = Array.from(
-    new Set(
-      [
-        ...(signals.linkedOrganisationIds ?? []),
-        ...mergedOrganisationsMap.keys(),
-        ...cand.links.map((l) => l.organisationId).filter(Boolean),
-      ].filter(Boolean),
+  const pass1BarrierCtx = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    viewerId,
+    {
+      people: Array.from(mergedPeopleMap.values()),
+      organisations: Array.from(mergedOrganisationsMap.values()),
+      personIds: signals.linkedPersonIds,
+      organisationIds: signals.linkedOrganisationIds,
+    },
+  );
+  const canSeePass1Person = (id: string) =>
+    canPersonAccessBarrierTarget('person', id, viewerId, pass1BarrierCtx);
+  const canSeePass1Org = (id: string) =>
+    canPersonAccessBarrierTarget('organisation', id, viewerId, pass1BarrierCtx);
+
+  const visibleDirectPersonIds = new Set<string>(
+    [...(signals.linkedPersonIds ?? []), ...cand.directPersonIds].filter(
+      (id) => Boolean(id) && canSeePass1Person(id),
     ),
   );
+  const visibleDirectOrgIds = new Set<string>(
+    [...(signals.linkedOrganisationIds ?? []), ...cand.directOrganisationIds].filter(
+      (id) => Boolean(id) && canSeePass1Org(id),
+    ),
+  );
+  for (const p of seedPeopleLoaded) {
+    if (canSeePass1Person(p.id)) visibleDirectPersonIds.add(p.id);
+  }
+  for (const o of seedOrgsLoaded) {
+    if (canSeePass1Org(o.id)) visibleDirectOrgIds.add(o.id);
+  }
+
+  // Propagate reachability strictly from visible seed/direct records so barriered parties
+  // never expand into linked unbarriered organisations or people (`R918`).
+  const reachableVisiblePersonIds = new Set<string>(visibleDirectPersonIds);
+  const reachableVisibleOrgIds = new Set<string>(visibleDirectOrgIds);
+  let expandedReachable = true;
+  while (expandedReachable) {
+    expandedReachable = false;
+    for (const o of mergedOrganisationsMap.values()) {
+      if (!canSeePass1Org(o.id) || reachableVisibleOrgIds.has(o.id)) continue;
+      const parentVisible =
+        Boolean(o.parentOrganisationId && reachableVisibleOrgIds.has(o.parentOrganisationId));
+      const childVisible = Array.from(mergedOrganisationsMap.values()).some(
+        (child) =>
+          child.parentOrganisationId === o.id && reachableVisibleOrgIds.has(child.id),
+      );
+      if (parentVisible || childVisible) {
+        reachableVisibleOrgIds.add(o.id);
+        expandedReachable = true;
+      }
+    }
+    for (const ln of cand.links) {
+      if (
+        ln.personId &&
+        ln.organisationId &&
+        reachableVisiblePersonIds.has(ln.personId) &&
+        canSeePass1Org(ln.organisationId) &&
+        !reachableVisibleOrgIds.has(ln.organisationId)
+      ) {
+        reachableVisibleOrgIds.add(ln.organisationId);
+        expandedReachable = true;
+      }
+      if (
+        ln.personId &&
+        ln.organisationId &&
+        reachableVisibleOrgIds.has(ln.organisationId) &&
+        canSeePass1Person(ln.personId) &&
+        !reachableVisiblePersonIds.has(ln.personId)
+      ) {
+        reachableVisiblePersonIds.add(ln.personId);
+        expandedReachable = true;
+      }
+    }
+  }
+
+  const seedOrgIds = Array.from(reachableVisibleOrgIds);
   const corpGroupOrgs =
     seedOrgIds.length > 0
       ? await partyRepo.expandCorporateGroupOrganisationIds<Organisation>(
@@ -217,16 +297,24 @@ export async function loadScopedConflictSearchGraph(
     }
   }
 
-  const preLinkPersonIds = Array.from(
-    new Set(
-      [
-        ...(signals.linkedPersonIds ?? []),
-        ...mergedPeopleMap.keys(),
-        ...cand.links.map((l) => l.personId).filter(Boolean),
-      ].filter(Boolean),
-    ),
-  );
-  const preLinkOrgIds = Array.from(mergedOrganisationsMap.keys());
+  const afterCorpGroupBarrierCtx =
+    corpGroupOrgs.length > 0
+      ? await hydrateViewerBarrierContextForRecords(ctx, viewerId, {
+          people: Array.from(mergedPeopleMap.values()),
+          organisations: Array.from(mergedOrganisationsMap.values()),
+        })
+      : pass1BarrierCtx;
+  for (const o of corpGroupOrgs) {
+    if (
+      o?.id &&
+      canPersonAccessBarrierTarget('organisation', o.id, viewerId, afterCorpGroupBarrierCtx)
+    ) {
+      reachableVisibleOrgIds.add(o.id);
+    }
+  }
+
+  const preLinkPersonIds = Array.from(reachableVisiblePersonIds);
+  const preLinkOrgIds = Array.from(reachableVisibleOrgIds);
   const graphLinks =
     preLinkPersonIds.length > 0 || preLinkOrgIds.length > 0
       ? await partyRepo.listLinksForEntities<PersonOrganisationLink>(ctx, {
@@ -236,10 +324,21 @@ export async function loadScopedConflictSearchGraph(
         })
       : [];
 
-  // Hydrate all link & corporate-group counterparts before querying matters & enquiries.
-  const expandedPersonIdSet = new Set<string>(preLinkPersonIds);
-  const expandedOrgIdSet = new Set<string>(preLinkOrgIds);
+  // Hydrate counterparts for links touching visible reachable parties (plus direct barriered hits).
+  const expandedPersonIdSet = new Set<string>([
+    ...preLinkPersonIds,
+    ...(signals.linkedPersonIds ?? []),
+    ...cand.directPersonIds,
+  ]);
+  const expandedOrgIdSet = new Set<string>([
+    ...preLinkOrgIds,
+    ...(signals.linkedOrganisationIds ?? []),
+    ...cand.directOrganisationIds,
+  ]);
   for (const l of [...cand.links, ...graphLinks]) {
+    if (!reachableVisiblePersonIds.has(l.personId) && !reachableVisibleOrgIds.has(l.organisationId)) {
+      continue;
+    }
     if (l.personId) expandedPersonIdSet.add(l.personId);
     if (l.organisationId) expandedOrgIdSet.add(l.organisationId);
   }
@@ -266,10 +365,14 @@ export async function loadScopedConflictSearchGraph(
             { includeRestricted: true },
           )
         : Promise.resolve<Organisation[]>([]),
-      missingCounterpartOrgIds.length > 0
+      preLinkOrgIds.length > 0 && missingCounterpartOrgIds.length > 0
         ? partyRepo.expandCorporateGroupOrganisationIds<Organisation>(
             ctx,
-            missingCounterpartOrgIds,
+            missingCounterpartOrgIds.filter((id) =>
+              graphLinks.some(
+                (l) => l.organisationId === id && reachableVisiblePersonIds.has(l.personId),
+              ),
+            ),
             { includeRestricted: true },
           )
         : Promise.resolve<Organisation[]>([]),
@@ -281,30 +384,75 @@ export async function loadScopedConflictSearchGraph(
     }
   }
 
-  // Second-pass signal harvest across candidate + linked counterpart + corporate-group closure.
+  const pass2BarrierCtx = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    viewerId,
+    {
+      people: Array.from(mergedPeopleMap.values()),
+      organisations: Array.from(mergedOrganisationsMap.values()),
+    },
+  );
+  const canSeePass2Person = (id: string) =>
+    canPersonAccessBarrierTarget('person', id, viewerId, pass2BarrierCtx);
+  const canSeePass2Org = (id: string) =>
+    canPersonAccessBarrierTarget('organisation', id, viewerId, pass2BarrierCtx);
+  for (const l of graphLinks) {
+    if (
+      l.personId &&
+      reachableVisibleOrgIds.has(l.organisationId) &&
+      canSeePass2Person(l.personId)
+    ) {
+      reachableVisiblePersonIds.add(l.personId);
+    }
+    if (
+      l.organisationId &&
+      reachableVisiblePersonIds.has(l.personId) &&
+      canSeePass2Org(l.organisationId)
+    ) {
+      reachableVisibleOrgIds.add(l.organisationId);
+    }
+  }
+  for (const o of mergedOrganisationsMap.values()) {
+    if (canSeePass2Org(o.id) && expandedOrgIdSet.has(o.id)) {
+      if (
+        (o.parentOrganisationId && reachableVisibleOrgIds.has(o.parentOrganisationId)) ||
+        Array.from(reachableVisibleOrgIds).some(
+          (visChildId) => mergedOrganisationsMap.get(visChildId)?.parentOrganisationId === o.id,
+        )
+      ) {
+        reachableVisibleOrgIds.add(o.id);
+      }
+    }
+  }
+
+  // Second-pass signal harvest STRICTLY from visible reachable parties (`R918`).
   const expandedTermSet = new Set<string>(seedTermSet);
   const expandedEmailSet = new Set<string>(seedEmailSet);
   const expandedPhoneSet = new Set<string>(seedPhoneSet);
   const expandedPostcodeSet = new Set<string>(seedPostcodeSet);
   const expandedCompanySet = new Set<string>(seedCompanySet);
   for (const p of mergedPeopleMap.values()) {
-    harvestPersonSignals(
-      p,
-      expandedTermSet,
-      expandedEmailSet,
-      expandedPhoneSet,
-      expandedPostcodeSet,
-    );
+    if (canSeePass2Person(p.id) && reachableVisiblePersonIds.has(p.id)) {
+      harvestPersonSignals(
+        p,
+        expandedTermSet,
+        expandedEmailSet,
+        expandedPhoneSet,
+        expandedPostcodeSet,
+      );
+    }
   }
   for (const o of mergedOrganisationsMap.values()) {
-    harvestOrgSignals(
-      o,
-      expandedTermSet,
-      expandedEmailSet,
-      expandedPhoneSet,
-      expandedPostcodeSet,
-      expandedCompanySet,
-    );
+    if (canSeePass2Org(o.id) && reachableVisibleOrgIds.has(o.id)) {
+      harvestOrgSignals(
+        o,
+        expandedTermSet,
+        expandedEmailSet,
+        expandedPhoneSet,
+        expandedPostcodeSet,
+        expandedCompanySet,
+      );
+    }
   }
 
   const allOrgIds = Array.from(expandedOrgIdSet);
@@ -434,16 +582,27 @@ export async function loadScopedConflictSearchGraph(
 
   const allPeopleOut = dedupeItemsById([
     ...staffPeople,
-    ...Array.from(mergedPeopleMap.values()),
+    ...Array.from(mergedPeopleMap.values()).filter(
+      (p) => expandedPersonIdSet.has(p.id) || extraLinkPersonIds.has(p.id),
+    ),
   ]);
+  const allOrgsOut = Array.from(mergedOrganisationsMap.values()).filter(
+    (o) => expandedOrgIdSet.has(o.id) || extraLinkOrgIds.has(o.id),
+  );
   const allLinksMap = new Map<string, PersonOrganisationLink>();
   for (const l of [...cand.links, ...graphLinks]) {
-    if (l?.id && !allLinksMap.has(l.id)) allLinksMap.set(l.id, l);
+    if (
+      !l?.id ||
+      (!reachableVisiblePersonIds.has(l.personId) && !reachableVisibleOrgIds.has(l.organisationId))
+    ) {
+      continue;
+    }
+    if (!allLinksMap.has(l.id)) allLinksMap.set(l.id, l);
   }
 
   return {
     people: allPeopleOut,
-    organisations: Array.from(mergedOrganisationsMap.values()),
+    organisations: allOrgsOut,
     links: Array.from(allLinksMap.values()),
     matters,
     enquiries: matchedEnquiries,

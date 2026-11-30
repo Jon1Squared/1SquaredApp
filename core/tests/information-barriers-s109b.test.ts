@@ -44,6 +44,7 @@ import {
 import type { MicrosoftGraphCalendarAdapter } from '@/domain/keyDateCalendarSync';
 import type { KeyDate } from '@/domain/keyDates.types';
 import type {
+  ConflictCheckParty,
   ConflictCheckRecordInput,
   Enquiry,
   Matter,
@@ -53,6 +54,7 @@ import type {
 } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
+  getHrAndRbacRepository,
   getIntakeQuoteRepository,
   getKeyDateRepository,
   getMatterRepository,
@@ -85,6 +87,8 @@ import { loadEffectiveTenantRbacConfig } from '@/server/serviceSupport';
 import {
   resetAllDemoData,
   addTaskCommentRecord,
+  extractConflictSignalsFromParties,
+  loadScopedConflictSearchGraphForParity,
   logQuoteFollowUpRecord,
   prepareQuoteConversionRecord,
   saveEnquiryRecord,
@@ -3612,5 +3616,266 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     });
     expect(reconciledOnResave.filter((m) => m.restricted)).toHaveLength(3);
     expect(hasUnapprovedRestrictedMatches(reconciledOnResave, approvedIds)).toBe(false);
+  });
+
+  it('conflict_search_does_not_expand_via_barriered_party_signals', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const partyRepo = getPartyRepository();
+    const hrRepo = getHrAndRbacRepository();
+
+    let barrieredOrgId = '';
+    let visiblePrivateHolderId = '';
+    let visibleLinkedAffiliateId = '';
+    let indirectVisibleMatterId = '';
+    let indirectLinkMatterId = '';
+    const barrieredOrgName = 'Kestrel Quartz';
+    const privateAliasName = 'Fjord Sphinx';
+    const privateSharedEmail = 'private-signal-r918@secret-signal.example';
+    const privateCompanyNo = '09918819';
+    const affiliateFirstName = 'R918UnbarrieredAffiliate';
+    const affiliateSurname = 'LinkedOnlyViaBarriered';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        // Unbarriered person & matter matching ONLY the barriered org's private alias/email
+        const holderRes = await savePersonAction(
+          {
+            firstName: 'SignalHolder',
+            surname: 'R918UnrelatedName',
+            emails: [
+              {
+                id: 'EM-R918-HOLDER',
+                address: privateSharedEmail,
+                typeId: 'email_type.work',
+                isPrimary: true,
+              },
+            ],
+          },
+          {},
+        );
+        visiblePrivateHolderId = (holderRes as { person: Person }).person.id;
+
+        const m1Res = await saveMatterRecord(
+          {
+            title: 'Visible Alias Target Matter R918',
+            clientId: visiblePrivateHolderId,
+            matterStatusId: 'matter_status.prospective_enquiry',
+            practiceAreaId: 'work_type.employment_and_hr',
+            workTypeSubcategoryId: 'work_type.employment_and_hr_tribunal_claims',
+            responsiblePartnerId: 'P-000002',
+            leadFeeEarnerId: 'P-000002',
+            parties: [
+              {
+                id: 'mp-r918-alias',
+                name: privateAliasName,
+                role: 'Opponent',
+                entityType: 'organisation',
+                linkedRecordId: null,
+              },
+            ],
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        indirectVisibleMatterId = m1Res.matter!.id;
+
+        // Unbarriered affiliate linked to the barriered org, plus an unbarriered matter for that affiliate
+        const affiliateRes = await savePersonAction(
+          { firstName: affiliateFirstName, surname: affiliateSurname },
+          {},
+        );
+        visibleLinkedAffiliateId = (affiliateRes as { person: Person }).person.id;
+
+        const m2Res = await saveMatterRecord(
+          {
+            title: 'Visible Affiliate Link Matter R918',
+            clientId: visibleLinkedAffiliateId,
+            matterStatusId: 'matter_status.prospective_enquiry',
+            practiceAreaId: 'work_type.employment_and_hr',
+            workTypeSubcategoryId: 'work_type.employment_and_hr_tribunal_claims',
+            responsiblePartnerId: 'P-000002',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        indirectLinkMatterId = m2Res.matter!.id;
+
+        // Create the barriered org with private alias/email/companyNumber + link to unbarriered affiliate
+        const orgRes = await saveOrganisationAction(
+          {
+            legalName: barrieredOrgName,
+            otherNames: [{ id: 'ON-R918-1', name: privateAliasName, typeId: 'other_name_type.trading_as' }],
+            generalEmail: privateSharedEmail,
+            companyNumber: privateCompanyNo,
+          },
+          {},
+        );
+        barrieredOrgId = (orgRes as { organisation: Organisation }).organisation.id;
+
+        await partyRepo.putLink(ctx3, {
+          id: 'LNK-R918-1',
+          personId: visibleLinkedAffiliateId,
+          organisationId: barrieredOrgId,
+          jobTitle: 'Director',
+          department: '',
+          roleWithinOrganisation: 'Director',
+          contactRoleIds: [],
+          isPrimaryContact: false,
+          isCurrent: true,
+          startDate: null,
+          endDate: null,
+          contactStatusId: null,
+          createdById: 'P-000003',
+          createdAt: '2026-11-20T10:00:00.000Z',
+          updatedById: 'P-000003',
+          updatedAt: '2026-11-20T10:00:00.000Z',
+        });
+
+        const barrierRes = await createInformationBarrierAction({
+          name: 'R918 Barriered Org Signal Shield',
+          reason: 'Block private signals and links from conflict expansion',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: barrieredOrgId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((barrierRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const [staffPeople, teams, rbacCfg] = await Promise.all([
+      partyRepo.listAllPeople<Person>(ctx3, { employeesAndLeaversOnly: true }),
+      hrRepo.listAllTeams(ctx3),
+      loadEffectiveTenantRbacConfig(ctx3),
+    ]);
+
+    const searchParties: ConflictCheckParty[] = [
+      {
+        id: 'cp-r918-query',
+        name: barrieredOrgName,
+        entityType: 'organisation',
+        role: 'Client',
+        linkedRecordId: null,
+      },
+    ];
+    const querySignals = extractConflictSignalsFromParties(searchParties);
+
+    // Blocked viewer P-000002 gets 1 redacted hit on the barriered org itself,
+    // NEVER expanding via private alias/email/companyNo or linked unbarriered affiliate
+    const ctxBlocked = testTenantCtx('P-000002');
+    const blockedGraph = await loadScopedConflictSearchGraphForParity(
+      ctxBlocked,
+      querySignals,
+      'P-000002',
+      staffPeople,
+      teams as never,
+      rbacCfg,
+    );
+    const blockedMatches = searchMatterConflicts(
+      { parties: searchParties },
+      {
+        matters: blockedGraph.matters,
+        enquiries: blockedGraph.enquiries,
+        people: blockedGraph.people,
+        organisations: blockedGraph.organisations,
+        links: blockedGraph.links,
+        tenantId: ctxBlocked.tenantId,
+        canView: blockedGraph.canViewMatter,
+        canViewEnquiry: blockedGraph.canViewEnquiry,
+        canViewPerson: blockedGraph.canViewPerson,
+        canViewOrganisation: blockedGraph.canViewOrganisation,
+      },
+    );
+    expect(blockedMatches).toHaveLength(1);
+    expect(blockedMatches[0]?.restricted).toBe(true);
+    expect(blockedMatches[0]?.matchedRecordName).toBe('Match on a restricted client');
+    const blockedMatchesSerialized = JSON.stringify(blockedMatches);
+    expect(blockedMatchesSerialized).not.toContain(privateAliasName);
+    expect(blockedMatchesSerialized).not.toContain(privateSharedEmail);
+    expect(blockedMatchesSerialized).not.toContain(visiblePrivateHolderId);
+    expect(blockedMatchesSerialized).not.toContain(visibleLinkedAffiliateId);
+    expect(blockedMatchesSerialized).not.toContain(indirectVisibleMatterId);
+    expect(blockedMatchesSerialized).not.toContain(indirectLinkMatterId);
+    expect(blockedGraph.matters.some((m) => m.id === indirectVisibleMatterId || m.id === indirectLinkMatterId)).toBe(false);
+    expect(blockedGraph.links.some((l) => l.id === 'LNK-R918-1')).toBe(false);
+    expect(blockedGraph.people.some((p) => p.id === visiblePrivateHolderId || p.id === visibleLinkedAffiliateId)).toBe(false);
+
+    // Searching by linkedRecordId on the barriered org must likewise yield only 1 redacted hit without signal harvesting
+    const linkedQueryParties: ConflictCheckParty[] = [
+      {
+        id: 'cp-r918-linked-id',
+        name: 'Velvet Canopy',
+        entityType: 'organisation',
+        role: 'Client',
+        linkedRecordId: barrieredOrgId,
+      },
+    ];
+    const linkedBlockedGraph = await loadScopedConflictSearchGraphForParity(
+      ctxBlocked,
+      extractConflictSignalsFromParties(linkedQueryParties),
+      'P-000002',
+      staffPeople,
+      teams as never,
+      rbacCfg,
+    );
+    expect(
+      linkedBlockedGraph.matters
+        .filter((m) => m.id === indirectVisibleMatterId || m.id === indirectLinkMatterId)
+        .map((m) => ({ id: m.id, title: m.title, clientId: m.clientId })),
+    ).toEqual([]);
+    expect(
+      linkedBlockedGraph.people
+        .filter((p) => p.id === visiblePrivateHolderId || p.id === visibleLinkedAffiliateId)
+        .map((p) => p.id),
+    ).toEqual([]);
+    const linkedBlockedMatches = searchMatterConflicts(
+      { parties: linkedQueryParties },
+      {
+        matters: linkedBlockedGraph.matters,
+        enquiries: linkedBlockedGraph.enquiries,
+        people: [...linkedBlockedGraph.people],
+        organisations: [...linkedBlockedGraph.organisations],
+        links: linkedBlockedGraph.links,
+        tenantId: ctxBlocked.tenantId,
+        canView: linkedBlockedGraph.canViewMatter,
+        canViewEnquiry: linkedBlockedGraph.canViewEnquiry,
+        canViewPerson: linkedBlockedGraph.canViewPerson,
+        canViewOrganisation: linkedBlockedGraph.canViewOrganisation,
+      },
+    );
+    expect(linkedBlockedMatches).toHaveLength(1);
+    expect(linkedBlockedMatches[0]?.restricted).toBe(true);
+    expect(linkedBlockedMatches.some((m) => m.matterId === indirectVisibleMatterId || m.matterId === indirectLinkMatterId)).toBe(false);
+
+    // Allow-listed viewer P-000003 DOES harvest signals and sees the org, affiliate link, and alias matter
+    const allowedGraph = await loadScopedConflictSearchGraphForParity(
+      ctx3,
+      extractConflictSignalsFromParties(linkedQueryParties),
+      'P-000003',
+      staffPeople,
+      teams as never,
+      rbacCfg,
+    );
+    const allowedMatches = searchMatterConflicts(
+      { parties: linkedQueryParties },
+      {
+        matters: allowedGraph.matters,
+        enquiries: allowedGraph.enquiries,
+        people: allowedGraph.people,
+        organisations: allowedGraph.organisations,
+        links: allowedGraph.links,
+        tenantId: ctx3.tenantId,
+        canView: allowedGraph.canViewMatter,
+        canViewEnquiry: allowedGraph.canViewEnquiry,
+        canViewPerson: allowedGraph.canViewPerson,
+        canViewOrganisation: allowedGraph.canViewOrganisation,
+      },
+    );
+    expect(allowedGraph.matters.some((m) => m.id === indirectVisibleMatterId)).toBe(true);
+    expect(allowedGraph.matters.some((m) => m.id === indirectLinkMatterId)).toBe(true);
+    expect(allowedMatches.some((m) => m.matchedRecordId === barrieredOrgId)).toBe(true);
+    expect(allowedMatches.some((m) => m.matterId === indirectVisibleMatterId)).toBe(true);
+    expect(allowedMatches.some((m) => m.matchedRecordId === visibleLinkedAffiliateId)).toBe(true);
   });
 });
