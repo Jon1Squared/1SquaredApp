@@ -35,6 +35,7 @@ import {
 } from './authorize';
 import {
   escapeHtmlTextForEmail,
+  loadEffectiveRbacConfigForMatterAccess,
   loadEffectiveTenantRbacConfig,
   loadStaffPeople,
   loadTenantCatalogueStoreView,
@@ -18438,7 +18439,7 @@ export async function linkPmsRecord(
   onesquaredId: string,
   pmsCode: string,
   byId: string,
-  options?: { tenantCtx?: TenantContext | null },
+  options?: { tenantCtx?: TenantContext | null; tenantConfig?: TenantConfiguration },
 ): Promise<PmsLink> {
   const ctx = resolveDefaultServiceTenantContext(null, byId, options);
   const pmsRepo = getPmsRepository();
@@ -18469,7 +18470,7 @@ export async function linkPmsRecord(
           const [staffPeople, teams, rbacConfig, barrierCtx] = await Promise.all([
             loadStaffPeople(ctx),
             getHrAndRbacRepository().listAllTeams<Team>(ctx),
-            loadEffectiveTenantRbacConfig(ctx),
+            loadEffectiveRbacConfigForMatterAccess(ctx, options?.tenantConfig),
             hydrateViewerBarrierContext(ctx, byId, [targetMatter.id]),
           ]);
           const actor = staffPeople.find((p) => p.id === byId) ?? null;
@@ -18482,6 +18483,7 @@ export async function linkPmsRecord(
               {
                 allPeople: staffPeople,
                 teams,
+                tenantId: ctx.tenantId,
                 tokenRoles: ctx.actorRoles,
                 tokenRolesActorId: byId,
                 config: { rbac: rbacConfig },
@@ -18534,7 +18536,7 @@ export async function linkPmsRecord(
 export async function unlinkPmsRecord(
   linkId: string,
   byId: string,
-  options?: { tenantCtx?: TenantContext | null },
+  options?: { tenantCtx?: TenantContext | null; tenantConfig?: TenantConfiguration },
 ): Promise<void> {
   const ctx = resolveDefaultServiceTenantContext(null, byId, options);
   const pmsRepo = getPmsRepository();
@@ -18555,7 +18557,7 @@ export async function unlinkPmsRecord(
             }),
             loadStaffPeople(ctx),
             getHrAndRbacRepository().listAllTeams<Team>(ctx),
-            loadEffectiveTenantRbacConfig(ctx),
+            loadEffectiveRbacConfigForMatterAccess(ctx, options?.tenantConfig),
             hydrateViewerBarrierContext(ctx, byId, [existing.onesquaredId]),
           ]);
         const actor = staffPeople.find((p) => p.id === byId) ?? null;
@@ -18569,6 +18571,7 @@ export async function unlinkPmsRecord(
             {
               allPeople: staffPeople,
               teams,
+              tenantId: ctx.tenantId,
               tokenRoles: ctx.actorRoles,
               tokenRolesActorId: byId,
               config: { rbac: rbacConfig },

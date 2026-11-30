@@ -7,6 +7,8 @@ import {
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
+  TenantMatterRepository,
   TenantPartyRepository,
   TenantPostgresPoolManager,
   type TenantConfiguration,
@@ -53,7 +55,7 @@ import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { loadCommittedSeedStore } from '@/seed/seedSnapshot';
 import { isActionDenied } from '@/domain/actionResult';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
-import type { EmployeeSensitiveRecord, EmploymentRecord, Person } from '@/domain/types';
+import type { EmployeeSensitiveRecord, EmploymentRecord, Matter, Person } from '@/domain/types';
 
 afterEach(() => {
   setTestEntraSessionOverride(null);
@@ -2114,6 +2116,174 @@ describe('S0-17b: PostgreSQL HR, Teams & RBAC Repository, R408/R410/R413/R417/R4
       expect(updatedTeam.memberIds).toContain(res.person!.id);
       expect(updatedTeam.leadIds).toContain(res.person!.id);
     } finally {
+      await resetAllDemoData('P-000001', ctx);
+    }
+  });
+
+  it('S1-09a (ADR 0044) Cases A-D: getEmployeeDetailsForUser redacts barriered matters in conflictCheckOnHire across Cases A-D', async () => {
+    const { ctx } = makeHostActorAndContext('P-000001');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const matterRepo = new TenantMatterRepository();
+    const partyRepo = getPartyRepository();
+    const hrRepo = getHrAndRbacRepository();
+
+    try {
+      await resetAllDemoData('P-000001', ctx);
+      await barrierRepo.clearTenantData(ctx);
+
+      const baseMatter = structuredClone(
+        loadCommittedSeedStore().matters.find((m) => !m.isStaffMatter)!,
+      );
+      const barrierMatterId = 'M-S109A-HR-B1';
+      const staffMatterId = 'M-S109A-HR-S1';
+
+      await matterRepo.putMatter(ctx, {
+        ...baseMatter,
+        id: barrierMatterId,
+        matterNumber: 'NLF-HR-B1',
+        title: 'S1-09a HR Conflict Barrier Matter',
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000006',
+        leadFeeEarnerId: 'P-000006',
+        teamMemberIds: ['P-000001', 'P-000006'],
+        restrictedAccessUserIds: [],
+      });
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'NLF-HR-S1',
+          title: 'S1-09a HR Conflict Staff Matter',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      // Overlapping B1 allow [P-000001, P-000002] + B2 allow [P-000001] deny [P-000002]
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a HR Allow B1',
+          reason: 'Cases A-C allow P1 and P2',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a HR Deny B2',
+          reason: 'Case C deny P2 while preserving P1',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const targetEmp = (await partyRepo.getPersonById<Person>(ctx, 'P-000010'))!;
+      const existingEmp =
+        (await hrRepo.getEmploymentRecord<EmploymentRecord>(ctx, 'P-000010')) ??
+        targetEmp.employment!;
+      const conflictOnHire = {
+        checkedAt: '2026-11-10T10:00:00.000Z',
+        checkedById: 'P-000004',
+        openMatterIds: [barrierMatterId, staffMatterId],
+        flaggedToRisk: true,
+        informationBarrierConsidered: true,
+        riskNotes: 'Conflict check flagged barrierMatter and staffMatter.',
+      };
+      const updatedEmp: EmploymentRecord = {
+        ...existingEmp,
+        conflictCheckOnHire: conflictOnHire,
+      };
+      await hrRepo.putEmploymentRecord(
+        ctx,
+        'P-000010',
+        updatedEmp as unknown as import('@platform/core').TenantEmploymentRecord,
+      );
+      await partyRepo.putPerson(ctx, {
+        ...targetEmp,
+        employment: updatedEmp,
+      });
+
+      const readHireAs = async (viewerId: string, roles: readonly string[]) => {
+        const verified = makeVerifiedTestEntraSession(viewerId, { roles: [...roles] });
+        setTestEntraSessionOverride(verified);
+        return runWithActiveActorSession(
+          {
+            personId: viewerId,
+            tenantId: verified.tenantId,
+            tokenRoles: verified.mappedRoles,
+            expiresAtMs: Date.parse(verified.expiresAt),
+            verifiedSession: verified,
+          },
+          () => getEmployeeDetailsForUser('P-000010', viewerId),
+        );
+      };
+
+      // Positive control: P-000001 sees both openMatterIds
+      const p1Res = await readHireAs('P-000001', ['partner']);
+      expect(p1Res.employment?.conflictCheckOnHire?.openMatterIds).toEqual([
+        barrierMatterId,
+        staffMatterId,
+      ]);
+
+      // Case A (P-000006 named supervisor on barrierMatter) sees neither
+      const p6Res = await readHireAs('P-000006', ['fee_earner']);
+      expect(p6Res.employment?.conflictCheckOnHire?.openMatterIds).toEqual([]);
+      expect(p6Res.employment?.conflictCheckOnHire?.riskNotes).toContain('details hidden');
+
+      // Case B + Case D pre-barrier: P-000003 (risk_compliance / matter:restricted:access) omits barrierMatter, sees staffMatter
+      const p3PreRes = await readHireAs('P-000003', ['risk_compliance']);
+      expect(p3PreRes.employment?.conflictCheckOnHire?.openMatterIds).toEqual([staffMatterId]);
+      expect(p3PreRes.employment?.conflictCheckOnHire?.riskNotes).toContain('NLF-HR-S1');
+      expect(p3PreRes.employment?.conflictCheckOnHire?.riskNotes).not.toContain('NLF-HR-B1');
+
+      // Case C (P-000002 B1 allow + B2 deny) sees neither
+      const p2Res = await readHireAs('P-000002', ['partner']);
+      expect(p2Res.employment?.conflictCheckOnHire?.openMatterIds).toEqual([]);
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 now loses staffMatter too
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a HR Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      const p3PostRes = await readHireAs('P-000003', ['risk_compliance']);
+      expect(p3PostRes.employment?.conflictCheckOnHire?.openMatterIds).toEqual([]);
+      expect(p3PostRes.employment?.conflictCheckOnHire?.riskNotes).not.toContain('NLF-HR-S1');
+
+      const p1PostRes = await readHireAs('P-000001', ['partner']);
+      expect(p1PostRes.employment?.conflictCheckOnHire?.openMatterIds).toEqual([
+        barrierMatterId,
+        staffMatterId,
+      ]);
+    } finally {
+      setTestEntraSessionOverride(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
       await resetAllDemoData('P-000001', ctx);
     }
   });

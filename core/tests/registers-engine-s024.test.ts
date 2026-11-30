@@ -12,6 +12,7 @@ import {
   REGISTER_DOMAIN_ERROR_CODES,
   TenantAuditRepository,
   TenantCatalogueRepository,
+  TenantInformationBarrierRepository,
   TenantJobRunRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
@@ -63,6 +64,7 @@ import {
   listRegistersWorkspaceDataRecord,
   resetAllDemoData,
   runScheduledRegisterRemindersJobSweep,
+  saveMatterRecord,
   saveRegistersConfigRecord,
   transitionRegisterRecordService,
   updateEmployeeRoleSetting,
@@ -124,6 +126,9 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
     setAuditAdapterFailureHookForTesting(null);
     setTestActorSession(null);
     setActiveTenantConfigForTesting(null);
+    await new TenantInformationBarrierRepository()
+      .clearTenantData(testTenantCtx('P-000004'))
+      .catch(() => undefined);
     while (openPoolManagers.length > 0) {
       const mgr = openPoolManagers.pop();
       if (mgr) {
@@ -920,14 +925,14 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
       leadFeeEarnerId: 'P-000005',
       teamMemberIds: ['P-000005'],
     };
-    // Ethical wall with empty allow-list & no participants (fails closed for all except oversight)
+    // Active information barrier excluding P-000002 (replaces legacy hasEthicalWall flag per ADR 0044 / R885)
     const wallMatter: Matter = {
       ...matterBase,
       id: 'M-S024-WALL',
       matterNumber: 'WAL001-0001',
       title: 'Walled Corporate Acquisition',
       isStaffMatter: false,
-      hasEthicalWall: true,
+      hasEthicalWall: false,
       restrictedAccessUserIds: [],
       responsiblePartnerId: null,
       supervisingPartnerId: null,
@@ -936,6 +941,19 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
     };
     await matterRepo.putMatter(ctx, staffMatter);
     await matterRepo.putMatter(ctx, wallMatter);
+    const barrierRepo = new TenantInformationBarrierRepository();
+    await barrierRepo.clearTenantData(ctx);
+    await barrierRepo.withTenantTransaction(ctx, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctx, {
+        name: 'S0-24 Walled Matter Barrier',
+        reason: 'Isolation test barrier',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000005',
+        approvedByPersonId: 'P-000005',
+        targets: [{ targetType: 'matter', targetId: wallMatter.id }],
+        principals: [{ personId: 'P-000005', effect: 'allow' }],
+      }),
+    );
 
     const restrictedUndertaking = await runAsActionActor(
       'P-000005',
@@ -2295,15 +2313,353 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
     expect(() =>
       validateRegisterFieldValues({
         registerType: hroType,
-        fieldValues: {
-          matterNumber: 'PEN001-0001',
-          riskLevel: 'high',
-          submittedById: 'P-000002',
-          systemCreated: true,
+      fieldValues: {
+        matterNumber: 'PEN001-0001',
+        riskLevel: 'high',
+        submittedById: 'P-000002',
+        systemCreated: true,
+      },
+      applyDefaults: false,
+      enforceRequired: true,
+    }),
+  ).toThrow(/REGISTER_VALIDATION_ERROR/);
+});
+
+  it('S1-09a (ADR 0044) Cases A-D & R894: registers list/detail and executeRegisterRemindersForTenant enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000001', {
+      roles: ['admin', 'partner', 'risk_compliance'],
+    });
+    const rawBaseCfg = getActiveTenantRawBaseConfig();
+    const reminderOverlay = {
+      integrations: {
+        email: {
+          provider: 'dev_catcher' as const,
+          senderAddress: 'noreply@notalawfirm.example',
+          recipientAllowList: ['@notalawfirm.example'],
+          devCatcher: { host: '127.0.0.1', port: 1025, secure: false },
         },
-        applyDefaults: false,
-        enforceRequired: true,
-      }),
-    ).toThrow(/REGISTER_VALIDATION_ERROR/);
+        teams: {
+          provider: 'dev_catcher' as const,
+          teamsAppId: '76474047-ac1f-49ee-83f3-5a2a58c2b3f8',
+          recipientAllowList: ['@notalawfirm.example'],
+          devCatcher: { endpointUrl: 'http://127.0.0.1:1099/teams' },
+        },
+      },
+    };
+    const reminderCfg = loadAndValidateTenantConfig(rawBaseCfg, reminderOverlay);
+    setActiveTenantConfigForTesting(rawBaseCfg, reminderOverlay);
+
+    const matterRepo = new TenantMatterRepository();
+    const regRepo = new TenantRegisterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const outboxRepo = new TenantOutboxRepository();
+    const twRepo = new TenantTaskWorkflowRepository();
+
+    try {
+      const baseMatter = structuredClone(
+        loadCommittedSeedStore().matters.find((m) => !m.isStaffMatter)!,
+      );
+      const barrierMatterId = 'M-S109A-REG-B1';
+      const staffMatterId = 'M-S109A-REG-S1';
+
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...baseMatter,
+          id: barrierMatterId,
+          matterNumber: 'NLF-S109A-REG-B1',
+          title: 'S1-09a Register Barrier Matter',
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000002',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000002',
+          teamMemberIds: ['P-000002'],
+          restrictedAccessUserIds: [],
+        },
+        { expectedRowVersion: null },
+      );
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109A-REG-S1',
+          title: 'S1-09a Register Staff Matter',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      const dueTomorrowIso =
+        new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10) + 'T17:00:00.000Z';
+
+      // Create barrier-matter undertakings BEFORE placing barriers so owners P-000002 (Case C) & P-000003 (Case B) start legitimately owned
+      const bRecP2 = await runAsActionActor(
+        'P-000002',
+        () =>
+          createRegisterRecordService(
+            {
+              registerTypeKey: 'undertaking',
+              title: 'S1-09a Barrier Undertaking P2Owner',
+              matterId: barrierMatterId,
+              assignedApproverId: 'P-000001',
+              dueAt: dueTomorrowIso,
+              fieldValues: {
+                recipientName: 'Barrier Bank Ltd',
+                undertakingTerms: 'Barriered undertaking terms.',
+                givenByPersonId: 'P-000002',
+              },
+            },
+            'P-000002',
+            { tenantConfig: reminderCfg },
+          ),
+        { roles: ['partner'], mfaVerified: true },
+      );
+      expect(bRecP2.ok).toBe(true);
+      if (!bRecP2.ok) throw new Error(bRecP2.message);
+
+      const bRecP3 = await runAsActionActor(
+        'P-000003',
+        () =>
+          createRegisterRecordService(
+            {
+              registerTypeKey: 'undertaking',
+              title: 'S1-09a Barrier Undertaking P3Owner',
+              matterId: barrierMatterId,
+              assignedApproverId: 'P-000006',
+              dueAt: dueTomorrowIso,
+              fieldValues: {
+                recipientName: 'Barrier Bank Two Ltd',
+                undertakingTerms: 'Barriered undertaking terms two.',
+                givenByPersonId: 'P-000003',
+              },
+            },
+            'P-000003',
+            { tenantConfig: reminderCfg },
+          ),
+        { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+      );
+      expect(bRecP3.ok).toBe(true);
+      if (!bRecP3.ok) throw new Error(bRecP3.message);
+
+      // Now place overlapping B1 allow [P-000001, P-000002] + B2 deny [P-000002] on barrierMatterId
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Reg Allow B1',
+          reason: 'Cases A-C allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Reg Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      // Pure HR staffMatter undertaking owned by P-000003 (permitted pre-barrier), approver P-000001
+      const sRecPre = await runAsActionActor(
+        'P-000003',
+        () =>
+          createRegisterRecordService(
+            {
+              registerTypeKey: 'undertaking',
+              title: 'S1-09a Staff Undertaking Pre',
+              matterId: staffMatterId,
+              assignedApproverId: 'P-000001',
+              dueAt: dueTomorrowIso,
+              fieldValues: {
+                recipientName: 'Staff Bank Pre Ltd',
+                undertakingTerms: 'Staff matter undertaking.',
+                givenByPersonId: 'P-000001',
+              },
+            },
+            'P-000003',
+            { tenantConfig: reminderCfg },
+          ),
+        { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+      );
+      expect(sRecPre.ok).toBe(true);
+      if (!sRecPre.ok) throw new Error(sRecPre.message);
+
+      const checkRegisterVisibility = async (
+        actorId: string,
+        roles: readonly string[],
+        recordId: string,
+      ) =>
+        runAsActionActor(
+          actorId,
+          async () => {
+            const list = await listRegistersWorkspaceDataRecord({}, actorId);
+            const detail = await getRegisterRecordDetailRecord(recordId, actorId);
+            return {
+              inList: list.ok && list.records.some((r) => r.id === recordId),
+              detailOk: detail.ok,
+              detailCode: detail.ok ? null : detail.code,
+            };
+          },
+          { roles, mfaVerified: false },
+        );
+
+      // Positive control: P-000001 sees both
+      expect(await checkRegisterVisibility('P-000001', ['partner'], bRecP2.record.id)).toMatchObject({
+        inList: true,
+        detailOk: true,
+      });
+      // Case A (P-000006), Case B (P-000003), Case C (P-000002) cannot see barriered register records
+      expect(await checkRegisterVisibility('P-000006', ['fee_earner'], bRecP3.record.id)).toMatchObject({
+        inList: false,
+        detailOk: false,
+        detailCode: 'FORBIDDEN',
+      });
+      expect(await checkRegisterVisibility('P-000003', ['risk_compliance'], bRecP3.record.id)).toMatchObject({
+        inList: false,
+        detailOk: false,
+        detailCode: 'FORBIDDEN',
+      });
+      expect(await checkRegisterVisibility('P-000002', ['partner'], bRecP2.record.id)).toMatchObject({
+        inList: false,
+        detailOk: false,
+        detailCode: 'FORBIDDEN',
+      });
+      // Case D pre-barrier: P-000003 CAN see pure HR staffMatter register record; P-000006 cannot
+      expect(await checkRegisterVisibility('P-000003', ['risk_compliance'], sRecPre.record.id)).toMatchObject({
+        inList: true,
+        detailOk: true,
+      });
+      expect(await checkRegisterVisibility('P-000006', ['fee_earner'], sRecPre.record.id)).toMatchObject({
+        inList: false,
+        detailOk: false,
+        detailCode: 'FORBIDDEN',
+      });
+
+      // R894 reminder sweep #1 (pre-B3): excluded principals (P-000002, P-000003, P-000006) get ZERO barriered register reminders;
+      // P-000001 gets bRecP2 + sRecPre; P-000003 gets sRecPre (pure HR staff matter pre-B3)!
+      await new TenantJobRunRepository().clearTenantJobRuns(ctx);
+      const sweep1 = await executeRegisterRemindersForTenant(ctx, {
+        triggerSource: 'scheduled',
+        triggeredById: 'system:register-reminders',
+        defaultRunHourLocal: 0,
+        tenantConfig: reminderCfg,
+      });
+      expect(sweep1.outcome).toBe('executed');
+
+      for (const [blockedPid, recId] of [
+        ['P-000002', bRecP2.record.id],
+        ['P-000003', bRecP3.record.id],
+        ['P-000006', bRecP3.record.id],
+      ] as const) {
+        const notifs = (
+          await twRepo.listNotificationsForUser(ctx, blockedPid, {
+            hasRestrictedMatterAccess: blockedPid === 'P-000003',
+          })
+        ).filter(
+          (n) => n.kind === 'register_reminder' && n.recordId === recId,
+        );
+        expect(notifs).toHaveLength(0);
+      }
+      expect(
+        (await twRepo.listNotificationsForUser(ctx, 'P-000001')).some(
+          (n) => n.kind === 'register_reminder' && n.recordId === bRecP2.record.id,
+        ),
+      ).toBe(true);
+      expect(
+        (
+          await twRepo.listNotificationsForUser(ctx, 'P-000003', {
+            hasRestrictedMatterAccess: true,
+          })
+        ).some(
+          (n) => n.kind === 'register_reminder' && n.recordId === sRecPre.record.id,
+        ),
+      ).toBe(true);
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter and create a second staff undertaking -> P-000003 now blocked in list, detail, AND reminders!
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Reg Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      expect(await checkRegisterVisibility('P-000003', ['risk_compliance'], sRecPre.record.id)).toMatchObject({
+        inList: false,
+        detailOk: false,
+        detailCode: 'FORBIDDEN',
+      });
+      const sRecPost = await regRepo.createRegisterRecord(ctx, {
+        id: 'REG-S109A-POST-1',
+        registerTypeKey: 'undertaking',
+        reference: 'UND-S109A-POST',
+        title: 'S1-09a Staff Undertaking Post',
+        status: 'open',
+        matterId: staffMatterId,
+        ownerId: 'P-000003',
+        assignedApproverId: 'P-000001',
+        dueAt: dueTomorrowIso,
+        fieldValues: {
+          recipientName: 'Staff Bank Post Ltd',
+          undertakingTerms: 'Staff matter post-barrier.',
+          givenByPersonId: 'P-000001',
+        },
+        createdById: 'P-000001',
+      });
+
+      await new TenantJobRunRepository().clearTenantJobRuns(ctx);
+      const sweep2 = await executeRegisterRemindersForTenant(ctx, {
+        triggerSource: 'scheduled',
+        triggeredById: 'system:register-reminders',
+        defaultRunHourLocal: 0,
+        tenantConfig: reminderCfg,
+      });
+      expect(sweep2.outcome).toBe('executed');
+
+      expect(
+        (
+          await twRepo.listNotificationsForUser(ctx, 'P-000003', {
+            hasRestrictedMatterAccess: true,
+          })
+        ).filter(
+          (n) => n.kind === 'register_reminder' && n.recordId === sRecPost.id,
+        ),
+      ).toHaveLength(0);
+      expect(
+        (await twRepo.listNotificationsForUser(ctx, 'P-000001')).some(
+          (n) => n.kind === 'register_reminder' && n.recordId === sRecPost.id,
+        ),
+      ).toBe(true);
+      expect(outboxRepo).toBeDefined();
+    } finally {
+      setActiveTenantConfigForTesting(null);
+      setTestActorSession(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await new TenantJobRunRepository().clearTenantJobRuns(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext());
+    }
   });
 });

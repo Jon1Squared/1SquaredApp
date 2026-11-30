@@ -1681,4 +1681,178 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
       );
     }
   });
+
+  it('S1-09a (ADR 0044) Cases A-D: searchGlobalRecordsAction enforces overlapping B1 allow + B2 deny (Case C) and pure HR staff-matter convergence onto active barrier (Case D) alongside Cases A & B', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000004', {
+      roles: ['admin', 'managing_partner', 'partner'],
+      mfaVerified: true,
+    });
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const barrierSearchToken = 'ZirconiumQuokkaX1';
+    const staffSearchToken = 'HeliotropeWombatK9';
+    let barrierMatterId = '';
+    let staffMatterId = '';
+
+    try {
+      await runAsActionActor(
+        'P-000004',
+        async () => {
+          const seedStore = createSeedStore();
+          const baseMatter = seedStore.matters.find((m) => m.id === 'M-000011')!;
+          const {
+            id: _omitId,
+            rowVersion: _omitRv,
+            engagementLetterStatus: _omitEls,
+            engagementLetterSignedAt: _omitElsa,
+            ...matterTemplate
+          } = baseMatter;
+          void _omitId;
+          void _omitRv;
+          void _omitEls;
+          void _omitElsa;
+
+          const barrierRes = await saveMatterRecord(
+            {
+              ...matterTemplate,
+              matterNumber: 'DRAFT',
+              openedAt: null,
+              title: `${barrierSearchToken} Overlap Matter`,
+              responsiblePartnerId: 'P-000002',
+              supervisingPartnerId: 'P-000002',
+              leadFeeEarnerId: 'P-000002',
+              teamMemberIds: ['P-000002'],
+              fieldValues: { riskAssessment: { answers: BASE_LOW_RISK_ANSWERS } },
+            },
+            { byId: 'P-000004', saveMode: 'draft' },
+          );
+          expect(barrierRes.errors).toBeUndefined();
+          barrierMatterId = barrierRes.matter!.id;
+
+          await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+            await barrierRepo.createBarrierInTx(tx, ctx, {
+              name: 'S1-09a Search Allow B1',
+              reason: 'Cases A-C allow P-000001 and P-000002',
+              sourceKind: 'manual',
+              createdByPersonId: 'P-000038',
+              approvedByPersonId: 'P-000038',
+              targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+              principals: [
+                { personId: 'P-000001', effect: 'allow' },
+                { personId: 'P-000002', effect: 'allow' },
+              ],
+            });
+            await barrierRepo.createBarrierInTx(tx, ctx, {
+              name: 'S1-09a Search Deny B2',
+              reason: 'Case C overlapping deny on P-000002',
+              sourceKind: 'manual',
+              createdByPersonId: 'P-000038',
+              approvedByPersonId: 'P-000038',
+              targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+              principals: [
+                { personId: 'P-000001', effect: 'allow' },
+                { personId: 'P-000002', effect: 'deny' },
+              ],
+            });
+          });
+
+          const staffRes = await saveMatterRecord(
+            {
+              ...matterTemplate,
+              matterNumber: 'DRAFT',
+              openedAt: null,
+              title: `${staffSearchToken} Pure HR Staff Matter`,
+              clientId: 'P-000010',
+              responsiblePartnerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              leadFeeEarnerId: 'P-000001',
+              teamMemberIds: ['P-000001'],
+              fieldValues: { riskAssessment: { answers: BASE_LOW_RISK_ANSWERS } },
+            },
+            { byId: 'P-000004', saveMode: 'draft' },
+          );
+          expect(staffRes.errors).toBeUndefined();
+          expect(staffRes.matter!.isStaffMatter).toBe(true);
+          staffMatterId = staffRes.matter!.id;
+        },
+        { mfaVerified: true },
+      );
+
+      // Positive control: B1 allow-listed P-000001 finds barrierMatter
+      const p1Barrier = await runAsActionActor(
+        'P-000001',
+        () => searchGlobalRecordsAction({ query: barrierSearchToken, entityTypes: ['matter'] }),
+        { roles: ['partner', 'fee_earner'] },
+      );
+      expect(p1Barrier.countsByType.matter).toBe(1);
+      expect(p1Barrier.hits[0]?.id).toBe(barrierMatterId);
+
+      // Case A (P-000006 fee_earner), Case B (P-000003 risk_compliance), Case C (P-000002 B1 allow + B2 deny)
+      for (const [actorId, roles] of [
+        ['P-000006', ['fee_earner']],
+        ['P-000003', ['risk_compliance']],
+        ['P-000002', ['fee_earner']],
+      ] as const) {
+        const res = await runAsActionActor(
+          actorId,
+          () => searchGlobalRecordsAction({ query: barrierSearchToken }),
+          { roles: [...roles] },
+        );
+        expect(res.hits).toEqual([]);
+        expect(res.totalCount).toBe(0);
+        expect(res.countsByType.matter).toBe(0);
+      }
+
+      // Case D pre-barrier: pure HR staffMatter visible to P-000003 (matter:restricted:access), hidden from P-000006
+      const p6StaffPre = await runAsActionActor(
+        'P-000006',
+        () => searchGlobalRecordsAction({ query: staffSearchToken }),
+        { roles: ['fee_earner'] },
+      );
+      expect(p6StaffPre.totalCount).toBe(0);
+
+      const p3StaffPre = await runAsActionActor(
+        'P-000003',
+        () => searchGlobalRecordsAction({ query: staffSearchToken, entityTypes: ['matter'] }),
+        { roles: ['risk_compliance'] },
+      );
+      expect(p3StaffPre.countsByType.matter).toBe(1);
+      expect(p3StaffPre.hits[0]?.id).toBe(staffMatterId);
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 immediately blocked
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a Search Staff Wall B3',
+          reason: 'Case D blocks matter:restricted:access once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      const p3StaffPost = await runAsActionActor(
+        'P-000003',
+        () => searchGlobalRecordsAction({ query: staffSearchToken }),
+        { roles: ['risk_compliance'] },
+      );
+      expect(p3StaffPost.hits).toEqual([]);
+      expect(p3StaffPost.totalCount).toBe(0);
+      expect(p3StaffPost.countsByType.matter).toBe(0);
+
+      const p1StaffPost = await runAsActionActor(
+        'P-000001',
+        () => searchGlobalRecordsAction({ query: staffSearchToken, entityTypes: ['matter'] }),
+        { roles: ['partner', 'fee_earner'] },
+      );
+      expect(p1StaffPost.countsByType.matter).toBe(1);
+      expect(p1StaffPost.hits[0]?.id).toBe(staffMatterId);
+    } finally {
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext()).catch(
+        () => undefined,
+      );
+    }
+  });
 });

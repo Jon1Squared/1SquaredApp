@@ -9,6 +9,7 @@ import {
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
   TenantCatalogueRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
@@ -55,6 +56,7 @@ import { getPlatformTelemetryRecorder } from '@/server/telemetry';
 import {
   formatTenantLocalIsoSeconds,
   loadAdminPageData,
+  loadBarriersPageData,
   loadEnquiriesListPageData,
   loadEnquiryDetailPageData,
   loadHomePageData,
@@ -4673,6 +4675,246 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
       } finally {
         setTestEntraSessionOverride(null);
         setActiveTenantConfigForTesting(null);
+      }
+    },
+    60_000,
+  );
+
+  it(
+    'S1-09a (ADR 0044) Cases A-D, #34, #38, Decision 7/8: page loaders, Recently Viewed, /barriers, and Admin activeBarrierCount enforce active barriers',
+    async () => {
+      const env = await provisionAndSeedTwoTenants();
+      setActiveTenantConfigForTesting(env.rawConfigAlpha, {});
+      const barrierRepo = new TenantInformationBarrierRepository();
+      const matterRepo = new TenantMatterRepository();
+      const partyRepo = new TenantPartyRepository();
+      const taskRepo = new TenantTaskWorkflowRepository();
+      await barrierRepo.clearTenantData(env.ctxAlpha);
+
+      try {
+        const seed = createSeedStore(new Date('2026-11-01T10:00:00Z'));
+        const templateEmp = seed.people.find((p) => p.id === 'P-000004')!;
+        const pureAdminId = 'P-S102B-PURE-ADMIN';
+        await partyRepo.putPerson(env.ctxAlpha, {
+          ...structuredClone(templateEmp),
+          id: pureAdminId,
+          firstName: 'Pure',
+          surname: 'AdminOnly',
+          employeeRoleId: 'employee_role.system_administrator',
+          roles: ['admin'],
+          emails: [
+            {
+              id: 'em-s102b-admin',
+              address: 'pure.admin@s102b-alpha.example',
+              typeId: 'email_type.work',
+              isPrimary: true,
+              active: true,
+            },
+          ],
+          ...(templateEmp.employment
+            ? {
+                employment: {
+                  ...structuredClone(templateEmp.employment),
+                  personId: pureAdminId,
+                  employeeNumber: 'EMP-S102B-ADM',
+                  systems: {
+                    ...templateEmp.employment.systems,
+                    firmWorkEmail: 'pure.admin@s102b-alpha.example',
+                  },
+                },
+              }
+            : {}),
+        });
+
+        const templateMatter = structuredClone(
+          seed.matters.find((m) => !m.isStaffMatter)!,
+        );
+        const barrierMatterId = 'M-S109A-LDR-B1';
+        const staffMatterId = 'M-S109A-LDR-S1';
+        const barrierTitle = 'S1-09a Confidential Barriered Deal';
+        const staffTitle = 'S1-09a Confidential HR Staff File';
+
+        await matterRepo.putMatter(env.ctxAlpha, {
+          ...templateMatter,
+          id: barrierMatterId,
+          matterNumber: 'ALPH-B109',
+          title: barrierTitle,
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000006',
+          leadFeeEarnerId: 'P-000006',
+          teamMemberIds: ['P-000001', 'P-000006'],
+          restrictedAccessUserIds: [],
+        });
+        await matterRepo.putMatter(
+          env.ctxAlpha,
+          {
+            ...templateMatter,
+            id: staffMatterId,
+            matterNumber: 'ALPH-S109',
+            title: staffTitle,
+            isStaffMatter: true,
+            hasEthicalWall: false,
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000001',
+            teamMemberIds: ['P-000001'],
+            restrictedAccessUserIds: ['P-000001'],
+          },
+          { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+        );
+
+        await barrierRepo.withTenantTransaction(env.ctxAlpha, async (tx) => {
+          await barrierRepo.createBarrierInTx(tx, env.ctxAlpha, {
+            name: 'S1-09a Loader Wall B1',
+            reason: 'Cases A-C allow P-000001 and P-000002',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000001',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'allow' },
+            ],
+          });
+          await barrierRepo.createBarrierInTx(tx, env.ctxAlpha, {
+            name: 'S1-09a Loader Deny B2',
+            reason: 'Case C deny P-000002 while preserving P-000001',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000001',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+          });
+        });
+
+        // #34 Seed recently_viewed rows pointing at both restricted matters for every actor
+        for (const uid of ['P-000001', 'P-000002', 'P-000003', 'P-000006']) {
+          await taskRepo.putRecentlyViewedForUser(env.ctxAlpha, uid, [
+            barrierMatterId,
+            staffMatterId,
+            env.alphaPubMatter.id,
+          ]);
+        }
+
+        const checkLoadersAs = async (actorId: string, roles: string[]) => {
+          const session = makeActorSession(actorId, roles, env.tenantAlpha);
+          setTestEntraSessionOverride(session.verifiedSession);
+          return runWithActiveActorSession(session, async () => {
+            const [home, list, detailBarrier, detailStaff, recentIds] = await Promise.all([
+              loadHomePageData(actorId),
+              loadMattersListPageData(actorId, { tab: 'all', page: 1, pageSize: 100 }),
+              loadMatterDetailPageData(actorId, barrierMatterId),
+              loadMatterDetailPageData(actorId, staffMatterId),
+              taskRepo.getRecentlyViewedForUser(env.ctxAlpha, actorId, {
+                hasRestrictedMatterAccess: roles.includes('risk_compliance') || roles.includes('managing_partner'),
+              }),
+            ]);
+            return {
+              homeHasBarrier: home.matters.some((m) => m.id === barrierMatterId),
+              homeHasStaff: home.matters.some((m) => m.id === staffMatterId),
+              listHasBarrier: list.matters.some((m) => m.id === barrierMatterId),
+              listHasStaff: list.matters.some((m) => m.id === staffMatterId),
+              detailBarrierDenied:
+                !detailBarrier ||
+                'accessDenied' in detailBarrier ||
+                'notFound' in detailBarrier ||
+                detailBarrier.kind !== 'profile',
+              detailStaffDenied:
+                !detailStaff ||
+                'accessDenied' in detailStaff ||
+                'notFound' in detailStaff ||
+                detailStaff.kind !== 'profile',
+              recentIds,
+            };
+          });
+        };
+
+        // Positive control: P-000001 sees both
+        const p1Res = await checkLoadersAs('P-000001', ['partner']);
+        expect(p1Res.homeHasBarrier).toBe(true);
+        expect(p1Res.homeHasStaff).toBe(true);
+        expect(p1Res.listHasBarrier).toBe(true);
+        expect(p1Res.listHasStaff).toBe(true);
+        expect(p1Res.detailBarrierDenied).toBe(false);
+        expect(p1Res.detailStaffDenied).toBe(false);
+        expect(p1Res.recentIds).toEqual([barrierMatterId, staffMatterId, env.alphaPubMatter.id]);
+
+        // Case A (P-000006), Case B (P-000003), Case C (P-000002), and #38 persona switch: barrierMatter hidden across Home, List, Detail, Recently Viewed
+        const p6Res = await checkLoadersAs('P-000006', ['fee_earner']);
+        expect(p6Res.homeHasBarrier).toBe(false);
+        expect(p6Res.homeHasStaff).toBe(false);
+        expect(p6Res.listHasBarrier).toBe(false);
+        expect(p6Res.detailBarrierDenied).toBe(true);
+        expect(p6Res.detailStaffDenied).toBe(true);
+        expect(p6Res.recentIds).toEqual([env.alphaPubMatter.id]);
+
+        const p3PreRes = await checkLoadersAs('P-000003', ['risk_compliance']);
+        expect(p3PreRes.homeHasBarrier).toBe(false);
+        expect(p3PreRes.listHasBarrier).toBe(false);
+        expect(p3PreRes.detailBarrierDenied).toBe(true);
+        expect(p3PreRes.recentIds).not.toContain(barrierMatterId);
+        // Case D pre-barrier: P-000003 sees pure HR staffMatter
+        expect(p3PreRes.homeHasStaff).toBe(true);
+        expect(p3PreRes.listHasStaff).toBe(true);
+        expect(p3PreRes.detailStaffDenied).toBe(false);
+        expect(p3PreRes.recentIds).toContain(staffMatterId);
+
+        const p2Res = await checkLoadersAs('P-000002', ['partner']);
+        expect(p2Res.homeHasBarrier).toBe(false);
+        expect(p2Res.listHasBarrier).toBe(false);
+        expect(p2Res.detailBarrierDenied).toBe(true);
+        expect(p2Res.recentIds).toEqual([env.alphaPubMatter.id]);
+
+        // Decision 7: pure admin gets 403 on /barriers loader and receives only masked activeBarrierCount on /admin
+        const adminSession = makeActorSession(pureAdminId, ['admin'], env.tenantAlpha);
+        setTestEntraSessionOverride(adminSession.verifiedSession);
+        await runWithActiveActorSession(adminSession, async () => {
+          const barriersDenied = await loadBarriersPageData(pureAdminId, { mfaVerified: true });
+          expect(barriersDenied.status).toBe(403);
+          const adminData = await loadAdminPageData(pureAdminId, { mfaVerified: true });
+          expect('redirectTo' in adminData).toBe(false);
+          if (!('redirectTo' in adminData)) {
+            expect(adminData.activeBarrierCount).toBeGreaterThanOrEqual(2);
+            expect(JSON.stringify(adminData.firmAuditPage)).not.toContain('S1-09a Loader Wall B1');
+          }
+        });
+
+        // Decision 8: P-000003 (risk_compliance NOT on allow-list and NOT deny-listed) accesses /barriers with masked matter title
+        const riskSession = makeActorSession('P-000003', ['risk_compliance'], env.tenantAlpha);
+        setTestEntraSessionOverride(riskSession.verifiedSession);
+        await runWithActiveActorSession(riskSession, async () => {
+          const barriersPage = await loadBarriersPageData('P-000003', { mfaVerified: true });
+          expect(barriersPage.status).toBe(200);
+          expect(isActionDenied(barriersPage.data)).toBe(false);
+          expect(JSON.stringify(barriersPage.data)).not.toContain(barrierTitle);
+        });
+
+        // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 loses staffMatter everywhere
+        await barrierRepo.withTenantTransaction(env.ctxAlpha, (tx) =>
+          barrierRepo.createBarrierInTx(tx, env.ctxAlpha, {
+            name: 'S1-09a Loader Staff Wall B3',
+            reason: 'Case D blocks P-000003 once barrier active',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000001',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: staffMatterId }],
+            principals: [{ personId: 'P-000001', effect: 'allow' }],
+          }),
+        );
+        const p3PostRes = await checkLoadersAs('P-000003', ['risk_compliance']);
+        expect(p3PostRes.homeHasStaff).toBe(false);
+        expect(p3PostRes.listHasStaff).toBe(false);
+        expect(p3PostRes.detailStaffDenied).toBe(true);
+        expect(p3PostRes.recentIds).toEqual([env.alphaPubMatter.id]);
+      } finally {
+        setTestEntraSessionOverride(null);
+        setActiveTenantConfigForTesting(null);
+        await barrierRepo.clearTenantData(env.ctxAlpha).catch(() => undefined);
       }
     },
     60_000,

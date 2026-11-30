@@ -18,10 +18,12 @@ import AdminCatchAllPage from '../../src/app/(app)/admin/[[...slug]]/page';
 import {
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantInformationBarrierRepository,
   TenantPostgresPoolManager,
   type FirmAuditEntryInput,
   type TenantContext,
 } from '../src/index';
+import { createInformationBarrierRecord } from '../../src/server/informationBarrierServices';
 import {
   executeMerge,
   getHrAndRbacRepository,
@@ -1585,5 +1587,365 @@ describe('S0-15: firm audit log on PostgreSQL (R405, R406, R413, R418)', () => {
     // Positive control: explicit verified session for P-000001 succeeds
     const snap = await runAsTestEmployee('P-000001', () => getAppSnapshot('P-000001'));
     expect(snap.people.length).toBeGreaterThan(0);
+  });
+
+  it('S1-09a (ADR 0044) Cases A-D & Decisions 7-8: listFirmAuditEntriesPage (#25) and listAuditEntriesForRecord (#36) enforce active barriers, pure admin exclusion, self-denial, and HR staff matters', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    await barrierRepo.clearTenantData(testTenantCtx('P-000001'));
+
+    const runWithRoles = async <T>(
+      person: ReturnType<typeof loadCommittedSeedStore>['people'][number],
+      roles: readonly string[],
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+      const verifiedSession = verifySignedEntraSessionCookie(
+        createSignedEntraSessionCookie({
+          personId: person.id,
+          tenantId: 'not-a-law-firm',
+          oid:
+            person.entraObjectId ??
+            `00000000-0000-4000-8000-${person.id.replace(/\D/g, '').padStart(12, '0')}`,
+          tid: '11111111-2222-3333-4444-000000000000',
+          sub: person.id,
+          email: person.emails[0]?.address ?? `${person.id.toLowerCase()}@notalawfirm.example`,
+          displayName: `${person.firstName ?? ''} ${person.surname ?? ''}`.trim() || person.id,
+          entraRoles: [...roles],
+          mappedRoles: [...roles],
+          entraGroups: [],
+          mfaVerified: true,
+          amr: ['pwd', 'mfa'],
+          authenticatedAt: nowIso,
+          expiresAt,
+        }),
+      )!;
+      setTestEntraSessionOverride(verifiedSession);
+      try {
+        return await runWithActiveActorSession(
+          {
+            personId: person.id,
+            tenantId: 'not-a-law-firm',
+            tokenRoles: [...roles],
+            expiresAtMs: Date.parse(expiresAt),
+            verifiedSession,
+          },
+          fn,
+        );
+      } finally {
+        setTestEntraSessionOverride(undefined);
+      }
+    };
+
+    try {
+      const store = loadCommittedSeedStore();
+      const baseAdmin = store.people.find((p) => p.id === 'P-000004')!;
+      const pureAdmin: typeof baseAdmin = {
+        ...structuredClone(baseAdmin),
+        id: 'P-PURE-ADMIN-AUD',
+        firstName: 'Pure',
+        surname: 'AdminAudit',
+        roles: ['admin'],
+        appRole: 'admin' as const,
+        employeeRoleId: 'employee_role.system_administrator',
+        entraObjectId: '00000000-0000-4000-8000-990000000004',
+        emails: [
+          {
+            id: 'em-pure-admin-aud',
+            typeId: 'email_type.work',
+            address: 'pure.admin.audit@notalawfirm.example',
+            isPrimary: true,
+            active: true,
+          },
+        ],
+        permissionOverrides: undefined,
+      };
+      await getPartyRepository().putPerson(testTenantCtx('P-000001'), pureAdmin);
+
+      const p1 = store.people.find((p) => p.id === 'P-000001')!;
+      const p2 = store.people.find((p) => p.id === 'P-000002')!;
+      const p3 = store.people.find((p) => p.id === 'P-000003')!;
+      const p6 = store.people.find((p) => p.id === 'P-000006')!;
+
+      const barrierMatter = structuredClone(store.matters.find((m) => m.id === 'M-000015')!);
+      barrierMatter.isStaffMatter = false;
+      barrierMatter.hasEthicalWall = false;
+      barrierMatter.responsiblePartnerId = 'P-000001';
+      barrierMatter.supervisingPartnerId = 'P-000006';
+      barrierMatter.leadFeeEarnerId = 'P-000006';
+      barrierMatter.teamMemberIds = ['P-000001', 'P-000006'];
+      barrierMatter.restrictedAccessUserIds = [];
+      await getMatterRepository().putMatter(testTenantCtx('P-000001'), barrierMatter, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: [],
+      });
+
+      const staffMatter = structuredClone(store.matters.find((m) => m.id === 'M-000014')!);
+      staffMatter.isStaffMatter = true;
+      staffMatter.hasEthicalWall = false;
+      staffMatter.responsiblePartnerId = 'P-000001';
+      staffMatter.supervisingPartnerId = 'P-000001';
+      staffMatter.leadFeeEarnerId = 'P-000001';
+      staffMatter.teamMemberIds = ['P-000001'];
+      staffMatter.restrictedAccessUserIds = ['P-000001'];
+      await getMatterRepository().putMatter(testTenantCtx('P-000001'), staffMatter, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: ['P-000001'],
+      });
+
+      const b1Res = await runWithRoles(p3, ['risk_compliance'], () =>
+        createInformationBarrierRecord(
+          {
+            name: 'Audit Test Barrier B1',
+            reason: 'Allow P1 and P2',
+            approvedByPersonId: 'P-000003',
+            targets: [{ targetType: 'matter', targetId: barrierMatter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'allow' },
+            ],
+          },
+          'P-000003',
+        ),
+      );
+      expect(b1Res.ok).toBe(true);
+      if (!b1Res.ok) throw new Error(b1Res.message);
+      const b1Id = b1Res.barrier.id;
+
+      const b2Res = await runWithRoles(p3, ['risk_compliance'], () =>
+        createInformationBarrierRecord(
+          {
+            name: 'Audit Test Barrier B2',
+            reason: 'Deny P2 while preserving P1',
+            approvedByPersonId: 'P-000003',
+            targets: [{ targetType: 'matter', targetId: barrierMatter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+          },
+          'P-000003',
+        ),
+      );
+      expect(b2Res.ok).toBe(true);
+      if (!b2Res.ok) throw new Error(b2Res.message);
+      const b2Id = b2Res.barrier.id;
+
+      const barrierMarker = `S109A-barrier-audit-${Date.now().toString(36)}`;
+      const staffMarker = `S109A-staff-audit-${Date.now().toString(36)}`;
+      await getAuditRepository().appendAuditEntry(testTenantCtx('P-000001'), {
+        recordType: 'matter',
+        recordId: barrierMatter.id,
+        action: 'update',
+        field: barrierMarker,
+        oldValue: null,
+        newValue: 'Secret Barrier Matter Audit Update',
+        byId: 'P-000001',
+        at: new Date().toISOString(),
+      });
+      await getAuditRepository().appendAuditEntry(testTenantCtx('P-000001'), {
+        recordType: 'matter',
+        recordId: staffMatter.id,
+        action: 'update',
+        field: staffMarker,
+        oldValue: null,
+        newValue: 'HR Staff Matter Audit Update',
+        byId: 'P-000001',
+        at: new Date().toISOString(),
+      });
+
+      // Decision 7: Pure admin (holds admin:access + matter:restricted:access per DEFAULT_RBAC_ROLES.admin, NO barrier:view)
+      // Sees zero barriered-matter rows and zero information_barrier audit rows, while seeing pure HR staffMatter pre-B3 (ADR 0014)
+      const pureAdminPage = await runWithRoles(pureAdmin, ['admin'], () =>
+        listFirmAuditEntriesPage(pureAdmin.id, { limit: 150, tokenRoles: ['admin'] }),
+      );
+      expect(pureAdminPage.code).toBeUndefined();
+      expect(pureAdminPage.entries.some((e) => e.field === barrierMarker)).toBe(false);
+      expect(pureAdminPage.entries.some((e) => e.field === staffMarker)).toBe(true);
+      const infoBarrierRecordType = 'information_barrier' as Parameters<
+        typeof listAuditEntriesForRecord
+      >[0];
+      expect(
+        pureAdminPage.entries.some(
+          (e) => String(e.recordType) === 'information_barrier',
+        ),
+      ).toBe(false);
+      expect(
+        await runWithRoles(pureAdmin, ['admin'], () =>
+          listAuditEntriesForRecord(infoBarrierRecordType, b1Id, pureAdmin.id, {
+            tokenRoles: ['admin'],
+          }),
+        ),
+      ).toEqual([]);
+      expect(
+        await runWithRoles(pureAdmin, ['admin'], () =>
+          listAuditEntriesForRecord('matter', barrierMatter.id, pureAdmin.id, {
+            tokenRoles: ['admin'],
+          }),
+        ),
+      ).toEqual([]);
+
+      // Case A: Unlisted participant fee_earner (P-000006)
+      expect(
+        await runWithRoles(p6, ['fee_earner'], () =>
+          listAuditEntriesForRecord('matter', barrierMatter.id, p6.id),
+        ),
+      ).toEqual([]);
+      expect(
+        await runWithRoles(p6, ['fee_earner'], () =>
+          listAuditEntriesForRecord('matter', staffMatter.id, p6.id),
+        ),
+      ).toEqual([]);
+      const p6Page = await runWithRoles(p6, ['fee_earner'], () =>
+        listFirmAuditEntriesPage(p6.id, { limit: 50 }),
+      );
+      expect(p6Page.code).toBe('FORBIDDEN');
+
+      // Case B: Unlisted risk_compliance + admin (P-000003) -> hidden barrierMatter, visible non-denied B1/B2 metadata (Decision 8), visible pre-B3 staffMatter (Case D)
+      expect(
+        await runWithRoles(p3, ['admin', 'risk_compliance'], () =>
+          listAuditEntriesForRecord('matter', barrierMatter.id, p3.id, {
+            tokenRoles: ['admin', 'risk_compliance'],
+          }),
+        ),
+      ).toEqual([]);
+      expect(
+        (
+          await runWithRoles(p3, ['admin', 'risk_compliance'], () =>
+            listAuditEntriesForRecord('matter', staffMatter.id, p3.id, {
+              tokenRoles: ['admin', 'risk_compliance'],
+            }),
+          )
+        ).some((e) => e.field === staffMarker),
+      ).toBe(true);
+      expect(
+        (
+          await runWithRoles(p3, ['admin', 'risk_compliance'], () =>
+            listAuditEntriesForRecord(infoBarrierRecordType, b1Id, p3.id, {
+              tokenRoles: ['admin', 'risk_compliance'],
+            }),
+          )
+        ).length,
+      ).toBeGreaterThanOrEqual(1);
+      const p3PagePreB3 = await runWithRoles(p3, ['admin', 'risk_compliance'], () =>
+        listFirmAuditEntriesPage(p3.id, {
+          limit: 150,
+          tokenRoles: ['admin', 'risk_compliance'],
+        }),
+      );
+      expect(p3PagePreB3.entries.some((e) => e.field === barrierMarker)).toBe(false);
+      expect(p3PagePreB3.entries.some((e) => e.field === staffMarker)).toBe(true);
+      expect(
+        p3PagePreB3.entries.some(
+          (e) =>
+            String(e.recordType) === 'information_barrier' && e.recordId === b1Id,
+        ),
+      ).toBe(true);
+      expect(
+        p3PagePreB3.entries.some(
+          (e) =>
+            String(e.recordType) === 'information_barrier' && e.recordId === b2Id,
+        ),
+      ).toBe(true);
+
+      // Case C & Decision 8: P-000002 (allow on B1, deny on B2) -> hidden barrierMatter AND hidden B2 information_barrier rows
+      expect(
+        await runWithRoles(p2, ['admin', 'risk_compliance'], () =>
+          listAuditEntriesForRecord('matter', barrierMatter.id, p2.id, {
+            tokenRoles: ['admin', 'risk_compliance'],
+          }),
+        ),
+      ).toEqual([]);
+      expect(
+        await runWithRoles(p2, ['admin', 'risk_compliance'], () =>
+          listAuditEntriesForRecord(infoBarrierRecordType, b2Id, p2.id, {
+            tokenRoles: ['admin', 'risk_compliance'],
+          }),
+        ),
+      ).toEqual([]);
+      const p2Page = await runWithRoles(p2, ['admin', 'risk_compliance'], () =>
+        listFirmAuditEntriesPage(p2.id, {
+          limit: 150,
+          tokenRoles: ['admin', 'risk_compliance'],
+        }),
+      );
+      expect(p2Page.entries.some((e) => e.field === barrierMarker)).toBe(false);
+      expect(
+        p2Page.entries.some(
+          (e) =>
+            String(e.recordType) === 'information_barrier' && e.recordId === b2Id,
+        ),
+      ).toBe(false);
+      expect(
+        p2Page.entries.some(
+          (e) =>
+            String(e.recordType) === 'information_barrier' && e.recordId === b1Id,
+        ),
+      ).toBe(true);
+
+      // Allowed control: P-000001 sees both barrierMatter and staffMatter audit rows
+      expect(
+        (
+          await runWithRoles(p1, ['admin', 'partner'], () =>
+            listAuditEntriesForRecord('matter', barrierMatter.id, p1.id, {
+              tokenRoles: ['admin', 'partner'],
+            }),
+          )
+        ).some((e) => e.field === barrierMarker),
+      ).toBe(true);
+      const p1Page = await runWithRoles(p1, ['admin', 'partner'], () =>
+        listFirmAuditEntriesPage(p1.id, {
+          limit: 150,
+          tokenRoles: ['admin', 'partner'],
+        }),
+      );
+      expect(p1Page.entries.some((e) => e.field === barrierMarker)).toBe(true);
+      expect(p1Page.entries.some((e) => e.field === staffMarker)).toBe(true);
+
+      // Case D post-B3: place B3 (allow P-000001) on staffMatter -> both pureAdmin and P-000003 now lose staffMatter audit rows
+      const b3Res = await runWithRoles(p3, ['risk_compliance'], () =>
+        createInformationBarrierRecord(
+          {
+            name: 'Audit Test Barrier B3 Staff',
+            reason: 'Place active barrier on HR staff matter',
+            approvedByPersonId: 'P-000003',
+            targets: [{ targetType: 'matter', targetId: staffMatter.id }],
+            principals: [{ personId: 'P-000001', effect: 'allow' }],
+          },
+          'P-000003',
+        ),
+      );
+      expect(b3Res.ok).toBe(true);
+      expect(
+        await runWithRoles(p3, ['admin', 'risk_compliance'], () =>
+          listAuditEntriesForRecord('matter', staffMatter.id, p3.id, {
+            tokenRoles: ['admin', 'risk_compliance'],
+          }),
+        ),
+      ).toEqual([]);
+      const p3PagePostB3 = await runWithRoles(p3, ['admin', 'risk_compliance'], () =>
+        listFirmAuditEntriesPage(p3.id, {
+          limit: 150,
+          tokenRoles: ['admin', 'risk_compliance'],
+        }),
+      );
+      expect(p3PagePostB3.entries.some((e) => e.field === staffMarker)).toBe(false);
+      expect(
+        await runWithRoles(pureAdmin, ['admin'], () =>
+          listAuditEntriesForRecord('matter', staffMatter.id, pureAdmin.id, {
+            tokenRoles: ['admin'],
+          }),
+        ),
+      ).toEqual([]);
+      const pureAdminPostB3 = await runWithRoles(pureAdmin, ['admin'], () =>
+        listFirmAuditEntriesPage(pureAdmin.id, { limit: 150, tokenRoles: ['admin'] }),
+      );
+      expect(pureAdminPostB3.entries.some((e) => e.field === staffMarker)).toBe(false);
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      await barrierRepo.clearTenantData(testTenantCtx('P-000001')).catch(() => undefined);
+      await resetAllDemoData('P-000001', testDataResetContext());
+    }
   });
 });

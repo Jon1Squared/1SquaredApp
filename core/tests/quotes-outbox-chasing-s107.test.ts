@@ -6,6 +6,7 @@ import {
   TenantCatalogueRepository,
   TenantChasingRepository,
   TenantHrAndRbacRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
@@ -2064,5 +2065,277 @@ describe('S1-07: Quote PDFs, outbox dispatch across send flows, POA, Price Trans
     );
     expect(escTasksResolved).toHaveLength(1);
     expect(escTasksResolved[0]?.assignedPersonId).toBe('P-000003');
+  }, 60_000);
+
+  it('S1-09a (ADR 0044) Cases A-D: Quote PDF route, admin email outbox viewer (R823), and communication chases enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000001');
+    const matterRepo = new TenantMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const { raw: chaseRaw } = makeQuoteChasingConfig({
+      enabled: true,
+      sendEmails: true,
+      emailDisabled: true,
+    });
+    setActiveTenantConfigForTesting(chaseRaw, {});
+
+    try {
+      const barrierSend = await runAsActionActor(
+        'P-000001',
+        () =>
+          saveQuoteAction(
+            {
+              clientType: 'existing',
+              linkedOrganisationId: 'O-000001',
+              practiceAreaId: 'work_type.corporate_and_commercial',
+              scope: 'S1-09a barriered quote.',
+              feeBasis: 'Fixed fee',
+              feeAmountExVat: 2100,
+              validUntil: '2026-12-31',
+              feeEarnerId: 'P-000002',
+              followUpAfterDays: 7,
+            },
+            { markAsSent: true, sendMode: 'email', idempotencyKey: 's109a-s107-b' },
+          ),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      const staffSend = await runAsActionActor(
+        'P-000001',
+        () =>
+          saveQuoteAction(
+            {
+              clientType: 'existing',
+              linkedOrganisationId: 'O-000001',
+              practiceAreaId: 'work_type.employment_and_hr',
+              scope: 'S1-09a HR staff quote.',
+              feeBasis: 'Fixed fee',
+              feeAmountExVat: 1900,
+              validUntil: '2026-12-31',
+              feeEarnerId: 'P-000001',
+              followUpAfterDays: 7,
+            },
+            { markAsSent: true, sendMode: 'email', idempotencyKey: 's109a-s107-s' },
+          ),
+        { roles: ['partner'], mfaVerified: false },
+      );
+
+      const convBarrier = await runAsActionActor(
+        'P-000001',
+        () =>
+          saveMatterRecord(
+            {
+              title: 'S1-09a Quote Outbox Barrier Matter',
+              clientId: 'O-000001',
+              practiceAreaId: 'work_type.corporate_and_commercial',
+              workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+              responsiblePartnerId: 'P-000002',
+              supervisingPartnerId: 'P-000002',
+              leadFeeEarnerId: 'P-000002',
+              teamMemberIds: ['P-000002'],
+              sourceQuoteId: barrierSend.quote!.id,
+              conflictCheckRecord: makeConflictRecord('P-000001', 'Rhian Morgan'),
+              riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+            },
+            { byId: 'P-000001', saveMode: 'submit_cleared' },
+          ),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      const convStaff = await runAsActionActor(
+        'P-000001',
+        () =>
+          saveMatterRecord(
+            {
+              title: 'S1-09a Quote Outbox Staff Matter',
+              clientId: 'O-000001',
+              practiceAreaId: 'work_type.employment_and_hr',
+              workTypeSubcategoryId: 'work_type.employment_and_hr_employment_contracts',
+              responsiblePartnerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              leadFeeEarnerId: 'P-000001',
+              teamMemberIds: ['P-000001'],
+              sourceQuoteId: staffSend.quote!.id,
+              isStaffMatter: true,
+              restrictedAccessUserIds: ['P-000001'],
+              conflictCheckRecord: makeConflictRecord('P-000001', 'Rhian Morgan'),
+              riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+            },
+            { byId: 'P-000001', saveMode: 'submit_cleared' },
+          ),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...convStaff.matter!,
+          isStaffMatter: true,
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a S107 Allow B1',
+          reason: 'Allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: convBarrier.matter!.id }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a S107 Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: convBarrier.matter!.id }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const fetchQuotePdf = (quoteId: string) =>
+        quotePdfRoute.GET(
+          new Request(`http://localhost/api/quotes/${encodeURIComponent(quoteId)}/pdf`) as never,
+          { params: Promise.resolve({ id: quoteId }) } as never,
+        );
+
+      // Positive control: P-000001 sees PDF, outbox, and chase for both before B3
+      await runAsActionActor(
+        'P-000001',
+        async () => {
+          expect((await fetchQuotePdf(barrierSend.quote!.id)).status).toBe(200);
+          expect((await fetchQuotePdf(staffSend.quote!.id)).status).toBe(200);
+          const list = await listOutboxMessagesForAdminAction({ limit: 100 });
+          expect(list.ok).toBe(true);
+          if (list.ok) {
+            expect(list.messages.some((m) => m.id === barrierSend.outboxRecord!.id)).toBe(true);
+            expect(list.messages.some((m) => m.id === staffSend.outboxRecord!.id)).toBe(true);
+          }
+          const detail = await getOutboxMessageForAdminAction({
+            outboxId: barrierSend.outboxRecord!.id,
+          });
+          expect(detail.ok).toBe(true);
+        },
+        { roles: ['admin', 'partner'], mfaVerified: true },
+      );
+
+      // Case A (P-000006 fee_earner): 404 PDF + NOT_FOUND chase
+      await runAsActionActor(
+        'P-000006',
+        async () => {
+          expect((await fetchQuotePdf(barrierSend.quote!.id)).status).toBe(404);
+          expect((await fetchQuotePdf(staffSend.quote!.id)).status).toBe(404);
+          expect(
+            await stopCommunicationChaseAction({ chaseId: barrierSend.chase!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+        },
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+
+      // Case B & Case D pre-barrier: P-000003 (admin + risk_compliance) is blocked on barriered quote/outbox/chase;
+      // on pure HR staffMatter pre-B3, quotePdfRoute (uses matter:restricted:access) returns 200, while R823 Admin Outbox
+      // intentionally sets hasRestrictedMatterAccess = FALSE so unlisted admins never inspect staff-matter emails.
+      await runAsActionActor(
+        'P-000003',
+        async () => {
+          expect((await fetchQuotePdf(barrierSend.quote!.id)).status).toBe(404);
+          expect((await fetchQuotePdf(staffSend.quote!.id)).status).toBe(200);
+          const outboxList = await listOutboxMessagesForAdminAction({ limit: 100 });
+          expect(outboxList.ok).toBe(true);
+          if (outboxList.ok) {
+            expect(outboxList.messages.some((m) => m.id === barrierSend.outboxRecord!.id)).toBe(false);
+            expect(outboxList.messages.some((m) => m.id === staffSend.outboxRecord!.id)).toBe(false);
+          }
+          expect(
+            await getOutboxMessageForAdminAction({ outboxId: barrierSend.outboxRecord!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+          expect(
+            await getOutboxMessageForAdminAction({ outboxId: staffSend.outboxRecord!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+          expect(
+            await stopCommunicationChaseAction({ chaseId: barrierSend.chase!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+        },
+        { roles: ['admin', 'risk_compliance'], mfaVerified: true },
+      );
+
+      // Case C: P-000002 (B1 allow + B2 deny) is denied across PDF, outbox, and chase
+      await runAsActionActor(
+        'P-000002',
+        async () => {
+          expect((await fetchQuotePdf(barrierSend.quote!.id)).status).toBe(404);
+          const list = await listOutboxMessagesForAdminAction({ limit: 100 });
+          expect(list.ok).toBe(true);
+          if (list.ok) {
+            expect(list.messages.some((m) => m.id === barrierSend.outboxRecord!.id)).toBe(false);
+          }
+          expect(
+            await getOutboxMessageForAdminAction({ outboxId: barrierSend.outboxRecord!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+          expect(
+            await stopCommunicationChaseAction({ chaseId: barrierSend.chase!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+        },
+        { roles: ['admin', 'partner'], mfaVerified: true },
+      );
+
+      // Case D post-barrier: place B3 (allow P-000001) on staffMatter -> P-000003 now receives 404/NOT_FOUND while P-000001 keeps full access
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09a S107 Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: convStaff.matter!.id }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      await runAsActionActor(
+        'P-000003',
+        async () => {
+          expect((await fetchQuotePdf(staffSend.quote!.id)).status).toBe(404);
+          const list = await listOutboxMessagesForAdminAction({ limit: 100 });
+          expect(list.ok).toBe(true);
+          if (list.ok) {
+            expect(list.messages.some((m) => m.id === staffSend.outboxRecord!.id)).toBe(false);
+          }
+          expect(
+            await getOutboxMessageForAdminAction({ outboxId: staffSend.outboxRecord!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+          expect(
+            await stopCommunicationChaseAction({ chaseId: staffSend.chase!.id }),
+          ).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+        },
+        { roles: ['admin', 'risk_compliance', 'partner'], mfaVerified: true },
+      );
+
+      await runAsActionActor(
+        'P-000001',
+        async () => {
+          expect((await fetchQuotePdf(staffSend.quote!.id)).status).toBe(200);
+          expect(
+            await getOutboxMessageForAdminAction({ outboxId: staffSend.outboxRecord!.id }),
+          ).toMatchObject({ ok: true });
+          expect(
+            await stopCommunicationChaseAction({ chaseId: staffSend.chase!.id }),
+          ).toMatchObject({ ok: true });
+        },
+        { roles: ['admin', 'partner'], mfaVerified: true },
+      );
+    } finally {
+      setTestActorSession(null);
+      setActiveTenantConfigForTesting(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext());
+    }
   }, 60_000);
 });

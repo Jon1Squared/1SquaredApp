@@ -890,19 +890,22 @@ export async function getActiveInformationBarrierCountForAdmin(
 ): Promise<{ readonly ok: true; readonly activeBarrierCount: number } | BarrierServiceFailure> {
   try {
     const actorCtx = await loadBarrierActorContext(actorId, options);
-    const hasAccess =
-      actorCtx.permSet.permissions.has('admin:access') ||
-      actorCtx.permSet.permissions.has('barrier:view');
-    if (!hasAccess) {
-      if (actorCtx.permSet.mfaPendingPermissions.has('admin:access')) {
-        return buildActionDenied(
-          'MFA_REQUIRED',
-          'Multi-factor authentication (MFA) is required to access Administration.',
-        );
-      }
+    const hasBarrierView = actorCtx.permSet.permissions.has('barrier:view');
+    const hasAdminAccess = actorCtx.permSet.permissions.has('admin:access');
+    if (!hasBarrierView && !hasAdminAccess) {
       return buildActionDenied(
         'FORBIDDEN',
         'You need "admin:access" or "barrier:view" permission to view the active barrier count.',
+      );
+    }
+    if (
+      !hasBarrierView &&
+      (actorCtx.permSet.mfaPendingPermissions.has('admin:access') ||
+        !actorCtx.mfaVerified)
+    ) {
+      return buildActionDenied(
+        'MFA_REQUIRED',
+        'Multi-factor authentication (MFA) is required to access Administration.',
       );
     }
     const activeBarrierCount = await getInformationBarrierRepository().countActiveBarriers(
@@ -932,15 +935,18 @@ export async function createInformationBarrierRecord(
   try {
     const actorCtx = await loadBarrierActorContext(actorId, options);
     if (!actorCtx.permSet.permissions.has('barrier:manage')) {
-      if (actorCtx.permSet.mfaPendingPermissions.has('barrier:manage')) {
-        return buildActionDenied(
-          'MFA_REQUIRED',
-          'Multi-factor authentication (MFA) is required to create an information barrier.',
-        );
-      }
       return buildActionDenied(
         'FORBIDDEN',
         'You do not have permission (barrier:manage) to create information barriers.',
+      );
+    }
+    if (
+      actorCtx.permSet.mfaPendingPermissions.has('barrier:manage') ||
+      !actorCtx.mfaVerified
+    ) {
+      return buildActionDenied(
+        'MFA_REQUIRED',
+        'Multi-factor authentication (MFA) is required to create an information barrier.',
       );
     }
 
@@ -1041,15 +1047,18 @@ export async function updateInformationBarrierRecord(
   try {
     const actorCtx = await loadBarrierActorContext(actorId, options);
     if (!actorCtx.permSet.permissions.has('barrier:manage')) {
-      if (actorCtx.permSet.mfaPendingPermissions.has('barrier:manage')) {
-        return buildActionDenied(
-          'MFA_REQUIRED',
-          'Multi-factor authentication (MFA) is required to update an information barrier.',
-        );
-      }
       return buildActionDenied(
         'FORBIDDEN',
         'You do not have permission (barrier:manage) to update information barriers.',
+      );
+    }
+    if (
+      actorCtx.permSet.mfaPendingPermissions.has('barrier:manage') ||
+      !actorCtx.mfaVerified
+    ) {
+      return buildActionDenied(
+        'MFA_REQUIRED',
+        'Multi-factor authentication (MFA) is required to update an information barrier.',
       );
     }
 
@@ -1196,15 +1205,18 @@ export async function liftInformationBarrierRecord(
   try {
     const actorCtx = await loadBarrierActorContext(actorId, options);
     if (!actorCtx.permSet.permissions.has('barrier:manage')) {
-      if (actorCtx.permSet.mfaPendingPermissions.has('barrier:manage')) {
-        return buildActionDenied(
-          'MFA_REQUIRED',
-          'Multi-factor authentication (MFA) is required to lift an information barrier.',
-        );
-      }
       return buildActionDenied(
         'FORBIDDEN',
         'You do not have permission (barrier:manage) to lift information barriers.',
+      );
+    }
+    if (
+      actorCtx.permSet.mfaPendingPermissions.has('barrier:manage') ||
+      !actorCtx.mfaVerified
+    ) {
+      return buildActionDenied(
+        'MFA_REQUIRED',
+        'Multi-factor authentication (MFA) is required to lift an information barrier.',
       );
     }
 

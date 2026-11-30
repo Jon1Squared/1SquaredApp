@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
+import { E2E_TEST_AUTH_SECRET } from '../playwright.config';
 import { createDefaultRbacConfig } from '../core/src/domain/rbac/registry';
 import { resolveTenantFromVerifiedToken } from '../core/src/tenancy/index';
 import { TenantMatterRepository } from '../core/src/tenancy/matterRepository';
@@ -2397,6 +2399,167 @@ test.describe.serial('S1-08: Joined Stage 1 journey — Enquiry -> Quote -> CDD 
       expect(JSON.stringify(matchingOutbox)).not.toMatch(/amlStatus|clientCddStatus/);
     } finally {
       await getGlobalTenantPostgresPoolManager().closeAllPools();
+    }
+  });
+});
+
+test.describe('S1-09a: Information barriers E2E journey', () => {
+  function buildSignedCookieForActor(
+    actor: ReturnType<typeof findActor>,
+    options: { readonly mfaVerified: boolean; readonly mappedRoles?: readonly string[] },
+  ) {
+    const nowMs = Date.now();
+    const mappedRoles = options.mappedRoles ? [...options.mappedRoles] : [...actor.mappedRoles];
+    const payload = {
+      personId: actor.personId,
+      tenantId: 'not-a-law-firm',
+      oid: actor.oid,
+      tid: '00000000-0000-4000-8000-000000000099',
+      sub: actor.personId,
+      email: actor.email,
+      displayName: actor.displayName,
+      mappedRoles,
+      entraRoles: [],
+      entraGroups: [],
+      mfaVerified: options.mfaVerified,
+      amr: options.mfaVerified ? ['pwd', 'mfa'] : ['pwd'],
+      authenticatedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + 8 * 60 * 60 * 1000).toISOString(),
+    };
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', E2E_TEST_AUTH_SECRET)
+      .update(encoded)
+      .digest('base64url');
+    return {
+      name: 'onesquared_entra_session',
+      value: `${encoded}.${sig}`,
+      domain: 'localhost',
+      path: '/',
+      expires: Math.floor((nowMs + 8 * 60 * 60 * 1000) / 1000),
+      httpOnly: true,
+      secure: false,
+      sameSite: 'Lax' as const,
+    };
+  }
+
+  test('fee_earner is refused /barriers; MFA risk_compliance creates matter barrier, sees /matters badge, admin sees masked count only, and lifts barrier cleanly', async ({
+    browser,
+  }) => {
+    const uniqueName = `E2E Harbour Conflict Screen ${Date.now().toString(36)}`;
+    const targetMatterId = 'M-000016';
+
+    // 1. Fee earner is refused /barriers and does not see the left-rail link
+    const feContext = await browser.newContext({
+      storageState: storageStatePathFor('fee_earner'),
+    });
+    const fePage = await feContext.newPage();
+    const feErrors = attachPageErrorCollector(fePage);
+    try {
+      await fePage.goto('/barriers');
+      await expect(fePage.getByTestId('barriers-access-denied')).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(fePage.getByTestId('new-barrier-button')).toHaveCount(0);
+      await expect(
+        fePage.locator('aside.left-rail a.rail-item[href="/barriers"]'),
+      ).toHaveCount(0);
+      expect(feErrors).toEqual([]);
+    } finally {
+      await feContext.close();
+    }
+
+    // 2. Risk & Compliance with MFA creates barrier, views /matters/[id] badge, checks Admin masked count, and lifts cleanly
+    const rcActor = findActor('risk_compliance');
+    const rcContext = await browser.newContext();
+    await rcContext.addCookies([
+      buildSignedCookieForActor(rcActor, { mfaVerified: true }),
+    ]);
+    const rcPage = await rcContext.newPage();
+    const rcErrors = attachPageErrorCollector(rcPage);
+
+    try {
+      await rcPage.goto('/barriers');
+      await expect(rcPage.getByTestId('new-barrier-button')).toBeVisible({
+        timeout: 15_000,
+      });
+      await rcPage.getByTestId('new-barrier-button').click();
+      await expect(rcPage.getByTestId('barrier-form-drawer')).toBeVisible();
+
+      await rcPage.locator('#barrier-name-input').fill(uniqueName);
+      await rcPage.locator('#barrier-approver-select').selectOption('P-000003');
+      await rcPage
+        .locator('#barrier-reason-input')
+        .fill('Automated Playwright conflict separation verification');
+      await rcPage
+        .getByLabel('Select a matter to protect')
+        .selectOption(targetMatterId);
+      await rcPage.getByRole('button', { name: 'Add matter', exact: true }).click();
+      await rcPage
+        .getByLabel('Add colleague to allow-list')
+        .selectOption('P-000001');
+      await rcPage.getByRole('button', { name: 'Allow', exact: true }).click();
+      // Current user (P-000003 Bethan Rees) is pre-added to the allow-list when opening the create drawer
+      await expect(
+        rcPage.getByRole('button', { name: 'Remove Bethan Rees from allow-list' }),
+      ).toBeVisible();
+
+      await rcPage
+        .getByRole('button', { name: 'Create information barrier', exact: true })
+        .click();
+
+      const createdCard = rcPage
+        .locator('[data-testid^="barrier-card-"]')
+        .filter({ hasText: uniqueName });
+      await expect(createdCard).toHaveCount(1, { timeout: 15_000 });
+      await expect(createdCard).toContainText('Active');
+      await expect(createdCard).toContainText('Bethan Rees');
+      const cardTestId = await createdCard.getAttribute('data-testid');
+      expect(cardTestId).toMatch(/^barrier-card-BAR-\d+$/);
+
+      // 3. Matter profile header shows the active Information barrier badge
+      await rcPage.goto(`/matters/${targetMatterId}`);
+      await expect(
+        rcPage.getByText('Information barrier', { exact: true }).first(),
+      ).toBeVisible({ timeout: 15_000 });
+
+      // 4. Admin sees masked active barrier count summary on /admin without confidential details
+      const adminContext = await browser.newContext({
+        storageState: storageStatePathFor('admin'),
+      });
+      const adminPage = await adminContext.newPage();
+      const adminErrors = attachPageErrorCollector(adminPage);
+      try {
+        await adminPage.goto('/admin');
+        const summary = adminPage.getByTestId('admin-active-barriers-summary');
+        await expect(summary).toBeVisible({ timeout: 15_000 });
+        await expect(summary).toContainText(/Active information barriers:\s*[1-9]\d*/);
+        await expect(adminPage.locator('body')).not.toContainText(uniqueName);
+        expect(adminErrors).toEqual([]);
+      } finally {
+        await adminContext.close();
+      }
+
+      // 5. Risk & Compliance lifts the barrier cleanly
+      await rcPage.goto('/barriers');
+      const cardOnReturn = rcPage.getByTestId(cardTestId!);
+      await expect(cardOnReturn).toBeVisible({ timeout: 15_000 });
+      await cardOnReturn.getByRole('button', { name: 'Lift barrier' }).click();
+      await expect(rcPage.getByTestId('barrier-lift-drawer')).toBeVisible();
+      await rcPage
+        .locator('#barrier-lift-reason-input')
+        .fill('Conflict cleared after Playwright E2E check');
+      await rcPage
+        .getByRole('button', { name: 'Confirm lift barrier', exact: true })
+        .click();
+
+      await expect(cardOnReturn).toContainText('Lifted', { timeout: 15_000 });
+      await expect(cardOnReturn).toContainText(
+        'Conflict cleared after Playwright E2E check',
+      );
+      expect(rcErrors).toEqual([]);
+    } finally {
+      await rcContext.close();
     }
   });
 });

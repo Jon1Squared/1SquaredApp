@@ -15,6 +15,7 @@ import {
   PERMISSION_REGISTRY,
   resolvePermissions,
   resolveTenantLocalDateAndHour,
+  TenantInformationBarrierRepository,
   TenantJobRunRepository,
   validateTenantRegistry,
   type TenantConfiguration,
@@ -53,6 +54,10 @@ import {
 import { buildKeyDateReminderIdempotencyKey } from '../../src/domain/keyDates';
 import { getDocumentRepository } from '../../src/server/documentGenerationServices';
 import { guardedAction, guardedJob } from '../../src/server/authorize';
+import {
+  createInformationBarrierRecord,
+  updateInformationBarrierRecord,
+} from '../../src/server/informationBarrierServices';
 import { runKeyDateReminderSchedulerAction } from '../../src/app/actions';
 import { runMigrateJobSweep, executeCliJobRunner } from '../../scripts/run-job';
 import {
@@ -1823,6 +1828,362 @@ describe('S0-19: Tenant-aware background job scheduler (ADR 0030)', () => {
         ).rejects.toThrow(/TENANT_REGISTRY_ERROR/);
       } finally {
         vi.unstubAllEnvs();
+      }
+    });
+
+    it('S1-09a (ADR 0044) Cases A-D & #35: key-date reminder recipients honor active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters, and barrier create/update deletes synced Outlook events', async () => {
+      await resetAllDemoData('P-000001', testDataResetContext());
+      const setupCtx = testTenantCtx('P-000038', {
+        roles: ['admin', 'managing_partner'],
+        mfaVerified: true,
+      });
+      await getJobRunRepository().clearTenantJobRuns(setupCtx);
+      const matterRepo = getMatterRepository();
+      const kdRepo = getKeyDateRepository();
+      const twRepo = getTaskWorkflowRepository();
+      const barrierRepo = new TenantInformationBarrierRepository();
+
+      try {
+        const matters = await matterRepo.listAllMattersUnfiltered<Matter>(setupCtx);
+        const baseMatter = matters.find((m) => !m.isStaffMatter)!;
+
+        const barrierMatterId = 'M-S109A-SCHED-B1';
+        const staffMatterId = 'M-S109A-SCHED-S1';
+        const calMatter1Id = 'M-S109A-SCHED-CAL1';
+        const calMatter2Id = 'M-S109A-SCHED-CAL2';
+
+        await matterRepo.putMatter(
+          setupCtx,
+          {
+            ...baseMatter,
+            id: barrierMatterId,
+            matterNumber: 'NLF-S109A-SC-B1',
+            title: 'S1-09a Scheduler Barrier Matter',
+            isStaffMatter: false,
+            hasEthicalWall: false,
+            responsiblePartnerId: 'P-000002',
+            supervisingPartnerId: 'P-000002',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000002'],
+            restrictedAccessUserIds: [],
+          },
+          { expectedRowVersion: null },
+        );
+        await matterRepo.putMatter(
+          setupCtx,
+          {
+            ...baseMatter,
+            id: staffMatterId,
+            matterNumber: 'NLF-S109A-SC-S1',
+            title: 'S1-09a Scheduler Staff Matter',
+            isStaffMatter: true,
+            hasEthicalWall: false,
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000001',
+            teamMemberIds: ['P-000001'],
+            restrictedAccessUserIds: ['P-000001'],
+          },
+          { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+        );
+        for (const [mId, num] of [
+          [calMatter1Id, 'NLF-S109A-SC-C1'],
+          [calMatter2Id, 'NLF-S109A-SC-C2'],
+        ] as const) {
+          await matterRepo.putMatter(
+            setupCtx,
+            {
+              ...baseMatter,
+              id: mId,
+              matterNumber: num,
+              title: `S1-09a Calendar Sync Matter ${mId}`,
+              isStaffMatter: false,
+              hasEthicalWall: false,
+              responsiblePartnerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              leadFeeEarnerId: 'P-000001',
+              teamMemberIds: ['P-000001'],
+              restrictedAccessUserIds: [],
+            },
+            { expectedRowVersion: null },
+          );
+        }
+
+        // Overlapping barriers on barrierMatterId: B1 allow P-000001 + P-000002; B2 deny P-000002
+        await barrierRepo.withTenantTransaction(setupCtx, async (tx) => {
+          await barrierRepo.createBarrierInTx(tx, setupCtx, {
+            name: 'S1-09a Scheduler Allow B1',
+            reason: 'Cases A-C allow P-000001 and P-000002',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000038',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'allow' },
+            ],
+          });
+          await barrierRepo.createBarrierInTx(tx, setupCtx, {
+            name: 'S1-09a Scheduler Deny B2',
+            reason: 'Case C deny P-000002',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000038',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+          });
+        });
+
+        const makeDueKd = (
+          id: string,
+          matterId: string,
+          title: string,
+          responsiblePersonIds: string[],
+        ): KeyDate => ({
+          id,
+          matterId,
+          keyDateTypeId: 'limitation',
+          category: 'limitation',
+          title,
+          dueDate: '2027-10-15',
+          isCritical: true,
+          status: 'confirmed',
+          source: 'manual',
+          teamId: 'TM-000001',
+          responsiblePersonIds,
+          verification: { required: false },
+          createdById: 'P-000001',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedById: 'P-000001',
+          updatedAt: '2027-01-01T00:00:00.000Z',
+          version: 1,
+        });
+
+        const notifMatchesKd = (n: NotificationItem, kd: KeyDate) =>
+          n.title.includes(kd.title) ||
+          n.detail.includes(kd.title) ||
+          n.recordId === kd.id;
+
+        const kdBarrier = makeDueKd(
+          'KD-S109A-SC-BARRIER',
+          barrierMatterId,
+          'S1-09a Barriered Reminder Secret',
+          ['P-000006', 'P-000003', 'P-000002', 'P-000001'],
+        );
+        const kdStaffPre = makeDueKd(
+          'KD-S109A-SC-STAFF-PRE',
+          staffMatterId,
+          'S1-09a Staff Pre-Barrier Reminder',
+          ['P-000006', 'P-000003', 'P-000001'],
+        );
+        const p1Ctx = testTenantCtx('P-000001', {
+          roles: ['admin', 'managing_partner'],
+          mfaVerified: true,
+        });
+        await kdRepo.putKeyDate(p1Ctx, kdBarrier, { expectedVersion: null });
+        await kdRepo.putKeyDate(p1Ctx, kdStaffPre, { expectedVersion: null });
+
+        const registry = validateTenantRegistry({
+          schemaVersion: '1.0.0',
+          environment: 'test',
+          hostingMode: 'multi_tenant',
+          tenants: [makeTestRegistryEntry()],
+        });
+
+        // Unlisted admin/managing_partner P-000038 manual trigger skips barriered/staff matters they cannot access
+        const unlistedManualRes = await withFakeClock('2027-10-15T10:00:00.000Z', async () =>
+          runAsTestActor(
+            'P-000038',
+            () =>
+              runKeyDateReminderSchedulerRecord({
+                tenantCtx: setupCtx,
+                byId: 'P-000038',
+                mfaVerified: true,
+              }),
+            { roles: ['admin', 'managing_partner'], mfaVerified: true },
+          ),
+        );
+        expect(unlistedManualRes.ok).toBe(true);
+        const tasksAfterUnlistedManual = await twRepo.listAllTasksUnfiltered<Task>(setupCtx);
+        expect(
+          tasksAfterUnlistedManual.some(
+            (t) =>
+              t.idempotencyKey ===
+                buildKeyDateReminderIdempotencyKey(kdBarrier.id, setupCtx.tenantId) ||
+              t.idempotencyKey ===
+                buildKeyDateReminderIdempotencyKey(kdStaffPre.id, setupCtx.tenantId),
+          ),
+        ).toBe(false);
+
+        await getJobRunRepository().clearTenantJobRuns(setupCtx);
+        const runScheduledReminders = () =>
+          withFakeClock('2027-10-15T01:10:00.000Z', async () =>
+            runScheduledKeyDateRemindersJobSweep({ registry }),
+          );
+
+        const schedPre = await runScheduledReminders();
+        expect(schedPre.exitCode).toBe(0);
+        expect(schedPre.succeededTenants).toEqual(['not-a-law-firm']);
+
+        const allTasksPre = await twRepo.listAllTasksUnfiltered<Task>(setupCtx);
+        const allNotifsPre = await twRepo.listAllNotificationsUnfiltered<NotificationItem>(setupCtx);
+
+        // Barriered matter reminder: ONLY P-000001 gets task + notification; P-000006 (A), P-000003 (B), P-000002 (C) get zero
+        const barrierTaskPre = allTasksPre.find(
+          (t) => t.idempotencyKey === buildKeyDateReminderIdempotencyKey(kdBarrier.id, setupCtx.tenantId),
+        );
+        expect(barrierTaskPre).toBeDefined();
+        expect(barrierTaskPre?.assignedPersonIds ?? []).toEqual(['P-000001']);
+        for (const blockedPid of ['P-000006', 'P-000003', 'P-000002']) {
+          expect(
+            allNotifsPre.filter(
+              (n) => n.recipientId === blockedPid && notifMatchesKd(n, kdBarrier),
+            ),
+          ).toHaveLength(0);
+        }
+
+        // Case D pre-barrier: pure HR staffMatter includes BOTH P-000001 AND P-000003 (matter:restricted:access), excludes P-000006
+        const staffTaskPre = allTasksPre.find(
+          (t) => t.idempotencyKey === buildKeyDateReminderIdempotencyKey(kdStaffPre.id, setupCtx.tenantId),
+        );
+        expect(staffTaskPre).toBeDefined();
+        expect((staffTaskPre?.assignedPersonIds ?? []).slice().sort()).toEqual(['P-000001', 'P-000003']);
+        expect(
+          allNotifsPre.some(
+            (n) => n.recipientId === 'P-000003' && notifMatchesKd(n, kdStaffPre),
+          ),
+        ).toBe(true);
+        expect(
+          allNotifsPre.some(
+            (n) => n.recipientId === 'P-000006' && notifMatchesKd(n, kdStaffPre),
+          ),
+        ).toBe(false);
+
+        // #35 Outlook Calendar sync external event deletion on barrier creation & update + Case D post-barrier reminder exclusion
+        const kdCal1 = makeDueKd('KD-S109A-SC-CAL1', calMatter1Id, 'S1-09a Cal1 Key Date', ['P-000001']);
+        const kdCal2 = makeDueKd('KD-S109A-SC-CAL2', calMatter2Id, 'S1-09a Cal2 Key Date', ['P-000001']);
+        await kdRepo.putKeyDate(p1Ctx, kdCal1, { expectedVersion: null });
+        await kdRepo.putKeyDate(p1Ctx, kdCal2, { expectedVersion: null });
+        await kdRepo.putCalendarSync(p1Ctx, {
+          keyDateId: kdCal1.id,
+          state: 'synced',
+          externalEvents: [{ target: 'person:P-000001', eventId: 'evt-s109a-cal1' }],
+          attempts: 1,
+          lastSyncedAt: '2027-01-02T00:00:00.000Z',
+        });
+        await kdRepo.putCalendarSync(p1Ctx, {
+          keyDateId: kdCal2.id,
+          state: 'synced',
+          externalEvents: [{ target: 'person:P-000001', eventId: 'evt-s109a-cal2' }],
+          attempts: 1,
+          lastSyncedAt: '2027-01-02T00:00:00.000Z',
+        });
+
+        const deleteCalls: Array<{ target: string; eventId: string }> = [];
+        const calendarAdapter = {
+          credentialSource: 'managed_identity' as const,
+          isConfigured: true,
+          upsertEvent: vi.fn(async ({ target }: { target: string }) => ({ eventId: `evt-up-${target}` })),
+          deleteEvent: vi.fn(async (input: { target: string; eventId: string }) => {
+            deleteCalls.push(input);
+          }),
+        };
+
+        // Place active barrier B3 on staffMatterId & calMatter1Id via service (with approver P-000049 Rita Risk)
+        const createBarrierRes = await runAsTestActor(
+          'P-000038',
+          () =>
+            createInformationBarrierRecord(
+              {
+                name: 'S1-09a Scheduler Barrier B3 + Cal1',
+                reason: 'Case D and #35 Outlook calendar cleanup',
+                approvedByPersonId: 'P-000049',
+                targets: [
+                  { targetType: 'matter', targetId: staffMatterId },
+                  { targetType: 'matter', targetId: calMatter1Id },
+                ],
+                principals: [{ personId: 'P-000001', effect: 'allow' }],
+              },
+              'P-000038',
+              { tenantCtx: setupCtx, calendarAdapter },
+            ),
+          { roles: ['managing_partner'], mfaVerified: true },
+        );
+        expect(createBarrierRes.ok).toBe(true);
+        if (!createBarrierRes.ok) return;
+
+        expect(deleteCalls).toContainEqual({
+          target: 'person:P-000001',
+          eventId: 'evt-s109a-cal1',
+        });
+        const cal1AfterCreate = await kdRepo.getCalendarSync(p1Ctx, kdCal1.id, 'P-000001');
+        expect(cal1AfterCreate?.state).toBe('disabled');
+        expect(cal1AfterCreate?.externalEvents).toEqual([]);
+
+        // Updating barrier to add calMatter2Id also deletes synced Outlook events on calMatter2Id
+        const updateBarrierRes = await runAsTestActor(
+          'P-000038',
+          () =>
+            updateInformationBarrierRecord(
+              {
+                barrierId: createBarrierRes.barrier.id,
+                expectedRowVersion: createBarrierRes.barrier.rowVersion,
+                name: createBarrierRes.barrier.name,
+                reason: createBarrierRes.barrier.reason,
+                approvedByPersonId: 'P-000049',
+                targets: [
+                  { targetType: 'matter', targetId: staffMatterId },
+                  { targetType: 'matter', targetId: calMatter1Id },
+                  { targetType: 'matter', targetId: calMatter2Id },
+                ],
+                principals: [{ personId: 'P-000001', effect: 'allow' }],
+              },
+              'P-000038',
+              { tenantCtx: setupCtx, calendarAdapter },
+            ),
+          { roles: ['managing_partner'], mfaVerified: true },
+        );
+        expect(updateBarrierRes.ok).toBe(true);
+        expect(deleteCalls).toContainEqual({
+          target: 'person:P-000001',
+          eventId: 'evt-s109a-cal2',
+        });
+        const cal2AfterUpdate = await kdRepo.getCalendarSync(p1Ctx, kdCal2.id, 'P-000001');
+        expect(cal2AfterUpdate?.state).toBe('disabled');
+        expect(cal2AfterUpdate?.externalEvents).toEqual([]);
+
+        // Now place a second due key date on staffMatterId and run reminders -> P-000003 is NOW excluded (Case D post-barrier)!
+        const kdStaffPost = makeDueKd(
+          'KD-S109A-SC-STAFF-POST',
+          staffMatterId,
+          'S1-09a Staff Post-Barrier Reminder',
+          ['P-000006', 'P-000003', 'P-000001'],
+        );
+        await kdRepo.putKeyDate(p1Ctx, kdStaffPost, { expectedVersion: null });
+        await getJobRunRepository().clearTenantJobRuns(setupCtx);
+        const schedPost = await runScheduledReminders();
+        expect(schedPost.exitCode).toBe(0);
+        expect(schedPost.succeededTenants).toEqual(['not-a-law-firm']);
+
+        const allTasksPost = await twRepo.listAllTasksUnfiltered<Task>(setupCtx);
+        const allNotifsPost = await twRepo.listAllNotificationsUnfiltered<NotificationItem>(setupCtx);
+        const staffTaskPost = allTasksPost.find(
+          (t) => t.idempotencyKey === buildKeyDateReminderIdempotencyKey(kdStaffPost.id, setupCtx.tenantId),
+        );
+        expect(staffTaskPost).toBeDefined();
+        expect(staffTaskPost?.assignedPersonIds ?? []).toEqual(['P-000001']);
+        expect(
+          allNotifsPost.filter(
+            (n) => n.recipientId === 'P-000003' && notifMatchesKd(n, kdStaffPost),
+          ),
+        ).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+        await barrierRepo.clearTenantData(setupCtx).catch(() => undefined);
+        await resetAllDemoData('P-000001', testDataResetContext());
       }
     });
   });

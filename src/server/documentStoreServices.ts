@@ -810,17 +810,23 @@ export async function ensureMatterDocumentStoreProvisioned(
   jobs: DocumentLifecycleJobRecord[];
 }> {
   const baseCfg = getActiveTenantConfiguration();
-  const { ctx, store, people, organisations } = await buildTenantContextForUser(
-    userId,
-    undefined,
-    baseCfg,
-    options,
-  );
+  const { ctx, store, user, grantedPermissions, people } =
+    await buildTenantContextForUser(userId, undefined, baseCfg, options);
   const repo = getRepositorySingleton();
   const config = await loadActiveDocumentTenantConfig(ctx, repo);
   const deps = buildLifecycleDependencies(ctx, store, config, people);
 
-  const matter = await getMatterRepository().getMatterById<Matter>(ctx, matterId);
+  const hasRestrictedMatterAccess = grantedPermissions.includes(
+    'matter:restricted:access',
+  );
+  const matter = await getMatterRepository().getMatterById<Matter>(
+    ctx,
+    matterId,
+    {
+      viewerId: user.id,
+      hasRestrictedMatterAccess,
+    },
+  );
   if (!matter) {
     throw new Error(`Matter "${matterId}" not found.`);
   }

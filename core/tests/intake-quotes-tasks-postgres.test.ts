@@ -6,11 +6,13 @@ import {
   getActiveTenantTransactionState,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
   TenantPartyRepository,
   TenantPostgresPoolManager,
+  TenantRegisterRepository,
   TenantSearchRepository,
   TenantTaskWorkflowRepository,
   type TenantContext,
@@ -3065,6 +3067,355 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
       setActiveTenantConfigForTesting(null);
       setTestEntraSessionOverride(null);
       await getJobRunRepository().clearTenantJobRuns(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000001', testDataResetContext());
+    }
+  });
+
+  it('S1-09a (ADR 0044) Cases A-D: Enquiries, Quotes, Tasks, and Sign-offs enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const adminCtx = makeTenantCtx('not-a-law-firm', 'P-000001');
+    const matterRepo = getMatterRepository();
+    const iqRepo = getIntakeQuoteRepository();
+    const twRepo = getTaskWorkflowRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    try {
+      const baseMatter = structuredClone(
+        loadCommittedSeedStore().matters.find((m) => !m.isStaffMatter)!,
+      );
+      const barrierMatterId = 'M-S109A-IQT-B1';
+      const staffMatterId = 'M-S109A-IQT-S1';
+
+      await matterRepo.putMatter(
+        adminCtx,
+        {
+          ...baseMatter,
+          id: barrierMatterId,
+          matterNumber: 'NLF-S109A-IQT-B1',
+          title: 'S1-09a IQT Barrier Matter',
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000002',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000002',
+          teamMemberIds: ['P-000002'],
+          restrictedAccessUserIds: [],
+        },
+        { expectedRowVersion: null },
+      );
+      await matterRepo.putMatter(
+        adminCtx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109A-IQT-S1',
+          title: 'S1-09a IQT Staff Matter',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      const enqTemplate = structuredClone(loadCommittedSeedStore().enquiries[0]!);
+      const barrierEnqId = 'ENQ-S109A-IQT-B1';
+      const staffEnqId = 'ENQ-S109A-IQT-S1';
+      await iqRepo.putEnquiry(adminCtx, {
+        ...enqTemplate,
+        id: barrierEnqId,
+        convertedMatterId: barrierMatterId,
+        createdById: 'P-000002',
+        assignedToId: 'P-000002',
+        status: 'Converted',
+      });
+      await iqRepo.putEnquiry(adminCtx, {
+        ...enqTemplate,
+        id: staffEnqId,
+        convertedMatterId: staffMatterId,
+        createdById: 'P-000001',
+        assignedToId: 'P-000001',
+        status: 'Converted',
+      });
+
+      const quoteTemplate = structuredClone(loadCommittedSeedStore().quotes[0]!);
+      const barrierQuoteId = 'QTE-S109A-IQT-B1';
+      const staffQuoteId = 'QTE-S109A-IQT-S1';
+      await iqRepo.putQuote(adminCtx, {
+        ...quoteTemplate,
+        id: barrierQuoteId,
+        status: 'Converted',
+        convertedMatterId: barrierMatterId,
+        linkedEnquiryId: barrierEnqId,
+        feeEarnerId: 'P-000002',
+        createdById: 'P-000002',
+      });
+      await iqRepo.putQuote(adminCtx, {
+        ...quoteTemplate,
+        id: staffQuoteId,
+        status: 'Converted',
+        convertedMatterId: staffMatterId,
+        linkedEnquiryId: staffEnqId,
+        feeEarnerId: 'P-000001',
+        createdById: 'P-000001',
+      });
+
+      const taskTemplate = structuredClone(loadCommittedSeedStore().tasks[0]!);
+      const barrierTaskId = 'TSK-S109A-IQT-B1';
+      const staffTaskId = 'TSK-S109A-IQT-S1';
+      const baseTask: TenantTaskRecord = {
+        ...taskTemplate,
+        id: barrierTaskId,
+        reference: 'TSK-S109A-B1',
+        title: 'S1-09a Barrier Task',
+        taskTypeId: 'task_type.general',
+        priorityId: 'task_priority.normal',
+        status: 'To do',
+        dueAt: '2026-12-20',
+        assignedPersonId: 'P-000002',
+        assignedTeamId: 'TM-000001',
+        linkedRecords: [{ recordType: 'matter', recordId: barrierMatterId }],
+        createdById: 'P-000002',
+        updatedById: 'P-000002',
+        createdAt: '2026-11-15T10:00:00.000Z',
+        updatedAt: '2026-11-15T10:00:00.000Z',
+      };
+      await twRepo.putTask(adminCtx, baseTask);
+      await twRepo.putTask(adminCtx, {
+        ...baseTask,
+        id: staffTaskId,
+        reference: 'TSK-S109A-S1',
+        title: 'S1-09a Staff Task',
+        assignedPersonId: 'P-000001',
+        linkedRecords: [{ recordType: 'matter', recordId: staffMatterId }],
+        createdById: 'P-000001',
+        updatedById: 'P-000001',
+      });
+
+      const regRepo = new TenantRegisterRepository();
+
+      const barrierSoId = 'SO-S109A-IQT-B1';
+      const staffSoId = 'SO-S109A-IQT-S1';
+      await twRepo.putSignOffs(adminCtx, [
+        {
+          id: barrierSoId,
+          kind: 'bill_request',
+          title: 'S1-09a Barrier Sign-off',
+          summary: 'Barriered matter sign-off',
+          matterId: barrierMatterId,
+          requestedById: 'P-000038',
+          requestedAt: '2026-11-15T10:00:00.000Z',
+          approverRole: 'partner',
+          status: 'pending',
+        },
+        {
+          id: staffSoId,
+          kind: 'bill_request',
+          title: 'S1-09a Staff Sign-off',
+          summary: 'Staff matter sign-off',
+          matterId: staffMatterId,
+          requestedById: 'P-000038',
+          requestedAt: '2026-11-15T10:00:00.000Z',
+          approverRole: 'partner',
+          status: 'pending',
+        },
+      ]);
+      await regRepo.createRegisterRecord(adminCtx, {
+        id: barrierSoId,
+        registerTypeKey: 'sign_off',
+        reference: barrierSoId,
+        title: 'S1-09a Barrier Sign-off',
+        status: 'pending_approval',
+        matterId: barrierMatterId,
+        ownerId: 'P-000038',
+        assignedApproverId: null,
+        fieldValues: {
+          signOffKind: 'write_off',
+          matterNumber: 'NLF-S109A-IQT-B1',
+        },
+        createdById: 'P-000038',
+      });
+      await regRepo.createRegisterRecord(adminCtx, {
+        id: staffSoId,
+        registerTypeKey: 'sign_off',
+        reference: staffSoId,
+        title: 'S1-09a Staff Sign-off',
+        status: 'pending_approval',
+        matterId: staffMatterId,
+        ownerId: 'P-000038',
+        assignedApproverId: null,
+        fieldValues: {
+          signOffKind: 'write_off',
+          matterNumber: 'NLF-S109A-IQT-S1',
+        },
+        createdById: 'P-000038',
+      });
+
+      await barrierRepo.withTenantTransaction(adminCtx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09a IQT Allow B1',
+          reason: 'Allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09a IQT Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: barrierMatterId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const inspectSurface = async (
+        viewerId: string,
+        roles: string[],
+        hasRestrictedMatterAccess: boolean,
+        targetKind: 'barrier' | 'staff',
+      ) => {
+        const mId = targetKind === 'barrier' ? barrierMatterId : staffMatterId;
+        const eId = targetKind === 'barrier' ? barrierEnqId : staffEnqId;
+        const qId = targetKind === 'barrier' ? barrierQuoteId : staffQuoteId;
+        const tId = targetKind === 'barrier' ? barrierTaskId : staffTaskId;
+        const soId = targetKind === 'barrier' ? barrierSoId : staffSoId;
+
+        const vCtx = makeTenantCtx('not-a-law-firm', viewerId, roles);
+        const session = makeActorSession(viewerId, roles);
+        setTestEntraSessionOverride(session.verifiedSession);
+
+        const [
+          enqs,
+          enqById,
+          quotes,
+          quoteById,
+          tasks,
+          taskById,
+          hiddenTaskIds,
+          signOffs,
+          soById,
+          snap,
+          soAction,
+          taskCreate,
+        ] = await Promise.all([
+          iqRepo.listVisibleEnquiries(vCtx, viewerId, { hasRestrictedMatterAccess }),
+          iqRepo.getEnquiryById(vCtx, eId, { viewerId, hasRestrictedMatterAccess }),
+          iqRepo.listVisibleQuotes(vCtx, viewerId, { hasRestrictedMatterAccess }),
+          iqRepo.getQuoteById(vCtx, qId, { viewerId, hasRestrictedMatterAccess }),
+          twRepo.listVisibleTasks(vCtx, viewerId, { hasRestrictedMatterAccess }),
+          twRepo.getTaskById(vCtx, tId, { viewerId, hasRestrictedMatterAccess }),
+          twRepo.listHiddenTaskIds(vCtx, viewerId, { hasRestrictedMatterAccess }),
+          twRepo.listVisibleSignOffs(vCtx, viewerId, { hasRestrictedMatterAccess }),
+          twRepo.getSignOffById(vCtx, soId, { viewerId, hasRestrictedMatterAccess }),
+          runWithActiveActorSession(session, () => getAppSnapshot(viewerId)),
+          runWithActiveActorSession(session, () => discussSignOff(soId, 'Check note', viewerId)),
+          runWithActiveActorSession(session, () =>
+            saveTaskRecord(
+              {
+                title: `Probe ${viewerId} ${targetKind}`,
+                dueAt: '2026-12-22',
+                assignedPersonId: viewerId,
+                assignedTeamId: 'TM-000001',
+                linkedRecords: [{ recordType: 'matter', recordId: mId }],
+              },
+              viewerId,
+            ),
+          ),
+        ]);
+
+        return {
+          allVisible:
+            enqs.some((e) => e.id === eId) &&
+            enqById !== null &&
+            quotes.some((q) => q.id === qId) &&
+            quoteById !== null &&
+            tasks.some((t) => t.id === tId) &&
+            taskById !== null &&
+            !hiddenTaskIds.includes(tId) &&
+            signOffs.some((s) => s.id === soId) &&
+            soById !== null &&
+            snap.enquiries.some((e) => e.id === eId) &&
+            snap.quotes.some((q) => q.id === qId) &&
+            snap.tasks.some((t) => t.id === tId) &&
+            snap.signOffs.some((s) => s.id === soId),
+          allHidden:
+            !enqs.some((e) => e.id === eId) &&
+            enqById === null &&
+            !quotes.some((q) => q.id === qId) &&
+            quoteById === null &&
+            !tasks.some((t) => t.id === tId) &&
+            taskById === null &&
+            hiddenTaskIds.includes(tId) &&
+            !signOffs.some((s) => s.id === soId) &&
+            soById === null &&
+            !snap.enquiries.some((e) => e.id === eId) &&
+            !snap.quotes.some((q) => q.id === qId) &&
+            !snap.tasks.some((t) => t.id === tId) &&
+            !snap.signOffs.some((s) => s.id === soId) &&
+            isActionDenied(soAction) &&
+            isActionDenied(taskCreate),
+          soAction,
+          taskCreate,
+        };
+      };
+
+      // Positive control: B1 allow P-000001 sees all four surfaces on barrierMatter and staffMatter
+      const p1B = await inspectSurface('P-000001', ['partner', 'fee_earner'], false, 'barrier');
+      expect(p1B.allVisible).toBe(true);
+      expect(isActionDenied(p1B.soAction)).toBe(false);
+      expect(isActionDenied(p1B.taskCreate)).toBe(false);
+
+      // Case A: unlisted fee earner P-000006
+      const p6B = await inspectSurface('P-000006', ['fee_earner'], false, 'barrier');
+      expect(p6B.allHidden).toBe(true);
+      const p6S = await inspectSurface('P-000006', ['fee_earner'], false, 'staff');
+      expect(p6S.allHidden).toBe(true);
+
+      // Case B & Case D (pre-barrier): P-000003 (risk_compliance + partner for signOff)
+      // blocked on barrierMatter (Case B), visible on pure HR staffMatter (Case D)
+      const p3B = await inspectSurface('P-000003', ['risk_compliance', 'partner'], true, 'barrier');
+      expect(p3B.allHidden).toBe(true);
+      const p3SPre = await inspectSurface('P-000003', ['risk_compliance', 'partner'], true, 'staff');
+      expect(p3SPre.allVisible).toBe(true);
+      expect(isActionDenied(p3SPre.soAction)).toBe(false);
+
+      // Case C: P-000002 (B1 allow + B2 deny) -> blocked across all four surfaces + write actions
+      const p2B = await inspectSurface('P-000002', ['partner', 'fee_earner'], false, 'barrier');
+      expect(p2B.allHidden).toBe(true);
+
+      // Case D (post-barrier): place active barrier B3 (allow P-000001) on staffMatter
+      await barrierRepo.withTenantTransaction(adminCtx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09a IQT Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      const p3SPost = await inspectSurface('P-000003', ['risk_compliance', 'partner'], true, 'staff');
+      expect(p3SPost.allHidden).toBe(true);
+      const p1SPost = await inspectSurface('P-000001', ['partner', 'fee_earner'], false, 'staff');
+      expect(p1SPost.allVisible).toBe(true);
+    } finally {
+      setTestEntraSessionOverride(null);
+      await barrierRepo.clearTenantData(adminCtx).catch(() => undefined);
       await resetAllDemoData('P-000001', testDataResetContext());
     }
   });
