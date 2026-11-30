@@ -1096,4 +1096,304 @@ describe('S0-06: POST /api/matters/extract permissions, tenant settings, B10, an
       await barrierRepo.clearTenantData(ctx).catch(() => undefined);
     }
   });
+
+  it('S1-09b (ADR 0044) Cases A-D (#45): POST /api/matters/extract hides barriered client people/organisations and client-linked enquiry contacts while preserving Case D staff matters', async () => {
+    const ctx = testDataResetContext();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const intakeRepo = getIntakeQuoteRepository();
+    const matterRepo = getMatterRepository();
+    const partyRepo = getPartyRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    try {
+      const store = loadCommittedSeedStore();
+      const baseMatter = structuredClone(store.matters.find((m) => !m.isStaffMatter)!);
+      const baseEnq = structuredClone(
+        (await intakeRepo.listAllEnquiriesUnfiltered(ctx))[0]!,
+      );
+      const baseExtPerson = structuredClone(store.people.find((p) => !p.isEmployee)!);
+      const baseOrg = structuredClone(store.organisations[0]!);
+
+      const orgBarrier = {
+        ...baseOrg,
+        id: 'O-S109B-EXT-O1',
+        legalName: 'Harbour Wall Holdings Ltd',
+        companyNumber: '88776655',
+        mergedIntoId: null,
+      };
+      await partyRepo.putOrganisation(ctx, orgBarrier);
+
+      const staffMatterId = 'M-S109B-EXT-S1';
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'EXT-S109B-S1',
+          title: 'S1-09b Extract Staff Matter',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      const enqClientBarrier = {
+        ...baseEnq,
+        id: 'ENQ-S109B-EXT-C1',
+        reference: 'ENQ-S109B-C1',
+        status: 'New' as const,
+        createdById: 'P-000001',
+        takenById: 'P-000001',
+        assignedToId: 'P-000001',
+        convertedMatterId: null,
+        linkedOrganisationId: orgBarrier.id,
+        firstName: 'Rhys',
+        lastName: 'ClientEnqContact',
+      };
+      const enqStaff = {
+        ...baseEnq,
+        id: 'ENQ-S109B-EXT-S1',
+        reference: 'ENQ-S109B-S1',
+        status: 'Converted' as const,
+        createdById: 'P-000001',
+        takenById: 'P-000001',
+        assignedToId: 'P-000001',
+        convertedMatterId: staffMatterId,
+        firstName: 'Tamsin',
+        lastName: 'StaffContact109b',
+      };
+      await intakeRepo.putEnquiries(ctx, [enqClientBarrier, enqStaff]);
+
+      const personBarrier = {
+        ...baseExtPerson,
+        id: 'P-S109B-EXT-P1',
+        firstName: 'Nia',
+        surname: 'DirectBarrierPerson',
+        isEmployee: false,
+        emails: [
+          {
+            id: 'em-s109b-ext-p1',
+            address: 'nia.directbarrier@example.test',
+            typeId: 'email_type.personal',
+            isPrimary: true,
+          },
+        ],
+      };
+      const personFromClientEnq = {
+        ...baseExtPerson,
+        id: 'P-S109B-EXT-C1',
+        firstName: 'Rhys',
+        surname: 'ClientEnqContact',
+        isEmployee: false,
+        createdFromEnquiryId: enqClientBarrier.id,
+        emails: [
+          {
+            id: 'em-s109b-ext-c1',
+            address: 'rhys.clientenq@example.test',
+            typeId: 'email_type.personal',
+            isPrimary: true,
+          },
+        ],
+      };
+      const personStaff = {
+        ...baseExtPerson,
+        id: 'P-S109B-EXT-S1',
+        firstName: 'Tamsin',
+        surname: 'StaffContact109b',
+        isEmployee: false,
+        createdFromEnquiryId: enqStaff.id,
+        emails: [
+          {
+            id: 'em-s109b-ext-s1',
+            address: 'tamsin.staffcontact@example.test',
+            typeId: 'email_type.personal',
+            isPrimary: true,
+          },
+        ],
+      };
+      await partyRepo.putPerson(ctx, personBarrier);
+      await partyRepo.putPerson(ctx, personFromClientEnq);
+      await partyRepo.putPerson(ctx, personStaff);
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b Extract Client Wall B1',
+          reason: 'Cases A-C allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: personBarrier.id },
+            { targetType: 'organisation', targetId: orgBarrier.id },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b Extract Client Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: personBarrier.id },
+            { targetType: 'organisation', targetId: orgBarrier.id },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      globalThis.fetch = mockAnthropicSuccessResponse({
+        client: {
+          type: 'Company',
+          name: { value: 'Harbour Wall Holdings Ltd', source: ['instruction.eml'] },
+          company_number: { value: '88776655', source: ['instruction.eml'] },
+          instructing_contact: {
+            name: 'Rhys ClientEnqContact',
+            email: 'rhys.clientenq@example.test',
+            source: ['instruction.eml'],
+          },
+        },
+        matters: [
+          {
+            matter_ref: 'Matter B',
+            title: { value: 'Client Barrier Extraction Check', source: ['instruction.eml'] },
+            work_type: 'Dispute resolution',
+            sub_type: 'Contract dispute',
+            description: { value: 'Client barrier extraction check', source: ['instruction.eml'] },
+            other_parties_for_conflict_check: [
+              {
+                name: 'Nia DirectBarrierPerson',
+                entity_type: 'person',
+                role: 'Counterparty',
+                relationship_code: 'OP',
+                source: ['instruction.eml'],
+              },
+              {
+                name: 'Tamsin StaffContact109b',
+                entity_type: 'person',
+                role: 'Witness',
+                relationship_code: 'WT',
+                source: ['instruction.eml'],
+              },
+            ],
+          },
+        ],
+      }) as unknown as typeof fetch;
+
+      const extractAs = async (
+        personId: string,
+        roles: readonly string[],
+        email: string,
+        displayName: string,
+      ) => {
+        clearMatterExtractionCacheForTesting();
+        setTestEntraSessionOverride({
+          ...FEE_EARNER_SESSION,
+          personId,
+          oid: `00000000-0000-4000-8000-${personId.replace(/\D/g, '').padStart(12, '0')}`,
+          sub: personId,
+          email,
+          displayName,
+          entraRoles: [...roles],
+          mappedRoles: [...roles],
+        });
+        const res = await matterExtractPost(
+          buildExtractRequest(
+            `S1-09b check ${personId}: Harbour Wall Holdings Ltd (88776655), Rhys ClientEnqContact, Nia DirectBarrierPerson, Tamsin StaffContact109b.`,
+          ),
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          people: Array<{ id: string }>;
+          organisations?: Array<{ id: string }>;
+          extraction: {
+            client?: { matchedRecordId?: string };
+            instructingContact?: { matchedRecordId?: string };
+            otherParties?: Array<{ name: string; matchedRecordId?: string }>;
+            matters?: Array<{ otherParties?: Array<{ name: string; matchedRecordId?: string }> }>;
+          };
+        };
+        const matchedIds = new Set<string>([
+          ...body.people.map((p) => p.id),
+          ...(body.organisations ?? []).map((o) => o.id),
+          ...(body.extraction.client?.matchedRecordId ? [body.extraction.client.matchedRecordId] : []),
+          ...(body.extraction.instructingContact?.matchedRecordId
+            ? [body.extraction.instructingContact.matchedRecordId]
+            : []),
+          ...(body.extraction.otherParties ?? [])
+            .map((pt) => pt.matchedRecordId)
+            .filter((id): id is string => Boolean(id)),
+          ...(body.extraction.matters ?? [])
+            .flatMap((m) => m.otherParties ?? [])
+            .map((pt) => pt.matchedRecordId)
+            .filter((id): id is string => Boolean(id)),
+        ]);
+        return { matchedIds, raw: JSON.stringify(body) };
+      };
+
+      // Positive control: P-000001 matches direct person, direct org, client-linked enquiry contact, and staff matter contact
+      const p1Res = await extractAs('P-000001', ['partner'], 'rhian.morgan@notalawfirm.example', 'Rhian Morgan');
+      expect(p1Res.matchedIds.has(personBarrier.id)).toBe(true);
+      expect(p1Res.matchedIds.has(orgBarrier.id)).toBe(true);
+      expect(p1Res.matchedIds.has(personFromClientEnq.id)).toBe(true);
+      expect(p1Res.matchedIds.has(personStaff.id)).toBe(true);
+
+      // Cases A (P-000006), B (P-000003 matter:restricted:access), C (P-000002 deny): zero barriered person/org/enquiry matches leaked
+      for (const [uid, roles, email, name] of [
+        ['P-000006', ['fee_earner'], 'owain.jenkins@notalawfirm.example', 'Owain Jenkins'],
+        ['P-000003', ['risk_compliance', 'partner'], 'bethan.rees@notalawfirm.example', 'Bethan Rees'],
+        ['P-000002', ['fee_earner'], 'dafydd.evans@notalawfirm.example', 'Dafydd Evans'],
+      ] as Array<[string, readonly string[], string, string]>) {
+        const res = await extractAs(uid, roles, email, name);
+        expect(res.matchedIds.has(personBarrier.id)).toBe(false);
+        expect(res.matchedIds.has(orgBarrier.id)).toBe(false);
+        expect(res.matchedIds.has(personFromClientEnq.id)).toBe(false);
+        expect(res.raw).not.toContain(personBarrier.id);
+        expect(res.raw).not.toContain(orgBarrier.id);
+        expect(res.raw).not.toContain(personFromClientEnq.id);
+        if (uid === 'P-000003') {
+          expect(res.matchedIds.has(personStaff.id)).toBe(true);
+        } else if (uid === 'P-000006') {
+          expect(res.matchedIds.has(personStaff.id)).toBe(false);
+        }
+      }
+
+      // Case D post-barrier: placing B3 on staffMatter hides personStaff from P-000003 too
+      await barrierRepo.withTenantTransaction(ctx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b Extract Staff Wall B3',
+          reason: 'Case D blocks P-000003 once barrier active',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: staffMatterId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+      const p3PostRes = await extractAs(
+        'P-000003',
+        ['risk_compliance', 'partner'],
+        'bethan.rees@notalawfirm.example',
+        'Bethan Rees',
+      );
+      expect(p3PostRes.matchedIds.has(personBarrier.id)).toBe(false);
+      expect(p3PostRes.matchedIds.has(orgBarrier.id)).toBe(false);
+      expect(p3PostRes.matchedIds.has(personFromClientEnq.id)).toBe(false);
+      expect(p3PostRes.matchedIds.has(personStaff.id)).toBe(false);
+      expect(p3PostRes.raw).not.toContain(personStaff.id);
+    } finally {
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+    }
+  });
 });

@@ -957,7 +957,8 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
             supervisor_id: string | null;
             responsible_fee_earner_id: string | null;
             opening_record_json: Record<string, unknown> | null;
-            status: string;
+            status_id: string;
+            closed_on: string | null;
           }>(
             `SELECT m.tenant_id,
                     m.id,
@@ -967,7 +968,8 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
                     m.supervisor_id,
                     m.responsible_fee_earner_id,
                     m.opening_record_json,
-                    m.status
+                    m.status_id,
+                    m.closed_on
                FROM public.matters m
               WHERE m.tenant_id = $1
                 AND m.id = ANY($2::text[])`,
@@ -987,7 +989,13 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
             (x): x is string => typeof x === 'string',
           )
         : [];
-      const lowerStatus = (row.status || '').trim().toLowerCase();
+      const lowerStatus = (row.status_id || '').trim().toLowerCase();
+      const isClosedOrArchived =
+        lowerStatus === 'closed' ||
+        lowerStatus === 'archived' ||
+        lowerStatus.endsWith('.closed') ||
+        lowerStatus.endsWith('.archived') ||
+        Boolean(row.closed_on);
       return {
         matterId: row.id,
         isStaffMatter: Boolean(row.is_staff_matter),
@@ -996,7 +1004,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
         supervisingPartnerId: row.supervisor_id,
         leadFeeEarnerId: row.responsible_fee_earner_id,
         teamMemberIds: openingTeam,
-        isOpen: lowerStatus !== 'closed' && lowerStatus !== 'archived',
+        isOpen: !isClosedOrArchived,
       };
     });
 

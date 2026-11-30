@@ -2425,4 +2425,259 @@ describe('S1-04 (ADR 0039): Client Due Diligence (CDD) workflow, evidence securi
       await resetAllDemoData('P-000004', testDataResetContext());
     }
   }, 45_000);
+
+  it('S1-09b (ADR 0044) Cases A-D (#43): Client-only CDD registers (matter_id IS NULL) and client evidence enforce active client barriers and preserve Case D staff matters', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000004', {
+      roles: ['admin', 'managing_partner', 'partner'],
+      mfaVerified: true,
+    });
+    const matterRepo = new TenantMatterRepository();
+    const partyRepo = new TenantPartyRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const uploadRoute = await import('@/app/api/evidence/upload/route');
+    const downloadRoute = await import('@/app/api/evidence/download/route');
+    const storage = getDocumentStorage(getActiveTenantConfiguration());
+
+    try {
+      const seed = createSeedStore();
+      const orgTemplate = structuredClone(seed.organisations[0]!);
+      const baseMatter = (await matterRepo.getMatterById<Matter>(ctx, 'M-000001'))!;
+      const walledOrgId = 'O-S109B-CDD-WALLED';
+      const staffMatterId = 'M-S109B-CDD-STAFF';
+
+      await partyRepo.putOrganisation(ctx, {
+        ...orgTemplate,
+        id: walledOrgId,
+        legalName: 'S1-09b Client CDD Shielded Ltd',
+        mergedIntoId: null,
+      });
+      await matterRepo.createMatter<Matter>(ctx, {
+        ...baseMatter,
+        id: staffMatterId,
+        recordType: 'matter',
+        matterNumber: 'NLF-S109B-CDD-STF',
+        title: 'S1-09b Pure HR Staff Matter CDD',
+        clientId: 'P-000010',
+        isStaffMatter: true,
+        hasEthicalWall: false,
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        teamMemberIds: ['P-000001'],
+        restrictedAccessUserIds: ['P-000001'],
+      });
+      const staffSaved = (await matterRepo.getMatterById<Matter>(ctx, staffMatterId, {
+        includeRestricted: true,
+      }))!;
+      await matterRepo.putMatter(
+        ctx,
+        { ...staffSaved, isStaffMatter: true, restrictedAccessUserIds: ['P-000001'] },
+        { expectedRowVersion: staffSaved.rowVersion ?? null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      const startOrLoadClientCddAction = (
+        actionsModule as Record<string, (...args: unknown[]) => Promise<unknown>>
+      ).startOrLoadClientCddAction!;
+      const clientCddCreated = (await runAsActionActor(
+        'P-000001',
+        () =>
+          startOrLoadClientCddAction({
+            subjectType: 'organisation',
+            subjectId: walledOrgId,
+            createIfMissing: true,
+          }),
+        { roles: ['partner', 'fee_earner'], mfaVerified: false },
+      )) as {
+        ok: boolean;
+        summary?: {
+          record: { id: string };
+          checklistItems: Array<{ itemKey: string }>;
+        };
+      };
+      expect(clientCddCreated.ok).toBe(true);
+      const clientCddId = clientCddCreated.summary!.record.id;
+      const firstChecklistKey = clientCddCreated.summary!.checklistItems[0]!.itemKey;
+
+      const staffCddCreated = (await runAsActionActor(
+        'P-000001',
+        () =>
+          startOrLoadClientCddAction({
+            subjectType: 'person',
+            subjectId: 'P-000010',
+            createIfMissing: true,
+          }),
+        { roles: ['partner', 'fee_earner'], mfaVerified: false },
+      )) as { ok: boolean; summary?: { record: { id: string } } };
+      expect(staffCddCreated.ok).toBe(true);
+      const staffCddId = staffCddCreated.summary!.record.id;
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b CDD Client Wall B1',
+          reason: 'Cases A-C allow P-000001 & P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: walledOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b CDD Client Wall B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: walledOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const uploadForWalledOrg = async (actorId: string, roles: readonly string[], fileName: string) => {
+        const fd = new FormData();
+        fd.set('subjectType', 'organisation');
+        fd.set('subjectId', walledOrgId);
+        fd.set(
+          'file',
+          new File([new TextEncoder().encode('%PDF-1.4\n%S1-09b Client Evidence')], fileName, {
+            type: 'application/pdf',
+          }),
+        );
+        const req = await buildMultipartUploadRequest(fd);
+        return runAsActionActor(actorId, () => uploadRoute.POST(req), {
+          roles: [...roles],
+          mfaVerified: false,
+        });
+      };
+
+      const downloadEvidence = async (
+        actorId: string,
+        roles: readonly string[],
+        artifact: { id: string; blobKey: string; fileName: string },
+      ) => {
+        const actorCtx = makeVerifiedTenantCtx('not-a-law-firm', actorId, roles, false);
+        const scoped = await storage.issueScopedDownloadToken(actorCtx, {
+          documentId: artifact.id,
+          blobKey: artifact.blobKey,
+          fileName: artifact.fileName,
+        });
+        return runAsActionActor(
+          actorId,
+          () =>
+            downloadRoute.GET(
+              new Request(
+                `http://localhost/api/evidence/download?token=${encodeURIComponent(scoped.token)}`,
+                { method: 'GET' },
+              ),
+            ),
+          { roles: [...roles], mfaVerified: false },
+        );
+      };
+
+      // Positive control: P-000001 loads, uploads & downloads client CDD evidence (200)
+      const p1Ws = await runAsActionActor(
+        'P-000001',
+        () => listRegistersWorkspaceDataRecord({ registerTypeKey: 'cdd' }, 'P-000001'),
+        { roles: ['partner', 'fee_earner'], mfaVerified: false },
+      );
+      expect(p1Ws.ok).toBe(true);
+      if (p1Ws.ok) {
+        expect(p1Ws.records.some((r) => r.id === clientCddId)).toBe(true);
+      }
+      const p1Up = await uploadForWalledOrg('P-000001', ['partner', 'fee_earner'], 'client-cdd-evd.pdf');
+      expect(p1Up.status).toBe(200);
+      const p1UpJson = (await p1Up.json()) as {
+        artifact: { id: string; blobKey: string; fileName: string };
+        evidenceRef: { blobKey: string };
+      };
+      const p1DlRes = await downloadEvidence('P-000001', ['partner', 'fee_earner'], {
+        id: p1UpJson.artifact.id,
+        blobKey: p1UpJson.evidenceRef.blobKey,
+        fileName: p1UpJson.artifact.fileName,
+      });
+      expect(p1DlRes.status).toBe(200);
+
+      // Cases A (P-000006), B (P-000003), C (P-000002): hidden from workspace list/detail/startOrLoad, blocked from checklist/complete & evidence upload/download (404)
+      for (const [uid, roles] of [
+        ['P-000006', ['fee_earner']],
+        ['P-000003', ['risk_compliance']],
+        ['P-000002', ['partner', 'fee_earner']],
+      ] as Array<[string, readonly string[]]>) {
+        const ws = await runAsActionActor(
+          uid,
+          () => listRegistersWorkspaceDataRecord({ registerTypeKey: 'cdd' }, uid),
+          { roles, mfaVerified: true },
+        );
+        expect('records' in ws && ws.records.some((r) => r.id === clientCddId)).toBe(false);
+
+        const det = await runAsActionActor(
+          uid,
+          () => getRegisterRecordDetailRecord(clientCddId, uid),
+          { roles, mfaVerified: true },
+        );
+        expect(det).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+        const profileCdd = (await runAsActionActor(
+          uid,
+          () => startOrLoadClientCddAction({ subjectType: 'organisation', subjectId: walledOrgId }),
+          { roles, mfaVerified: true },
+        )) as { ok: boolean; code?: string };
+        expect(profileCdd).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+        const chk = await runAsActionActor(
+          uid,
+          () =>
+            recordCddChecklistItemRecord(
+              { recordId: clientCddId, itemKey: firstChecklistKey, status: 'recorded', note: 'Attempt' },
+              uid,
+            ),
+          { roles, mfaVerified: true },
+        );
+        expect(isActionDenied(chk) || ('code' in chk && chk.code === 'NOT_FOUND')).toBe(true);
+
+        const cmp = await runAsActionActor(
+          uid,
+          () => completeClientCddRecord({ recordId: clientCddId }, uid),
+          { roles, mfaVerified: true },
+        );
+        expect(isActionDenied(cmp) || ('code' in cmp && cmp.code === 'NOT_FOUND')).toBe(true);
+
+        expect((await uploadForWalledOrg(uid, roles, `blocked-${uid}.pdf`)).status).toBe(404);
+        expect(
+          (
+            await downloadEvidence(uid, roles, {
+              id: p1UpJson.artifact.id,
+              blobKey: p1UpJson.evidenceRef.blobKey,
+              fileName: p1UpJson.artifact.fileName,
+            })
+          ).status,
+        ).toBe(404);
+      }
+
+      // Case D: P-000003 oversight still sees pure HR staff matter & its non-barriered employee CDD
+      expect(
+        await matterRepo.getMatterById(ctx, staffMatterId, {
+          viewerId: 'P-000003',
+          hasRestrictedMatterAccess: true,
+        }),
+      ).not.toBeNull();
+      const p3StaffCdd = await runAsActionActor(
+        'P-000003',
+        () => getRegisterRecordDetailRecord(staffCddId, 'P-000003'),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(p3StaffCdd.ok).toBe(true);
+    } finally {
+      setTestActorSession(null);
+      setActiveTenantConfigForTesting(null);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext());
+    }
+  }, 45_000);
 });

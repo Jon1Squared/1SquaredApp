@@ -6,6 +6,7 @@ import {
   RATE_OVERRIDE_DATE_OVERLAP_CODE,
   RATE_OVERRIDE_INVALID_DATE_RANGE_CODE,
   TenantAuditRepository,
+  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
@@ -1546,5 +1547,174 @@ describe('S0-28a: Negotiated Client & Parent-Group Rates + 4-Tier Lookup (ADR 00
     expect(isActionDenied(mfaClientSave)).toBe(false);
     expect(mfaClientSave.override?.rateGbp).toBe(135);
     expect(await freshRateRepo.getClientRateOverrideById(ctxBravo, mfaClientSave.override!.id)).toBeNull();
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D (#33): Client rate overrides & corporate-group parent chain enforce direct & parent barriers and preserve Case D staff matters', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const ctx1 = testTenantCtx('P-000001', { mfaVerified: true });
+    const partyRepo = new TenantPartyRepository();
+    const matterRepo = new TenantMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    try {
+      const seed = createSeedStore();
+      const orgTemplate = structuredClone(seed.organisations[0]!);
+      const matterTemplate = structuredClone(seed.matters.find((m) => !m.isStaffMatter)!);
+
+      const walledParentOrgId = 'O-S109B-RATE-PARENT';
+      const cleanChildOrgId = 'O-S109B-RATE-CHILD';
+      const staffMatterId = 'M-S109B-RATE-STAFF';
+
+      await partyRepo.putOrganisation(ctx1, {
+        ...orgTemplate,
+        id: walledParentOrgId,
+        legalName: 'Obsidian Walled Parent Group Plc',
+        parentOrganisationId: null,
+        mergedIntoId: null,
+      });
+      await partyRepo.putOrganisation(ctx1, {
+        ...orgTemplate,
+        id: cleanChildOrgId,
+        legalName: 'Obsidian Unbarriered Child Ltd',
+        parentOrganisationId: walledParentOrgId,
+        mergedIntoId: null,
+      });
+      await matterRepo.putMatter(
+        ctx1,
+        {
+          ...matterTemplate,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109B-RATE-STF',
+          title: 'S1-09b Negotiated Rate Staff Matter',
+          clientId: cleanChildOrgId,
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      let parentOverrideId = '';
+      await runAsActionActor(
+        'P-000001',
+        async () => {
+          const saved = await saveClientRateOverrideAction({
+            clientType: 'organisation',
+            clientId: walledParentOrgId,
+            practiceAreaId: null,
+            gradeKey: 'partner',
+            rateGbp: 450,
+            effectiveFrom: '2026-01-01',
+          });
+          expect(isActionDenied(saved)).toBe(false);
+          parentOverrideId = saved.override!.id;
+        },
+        { roles: ['partner', 'fee_earner'], mfaVerified: true },
+      );
+
+      await barrierRepo.withTenantTransaction(ctx1, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx1, {
+          name: 'S1-09b Rate Parent Wall B1',
+          reason: 'Cases A-C allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: walledParentOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx1, {
+          name: 'S1-09b Rate Parent Wall B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: walledParentOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      // Positive control: P-000001 sees direct parent overrides & parentChain on child
+      const p1ParentList = await runAsActionActor(
+        'P-000001',
+        () => listClientRateOverridesAction({ clientType: 'organisation', clientId: walledParentOrgId }),
+        { roles: ['partner', 'fee_earner'], mfaVerified: true },
+      );
+      expect((p1ParentList as { overrides: ClientRateOverrideRecord[] }).overrides).toHaveLength(1);
+      const p1ChildList = await runAsActionActor(
+        'P-000001',
+        () => listClientRateOverridesAction({ clientType: 'organisation', clientId: cleanChildOrgId }),
+        { roles: ['partner', 'fee_earner'], mfaVerified: true },
+      );
+      expect(JSON.stringify(p1ChildList)).toContain(walledParentOrgId);
+
+      // Cases A (P-000006 unlisted finance), B (P-000003 unlisted oversight), C (P-000002 deny beats allow)
+      // Wait: give finance:view/finance:credit_control via 'finance' role on A/C and check B oversight too!
+      for (const [uid, roles] of [
+        ['P-000006', ['finance', 'fee_earner']],
+        ['P-000003', ['risk_compliance', 'finance']],
+        ['P-000002', ['finance', 'partner']],
+      ] as Array<[string, string[]]>) {
+        const directList = await runAsActionActor(
+          uid,
+          () => listClientRateOverridesAction({ clientType: 'organisation', clientId: walledParentOrgId }),
+          { roles, mfaVerified: true },
+        );
+        expect((directList as { overrides: ClientRateOverrideRecord[]; code?: string }).overrides).toEqual([]);
+        expect((directList as { code?: string }).code).toBe('NOT_FOUND');
+
+        const childList = await runAsActionActor(
+          uid,
+          () => listClientRateOverridesAction({ clientType: 'organisation', clientId: cleanChildOrgId }),
+          { roles, mfaVerified: true },
+        );
+        expect(JSON.stringify(childList)).not.toContain(walledParentOrgId);
+        expect(JSON.stringify(childList)).not.toContain(parentOverrideId);
+
+        const saveBlocked = await runAsActionActor(
+          uid,
+          () =>
+            saveClientRateOverrideAction({
+              clientType: 'organisation',
+              clientId: walledParentOrgId,
+              practiceAreaId: null,
+              gradeKey: 'associate',
+              rateGbp: 250,
+              effectiveFrom: '2026-03-01',
+            }),
+          { roles, mfaVerified: true },
+        );
+        expect((saveBlocked as { override?: unknown }).override).toBeUndefined();
+        expect((saveBlocked as { code?: string }).code).toBe('NOT_FOUND');
+
+        const delBlocked = await runAsActionActor(
+          uid,
+          () => deleteClientRateOverrideAction(parentOverrideId),
+          { roles, mfaVerified: true },
+        );
+        expect((delBlocked as { deleted?: boolean }).deleted).toBe(false);
+      }
+
+      // Case D: P-000003 oversight still resolves rates on pure HR staff matter when child client has no barrier
+      const caseDStaff = await runAsActionActor(
+        'P-000003',
+        () => listMatterRateOverridesAction(staffMatterId),
+        { roles: ['risk_compliance', 'finance'], mfaVerified: true },
+      );
+      expect((caseDStaff as { code?: string }).code).not.toBe('NOT_FOUND');
+    } finally {
+      setTestActorSession(null);
+      await barrierRepo.clearTenantData(ctx1).catch(() => undefined);
+      await resetAllDemoData('P-000001', testDataResetContext());
+    }
   });
 });

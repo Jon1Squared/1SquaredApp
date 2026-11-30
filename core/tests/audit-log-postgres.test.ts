@@ -36,6 +36,7 @@ import {
   listFirmAuditEntriesPage,
   logEmployeeRestrictedAccess,
   resetAllDemoData,
+  saveClientRateOverrideRecord,
   saveKeyDatesConfigRecord,
   saveMatterRecord,
   savePersonRecord,
@@ -1944,6 +1945,271 @@ describe('S0-15: firm audit log on PostgreSQL (R405, R406, R413, R418)', () => {
       expect(pureAdminPostB3.entries.some((e) => e.field === staffMarker)).toBe(false);
     } finally {
       setTestEntraSessionOverride(undefined);
+      await barrierRepo.clearTenantData(testTenantCtx('P-000001')).catch(() => undefined);
+      await resetAllDemoData('P-000001', testDataResetContext());
+    }
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D (#45): Audit filtering hides person, organisation, document, and client_rate_override audit rows across direct and firm pages while preserving Case D staff matters', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const docRepo = getDocumentRepository();
+    await barrierRepo.clearTenantData(testTenantCtx('P-000001'));
+
+    const runWithRoles = async <T>(
+      person: ReturnType<typeof loadCommittedSeedStore>['people'][number],
+      roles: readonly string[],
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+      const verifiedSession = verifySignedEntraSessionCookie(
+        createSignedEntraSessionCookie({
+          personId: person.id,
+          tenantId: 'not-a-law-firm',
+          oid:
+            person.entraObjectId ??
+            `00000000-0000-4000-8000-${person.id.replace(/\D/g, '').padStart(12, '0')}`,
+          tid: '11111111-2222-3333-4444-000000000000',
+          sub: person.id,
+          email: person.emails[0]?.address ?? `${person.id.toLowerCase()}@notalawfirm.example`,
+          displayName: `${person.firstName ?? ''} ${person.surname ?? ''}`.trim() || person.id,
+          entraRoles: [...roles],
+          mappedRoles: [...roles],
+          entraGroups: [],
+          mfaVerified: true,
+          amr: ['pwd', 'mfa'],
+          authenticatedAt: nowIso,
+          expiresAt,
+        }),
+      )!;
+      setTestEntraSessionOverride(verifiedSession);
+      try {
+        return await runWithActiveActorSession(
+          {
+            personId: person.id,
+            tenantId: 'not-a-law-firm',
+            tokenRoles: [...roles],
+            expiresAtMs: Date.parse(expiresAt),
+            verifiedSession,
+          },
+          fn,
+        );
+      } finally {
+        setTestEntraSessionOverride(undefined);
+      }
+    };
+
+    try {
+      const store = loadCommittedSeedStore();
+      const p1 = store.people.find((p) => p.id === 'P-000001')!;
+      const p2 = store.people.find((p) => p.id === 'P-000002')!;
+      const p3 = store.people.find((p) => p.id === 'P-000003')!;
+      const p6 = store.people.find((p) => p.id === 'P-000006')!;
+      const pureAdmin = {
+        ...structuredClone(store.people.find((p) => p.id === 'P-000004')!),
+        id: 'P-PURE-ADMIN-109B',
+        firstName: 'Pure',
+        surname: 'Admin109B',
+        roles: ['admin'],
+        appRole: 'admin' as const,
+        employeeRoleId: 'employee_role.system_administrator',
+        entraObjectId: '00000000-0000-4000-8000-990000001094',
+        emails: [
+          {
+            id: 'em-pure-admin-109b',
+            typeId: 'email_type.work',
+            address: 'pure.admin.109b@notalawfirm.example',
+            isPrimary: true,
+            active: true,
+          },
+        ],
+        permissionOverrides: undefined,
+      };
+      await getPartyRepository().putPerson(testTenantCtx('P-000001'), pureAdmin);
+
+      const walledOrgId = 'O-S109B-AUD-WALLED';
+      const walledPersonId = 'P-S109B-AUD-WALLED';
+      const walledDocId = 'DOC-S109B-AUD-WALLED';
+      const staffMatter = structuredClone(store.matters.find((m) => !m.isStaffMatter)!);
+      staffMatter.id = 'M-S109B-AUD-STF';
+      staffMatter.matterNumber = 'NLF-S109B-AUD-STF';
+      staffMatter.title = 'S1-09b Audit Pure HR Staff Matter';
+      staffMatter.isStaffMatter = true;
+      staffMatter.hasEthicalWall = false;
+      staffMatter.responsiblePartnerId = 'P-000001';
+      staffMatter.supervisingPartnerId = 'P-000001';
+      staffMatter.leadFeeEarnerId = 'P-000001';
+      staffMatter.teamMemberIds = ['P-000001'];
+      staffMatter.restrictedAccessUserIds = ['P-000001'];
+
+      const baseOrg = structuredClone(store.organisations[0]!);
+      const baseExtPerson = structuredClone(store.people.find((p) => !p.isEmployee)!);
+      await getPartyRepository().putOrganisation(testTenantCtx('P-000001'), {
+        ...baseOrg,
+        id: walledOrgId,
+        legalName: 'S1-09b Audit Shielded Org Ltd',
+        mergedIntoId: null,
+      });
+      await getPartyRepository().putPerson(testTenantCtx('P-000001'), {
+        ...baseExtPerson,
+        id: walledPersonId,
+        firstName: 'Ceri',
+        surname: 'AuditShieldedPerson',
+        isEmployee: false,
+        mergedIntoId: null,
+      });
+      await getMatterRepository().putMatter(testTenantCtx('P-000001'), staffMatter, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: ['P-000001'],
+      });
+      await docRepo.putDocument(testTenantCtx('P-000001'), {
+        tenantId: 'not-a-law-firm',
+        id: walledDocId,
+        title: 'S1-09b Audit Shielded Generated Doc',
+        fileName: 's109b-audit-doc.docx',
+        documentType: 'letter',
+        outputFormat: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 128,
+        fileSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        templateId: 'TPL-LEGACY',
+        templateName: 'Template',
+        templateVersionId: 'TPLV-LEGACY',
+        templateVersionNumber: 1,
+        storageProvider: 'local-fs',
+        storageKey: 'not-a-law-firm/docs/s109b-audit-doc.docx',
+        externalId: null,
+        externalVersion: null,
+        generatedByUserId: 'P-000001',
+        generatedByName: 'Rhian Morgan',
+        generatedAt: '2026-11-15T10:00:00.000Z',
+        primaryMatterId: null,
+        primaryClientId: null,
+        primaryEnquiryId: null,
+        recipientPartyId: null,
+        isDeleted: false,
+        deletedByUserId: null,
+        deletedAt: null,
+      });
+
+      const rateRes = await runWithRoles(p1, ['partner', 'finance'], () =>
+        saveClientRateOverrideRecord(
+          {
+            clientType: 'organisation',
+            clientId: walledOrgId,
+            gradeKey: 'partner',
+            rateGbp: 450,
+            effectiveFrom: '2026-01-01',
+            notes: 'Shielded rate override audit test',
+          },
+          p1.id,
+        ),
+      );
+      expect(rateRes.override?.id).toBeDefined();
+      const rateOverrideId = rateRes.override!.id;
+
+      // Place B1 (allow P1, P2) and B2 (allow P1, deny P2) covering person, org, and doc
+      const b1Res = await runWithRoles(p3, ['risk_compliance'], () =>
+        createInformationBarrierRecord(
+          {
+            name: 'Audit Test S1-09b Multi B1',
+            reason: 'Allow P1 and P2',
+            approvedByPersonId: 'P-000003',
+            targets: [
+              { targetType: 'person', targetId: walledPersonId },
+              { targetType: 'organisation', targetId: walledOrgId },
+              { targetType: 'document', targetId: walledDocId },
+            ],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'allow' },
+            ],
+          },
+          'P-000003',
+        ),
+      );
+      expect(b1Res.ok).toBe(true);
+      const b2Res = await runWithRoles(p3, ['risk_compliance'], () =>
+        createInformationBarrierRecord(
+          {
+            name: 'Audit Test S1-09b Multi Deny B2',
+            reason: 'Deny P2 while allowing P1',
+            approvedByPersonId: 'P-000003',
+            targets: [
+              { targetType: 'person', targetId: walledPersonId },
+              { targetType: 'organisation', targetId: walledOrgId },
+              { targetType: 'document', targetId: walledDocId },
+            ],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+          },
+          'P-000003',
+        ),
+      );
+      expect(b2Res.ok).toBe(true);
+
+      const perMarker = `S109B-per-aud-${Date.now().toString(36)}`;
+      const orgMarker = `S109B-org-aud-${Date.now().toString(36)}`;
+      const docMarker = `S109B-doc-aud-${Date.now().toString(36)}`;
+      const staffMarker = `S109B-stf-aud-${Date.now().toString(36)}`;
+      const atIso = new Date().toISOString();
+      await getAuditRepository().appendAuditEntries(testTenantCtx('P-000001'), [
+        { recordType: 'person', recordId: walledPersonId, action: 'update', field: perMarker, oldValue: null, newValue: 'Protected person', byId: 'P-000001', at: atIso },
+        { recordType: 'organisation', recordId: walledOrgId, action: 'update', field: orgMarker, oldValue: null, newValue: 'Protected org', byId: 'P-000001', at: atIso },
+        { recordType: 'document', recordId: walledDocId, action: 'create', field: docMarker, oldValue: null, newValue: 'Protected doc', byId: 'P-000001', at: atIso },
+        { recordType: 'matter', recordId: staffMatter.id, action: 'update', field: staffMarker, oldValue: null, newValue: 'HR staff note', byId: 'P-000001', at: atIso },
+      ]);
+
+      // Positive control: P-000001 sees person, organisation, document, client_rate_override, and staff audit entries
+      const p1Page = await runWithRoles(p1, ['admin', 'partner'], () =>
+        listFirmAuditEntriesPage(p1.id, { limit: 150, tokenRoles: ['admin', 'partner'] }),
+      );
+      expect(p1Page.entries.some((e) => e.field === perMarker)).toBe(true);
+      expect(p1Page.entries.some((e) => e.field === orgMarker)).toBe(true);
+      expect(p1Page.entries.some((e) => e.field === docMarker)).toBe(true);
+      expect(p1Page.entries.some((e) => e.recordType === 'client_rate_override' && e.recordId === rateOverrideId)).toBe(true);
+      expect(p1Page.entries.some((e) => e.field === staffMarker)).toBe(true);
+      expect((await runWithRoles(p1, ['admin', 'partner'], () => listAuditEntriesForRecord('person', walledPersonId, p1.id, { tokenRoles: ['admin', 'partner'] }))).some((e) => e.field === perMarker)).toBe(true);
+      expect((await runWithRoles(p1, ['admin', 'partner'], () => listAuditEntriesForRecord('organisation', walledOrgId, p1.id, { tokenRoles: ['admin', 'partner'] }))).some((e) => e.field === orgMarker)).toBe(true);
+      expect((await runWithRoles(p1, ['admin', 'partner'], () => listAuditEntriesForRecord('document' as never, walledDocId, p1.id, { tokenRoles: ['admin', 'partner'] }))).some((e) => e.field === docMarker)).toBe(true);
+
+      // Pure Admin (no barrier:view), Case B (P-000003 oversight), and Case C (P-000002 B1+B2 deny):
+      // all hide person, organisation, document, and client_rate_override rows; Case D staffMarker stays visible to P3/pureAdmin pre-B3
+      for (const [viewer, roles] of [
+        [pureAdmin, ['admin']],
+        [p3, ['admin', 'risk_compliance']],
+        [p2, ['admin', 'risk_compliance']],
+      ] as Array<[typeof p1, readonly string[]]>) {
+        expect(await runWithRoles(viewer, roles, () => listAuditEntriesForRecord('person', walledPersonId, viewer.id, { tokenRoles: [...roles] }))).toEqual([]);
+        expect(await runWithRoles(viewer, roles, () => listAuditEntriesForRecord('organisation', walledOrgId, viewer.id, { tokenRoles: [...roles] }))).toEqual([]);
+        expect(await runWithRoles(viewer, roles, () => listAuditEntriesForRecord('document' as never, walledDocId, viewer.id, { tokenRoles: [...roles] }))).toEqual([]);
+        expect(await runWithRoles(viewer, roles, () => listAuditEntriesForRecord('client_rate_override' as never, rateOverrideId, viewer.id, { tokenRoles: [...roles] }))).toEqual([]);
+        const page = await runWithRoles(viewer, roles, () =>
+          listFirmAuditEntriesPage(viewer.id, { limit: 150, tokenRoles: [...roles] }),
+        );
+        expect(page.entries.some((e) => e.field === perMarker || e.field === orgMarker || e.field === docMarker)).toBe(false);
+        expect(page.entries.some((e) => e.recordType === 'client_rate_override' && e.recordId === rateOverrideId)).toBe(false);
+        if (viewer.id === p3.id || viewer.id === pureAdmin.id) {
+          expect(page.entries.some((e) => e.field === staffMarker)).toBe(true);
+        }
+      }
+
+      // Case A: Fee earner without audit:view denied firm page and gets empty per-record lists
+      expect(await runWithRoles(p6, ['fee_earner'], () => listAuditEntriesForRecord('organisation', walledOrgId, p6.id))).toEqual([]);
+      expect((await runWithRoles(p6, ['fee_earner'], () => listFirmAuditEntriesPage(p6.id, { limit: 50 }))).code).toBe('FORBIDDEN');
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      await docRepo
+        .withTenantTransaction(testTenantCtx('P-000001'), (tx) =>
+          tx.query('DELETE FROM public.documents WHERE tenant_id = $1 AND id = $2', [
+            'not-a-law-firm',
+            'DOC-S109B-AUD-WALLED',
+          ]),
+        )
+        .catch(() => undefined);
       await barrierRepo.clearTenantData(testTenantCtx('P-000001')).catch(() => undefined);
       await resetAllDemoData('P-000001', testDataResetContext());
     }

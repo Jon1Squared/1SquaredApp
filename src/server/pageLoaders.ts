@@ -122,6 +122,7 @@ import {
 import {
   getBarriersManagementBootstrapForActor,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+  sanitizePartyDuplicateRefsForViewer,
   splitPartiesByBarrierVisibility,
 } from './informationBarrierServices';
 import {
@@ -1360,10 +1361,16 @@ export async function loadPeopleListPageData(
   }
 
   const filteredStaffById = new Map(shell.filteredStaffPeople.map((p) => [p.id, p]));
-  const people = rawPeople.map((p) =>
+  const peopleRawSanitized = rawPeople.map((p) =>
     p.isEmployee || p.employment
       ? (filteredStaffById.get(p.id) ?? sanitizePersonForClientPreview(p))
       : sanitizePersonForClientPreview(p, { preserveNonEmployeeDob: true }),
+  );
+  const people = await sanitizePartyDuplicateRefsForViewer(
+    shell.ctx,
+    shell.currentUserId,
+    'person',
+    peopleRawSanitized,
   );
   const links =
     people.length > 0
@@ -1379,10 +1386,16 @@ export async function loadPeopleListPageData(
         .filter((x): x is string => Boolean(x)),
     ]),
   );
-  const organisations =
+  const organisationsRaw =
     orgIds.length > 0
       ? await partyRepo.listOrganisationsByIds<Organisation>(shell.ctx, orgIds)
       : [];
+  const organisations = await sanitizePartyDuplicateRefsForViewer(
+    shell.ctx,
+    shell.currentUserId,
+    'organisation',
+    organisationsRaw,
+  );
 
   return {
     shell,
@@ -1587,7 +1600,7 @@ export async function loadPersonDetailPageData(
           hasRestrictedMatches: false,
         };
   const explicitMatchesRaw = explicitDupSplit.visiblePeople;
-  const sanitizedPerson: Person = explicitDupSplit.hasRestrictedMatches
+  const sanitizedPersonBase: Person = explicitDupSplit.hasRestrictedMatches
     ? {
         ...person,
         possibleMatchIds: explicitMatchesRaw
@@ -1595,6 +1608,12 @@ export async function loadPersonDetailPageData(
           .map((p) => p.id),
       }
     : person;
+  const [sanitizedPerson] = await sanitizePartyDuplicateRefsForViewer(
+    ctx,
+    currentUserId,
+    'person',
+    [sanitizedPersonBase],
+  );
   const restrictedDuplicateWarning =
     hasRestrictedAutoDup || explicitDupSplit.hasRestrictedMatches
       ? RESTRICTED_DUPLICATE_WARNING_MESSAGE
@@ -1638,10 +1657,15 @@ export async function loadPersonDetailPageData(
     }
   }
 
-  const duplicateCandidates = dedupeById([
-    ...explicitMatchesRaw.filter((p) => !p.mergedIntoId),
-    ...autoMatchesRaw,
-  ]).map((p) => sanitizePersonForClientPreview(p));
+  const duplicateCandidates = await sanitizePartyDuplicateRefsForViewer(
+    ctx,
+    currentUserId,
+    'person',
+    dedupeById([
+      ...explicitMatchesRaw.filter((p) => !p.mergedIntoId),
+      ...autoMatchesRaw,
+    ]).map((p) => sanitizePersonForClientPreview(p)),
+  );
 
   const extraOrgIds = [
     ...(pmsView?.link?.entityType === 'organisation' && pmsView.link.onesquaredId
@@ -1793,7 +1817,12 @@ export async function loadPersonFormPageData(
         hasRestrictedMatterAccess,
       })
     : [sanitizePersonForClientPreview(rawPerson, { preserveNonEmployeeDob: true })];
-  const existing = filteredPersonList[0]!;
+  const [existing] = await sanitizePartyDuplicateRefsForViewer(
+    ctx,
+    currentUserId,
+    'person',
+    [filteredPersonList[0]!],
+  );
   const canViewEmploymentAndHandover = Boolean(existing.employment);
 
   const [links, ownedPeopleRaw, ownedOrgs, ownedMatters, ownedTasks, ownedEnquiries] =
@@ -2011,7 +2040,13 @@ export async function loadOrganisationsListPageData(
       offset,
     },
   );
-  const organisations = orgRes.items;
+  const organisationsRawList = orgRes.items;
+  const organisations = await sanitizePartyDuplicateRefsForViewer(
+    shell.ctx,
+    shell.currentUserId,
+    'organisation',
+    organisationsRawList,
+  );
   const orgIds = organisations.map((o) => o.id);
 
   const [links, activeMatterCountsByOrgId] = await Promise.all([
@@ -2218,7 +2253,7 @@ export async function loadOrganisationDetailPageData(
           hasRestrictedMatches: false,
         };
   const explicitMatchesRaw = explicitDupSplit.visibleOrganisations;
-  const sanitizedOrganisation: Organisation =
+  const sanitizedOrganisationBase: Organisation =
     explicitDupSplit.hasRestrictedMatches
       ? {
           ...organisation,
@@ -2227,6 +2262,12 @@ export async function loadOrganisationDetailPageData(
             .map((o) => o.id),
         }
       : organisation;
+  const [sanitizedOrganisation] = await sanitizePartyDuplicateRefsForViewer(
+    ctx,
+    currentUserId,
+    'organisation',
+    [sanitizedOrganisationBase],
+  );
   const restrictedDuplicateWarning =
     hasRestrictedAutoDup || explicitDupSplit.hasRestrictedMatches
       ? RESTRICTED_DUPLICATE_WARNING_MESSAGE
@@ -2238,10 +2279,15 @@ export async function loadOrganisationDetailPageData(
 
   const pmsView =
     pmsViewRes && !isActionDenied(pmsViewRes) ? pmsViewRes : undefined;
-  const duplicateCandidates = dedupeById([
-    ...explicitMatchesRaw.filter((o) => !o.mergedIntoId),
-    ...autoMatchesRaw,
-  ]);
+  const duplicateCandidates = await sanitizePartyDuplicateRefsForViewer(
+    ctx,
+    currentUserId,
+    'organisation',
+    dedupeById([
+      ...explicitMatchesRaw.filter((o) => !o.mergedIntoId),
+      ...autoMatchesRaw,
+    ]),
+  );
   const extraOrgIds = [
     sanitizedOrganisation.id,
     sanitizedOrganisation.parentOrganisationId,
@@ -2337,20 +2383,27 @@ export async function loadOrganisationFormPageData(
   if (!id) {
     return { shell, existing: null, allOrganisations: [] };
   }
-  const existing = await partyRepo.getOrganisationById<Organisation>(shell.ctx, id);
-  if (!existing) return null;
-  if (existing.mergedIntoId) {
-    return { redirectTo: `/organisations/${existing.mergedIntoId}/edit` };
+  const rawExisting = await partyRepo.getOrganisationById<Organisation>(shell.ctx, id);
+  if (!rawExisting) return null;
+  if (rawExisting.mergedIntoId) {
+    return { redirectTo: `/organisations/${rawExisting.mergedIntoId}/edit` };
   }
-  const parentOrgs = existing.parentOrganisationId
+  const parentOrgs = rawExisting.parentOrganisationId
     ? await partyRepo.listOrganisationsByIds<Organisation>(shell.ctx, [
-        existing.parentOrganisationId,
+        rawExisting.parentOrganisationId,
       ])
     : [];
+  const sanitizedFormOrgs = await sanitizePartyDuplicateRefsForViewer(
+    shell.ctx,
+    shell.currentUserId,
+    'organisation',
+    dedupeById([rawExisting, ...parentOrgs]),
+  );
+  const existing = sanitizedFormOrgs.find((o) => o.id === rawExisting.id) ?? rawExisting;
   return {
     shell,
     existing,
-    allOrganisations: dedupeById([existing, ...parentOrgs]),
+    allOrganisations: sanitizedFormOrgs,
   };
   });
 }

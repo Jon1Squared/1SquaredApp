@@ -1,0 +1,2363 @@
+/**
+ * S1-09b Automated Verification Suite (`core/tests/information-barriers-s109b.test.ts`).
+ *
+ * Covers Stage 1 WP4 S1-09b requirements (client `person` & `organisation` barriers,
+ * Decision 5 client-to-matter cascades via `client_id` and `additional_client_ids_json`,
+ * Decision 6 employee-person refusal, direct generated `document` barriers,
+ * R897 cascade impact preview + pre-filled team allow-list, R900 redacted conflict &
+ * duplicate checks, atomic party-merge barrier repointing & refusal oracle fix,
+ * S1-09a Suggestions 4-5 masked targets & server-side target search, Rule 9 two-tenant
+ * isolation, and R890 extended SQL-vs-TS parity proof).
+ *
+ * Invented fixtures only (`not-a-law-firm`, `tenant-alpha`, `tenant-bravo`, `P-0000NN`).
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+  SharePointDocumentStoreProvider,
+  TenantDocumentRepository,
+  TenantInformationBarrierRepository,
+  TenantOutboxRepository,
+  canAccessMatter,
+  canActorAccessGeneratedDocument,
+  evaluateTargetBarrierAccess,
+  loadAndValidateTenantConfig,
+  resolveTenantFromVerifiedToken,
+  type GeneratedDocumentRecord,
+  type RbacConfiguration,
+  type TenantConfiguration,
+  type TenantContext,
+  type ViewerBarrierContext,
+} from '../src/index';
+import { isActionDenied } from '@/domain/actionResult';
+import type { MicrosoftGraphCalendarAdapter } from '@/domain/keyDateCalendarSync';
+import type { KeyDate } from '@/domain/keyDates.types';
+import type {
+  Enquiry,
+  Matter,
+  Organisation,
+  Person,
+  Quote,
+} from '@/domain/types';
+import {
+  getActiveTenantConfiguration,
+  getIntakeQuoteRepository,
+  getKeyDateRepository,
+  getMatterRepository,
+  getPartyRepository,
+  setActiveTenantConfigForTesting,
+} from '@/platform/tenantRuntime';
+import { createSeedStore } from '@/seed/seedStoreBuilder';
+import { loadCommittedSeedStore } from '@/seed/seedSnapshot';
+import {
+  ensureMatterDocumentStoreProvisioned,
+  flushDocumentLifecycleSyncForTesting,
+  resetDocumentStoreSingletonsForTesting,
+} from '@/server/documentStoreServices';
+import {
+  BARRIER_MASKED_TARGET_LABEL,
+  RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+  createInformationBarrierRecord,
+  liftInformationBarrierRecord,
+  updateInformationBarrierRecord,
+  type BarrierTargetSearchItem,
+  type InformationBarrierView,
+} from '@/server/informationBarrierServices';
+import {
+  loadBarriersPageData,
+  loadOrganisationDetailPageData,
+  loadPersonDetailPageData,
+} from '@/server/pageLoaders';
+import { canPersonAccessBarrierTarget } from '@/server/rbacRuntime';
+import { loadEffectiveTenantRbacConfig } from '@/server/serviceSupport';
+import {
+  resetAllDemoData,
+  saveMatterRecord,
+} from '@/server/services';
+import { buildRecordVisibility } from '@/server/visibility';
+import {
+  runAsTestActor,
+  setTestActorSession,
+  testTenantCtx,
+} from '@/server/testSupport/auditTestSupport';
+import { testDataResetContext } from '@/test/testTenantContexts';
+import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
+import {
+  createInformationBarrierAction,
+  dismissDuplicateAction,
+  getInformationBarrierDetailAction,
+  listClientPriorMattersAction,
+  listClientRateOverridesAction,
+  listInformationBarriersAction,
+  mergeRecordsAction,
+  previewClientBarrierImpactAction,
+  previewIntakeDuplicatesAndConflictsAction,
+  runMatterConflictSearchAction,
+  saveOrganisationAction,
+  savePersonAction,
+  searchBarrierTargetsAction,
+  updateInformationBarrierAction,
+} from '@/app/actions';
+
+function makeIsolatedCtx(
+  tenantId: 'tenant-alpha' | 'tenant-bravo',
+  actorId: string,
+  roles: readonly string[] = ['partner', 'fee_earner', 'risk_compliance', 'barrier_manage'],
+  mfaVerified = true,
+): TenantContext {
+  return resolveTenantFromVerifiedToken({
+    verifiedToken: {
+      __verifiedByOidcMiddleware: true,
+      sub: actorId,
+      name: `Test Actor ${actorId}`,
+      email: `${actorId.toLowerCase()}@${tenantId}.example.invalid`,
+      tenantId,
+      roles: [...roles],
+      mfaVerified,
+    },
+    correlationId: `corr-s109b-${tenantId}-${actorId}`,
+    environment: 'test',
+    hostingMode: 'multi_tenant',
+  });
+}
+
+async function runAsActionActor<T>(
+  actorId: string,
+  fn: () => Promise<T>,
+  options?: { roles?: readonly string[]; mfaVerified?: boolean },
+): Promise<T> {
+  setTestActorSession(actorId, options);
+  try {
+    return await runAsTestActor(actorId, fn, options);
+  } finally {
+    setTestActorSession(null);
+  }
+}
+
+function makeClientPerson(params: {
+  id: string;
+  firstName: string;
+  surname: string;
+  email: string;
+}): Person {
+  const seed = createSeedStore();
+  const template = seed.people.find((p) => !p.isEmployee) ?? seed.people[0]!;
+  return {
+    ...structuredClone(template),
+    id: params.id,
+    firstName: params.firstName,
+    surname: params.surname,
+    preferredName: '',
+    otherNames: [],
+    isEmployee: false,
+    mergedIntoId: null,
+    possibleMatchIds: [],
+    notDuplicateOf: [],
+    duplicateStatusId: 'duplicate_status.unique',
+    recordStatusId: 'record_status.active',
+    employment: null,
+    roles: [],
+    entraObjectId: undefined,
+    emails: [
+      {
+        id: `EM-${params.id}`,
+        address: params.email,
+        typeId: template.emails[0]?.typeId ?? 'email_type.work',
+        isPrimary: true,
+      },
+    ],
+    phones: [
+      {
+        ...(template.phones[0] ?? {
+          id: `PH-${params.id}`,
+          typeId: 'phone_type.work',
+          number: '02079460800',
+        }),
+        id: `PH-${params.id}`,
+        number: '02079460800',
+      },
+    ],
+    relationshipOwnerId: null,
+  };
+}
+
+function makeClientOrganisation(id: string, legalName: string): Organisation {
+  const template = createSeedStore().organisations[0]!;
+  return {
+    ...structuredClone(template),
+    id,
+    legalName,
+    companyNumber: `CRN-${id}`,
+    mergedIntoId: null,
+    possibleMatchIds: [],
+    notDuplicateOf: [],
+    duplicateStatusId: 'duplicate_status.unique',
+    recordStatusId: 'record_status.active',
+    parentOrganisationId: null,
+    registeredAddress: {
+      ...(template.registeredAddress ?? { id: `ADR-${id}`, typeId: 'address_type.registered' }),
+      line1: '14 Chancery Way',
+      line2: '',
+      town: 'London',
+      county: 'Greater London',
+      postcode: 'WC2A 1AA',
+      countryId: null,
+    },
+    relationshipPartnerId: null,
+  };
+}
+
+const BASE_LOW_RISK_ANSWERS: Record<string, string> = {
+  ra_q1: 'ra_q1_existing',
+  ra_q2: 'ra_q2_uk',
+  ra_q3: 'ra_q3_direct',
+  ra_q4: 'ra_q4_standard',
+  ra_q5: 'ra_q5_simple',
+  ra_q6: 'ra_q6_low',
+};
+
+function makeMinimalMatter(params: {
+  id: string;
+  matterNumber: string;
+  title: string;
+  clientId: string;
+  additionalClientIds?: readonly string[];
+  responsiblePartnerId?: string | null;
+  supervisingPartnerId?: string | null;
+  leadFeeEarnerId?: string | null;
+  teamMemberIds?: readonly string[];
+  relationshipPartnerId?: string | null;
+  isStaffMatter?: boolean;
+  hasEthicalWall?: boolean;
+  restrictedAccessUserIds?: readonly string[];
+}): Matter {
+  const seedMatter = loadCommittedSeedStore().matters.find((m) => !m.isStaffMatter)!;
+  const now = '2026-11-15T10:00:00.000Z';
+  return {
+    ...structuredClone(seedMatter),
+    id: params.id,
+    recordType: 'matter',
+    recordOwnerId: params.leadFeeEarnerId ?? params.responsiblePartnerId ?? null,
+    recordStatusId: 'record_status.active',
+    createdById: 'P-000001',
+    createdAt: now,
+    updatedById: 'P-000001',
+    updatedAt: now,
+    sourceId: null,
+    lastVerifiedAt: null,
+    tags: [],
+    duplicateStatusId: 'duplicate_status.unique',
+    notDuplicateOf: [],
+    possibleMatchIds: [],
+    mergedIntoId: null,
+    lastInteractionAt: null,
+    customFields: {},
+    matterNumber: params.matterNumber,
+    title: params.title,
+    shortDescription: `${params.title} description`,
+    clientId: params.clientId,
+    additionalClientIds: [...(params.additionalClientIds ?? [])],
+    parentMatterId: null,
+    relatedMatterIds: [],
+    responsiblePartnerId: params.responsiblePartnerId ?? null,
+    supervisingPartnerId: params.supervisingPartnerId ?? null,
+    leadFeeEarnerId: params.leadFeeEarnerId ?? null,
+    teamMemberIds: [...(params.teamMemberIds ?? [])],
+    relationshipPartnerId: params.relationshipPartnerId ?? null,
+    parties: [],
+    conflictCheckStatus: 'Cleared',
+    conflictCheckDate: '2026-11-15',
+    conflictClearedById: 'P-000001',
+    conflictNotes: '',
+    fieldValues: { riskAssessment: { answers: BASE_LOW_RISK_ANSWERS } },
+    isStaffMatter: params.isStaffMatter ?? false,
+    hasEthicalWall: params.hasEthicalWall ?? false,
+    restrictedAccessUserIds: [...(params.restrictedAccessUserIds ?? [])],
+  };
+}
+
+function cloneSeedMatterTemplate(): Omit<
+  Parameters<typeof saveMatterRecord>[0],
+  'title'
+> & { title: string } {
+  const seed = createSeedStore();
+  const baseMatter = structuredClone(seed.matters[0]!);
+  return {
+    ...baseMatter,
+    id: undefined,
+    matterNumber: undefined,
+    isStaffMatter: false,
+    hasEthicalWall: false,
+    restrictedAccessUserIds: [],
+    conflictCheckRecord: undefined,
+    fieldValues: {
+      ...(baseMatter.fieldValues ?? {}),
+      riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+    },
+  };
+}
+
+function makeSampleKeyDate(overrides: Partial<KeyDate> = {}): KeyDate {
+  return {
+    id: 'KD-S109B-1',
+    matterId: 'M-000001',
+    keyDateTypeId: 'limitation',
+    category: 'limitation',
+    title: 'Primary Statutory Limitation',
+    dueDate: '2027-07-15',
+    isCritical: true,
+    status: 'confirmed',
+    source: 'calculated',
+    teamId: 'team.corporate',
+    responsiblePersonIds: ['P-000001', 'P-000002'],
+    verification: {
+      required: true,
+      proposedById: 'P-000001',
+      proposedAt: '2026-11-10T10:00:00.000Z',
+      verifiedById: 'P-000002',
+      verifiedAt: '2026-11-10T10:05:00.000Z',
+    },
+    createdById: 'P-000001',
+    createdAt: '2026-11-10T10:00:00.000Z',
+    updatedById: 'P-000002',
+    updatedAt: '2026-11-10T10:05:00.000Z',
+    version: 2,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  setTestActorSession(null);
+  vi.restoreAllMocks();
+});
+
+describe('S1-09b: Client (Person, Organisation) and Generated Document Information Barriers', () => {
+  it('conflict_check_flags_barriered_client_as_restricted_match', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    let shieldedOrgId = '';
+    let shieldedPersonId = '';
+    const shieldedMatterTitle = 'Project Zephyr Restricted Acquisition Title';
+    const shieldedOrgName = 'Zephyr Sovereign Aerospace Holdings Ltd';
+    const shieldedPersonFirst = 'Beatrice';
+    const shieldedPersonSurname = 'Thornicroft-Zephyr';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const orgRes = await saveOrganisationAction(
+          { legalName: shieldedOrgName },
+          {},
+        );
+        expect(isActionDenied(orgRes)).toBe(false);
+        shieldedOrgId = (orgRes as { organisation: Organisation }).organisation.id;
+
+        const personRes = await savePersonAction(
+          {
+            firstName: shieldedPersonFirst,
+            surname: shieldedPersonSurname,
+            emails: [
+              {
+                id: 'EM-ZEP-1',
+                address: 'b.zephyr@zephyr-holdings.example',
+                typeId: 'email_type.work',
+                isPrimary: true,
+              },
+            ],
+          },
+          {},
+        );
+        expect(isActionDenied(personRes)).toBe(false);
+        shieldedPersonId = (personRes as { person: Person }).person.id;
+
+        const mRes = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: shieldedMatterTitle,
+            clientId: shieldedOrgId,
+            responsiblePartnerId: 'P-000003',
+            leadFeeEarnerId: 'P-000003',
+            teamMemberIds: ['P-000003'],
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        expect(mRes.matter).toBeDefined();
+
+        const bRes = await createInformationBarrierAction({
+          name: 'Zephyr R900 Conflict Wall',
+          reason: 'Restrict Zephyr client and principal',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'organisation', targetId: shieldedOrgId },
+            { targetType: 'person', targetId: shieldedPersonId },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const searchRes = await runMatterConflictSearchAction({
+          parties: [
+            {
+              id: 'party-chk-1',
+              name: 'Zephyr Sovereign',
+              entityType: 'organisation',
+              role: 'Client',
+              linkedRecordId: null,
+            },
+            {
+              id: 'party-chk-2',
+              name: 'Beatrice Thornicroft-Zephyr',
+              entityType: 'person',
+              role: 'Other party',
+              linkedRecordId: null,
+            },
+          ],
+        });
+
+        expect(searchRes.errors).toBeUndefined();
+        expect(searchRes.matches.length).toBeGreaterThanOrEqual(1);
+        const restrictedMatches = searchRes.matches.filter((m) => m.restricted === true);
+        expect(restrictedMatches.length).toBeGreaterThanOrEqual(1);
+        expect(searchRes.run?.potentialConflictsCount).toBeGreaterThanOrEqual(1);
+
+        const matchesWithoutCallerPartyName = searchRes.matches.map((m) => ({
+          matchedRecordId: m.matchedRecordId,
+          matchedRecordName: m.matchedRecordName,
+          matchedRecordType: m.matchedRecordType,
+          whereFound: m.whereFound,
+          matterId: m.matterId,
+          matterNumber: m.matterNumber,
+          responsiblePartnerId: m.responsiblePartnerId,
+          responsiblePartnerName: m.responsiblePartnerName,
+          restricted: m.restricted,
+          note: m.note,
+        }));
+        const serialisedMatches = JSON.stringify(matchesWithoutCallerPartyName);
+        expect(serialisedMatches).not.toContain(shieldedOrgId);
+        expect(serialisedMatches).not.toContain(shieldedPersonId);
+        expect(serialisedMatches).not.toContain(shieldedOrgName);
+        expect(serialisedMatches).not.toContain('Zephyr Sovereign');
+        expect(serialisedMatches).not.toContain(shieldedPersonSurname);
+        expect(serialisedMatches).not.toContain(shieldedMatterTitle);
+
+        const intakeRes = await previewIntakeDuplicatesAndConflictsAction({
+          kind: 'enquiry',
+          firstName: shieldedPersonFirst,
+          lastName: shieldedPersonSurname,
+          callingOnBehalfOf: 'Zephyr Sovereign',
+          otherPartiesNamed: `${shieldedPersonFirst} ${shieldedPersonSurname}`,
+          includeConflicts: true,
+        });
+        expect(isActionDenied(intakeRes)).toBe(false);
+        if (!isActionDenied(intakeRes)) {
+          expect(intakeRes.conflictSearch?.hasBlockingConflict).toBe(true);
+          expect(
+            intakeRes.conflictSearch?.allConflicts.some(
+              (m) => m.blocking === true && m.recordId.startsWith('restricted-'),
+            ),
+          ).toBe(true);
+          const serialisedIntake = JSON.stringify(intakeRes.conflictSearch);
+          expect(serialisedIntake).not.toContain(shieldedOrgId);
+          expect(serialisedIntake).not.toContain(shieldedPersonId);
+          expect(serialisedIntake).not.toContain(shieldedOrgName);
+          expect(serialisedIntake).not.toContain('Aerospace Holdings');
+          expect(serialisedIntake).not.toContain(shieldedMatterTitle);
+        }
+      },
+      { roles: ['fee_earner', 'partner'], mfaVerified: true },
+    );
+  });
+
+  it('duplicate_check_flags_barriered_party_without_details', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    let visiblePersonId = '';
+    let barrieredPersonId = '';
+    let visibleOrgId = '';
+    let barrieredOrgId = '';
+    const barrieredPersonFirst = 'Alastair';
+    const barrieredPersonSurname = 'Zephyrus-Barriered';
+    const barrieredPersonEmail = 'alastair.pennifold@restricted-dup.example';
+    const barrieredOrgName = 'Kestrel Obsidian Treasury Ltd';
+    const barrieredOrgCrn = '09988776';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const vpRes = await savePersonAction(
+          {
+            firstName: 'Alastair',
+            surname: 'Prentice',
+            emails: [
+              {
+                id: 'EM-DUP-VIS1',
+                address: barrieredPersonEmail,
+                typeId: 'email_type.work',
+                isPrimary: true,
+              },
+            ],
+          },
+          {},
+        );
+        visiblePersonId = (vpRes as { person: Person }).person.id;
+
+        const bpRes = await savePersonAction(
+          {
+            firstName: barrieredPersonFirst,
+            surname: barrieredPersonSurname,
+            emails: [
+              {
+                id: 'EM-DUP-P1',
+                address: barrieredPersonEmail,
+                typeId: 'email_type.work',
+                isPrimary: true,
+              },
+            ],
+          },
+          {},
+        );
+        barrieredPersonId = (bpRes as { person: Person }).person.id;
+
+        const voRes = await saveOrganisationAction(
+          { legalName: 'Kestrel Obsidian Clean Trading Ltd' },
+          {},
+        );
+        visibleOrgId = (voRes as { organisation: Organisation }).organisation.id;
+
+        const boRes = await saveOrganisationAction(
+          { legalName: barrieredOrgName, companyNumber: barrieredOrgCrn },
+          {},
+        );
+        barrieredOrgId = (boRes as { organisation: Organisation }).organisation.id;
+
+        const partyRepo = getPartyRepository();
+        const ctx3 = testTenantCtx('P-000003');
+        const visP = (await partyRepo.getPersonById<Person>(ctx3, visiblePersonId, {
+          includeRestricted: true,
+        }))!;
+        await partyRepo.putPerson(ctx3, {
+          ...visP,
+          possibleMatchIds: [barrieredPersonId],
+        });
+        const visO = (await partyRepo.getOrganisationById<Organisation>(ctx3, visibleOrgId, {
+          includeRestricted: true,
+        }))!;
+        await partyRepo.putOrganisation(ctx3, {
+          ...visO,
+          possibleMatchIds: [barrieredOrgId],
+        });
+
+        const wallRes = await createInformationBarrierAction({
+          name: 'R900 Duplicate Shield',
+          reason: 'Hide duplicate person & organisation identity from outsiders',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: barrieredPersonId },
+            { targetType: 'organisation', targetId: barrieredOrgId },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((wallRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const intakePersonRes = await previewIntakeDuplicatesAndConflictsAction({
+          kind: 'person',
+          firstName: barrieredPersonFirst,
+          lastName: barrieredPersonSurname,
+          surname: barrieredPersonSurname,
+          emails: [barrieredPersonEmail],
+        });
+        expect(isActionDenied(intakePersonRes)).toBe(false);
+        if (!isActionDenied(intakePersonRes)) {
+          expect(intakePersonRes.hasRestrictedDuplicateMatch).toBe(true);
+          expect(intakePersonRes.restrictedDuplicateWarning).toBe(
+            RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+          );
+          expect(
+            intakePersonRes.duplicatePeople.some((d) => d.record.id === barrieredPersonId),
+          ).toBe(false);
+          const json = JSON.stringify(intakePersonRes);
+          expect(json).not.toContain(barrieredPersonId);
+          expect(json).not.toContain(barrieredPersonSurname);
+        }
+
+        const intakeOrgRes = await previewIntakeDuplicatesAndConflictsAction({
+          kind: 'organisation',
+          legalName: barrieredOrgName,
+          companyNumber: barrieredOrgCrn,
+        });
+        expect(isActionDenied(intakeOrgRes)).toBe(false);
+        if (!isActionDenied(intakeOrgRes)) {
+          expect(intakeOrgRes.hasRestrictedDuplicateMatch).toBe(true);
+          expect(intakeOrgRes.restrictedDuplicateWarning).toBe(
+            RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+          );
+          expect(
+            intakeOrgRes.duplicateOrganisations.some((d) => d.record.id === barrieredOrgId),
+          ).toBe(false);
+          const json = JSON.stringify(intakeOrgRes);
+          expect(json).not.toContain(barrieredOrgId);
+          expect(json).not.toContain(barrieredOrgName);
+          expect(json).not.toContain(barrieredOrgCrn);
+        }
+
+        const personPage = await loadPersonDetailPageData('P-000001', visiblePersonId);
+        expect(personPage).not.toBeNull();
+        expect('person' in personPage!).toBe(true);
+        if (personPage && 'person' in personPage) {
+          expect(personPage.restrictedDuplicateWarning).toBe(
+            RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+          );
+          expect(personPage.person.possibleMatchIds).not.toContain(barrieredPersonId);
+        }
+        expect(JSON.stringify(personPage)).not.toContain(barrieredPersonId);
+        expect(JSON.stringify(personPage)).not.toContain(barrieredPersonSurname);
+
+        const orgPage = await loadOrganisationDetailPageData('P-000001', visibleOrgId);
+        expect(orgPage).not.toBeNull();
+        expect('organisation' in orgPage!).toBe(true);
+        if (orgPage && 'organisation' in orgPage) {
+          expect(orgPage.restrictedDuplicateWarning).toBe(
+            RESTRICTED_DUPLICATE_WARNING_MESSAGE,
+          );
+          expect(orgPage.organisation.possibleMatchIds).not.toContain(barrieredOrgId);
+        }
+        expect(JSON.stringify(orgPage)).not.toContain(barrieredOrgId);
+        expect(JSON.stringify(orgPage)).not.toContain(barrieredOrgName);
+
+        const dismissBlockedPerson = await dismissDuplicateAction(
+          'person',
+          visiblePersonId,
+          barrieredPersonId,
+        );
+        expect(isActionDenied(dismissBlockedPerson)).toBe(true);
+
+        const dismissAllPerson = await dismissDuplicateAction('person', visiblePersonId, null);
+        expect(isActionDenied(dismissAllPerson)).toBe(true);
+
+        const mergeBlockedPerson = await mergeRecordsAction(
+          'person',
+          visiblePersonId,
+          barrieredPersonId,
+        );
+        expect(isActionDenied(mergeBlockedPerson)).toBe(true);
+
+        const mergeBlockedOrg = await mergeRecordsAction(
+          'organisation',
+          visibleOrgId,
+          barrieredOrgId,
+        );
+        expect(isActionDenied(mergeBlockedOrg)).toBe(true);
+      },
+      { roles: ['partner', 'fee_earner', 'record_merge'], mfaVerified: true },
+    );
+  });
+
+  it('employee_person_target_refused_active_and_former', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = getPartyRepository();
+    const ctx3 = testTenantCtx('P-000003');
+
+    const leaverPerson = (await partyRepo.getPersonById<Person>(ctx3, 'P-000039', {
+      includeRestricted: true,
+    }))!;
+    expect(leaverPerson).not.toBeNull();
+    await partyRepo.putPerson(ctx3, {
+      ...leaverPerson,
+      employment: leaverPerson.employment
+        ? { ...leaverPerson.employment, status: 'Leaver' }
+        : leaverPerson.employment,
+    });
+
+    const clientPersonId = 'P-S109B-EXT-CLIENT';
+    await partyRepo.putPerson(
+      ctx3,
+      makeClientPerson({
+        id: clientPersonId,
+        firstName: 'Harriet',
+        surname: 'External-Client',
+        email: 'harriet.client@external.example',
+      }),
+    );
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const activeEmpCreate = await createInformationBarrierAction({
+          name: 'Active Emp Wall',
+          reason: 'Must refuse active employee',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: 'P-000002' }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((activeEmpCreate as { ok: boolean }).ok).toBe(false);
+        expect((activeEmpCreate as { code: string }).code).toBe(
+          BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+        );
+
+        const leaverCreate = await createInformationBarrierAction({
+          name: 'Former Emp Wall',
+          reason: 'Must refuse former employee / leaver',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: 'P-000039' }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((leaverCreate as { ok: boolean }).ok).toBe(false);
+        expect((leaverCreate as { code: string }).code).toBe(
+          BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+        );
+
+        const validClientCreate = await createInformationBarrierAction({
+          name: 'External Client Wall',
+          reason: 'Valid client person target',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: clientPersonId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((validClientCreate as { ok: boolean }).ok).toBe(true);
+        const created = (validClientCreate as { ok: true; barrier: InformationBarrierView })
+          .barrier;
+
+        const updateLeaver = await updateInformationBarrierAction({
+          barrierId: created.id,
+          expectedRowVersion: created.rowVersion,
+          name: created.name,
+          reason: created.reason,
+          targets: [
+            { targetType: 'person', targetId: clientPersonId },
+            { targetType: 'person', targetId: 'P-000039' },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((updateLeaver as { ok: boolean }).ok).toBe(false);
+        expect((updateLeaver as { code: string }).code).toBe(
+          BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+        );
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await expect(
+      barrierRepo.withTenantTransaction(ctx3, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx3, {
+          name: 'Repo Active Emp Refusal',
+          reason: 'Repo FOR SHARE guard',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: 'P-000002' }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        }),
+      ),
+    ).rejects.toThrow(BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE);
+
+    await expect(
+      barrierRepo.withTenantTransaction(ctx3, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctx3, {
+          name: 'Repo Former Emp Refusal',
+          reason: 'Repo FOR SHARE leaver guard',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: 'P-000039' }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        }),
+      ),
+    ).rejects.toThrow(BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE);
+
+    const existingWall = (
+      await barrierRepo.listActiveBarriersForTargets(ctx3, {
+        personIds: [clientPersonId],
+      })
+    )[0]!;
+    await expect(
+      barrierRepo.withTenantTransaction(ctx3, (tx) =>
+        barrierRepo.updateBarrierInTx(tx, ctx3, {
+          barrierId: existingWall.id,
+          expectedRowVersion: existingWall.rowVersion,
+          updatedByPersonId: 'P-000003',
+          name: existingWall.name,
+          reason: existingWall.reason,
+          targets: [{ targetType: 'person', targetId: 'P-000039' }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        }),
+      ),
+    ).rejects.toThrow(BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE);
+  });
+
+  it('client_barrier_cascades_via_client_id_and_additional_client_ids', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+
+    const shieldedOrgId = 'ORG-S109B-CASCADE-1';
+    const shieldedPersonId = 'P-S109B-CASCADE-1';
+    const bystanderOrgId = 'ORG-S109B-BYSTANDER';
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(shieldedOrgId, 'Cascade Primary Client Plc'),
+    );
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(bystanderOrgId, 'Bystander Clean Holdings Plc'),
+    );
+    await partyRepo.putPerson(
+      ctx3,
+      makeClientPerson({
+        id: shieldedPersonId,
+        firstName: 'joint',
+        surname: 'Shielded-Person',
+        email: 'joint.shielded@example.invalid',
+      }),
+    );
+
+    const primaryMatterId = 'M-S109B-CASC-PRIM';
+    const jointOrgMatterId = 'M-S109B-CASC-JOINO';
+    const jointPersonMatterId = 'M-S109B-CASC-JOINP';
+
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: primaryMatterId,
+        matterNumber: 'NLF-S109B-CP',
+        title: 'Primary Client Cascade Matter',
+        clientId: shieldedOrgId,
+        responsiblePartnerId: 'P-000002',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000002', 'P-000003'],
+      }),
+      { expectedRowVersion: null },
+    );
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: jointOrgMatterId,
+        matterNumber: 'NLF-S109B-JO',
+        title: 'Additional Client Org Cascade Matter',
+        clientId: bystanderOrgId,
+        additionalClientIds: [shieldedOrgId],
+        responsiblePartnerId: 'P-000002',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000002', 'P-000003'],
+      }),
+      { expectedRowVersion: null },
+    );
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: jointPersonMatterId,
+        matterNumber: 'NLF-S109B-JP',
+        title: 'Additional Client Person Cascade Matter',
+        clientId: bystanderOrgId,
+        additionalClientIds: [shieldedPersonId],
+        responsiblePartnerId: 'P-000002',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000002', 'P-000003'],
+      }),
+      { expectedRowVersion: null },
+    );
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await createInformationBarrierAction({
+          name: 'Decision 5 Client Cascade Barrier',
+          reason: 'Protects client org and joint client person',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'organisation', targetId: shieldedOrgId },
+            { targetType: 'person', targetId: shieldedPersonId },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((res as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    // P-000002 is excluded even as responsiblePartner + leadFeeEarner across both columns
+    expect(await matterRepo.getMatterById(ctx3, primaryMatterId, { viewerId: 'P-000002' })).toBeNull();
+    expect(await matterRepo.getMatterById(ctx3, jointOrgMatterId, { viewerId: 'P-000002' })).toBeNull();
+    expect(await matterRepo.getMatterById(ctx3, jointPersonMatterId, { viewerId: 'P-000002' })).toBeNull();
+
+    // P-000003 (allow principal) sees all three, and hasEthicalWall remains false (derived from direct matter barriers only)
+    for (const mId of [primaryMatterId, jointOrgMatterId, jointPersonMatterId]) {
+      const m = await matterRepo.getMatterById<Matter>(ctx3, mId, { viewerId: 'P-000003' });
+      expect(m).not.toBeNull();
+      expect(m!.hasEthicalWall).toBe(false);
+    }
+  });
+
+  it('party_merge_repoints_barrier_targets', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const docRepo = new TenantDocumentRepository();
+    let survivorPersonId = '';
+    let mergedPersonId = '';
+    let dedupBarrierId = '';
+    let repointBarrierId = '';
+    const mergedDocId = 'DOC-S109B-MERGE-P';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        survivorPersonId = (
+          (await savePersonAction(
+            { firstName: 'Eleanor', surname: 'Vane-Survivor' },
+            {},
+          )) as { person: Person }
+        ).person.id;
+        mergedPersonId = (
+          (await savePersonAction(
+            { firstName: 'Eleanor', surname: 'Vane-Duplicate' },
+            {},
+          )) as { person: Person }
+        ).person.id;
+
+        dedupBarrierId = (
+          (await createInformationBarrierAction({
+            name: 'Shared Survivor + Merged Wall',
+            reason: 'Verify PK dedup during repoint',
+            approvedByPersonId: 'P-000038',
+            targets: [
+              { targetType: 'person', targetId: survivorPersonId },
+              { targetType: 'person', targetId: mergedPersonId },
+            ],
+            principals: [{ personId: 'P-000003', effect: 'allow' }],
+          })) as { barrier: { id: string } }
+        ).barrier.id;
+
+        repointBarrierId = (
+          (await createInformationBarrierAction({
+            name: 'Merged-Only Client Wall',
+            reason: 'Verify target transfer to survivor',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'person', targetId: mergedPersonId }],
+            principals: [{ personId: 'P-000003', effect: 'allow' }],
+          })) as { barrier: { id: string } }
+        ).barrier.id;
+
+        await docRepo.putDocument(ctx3, {
+          id: mergedDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-S109B',
+          templateVersionId: 'TPLV-S109B',
+          templateVersionNumber: 1,
+          title: 'Client Engagement Letter for Merged Person',
+          fileName: 'merged-letter.docx',
+          documentType: 'letter',
+          templateName: 'TPL-S109B',
+          outputFormat: 'docx',
+          mimeType:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 128,
+          fileSha256: 'abc123',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/merged-letter.docx',
+          primaryClientId: mergedPersonId,
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-11-15T10:00:00.000Z',
+          isDeleted: false,
+        });
+
+        const mergeHist = await mergeRecordsAction(
+          'person',
+          survivorPersonId,
+          mergedPersonId,
+        );
+        expect(isActionDenied(mergeHist)).toBe(false);
+        expect(mergeHist.fieldsTaken).toContain('Generated documents');
+      },
+      { roles: ['risk_compliance', 'partner', 'record_merge'], mfaVerified: true },
+    );
+
+    // Survivor now carries both active barriers without duplicate PK rows; outsider P-000001 remains blocked
+    const activeForSurvivor = await barrierRepo.listActiveBarriersForTargets(ctx3, {
+      personIds: [survivorPersonId],
+    });
+    expect(activeForSurvivor.map((b) => b.id).sort()).toEqual(
+      [dedupBarrierId, repointBarrierId].sort(),
+    );
+    for (const b of activeForSurvivor) {
+      const matchingTargets = b.targets.filter(
+        (t) => t.targetType === 'person' && t.targetId === survivorPersonId,
+      );
+      expect(matchingTargets).toHaveLength(1);
+    }
+
+    const partyRepo = getPartyRepository();
+    expect(await partyRepo.getPersonById(ctx3, survivorPersonId, { viewerId: 'P-000001' })).toBeNull();
+    expect(await partyRepo.getPersonById(ctx3, survivorPersonId, { viewerId: 'P-000003' })).not.toBeNull();
+    const repointedDoc = await docRepo.getDocumentById(ctx3, mergedDocId, {
+      includeRestricted: true,
+    });
+    expect(repointedDoc?.primaryClientId).toBe(survivorPersonId);
+  });
+
+  it('party_merge_refused_without_barrier_manage', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const docRepo = new TenantDocumentRepository();
+    const partyRepo = getPartyRepository();
+
+    let cleanSurvId = '';
+    const missingOrgId = 'O-MISSING-999999';
+    let walledSurvId = '';
+    let walledMergedId = '';
+    const walledDocId = 'DOC-S109B-ATOMIC-GUARD';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        cleanSurvId = (
+          (await saveOrganisationAction({ legalName: 'Missing Oracle Clean Org' }, {})) as {
+            organisation: Organisation;
+          }
+        ).organisation.id;
+        walledSurvId = (
+          (await saveOrganisationAction({ legalName: 'Atomic Merge Survivor Org' }, {})) as {
+            organisation: Organisation;
+          }
+        ).organisation.id;
+        walledMergedId = (
+          (await saveOrganisationAction({ legalName: 'Atomic Merge Target Org' }, {})) as {
+            organisation: Organisation;
+          }
+        ).organisation.id;
+
+        await createInformationBarrierAction({
+          name: 'Merge Protection Wall',
+          reason: 'Require allow + barrier:manage + MFA on merge',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: walledMergedId }],
+          principals: [
+            { personId: 'P-000003', effect: 'allow' },
+            { personId: 'P-000001', effect: 'allow' },
+          ],
+        });
+
+        await docRepo.putDocument(ctx3, {
+          id: walledDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-S109B',
+          templateVersionId: 'TPLV-S109B',
+          templateVersionNumber: 1,
+          title: 'Pre-Merge Protected Document',
+          fileName: 'pre-merge.docx',
+          documentType: 'letter',
+          templateName: 'TPL-S109B',
+          outputFormat: 'docx',
+          mimeType:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 64,
+          fileSha256: 'def456',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/pre-merge.docx',
+          primaryClientId: walledMergedId,
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-11-15T10:00:00.000Z',
+          isDeleted: false,
+        });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    // Capture exact missing-record response shape
+    const missingDenial = await runAsActionActor(
+      'P-000003',
+      () => mergeRecordsAction('organisation', cleanSurvId, missingOrgId),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+    expect(isActionDenied(missingDenial)).toBe(true);
+    expect((missingDenial as { code: string; message: string }).code).toBe('FORBIDDEN');
+    expect((missingDenial as { message: string }).message).toBe('Record not found for merge.');
+
+    // 1. Allowed on barrier (P-000001), holds record:merge via admin, lacks barrier:manage -> identical denial & 0 doc mutations
+    const noManageDenial = await runAsActionActor(
+      'P-000001',
+      () => mergeRecordsAction('organisation', walledSurvId, walledMergedId),
+      { roles: ['admin', 'partner'], mfaVerified: true },
+    );
+    expect(isActionDenied(noManageDenial)).toBe(true);
+    expect((noManageDenial as { code: string; message: string }).code).toBe(
+      (missingDenial as { code: string }).code,
+    );
+    expect((noManageDenial as { message: string }).message).toBe(
+      (missingDenial as { message: string }).message,
+    );
+
+    // 2. Holds barrier:manage + allow (P-000003), but mfaVerified: false -> identical denial & 0 doc mutations
+    const noMfaDenial = await runAsActionActor(
+      'P-000003',
+      () => mergeRecordsAction('organisation', walledSurvId, walledMergedId),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: false },
+    );
+    expect(isActionDenied(noMfaDenial)).toBe(true);
+    expect((noMfaDenial as { code: string; message: string }).code).toBe('FORBIDDEN');
+    expect((noMfaDenial as { message: string }).message).toBe('Record not found for merge.');
+
+    // 3. Repository directly throws NOT_FOUND when barrierMergeAuth.canManageBarriersWithMfa is false
+    await expect(
+      partyRepo.executeMergeInTransaction(ctx3, {
+        recordType: 'organisation',
+        survivorId: walledSurvId,
+        mergedId: walledMergedId,
+        barrierMergeAuth: {
+          actorId: 'P-000001',
+          canManageBarriersWithMfa: false,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+    // Document and merged org remain completely untouched!
+    const docAfterRefusal = await docRepo.getDocumentById(ctx3, walledDocId, {
+      includeRestricted: true,
+    });
+    expect(docAfterRefusal?.primaryClientId).toBe(walledMergedId);
+    const mergedAfterRefusal = await partyRepo.getOrganisationById<Organisation>(
+      ctx3,
+      walledMergedId,
+      { includeRestricted: true },
+    );
+    expect(mergedAfterRefusal?.mergedIntoId).toBeNull();
+  });
+
+  it('preview_client_barrier_impact_counts_only_and_refuses_admin', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const iqRepo = getIntakeQuoteRepository();
+
+    const previewOrgId = 'ORG-S109B-PREVIEW-1';
+    const bystanderOrgId = 'ORG-S109B-PREV-CLEAN';
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(previewOrgId, 'Preview Impact Holdings Ltd'),
+    );
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(bystanderOrgId, 'Bystander Org Ltd'),
+    );
+
+    const secretTitleDirect = 'Secret Pre-Barriered Matter Title Never Shown';
+    const secretTitleJoint = 'Joint Client Cascaded Matter Title Never Shown';
+    const closedTitle = 'Closed Matter Title Never Shown';
+
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: 'M-S109B-PREV-1',
+        matterNumber: 'NLF-PREV-1',
+        title: secretTitleDirect,
+        clientId: previewOrgId,
+        responsiblePartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000001', 'P-000002'],
+      }),
+      { expectedRowVersion: null },
+    );
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: 'M-S109B-PREV-2',
+        matterNumber: 'NLF-PREV-2',
+        title: secretTitleJoint,
+        clientId: bystanderOrgId,
+        additionalClientIds: [previewOrgId],
+        supervisingPartnerId: 'P-000006',
+        teamMemberIds: ['P-000006', 'P-000039'],
+      }),
+      { expectedRowVersion: null },
+    );
+    await matterRepo.putMatter(
+      ctx3,
+      {
+        ...makeMinimalMatter({
+          id: 'M-S109B-PREV-CLOSED',
+          matterNumber: 'NLF-PREV-C',
+          title: closedTitle,
+          clientId: previewOrgId,
+          responsiblePartnerId: 'P-000005',
+          teamMemberIds: ['P-000005'],
+        }),
+        closedAt: '2026-10-01T00:00:00.000Z',
+        matterStatusId: 'matter_status.closed',
+      },
+      { expectedRowVersion: null },
+    );
+
+    // Pre-existing barrier excluding P-000003 from M-S109B-PREV-1 must still be counted without leaking its title/ID
+    const barrierRepo = new TenantInformationBarrierRepository();
+    await barrierRepo.withTenantTransaction(ctx3, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctx3, {
+        name: 'Pre-Existing Matter Wall',
+        reason: 'Exclude P-000003 from seeing M-S109B-PREV-1 title',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000038',
+        approvedByPersonId: 'P-000038',
+        targets: [{ targetType: 'matter', targetId: 'M-S109B-PREV-1' }],
+        principals: [{ personId: 'P-000001', effect: 'allow' }],
+      }),
+    );
+
+    const seed = loadCommittedSeedStore();
+    const enqTemplate = structuredClone(seed.enquiries[0]!);
+    await iqRepo.putEnquiry(ctx3, {
+      ...enqTemplate,
+      id: 'ENQ-S109B-PREV-1',
+      linkedOrganisationId: previewOrgId,
+      convertedMatterId: null,
+      status: 'New',
+    });
+    const qTemplate = structuredClone(seed.quotes[0]!);
+    await iqRepo.putQuote(ctx3, {
+      ...qTemplate,
+      id: 'QTE-S109B-PREV-1',
+      linkedOrganisationId: previewOrgId,
+      convertedMatterId: null,
+      status: 'Sent',
+    });
+
+    // Mark P-000039 as leaver so suggestAllowPersonIds excludes non-working leavers
+    const p39 = (await partyRepo.getPersonById<Person>(ctx3, 'P-000039', {
+      includeRestricted: true,
+    }))!;
+    await partyRepo.putPerson(ctx3, {
+      ...p39,
+      employment: p39.employment ? { ...p39.employment, status: 'Leaver' } : p39.employment,
+    });
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const preview = await previewClientBarrierImpactAction({
+          targetType: 'organisation',
+          targetIds: [previewOrgId],
+          excludeDenyPersonIds: ['P-000002'],
+        });
+        expect((preview as { ok: boolean }).ok).toBe(true);
+        if ('ok' in preview && preview.ok) {
+          expect(preview.matterCount).toBe(3);
+          expect(preview.enquiryCount).toBe(1);
+          expect(preview.quoteCount).toBe(1);
+          expect(preview.suggestAllowPersonIds).toEqual(['P-000001', 'P-000006']);
+          expect(preview.suggestAllowPersonIds).not.toContain('P-000002');
+          expect(preview.suggestAllowPersonIds).not.toContain('P-000039');
+          expect(preview.suggestAllowPersonIds).not.toContain('P-000005');
+
+          const serialised = JSON.stringify(preview);
+          expect(serialised).not.toContain(secretTitleDirect);
+          expect(serialised).not.toContain(secretTitleJoint);
+          expect(serialised).not.toContain(closedTitle);
+          expect(serialised).not.toContain('M-S109B-PREV-1');
+          expect(serialised).not.toContain('M-S109B-PREV-2');
+          expect(serialised).not.toContain('ENQ-S109B-PREV-1');
+          expect(serialised).not.toContain('QTE-S109B-PREV-1');
+        }
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    // Restrict P-000004 in PG16 to pure ['admin'] (removing demo managing_partner/risk_compliance roles)
+    const huwBefore = (await partyRepo.getPersonById<Person>(ctx3, 'P-000004', {
+      includeRestricted: true,
+    }))!;
+    await partyRepo.putPerson(ctx3, {
+      ...huwBefore,
+      employeeRoleId: 'employee_role.system_administrator',
+      roles: ['admin'],
+    });
+
+    // Pure admin (P-000004) and missing MFA rejected
+    const adminDenied = await runAsActionActor(
+      'P-000004',
+      () =>
+        previewClientBarrierImpactAction({
+          targetType: 'organisation',
+          targetIds: [previewOrgId],
+        }),
+      { roles: ['admin'], mfaVerified: true },
+    );
+    expect(isActionDenied(adminDenied)).toBe(true);
+    expect((adminDenied as { code: string }).code).toBe('FORBIDDEN');
+
+    const mfaDenied = await runAsActionActor(
+      'P-000003',
+      () =>
+        previewClientBarrierImpactAction({
+          targetType: 'organisation',
+          targetIds: [previewOrgId],
+        }),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: false },
+    );
+    expect(isActionDenied(mfaDenied)).toBe(true);
+    expect((mfaDenied as { code: string }).code).toBe('MFA_REQUIRED');
+  });
+
+  it('client_barrier_lift_recomputes_cascaded_matters', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    resetDocumentStoreSingletonsForTesting();
+    const ctx3 = testTenantCtx('P-000003');
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const outboxRepo = new TenantOutboxRepository();
+    const keyDateRepo = getKeyDateRepository();
+
+    const orgId = 'ORG-S109B-SIDE-FX';
+    const cleanOrgId = 'ORG-S109B-SIDE-CLEAN';
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(orgId, 'Lifecycle Side-Effects Client Plc'),
+    );
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(cleanOrgId, 'Joint Side-Effects Primary Org Plc'),
+    );
+
+    const matterPrimaryId = 'M-S109B-SFX-PRIM';
+    const matterJointId = 'M-S109B-SFX-JOINT';
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: matterPrimaryId,
+        matterNumber: 'NLF-SFX-1',
+        title: 'Side-Effect Primary Client Matter',
+        clientId: orgId,
+        responsiblePartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000001', 'P-000002', 'P-000003'],
+      }),
+      { expectedRowVersion: null },
+    );
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: matterJointId,
+        matterNumber: 'NLF-SFX-2',
+        title: 'Side-Effect Additional Client Matter',
+        clientId: cleanOrgId,
+        additionalClientIds: [orgId],
+        responsiblePartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000001', 'P-000002', 'P-000003'],
+      }),
+      { expectedRowVersion: null },
+    );
+
+    // Provision SharePoint mock folders on both cascaded matters
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        await ensureMatterDocumentStoreProvisioned(matterPrimaryId, 'P-000001');
+        await ensureMatterDocumentStoreProvisioned(matterJointId, 'P-000001');
+      },
+      { roles: ['partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    // Queue pending internal outbox rows targeting primary matter, joint matter, and the client organisation directly
+    await outboxRepo.clearTenantData(ctx3);
+    const outboxDirectClient = await outboxRepo.enqueueEmail(ctx3, {
+      idempotencyKey: 's109b-sfx-org-direct',
+      templateKey: 'notification.task_assigned',
+      recipients: { to: ['p2@notalawfirm.example'] },
+      subject: 'Direct Client Task Internal Alert',
+      htmlBody: '<p>Alert</p>',
+      textBody: 'Alert',
+      recipientPersonId: 'P-000002',
+      targetOrganisationId: orgId,
+      nextAttemptAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const outboxJointMatter = await outboxRepo.enqueueEmail(ctx3, {
+      idempotencyKey: 's109b-sfx-joint-matter',
+      templateKey: 'notification.task_due_soon',
+      recipients: { to: ['p2@notalawfirm.example'] },
+      subject: 'Joint Matter Internal Alert',
+      htmlBody: '<p>Due</p>',
+      textBody: 'Due',
+      matterId: matterJointId,
+      recipientPersonId: 'P-000002',
+      nextAttemptAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    // Pre-synced Outlook events on key dates across BOTH cascaded matters
+    const kdPrimary = makeSampleKeyDate({
+      id: 'KD-S109B-SFX-1',
+      matterId: matterPrimaryId,
+      title: 'Primary Cascaded Key Date',
+    });
+    const kdJoint = makeSampleKeyDate({
+      id: 'KD-S109B-SFX-2',
+      matterId: matterJointId,
+      title: 'Joint Cascaded Key Date',
+    });
+    await keyDateRepo.putKeyDate(ctx3, kdPrimary, { expectedVersion: null });
+    await keyDateRepo.putKeyDate(ctx3, kdJoint, { expectedVersion: null });
+    await keyDateRepo.putCalendarSync(ctx3, {
+      keyDateId: kdPrimary.id,
+      state: 'synced',
+      externalEvents: [{ target: 'person:P-000002', eventId: 'evt-sfx-prim' }],
+      lastSyncedAt: '2026-11-15T10:00:00.000Z',
+      attempts: 1,
+    });
+    await keyDateRepo.putCalendarSync(ctx3, {
+      keyDateId: kdJoint.id,
+      state: 'synced',
+      externalEvents: [{ target: 'person:P-000002', eventId: 'evt-sfx-joint' }],
+      lastSyncedAt: '2026-11-15T10:00:00.000Z',
+      attempts: 1,
+    });
+
+    const deletedCalendarEvents: Array<{ target: string; eventId: string }> = [];
+    const upsertedCalendarPayloads: Array<{ target: string }> = [];
+    const calendarSpyAdapter: MicrosoftGraphCalendarAdapter = {
+      credentialSource: 'managed_identity',
+      isConfigured: true,
+      upsertEvent: async (input) => {
+        upsertedCalendarPayloads.push({ target: input.target });
+        return { eventId: input.existingEventId ?? `evt-new-${upsertedCalendarPayloads.length}` };
+      },
+      deleteEvent: async (input) => {
+        deletedCalendarEvents.push(input);
+      },
+    };
+    const setPermissionsSpy = vi.spyOn(
+      SharePointDocumentStoreProvider.prototype,
+      'setPermissions',
+    );
+
+    const createRes = await runAsActionActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'Client Lifecycle Side Effects Wall',
+            reason: 'Trigger SP, calendar & outbox across client_id and additional_client_ids',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'organisation', targetId: orgId }],
+            principals: [
+              { personId: 'P-000003', effect: 'allow' },
+              { personId: 'P-000001', effect: 'allow' },
+            ],
+          },
+          'P-000003',
+          {
+            mfaVerified: true,
+            calendarAdapter: calendarSpyAdapter,
+          },
+        ),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+    expect((createRes as { ok: boolean }).ok).toBe(true);
+    await flushDocumentLifecycleSyncForTesting();
+
+    const createdBarrier = (createRes as { ok: true; barrier: InformationBarrierView }).barrier;
+
+    // 1. Outbox dropped_barrier across direct client + cascaded additional_client_ids matter
+    expect((await outboxRepo.getOutboxRecordById(ctx3, outboxDirectClient.record.id))?.status).toBe(
+      'dropped_barrier',
+    );
+    expect((await outboxRepo.getOutboxRecordById(ctx3, outboxJointMatter.record.id))?.status).toBe(
+      'dropped_barrier',
+    );
+
+    // 2. SharePoint setPermissions & Calendar deleteEvent fired for BOTH cascaded matters
+    expect(setPermissionsSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(deletedCalendarEvents.map((e) => e.eventId).sort()).toEqual([
+      'evt-sfx-joint',
+      'evt-sfx-prim',
+    ]);
+
+    // 3. Cascaded-only matters never gain direct hasEthicalWall flag
+    expect(
+      (await matterRepo.getMatterById<Matter>(ctx3, matterPrimaryId, { includeRestricted: true }))
+        ?.hasEthicalWall,
+    ).toBe(false);
+    expect(
+      (await matterRepo.getMatterById<Matter>(ctx3, matterJointId, { includeRestricted: true }))
+        ?.hasEthicalWall,
+    ).toBe(false);
+
+    setPermissionsSpy.mockClear();
+    upsertedCalendarPayloads.length = 0;
+
+    // 4. Lifting the client barrier recomputes both cascaded matters again and re-syncs calendar
+    const liftRes = await runAsActionActor(
+      'P-000003',
+      () =>
+        liftInformationBarrierRecord(
+          {
+            barrierId: createdBarrier.id,
+            expectedRowVersion: createdBarrier.rowVersion,
+            liftReason: 'Transaction completed cleanly',
+          },
+          'P-000003',
+          {
+            mfaVerified: true,
+            calendarAdapter: calendarSpyAdapter,
+          },
+        ),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+    expect((liftRes as { ok: boolean }).ok).toBe(true);
+    await flushDocumentLifecycleSyncForTesting();
+
+    expect(setPermissionsSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(upsertedCalendarPayloads.length).toBeGreaterThanOrEqual(2);
+    expect(
+      (await matterRepo.getMatterById<Matter>(ctx3, matterPrimaryId, { includeRestricted: true }))
+        ?.hasEthicalWall,
+    ).toBe(false);
+    expect(
+      (await matterRepo.getMatterById<Matter>(ctx3, matterJointId, { includeRestricted: true }))
+        ?.hasEthicalWall,
+    ).toBe(false);
+  });
+
+  it('masked_targets_send_no_real_ids', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const docRepo = new TenantDocumentRepository();
+
+    const secretOrgId = 'ORG-S109B-MASKED-ORG';
+    const secretPersonId = 'P-S109B-MASKED-PERS';
+    const secretMatterId = 'M-S109B-MASKED-MAT';
+    const secretDocId = 'DOC-S109B-MASKED-DOC';
+    const visibleMatterId = 'M-S109B-VISIBLE-MAT';
+
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(secretOrgId, 'Masked Secret Organisation Plc'),
+    );
+    await partyRepo.putPerson(
+      ctx3,
+      makeClientPerson({
+        id: secretPersonId,
+        firstName: 'Masked',
+        surname: 'Secret-Client',
+        email: 'masked.client@example.invalid',
+      }),
+    );
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: secretMatterId,
+        matterNumber: 'NLF-MSK-SECRET',
+        title: 'Ultra Secret Project Condor',
+        clientId: secretOrgId,
+        responsiblePartnerId: 'P-000005',
+      }),
+      { expectedRowVersion: null },
+    );
+    await matterRepo.putMatter(
+      ctx3,
+      makeMinimalMatter({
+        id: visibleMatterId,
+        matterNumber: 'NLF-MSK-VIS',
+        title: 'Visible Anchor Matter',
+        clientId: 'ORG-000001',
+        responsiblePartnerId: 'P-000003',
+        teamMemberIds: ['P-000003', 'P-000049'],
+      }),
+      { expectedRowVersion: null },
+    );
+    await docRepo.putDocument(ctx3, {
+      id: secretDocId,
+      tenantId: ctx3.tenantId,
+      templateId: 'TPL-S109B',
+      templateVersionId: 'TPLV-S109B',
+      templateVersionNumber: 1,
+      title: 'Confidential Settlement Advice',
+      fileName: 'condor-settlement.docx',
+      documentType: 'letter',
+      templateName: 'TPL-S109B',
+      outputFormat: 'docx',
+      mimeType:
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      fileSizeBytes: 96,
+      fileSha256: 'hashmask1',
+      storageProvider: 'local-fs',
+      storageKey: 'docs/condor-settlement.docx',
+      primaryMatterId: visibleMatterId,
+      generatedByUserId: 'P-000005',
+      generatedAt: '2026-11-15T10:00:00.000Z',
+      isDeleted: false,
+    });
+
+    // P-000003 holds allow on B_ALL targeting all 4 inaccessible targets + visibleMatterId (sourceMatterId=secretMatterId)
+    let multiBarrierId = '';
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await createInformationBarrierAction({
+          name: 'Mixed Masking Barrier',
+          reason: 'Verify Suggestion 4 across all 4 target types',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'matter', targetId: visibleMatterId },
+            { targetType: 'matter', targetId: secretMatterId },
+            { targetType: 'person', targetId: secretPersonId },
+            { targetType: 'organisation', targetId: secretOrgId },
+            { targetType: 'document', targetId: secretDocId },
+          ],
+          principals: [
+            { personId: 'P-000003', effect: 'allow' },
+            { personId: 'P-000049', effect: 'allow' },
+          ],
+        });
+        expect((res as { ok: boolean }).ok).toBe(true);
+        multiBarrierId = (res as { barrier: { id: string } }).barrier.id;
+
+        // Place another barrier excluding P-000049 from the 4 secret targets only
+        await createInformationBarrierAction({
+          name: 'Exclusion Mask Overlay',
+          reason: 'Exclude P-000049 from the 4 secret targets',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'matter', targetId: secretMatterId },
+            { targetType: 'person', targetId: secretPersonId },
+            { targetType: 'organisation', targetId: secretOrgId },
+            { targetType: 'document', targetId: secretDocId },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    // Set source_matter_id on multiBarrierId to secretMatterId to verify sourceMatterId masking too
+    const barrierRepo = new TenantInformationBarrierRepository();
+    await barrierRepo.withTenantTransaction(ctx3, (tx) =>
+      tx.query(
+        `UPDATE public.information_barriers SET source_matter_id = $3 WHERE tenant_id = $1 AND id = $2`,
+        [ctx3.tenantId, multiBarrierId, secretMatterId],
+      ),
+    );
+
+    // Mark P-000039 as leaver so we also check former-employee exclusion in searchBarrierTargetsAction
+    const p39 = (await partyRepo.getPersonById<Person>(ctx3, 'P-000039', {
+      includeRestricted: true,
+    }))!;
+    await partyRepo.putPerson(ctx3, {
+      ...p39,
+      employment: p39.employment ? { ...p39.employment, status: 'Leaver' } : p39.employment,
+    });
+
+    await runAsActionActor(
+      'P-000049',
+      async () => {
+        const listRes = await listInformationBarriersAction({ status: 'active' });
+        const detailRes = await getInformationBarrierDetailAction(multiBarrierId);
+        const pageData = await loadBarriersPageData('P-000049');
+
+        for (const payload of [listRes, detailRes, pageData]) {
+          const serialised = JSON.stringify(payload);
+          expect(serialised).not.toContain(secretMatterId);
+          expect(serialised).not.toContain(secretPersonId);
+          expect(serialised).not.toContain(secretOrgId);
+          expect(serialised).not.toContain(secretDocId);
+          expect(serialised).not.toContain('Ultra Secret Project Condor');
+          expect(serialised).not.toContain('Masked Secret Organisation');
+          expect(serialised).not.toContain('Confidential Settlement Advice');
+          expect(serialised).toContain(BARRIER_MASKED_TARGET_LABEL);
+        }
+
+        expect((detailRes as { ok: true; barrier: InformationBarrierView }).barrier.sourceMatterId).toBeNull();
+        const detailBarrier = (detailRes as { ok: true; barrier: InformationBarrierView }).barrier;
+        const detailTargets = detailBarrier.targets;
+        const maskedTargets = detailTargets.filter((t) => !t.isAccessible);
+        expect(maskedTargets).toHaveLength(4);
+        for (const mt of maskedTargets) {
+          expect(mt.targetId).toBeNull();
+          expect(typeof mt.maskedToken).toBe('string');
+          expect(mt.maskedToken!.startsWith('btok_')).toBe(true);
+        }
+
+        // Valid maskedToken round-trips cleanly when updating an unrelated property (allow-list addition)
+        const roundTripUpdate = await updateInformationBarrierAction({
+          barrierId: multiBarrierId,
+          expectedRowVersion: detailBarrier.rowVersion,
+          name: detailBarrier.name,
+          reason: 'Updated reason preserving masked targets via tokens',
+          targets: detailTargets.map((t) =>
+            t.isAccessible
+              ? { targetType: t.targetType, targetId: t.targetId! }
+              : { targetType: t.targetType, maskedToken: t.maskedToken! },
+          ),
+          principals: [
+            { personId: 'P-000003', effect: 'allow' },
+            { personId: 'P-000049', effect: 'allow' },
+          ],
+        });
+        expect((roundTripUpdate as { ok: boolean }).ok).toBe(true);
+        const versionAfterRoundTrip = (
+          roundTripUpdate as { ok: true; barrier: InformationBarrierView }
+        ).barrier.rowVersion;
+
+        // Tampered, wrong-target-type, and cross-barrier maskedTokens are refused
+        const firstMasked = maskedTargets[0]!;
+        const tamperedToken = `${firstMasked.maskedToken!.slice(0, -4)}AAAA`;
+        const tamperedUpdate = await updateInformationBarrierAction({
+          barrierId: multiBarrierId,
+          expectedRowVersion: versionAfterRoundTrip,
+          name: detailBarrier.name,
+          reason: detailBarrier.reason,
+          targets: [{ targetType: firstMasked.targetType, maskedToken: tamperedToken }],
+          principals: [{ personId: 'P-000049', effect: 'allow' }],
+        });
+        expect((tamperedUpdate as { ok: boolean }).ok).toBe(false);
+
+        const wrongTypeUpdate = await updateInformationBarrierAction({
+          barrierId: multiBarrierId,
+          expectedRowVersion: versionAfterRoundTrip,
+          name: detailBarrier.name,
+          reason: detailBarrier.reason,
+          targets: [
+            {
+              targetType: firstMasked.targetType === 'person' ? 'organisation' : 'person',
+              maskedToken: firstMasked.maskedToken!,
+            },
+          ],
+          principals: [{ personId: 'P-000049', effect: 'allow' }],
+        });
+        expect((wrongTypeUpdate as { ok: boolean }).ok).toBe(false);
+
+        // Search action caps <= 25, omits secret targets and excludes active + former employees for 'person'
+        const searchDocs = await searchBarrierTargetsAction({
+          targetType: 'document',
+          query: '',
+          limit: 100,
+        });
+        expect((searchDocs as { ok: true; items: readonly BarrierTargetSearchItem[] }).ok).toBe(true);
+        const docItems = (
+          searchDocs as { ok: true; items: readonly BarrierTargetSearchItem[] }
+        ).items;
+        expect(docItems.length).toBeLessThanOrEqual(25);
+        expect(docItems.some((d) => d.targetId === secretDocId)).toBe(false);
+
+        const searchPeopleActive = await searchBarrierTargetsAction({
+          targetType: 'person',
+          query: 'Alice',
+          limit: 25,
+        });
+        const activePeopleItems = (
+          searchPeopleActive as { ok: true; items: readonly BarrierTargetSearchItem[] }
+        ).items;
+        expect(activePeopleItems.some((p) => p.targetId === 'P-000002')).toBe(false);
+
+        const searchPeopleLeaver = await searchBarrierTargetsAction({
+          targetType: 'person',
+          query: p39.surname,
+          limit: 25,
+        });
+        const leaverItems = (
+          searchPeopleLeaver as { ok: true; items: readonly BarrierTargetSearchItem[] }
+        ).items;
+        expect(leaverItems.some((p) => p.targetId === 'P-000039')).toBe(false);
+        expect(leaverItems.some((p) => p.targetId === secretPersonId)).toBe(false);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    // Cross-actor token replay (P-000003 submitting P-000049's maskedToken) is rejected!
+    const p49Detail = await runAsActionActor(
+      'P-000049',
+      () => getInformationBarrierDetailAction(multiBarrierId),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+    const p49Barrier = (
+      p49Detail as { ok: true; barrier: InformationBarrierView }
+    ).barrier;
+    const p49Token = p49Barrier.targets.find((t) => !t.isAccessible)!;
+    const crossActorReplay = await runAsActionActor(
+      'P-000003',
+      () =>
+        updateInformationBarrierAction({
+          barrierId: multiBarrierId,
+          expectedRowVersion: p49Barrier.rowVersion,
+          name: p49Barrier.name,
+          reason: p49Barrier.reason,
+          targets: [{ targetType: p49Token.targetType, maskedToken: p49Token.maskedToken! }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        }),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+    expect((crossActorReplay as { ok: boolean }).ok).toBe(false);
+
+    // Cross-barrier token replay (submitting multiBarrierId's token when updating a different barrier) is rejected!
+    const secondBarrierCreate = await runAsActionActor(
+      'P-000049',
+      () =>
+        createInformationBarrierAction({
+          name: 'Second Anchor Barrier',
+          reason: 'Target for cross-barrier token replay test',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: visibleMatterId }],
+          principals: [{ personId: 'P-000049', effect: 'allow' }],
+        }),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+    expect((secondBarrierCreate as { ok: boolean }).ok).toBe(true);
+    const secondBarrier = (
+      secondBarrierCreate as { ok: true; barrier: InformationBarrierView }
+    ).barrier;
+    const crossBarrierReplay = await runAsActionActor(
+      'P-000049',
+      () =>
+        updateInformationBarrierAction({
+          barrierId: secondBarrier.id,
+          expectedRowVersion: secondBarrier.rowVersion,
+          name: secondBarrier.name,
+          reason: secondBarrier.reason,
+          targets: [{ targetType: p49Token.targetType, maskedToken: p49Token.maskedToken! }],
+          principals: [{ personId: 'P-000049', effect: 'allow' }],
+        }),
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+    expect((crossBarrierReplay as { ok: boolean }).ok).toBe(false);
+
+    // Cross-tenant token replay fails closed (sealed for not-a-law-firm, replayed in tenant-alpha)
+    const originalCfg = getActiveTenantConfiguration();
+    const alphaTokenCtx = makeIsolatedCtx('tenant-alpha', 'P-000049');
+    const alphaTokenCfg = loadAndValidateTenantConfig(
+      {
+        ...notALawFirmConfig,
+        tenantId: 'tenant-alpha',
+        hostingMode: 'multi_tenant',
+      },
+      undefined,
+      'test',
+    ) as TenantConfiguration;
+    const p49Template = (await partyRepo.getPersonById<Person>(ctx3, 'P-000049', {
+      includeRestricted: true,
+    }))!;
+    await partyRepo.putPerson(alphaTokenCtx, p49Template);
+    setActiveTenantConfigForTesting(alphaTokenCfg as unknown as Record<string, unknown>);
+    try {
+      const crossTenantReplay = await updateInformationBarrierRecord(
+        {
+          barrierId: multiBarrierId,
+          expectedRowVersion: p49Barrier.rowVersion,
+          name: p49Barrier.name,
+          reason: p49Barrier.reason,
+          targets: [{ targetType: p49Token.targetType, maskedToken: p49Token.maskedToken! }],
+          principals: [{ personId: 'P-000049', effect: 'allow' }],
+        },
+        'P-000049',
+        {
+          tenantCtx: alphaTokenCtx,
+          mfaVerified: true,
+        },
+      );
+      expect((crossTenantReplay as { ok: boolean }).ok).toBe(false);
+    } finally {
+      setActiveTenantConfigForTesting(originalCfg as unknown as Record<string, unknown>);
+    }
+  });
+
+  it('Two-tenant PG16 isolation across person, organisation, document, barrier, preview, search, prior matters and client rate overrides (Rule 9)', async () => {
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const docRepo = new TenantDocumentRepository();
+
+    const ctxAlpha = makeIsolatedCtx('tenant-alpha', 'P-ALPHA-RC');
+    const ctxBravo = makeIsolatedCtx('tenant-bravo', 'P-BRAVO-RC');
+
+    await barrierRepo.clearTenantData(ctxAlpha);
+    await barrierRepo.clearTenantData(ctxBravo);
+
+    const pAlpha = makeClientPerson({
+      id: 'P-SHARED-CLIENT-99',
+      firstName: 'Alpha',
+      surname: 'Confidential',
+      email: 'alpha@client.example.invalid',
+    });
+    const pBravo = makeClientPerson({
+      id: 'P-SHARED-CLIENT-99',
+      firstName: 'Bravo',
+      surname: 'Confidential',
+      email: 'bravo@client.example.invalid',
+    });
+    await partyRepo.putPerson(ctxAlpha, pAlpha);
+    await partyRepo.putPerson(ctxBravo, pBravo);
+
+    const orgAlpha = makeClientOrganisation('ORG-SHARED-99', 'Alpha Sovereign Ltd');
+    const orgBravo = makeClientOrganisation('ORG-SHARED-99', 'Bravo Sovereign Ltd');
+    await partyRepo.putOrganisation(ctxAlpha, orgAlpha);
+    await partyRepo.putOrganisation(ctxBravo, orgBravo);
+
+    await partyRepo.putPerson(ctxAlpha, {
+      ...makeClientPerson({
+        id: 'P-ALPHA-RC',
+        firstName: 'Rita',
+        surname: 'AlphaRisk',
+        email: 'rita@alpha.example.invalid',
+      }),
+      isEmployee: true,
+    });
+    await partyRepo.putPerson(ctxAlpha, {
+      ...makeClientPerson({
+        id: 'P-ALPHA-APPROVER',
+        firstName: 'Pat',
+        surname: 'AlphaPartner',
+        email: 'pat@alpha.example.invalid',
+      }),
+      isEmployee: true,
+    });
+
+    await matterRepo.putMatter(
+      ctxAlpha,
+      makeMinimalMatter({
+        id: 'M-ALPHA-99',
+        matterNumber: 'A-099',
+        title: 'Alpha Client Barrier Matter',
+        clientId: orgAlpha.id,
+        responsiblePartnerId: 'P-ALPHA-APPROVER',
+      }),
+      { expectedRowVersion: null },
+    );
+    await docRepo.putDocument(ctxAlpha, {
+      id: 'DOC-SHARED-99',
+      tenantId: ctxAlpha.tenantId,
+      templateId: 'TPL-A',
+      templateVersionId: 'TPLV-A',
+      templateVersionNumber: 1,
+      title: 'Alpha Secret Doc',
+      fileName: 'alpha-secret.docx',
+      documentType: 'letter',
+      templateName: 'TPL-A',
+      outputFormat: 'docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      fileSizeBytes: 12,
+      fileSha256: 'hash-a',
+      storageProvider: 'local-fs',
+      storageKey: 'docs/alpha-secret.docx',
+      primaryMatterId: 'M-ALPHA-99',
+      generatedByUserId: 'P-ALPHA-RC',
+      generatedAt: '2026-11-15T10:00:00.000Z',
+      isDeleted: false,
+    });
+
+    const alphaBarrier = await barrierRepo.withTenantTransaction(ctxAlpha, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctxAlpha, {
+        name: 'Alpha Multi-Target Barrier',
+        reason: 'Tenant Alpha secret',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-ALPHA-RC',
+        approvedByPersonId: 'P-ALPHA-APPROVER',
+        targets: [
+          { targetType: 'person', targetId: pAlpha.id },
+          { targetType: 'organisation', targetId: orgAlpha.id },
+          { targetType: 'document', targetId: 'DOC-SHARED-99' },
+        ],
+        principals: [{ personId: 'P-ALPHA-RC', effect: 'allow' }],
+      }),
+    );
+
+    // Tenant Bravo cannot read, update, or lift Tenant Alpha's barrier or read Alpha's protected doc/rates/context
+    expect(await barrierRepo.getBarrierById(ctxBravo, alphaBarrier.id)).toBeNull();
+    expect(await docRepo.getDocumentById(ctxBravo, 'DOC-SHARED-99', { viewerId: 'P-BRAVO-RC' })).toBeNull();
+
+    const bravoCtxCheck = await barrierRepo.listBarrierContextForTargets(ctxBravo, 'P-BRAVO-RC', {
+      personIds: [pBravo.id],
+      organisationIds: [orgBravo.id],
+      documentIds: ['DOC-SHARED-99'],
+    });
+    expect(evaluateTargetBarrierAccess(bravoCtxCheck, 'person', pBravo.id, 'P-BRAVO-RC').hasActiveBarrier).toBe(
+      false,
+    );
+    expect(
+      evaluateTargetBarrierAccess(bravoCtxCheck, 'organisation', orgBravo.id, 'P-BRAVO-RC')
+        .hasActiveBarrier,
+    ).toBe(false);
+    expect(
+      evaluateTargetBarrierAccess(bravoCtxCheck, 'document', 'DOC-SHARED-99', 'P-BRAVO-RC')
+        .hasActiveBarrier,
+    ).toBe(false);
+
+    // Forged TenantContext claim fails closed even if caller passes tenant-alpha ID under wrong claim signature
+    expect(() =>
+      resolveTenantFromVerifiedToken({
+        verifiedToken: {
+          sub: 'P-BRAVO-RC',
+          tenantId: 'tenant-alpha',
+          roles: ['risk_compliance'],
+        } as unknown as Parameters<typeof resolveTenantFromVerifiedToken>[0]['verifiedToken'],
+        correlationId: 'corr-forged',
+        environment: 'test',
+        hostingMode: 'multi_tenant',
+      }),
+    ).toThrow();
+
+    // Tampered foreign personId/organisationId/documentId/barrierId fail closed in active Demo session
+    await resetAllDemoData('P-000003', testDataResetContext());
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const previewTampered = await previewClientBarrierImpactAction({
+          targetType: 'organisation',
+          targetIds: ['O-FOREIGN-TENANT-999'],
+        });
+        expect((previewTampered as { ok: boolean }).ok).toBe(false);
+
+        const priorTampered = await listClientPriorMattersAction(['O-FOREIGN-TENANT-999']);
+        expect(isActionDenied(priorTampered)).toBe(false);
+        if (!isActionDenied(priorTampered)) {
+          expect(priorTampered.matters).toEqual([]);
+        }
+
+        const rateTampered = await listClientRateOverridesAction({
+          clientType: 'organisation',
+          clientId: 'O-FOREIGN-TENANT-999',
+        });
+        expect((rateTampered as { overrides: unknown[] }).overrides).toEqual([]);
+
+        const detailTampered = await getInformationBarrierDetailAction('BAR-FOREIGN-999');
+        expect((detailTampered as { ok: boolean }).ok).toBe(false);
+
+        const searchClean = await searchBarrierTargetsAction({
+          targetType: 'document',
+          query: 'Alpha Secret Doc',
+        });
+        expect(
+          (searchClean as { ok: true; items: readonly BarrierTargetSearchItem[] }).items.some(
+            (d) => d.targetId === 'DOC-SHARED-99',
+          ),
+        ).toBe(false);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
+
+  it('R890 extended SQL-vs-TS parity matrix across direct person/organisation/document barriers, client_id & additional_client_ids_json cascades, and linked enquiries/quotes pre- and post-conversion', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const ctx = testTenantCtx('P-000001');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const iqRepo = getIntakeQuoteRepository();
+    const docRepo = new TenantDocumentRepository();
+    const rbacCfg: RbacConfiguration = await loadEffectiveTenantRbacConfig(ctx);
+
+    await barrierRepo.clearTenantData(ctx);
+
+    const seed = loadCommittedSeedStore();
+    const people = await partyRepo.listAllPeople<Person>(ctx, { includeRestricted: true });
+    const viewerConfigs = [
+      { key: 'allow', personId: 'P-000001', hasRestrictedMatterAccess: false, actorRoles: ['partner'] },
+      { key: 'deny', personId: 'P-000002', hasRestrictedMatterAccess: false, actorRoles: ['fee_earner'] },
+      { key: 'unlisted_fe', personId: 'P-000006', hasRestrictedMatterAccess: false, actorRoles: ['fee_earner'] },
+      { key: 'unlisted_oversight', personId: 'P-000003', hasRestrictedMatterAccess: true, actorRoles: ['risk_compliance', 'partner'] },
+      { key: 'managing_partner', personId: 'P-000038', hasRestrictedMatterAccess: true, actorRoles: ['managing_partner', 'partner'] },
+    ] as const;
+
+    const extPersonId = 'P-S109B-PAR-CLIENT';
+    const cleanOrgId = 'ORG-S109B-PAR-CLEAN';
+    const walledOrgId = 'ORG-S109B-PAR-WALLED';
+    await partyRepo.putPerson(
+      ctx,
+      makeClientPerson({
+        id: extPersonId,
+        firstName: 'Parity',
+        surname: 'ShieldedPerson',
+        email: 'parity.person@example.invalid',
+      }),
+    );
+    await partyRepo.putOrganisation(ctx, makeClientOrganisation(cleanOrgId, 'Parity Clean Org'));
+    await partyRepo.putOrganisation(ctx, makeClientOrganisation(walledOrgId, 'Parity Shielded Org'));
+
+    await barrierRepo.withTenantTransaction(ctx, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctx, {
+        name: 'Parity Person Wall',
+        reason: 'R890 person parity',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000003',
+        approvedByPersonId: 'P-000038',
+        targets: [{ targetType: 'person', targetId: extPersonId }],
+        principals: [
+          { personId: 'P-000001', effect: 'allow' },
+          { personId: 'P-000002', effect: 'deny' },
+        ],
+      }),
+    );
+    await barrierRepo.withTenantTransaction(ctx, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctx, {
+        name: 'Parity Org Wall',
+        reason: 'R890 org parity',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000003',
+        approvedByPersonId: 'P-000038',
+        targets: [{ targetType: 'organisation', targetId: walledOrgId }],
+        principals: [
+          { personId: 'P-000001', effect: 'allow' },
+          { personId: 'P-000002', effect: 'deny' },
+        ],
+      }),
+    );
+
+    // Also add an allow+deny row on P-000002 via allow + explicit deny in separate barrier
+    await barrierRepo.withTenantTransaction(ctx, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctx, {
+        name: 'Parity Overlay Allow P2 Deny Test',
+        reason: 'P2 has allow here but deny in direct barriers (Case C deny precedence)',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000003',
+        approvedByPersonId: 'P-000038',
+        targets: [
+          { targetType: 'person', targetId: extPersonId },
+          { targetType: 'organisation', targetId: walledOrgId },
+        ],
+        principals: [{ personId: 'P-000002', effect: 'allow' }],
+      }),
+    );
+
+    const matterClientCol = makeMinimalMatter({
+      id: 'M-S109B-PAR-C1',
+      matterNumber: 'NLF-PAR-C1',
+      title: 'Parity Client Column Matter',
+      clientId: walledOrgId,
+      responsiblePartnerId: 'P-000002',
+      teamMemberIds: ['P-000001', 'P-000002', 'P-000006'],
+    });
+    const matterAddlCol = makeMinimalMatter({
+      id: 'M-S109B-PAR-C2',
+      matterNumber: 'NLF-PAR-C2',
+      title: 'Parity Additional Client Column Matter',
+      clientId: cleanOrgId,
+      additionalClientIds: [extPersonId],
+      responsiblePartnerId: 'P-000002',
+      teamMemberIds: ['P-000001', 'P-000002', 'P-000006'],
+    });
+    await matterRepo.putMatter(ctx, matterClientCol, { expectedRowVersion: null });
+    await matterRepo.putMatter(ctx, matterAddlCol, { expectedRowVersion: null });
+
+    const docWalledId = 'DOC-S109B-PAR-DIRECT';
+    const docRecord: GeneratedDocumentRecord = {
+      id: docWalledId,
+      tenantId: ctx.tenantId,
+      templateId: 'TPL-PAR',
+      templateVersionId: 'TPLV-PAR',
+      templateVersionNumber: 1,
+      title: 'Parity Direct Document',
+      fileName: 'parity-direct.docx',
+      documentType: 'letter',
+      templateName: 'TPL-PAR',
+      outputFormat: 'docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      fileSizeBytes: 32,
+      fileSha256: 'parhash',
+      storageProvider: 'local-fs',
+      storageKey: 'docs/parity-direct.docx',
+      primaryMatterId: 'M-000001',
+      generatedByUserId: 'P-000001',
+      generatedAt: '2026-11-15T10:00:00.000Z',
+      isDeleted: false,
+    };
+    await docRepo.putDocument(ctx, docRecord);
+    await barrierRepo.withTenantTransaction(ctx, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctx, {
+        name: 'Parity Direct Document Wall',
+        reason: 'R890 doc parity',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000003',
+        approvedByPersonId: 'P-000038',
+        targets: [{ targetType: 'document', targetId: docWalledId }],
+        principals: [
+          { personId: 'P-000001', effect: 'allow' },
+          { personId: 'P-000002', effect: 'deny' },
+        ],
+      }),
+    );
+
+    const enqTemplate = structuredClone(seed.enquiries[0]!);
+    const qTemplate = structuredClone(seed.quotes[0]!);
+    const preEnq: Enquiry = {
+      ...enqTemplate,
+      id: 'ENQ-S109B-PAR-PRE',
+      status: 'New',
+      linkedPersonId: extPersonId,
+      linkedOrganisationId: null,
+      convertedMatterId: null,
+    };
+    const postEnq: Enquiry = {
+      ...enqTemplate,
+      id: 'ENQ-S109B-PAR-POST',
+      status: 'Converted',
+      linkedPersonId: null,
+      linkedOrganisationId: cleanOrgId,
+      convertedMatterId: matterAddlCol.id,
+    };
+    const preQuote: Quote = {
+      ...qTemplate,
+      id: 'QTE-S109B-PAR-PRE',
+      status: 'Sent',
+      linkedPersonId: null,
+      linkedOrganisationId: walledOrgId,
+      linkedEnquiryId: null,
+      convertedMatterId: null,
+    };
+    const postQuote: Quote = {
+      ...qTemplate,
+      id: 'QTE-S109B-PAR-POST',
+      status: 'Accepted',
+      linkedPersonId: null,
+      linkedOrganisationId: cleanOrgId,
+      linkedEnquiryId: postEnq.id,
+      convertedMatterId: matterAddlCol.id,
+    };
+    await iqRepo.putEnquiry(ctx, preEnq);
+    await iqRepo.putEnquiry(ctx, postEnq);
+    await iqRepo.putQuote(ctx, preQuote);
+    await iqRepo.putQuote(ctx, postQuote);
+
+    const m1Raw = (await matterRepo.getMatterById<Matter>(ctx, 'M-000001', {
+      includeRestricted: true,
+    }))!;
+    const mismatches: string[] = [];
+
+    for (const v of viewerConfigs) {
+      const personObj = people.find((p) => p.id === v.personId)!;
+      const bCtx: ViewerBarrierContext = await barrierRepo.listBarrierContextForTargets(
+        ctx,
+        v.personId,
+        {
+          matterIds: [matterClientCol.id, matterAddlCol.id, 'M-000001'],
+          personIds: [extPersonId],
+          organisationIds: [walledOrgId, cleanOrgId],
+          documentIds: [docWalledId],
+        },
+      );
+      const vis = buildRecordVisibility(null, personObj, {
+        tokenRoles: v.actorRoles,
+        hiddenMatterKeyDateIds: new Set<string>(),
+        barrierContext: bCtx,
+        people,
+        teams: seed.teams,
+        matters: [matterClientCol, matterAddlCol, m1Raw],
+        enquiries: [preEnq, postEnq],
+        quotes: [preQuote, postQuote],
+        rbacConfig: rbacCfg,
+      });
+
+      // 1. Direct person & organisation targets
+      const sqlPersonVisible =
+        (await partyRepo.getPersonById(ctx, extPersonId, { viewerId: v.personId })) !== null;
+      const tsPersonVisible = canPersonAccessBarrierTarget(
+        'person',
+        extPersonId,
+        v.personId,
+        bCtx,
+      );
+      if (sqlPersonVisible !== tsPersonVisible) {
+        mismatches.push(`person/${v.key}: sql=${sqlPersonVisible} ts=${tsPersonVisible}`);
+      }
+
+      const sqlOrgVisible =
+        (await partyRepo.getOrganisationById(ctx, walledOrgId, { viewerId: v.personId })) !== null;
+      const tsOrgVisible = canPersonAccessBarrierTarget(
+        'organisation',
+        walledOrgId,
+        v.personId,
+        bCtx,
+      );
+      if (sqlOrgVisible !== tsOrgVisible) {
+        mismatches.push(`organisation/${v.key}: sql=${sqlOrgVisible} ts=${tsOrgVisible}`);
+      }
+
+      // 2. Direct document target
+      const sqlDocVisible =
+        (await docRepo.getDocumentById(ctx, docWalledId, {
+          viewerId: v.personId,
+          hasRestrictedMatterAccess: v.hasRestrictedMatterAccess,
+        })) !== null;
+      const tsDocVisible = canActorAccessGeneratedDocument(
+        {
+          id: personObj.id,
+          tenantId: ctx.tenantId,
+          roles: personObj.roles,
+          tokenRoles: v.actorRoles,
+          departmentId: personObj.departmentId,
+          permissionOverrides: personObj.permissionOverrides,
+          documentPermissions: personObj.documentPermissions,
+          mfaVerified: true,
+        },
+        docRecord,
+        [m1Raw],
+        { rbac: rbacCfg },
+        bCtx,
+      );
+      if (sqlDocVisible !== tsDocVisible) {
+        mismatches.push(`document/${v.key}: sql=${sqlDocVisible} ts=${tsDocVisible}`);
+      }
+
+      // 3. Cascaded matters via client_id and additional_client_ids_json
+      for (const mObj of [matterClientCol, matterAddlCol]) {
+        const sqlM =
+          (await matterRepo.getMatterById(ctx, mObj.id, {
+            viewerId: v.personId,
+            hasRestrictedMatterAccess: v.hasRestrictedMatterAccess,
+          })) !== null;
+        const tsM = canAccessMatter(
+          {
+            context: {
+              tenantId: ctx.tenantId,
+              correlationId: 'r890-s109b',
+              actorId: v.personId,
+              actorRoles: [...v.actorRoles],
+              mfaVerified: true,
+            },
+            config: { rbac: rbacCfg },
+            actor: { userId: v.personId, roles: [...v.actorRoles] },
+          },
+          mObj,
+          bCtx,
+        );
+        if (sqlM !== tsM || sqlM !== vis.canViewMatter(mObj)) {
+          mismatches.push(`matter(${mObj.id})/${v.key}: sql=${sqlM} ts=${tsM} vis=${vis.canViewMatter(mObj)}`);
+        }
+      }
+
+      // 4. Enquiries & quotes pre- and post-conversion
+      for (const enq of [preEnq, postEnq]) {
+        const sqlEnq =
+          (await iqRepo.getEnquiryById(ctx, enq.id, {
+            viewerId: v.personId,
+            hasRestrictedMatterAccess: v.hasRestrictedMatterAccess,
+          })) !== null;
+        const tsEnq = vis.canViewEnquiry(enq);
+        if (sqlEnq !== tsEnq) {
+          mismatches.push(`enquiry(${enq.id})/${v.key}: sql=${sqlEnq} ts=${tsEnq}`);
+        }
+      }
+      for (const q of [preQuote, postQuote]) {
+        const sqlQ =
+          (await iqRepo.getQuoteById(ctx, q.id, {
+            viewerId: v.personId,
+            hasRestrictedMatterAccess: v.hasRestrictedMatterAccess,
+          })) !== null;
+        const tsQ = vis.canViewQuote(q);
+        if (sqlQ !== tsQ) {
+          mismatches.push(`quote(${q.id})/${v.key}: sql=${sqlQ} ts=${tsQ}`);
+        }
+      }
+    }
+
+    expect(mismatches).toEqual([]);
+  });
+});

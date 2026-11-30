@@ -3478,4 +3478,283 @@ describe('S0-18: PostgreSQL Per-Tenant PMS Data & PMS Links Repository, ADR 0029
       await partyRepo.clearTenantData(ctxAdmin).catch(() => undefined);
     }
   });
+
+  it('S1-09b (ADR 0044) Cases A-D & R903 (#45): Client barriers enforce getClientPmsViewBundle, client PMS admin links, link/unlink, and cascaded PMS finance roll-ups while preserving Case D staff matter', async () => {
+    const pmsRepo = getPmsRepository();
+    const matterRepo = getMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = getPartyRepository();
+    const baseStore = loadCommittedSeedStore();
+    const rawBaseCfg = structuredClone(
+      getActiveTenantRawBaseConfig() as Record<string, unknown>,
+    );
+
+    const makeCtxForActor = (
+      actorId: string,
+      roles: readonly string[],
+    ): TenantContext =>
+      resolveTenantFromVerifiedToken({
+        verifiedToken: {
+          __verifiedByOidcMiddleware: true,
+          sub: actorId,
+          tenantId: 'tenant-a',
+          name: `Actor ${actorId}`,
+          email: `${actorId.toLowerCase()}@tenant-a.example`,
+          roles: [...roles],
+          mfaVerified: true,
+        },
+        hostingMode: 'multi_tenant',
+        environment: 'test',
+        correlationId: `corr-s109b-pms-${actorId}`,
+      });
+
+    const ctxAdmin = makeCtxForActor('P-000001', [
+      'admin',
+      'managing_partner',
+      'partner',
+      'finance',
+      'risk_compliance',
+    ]);
+
+    try {
+      setActiveTenantConfigForTesting(
+        {
+          ...rawBaseCfg,
+          tenantId: 'tenant-a',
+        },
+        { environment: 'test' },
+      );
+
+      await importFirmStoreModulesToPostgres({
+        ctx: ctxAdmin,
+        store: baseStore,
+        tenantConfig: getActiveTenantConfiguration(),
+        modules: ['parties', 'matters', 'intake', 'quotes', 'tasks', 'hr', 'catalogues'],
+        clearFirst: true,
+      });
+      await barrierRepo.clearTenantData(ctxAdmin);
+      await pmsRepo.clearTenantData(ctxAdmin);
+      await matterRepo.clearTenantData(ctxAdmin, { resetMatterNumberSequences: true });
+
+      const templateMatter = baseStore.matters.find((m) => !m.isStaffMatter)!;
+      const templateOrg = baseStore.organisations[0]!;
+      const walledOrgId = 'O-S109B-PMS-WALLED';
+      const walledOrgName = 'S1-09b Confidential Client Org Ltd';
+      const openMatterId = 'M-S109B-PMS-OPEN';
+      const casMatterId = 'M-S109B-PMS-CAS';
+      const staffMatterId = 'M-S109B-PMS-STF';
+
+      await partyRepo.putOrganisation(ctxAdmin, {
+        ...structuredClone(templateOrg),
+        id: walledOrgId,
+        legalName: walledOrgName,
+        mergedIntoId: null,
+      });
+      await matterRepo.putMatter(
+        ctxAdmin,
+        {
+          ...structuredClone(templateMatter),
+          id: openMatterId,
+          matterNumber: 'PMS-109B-OPN',
+          title: 'S1-09b Open PMS Matter',
+          clientId: templateOrg.id,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000006',
+          teamMemberIds: ['P-000001', 'P-000006'],
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          restrictedAccessUserIds: [],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: [] },
+      );
+      await matterRepo.putMatter(
+        ctxAdmin,
+        {
+          ...structuredClone(templateMatter),
+          id: casMatterId,
+          matterNumber: 'PMS-109B-CAS',
+          title: 'S1-09b Client Cascaded Matter',
+          clientId: walledOrgId,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000006',
+          leadFeeEarnerId: 'P-000006',
+          teamMemberIds: ['P-000001', 'P-000006'],
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          restrictedAccessUserIds: [],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: [] },
+      );
+      await matterRepo.putMatter(
+        ctxAdmin,
+        {
+          ...structuredClone(templateMatter),
+          id: staffMatterId,
+          matterNumber: 'PMS-109B-STF',
+          title: 'S1-09b HR Staff PMS Matter',
+          clientId: templateOrg.id,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(ctxAdmin, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctxAdmin, {
+          name: 'S1-09b PMS Client Wall B1',
+          reason: 'Cases A-C allow P1 and P2',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: walledOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctxAdmin, {
+          name: 'S1-09b PMS Client Deny B2',
+          reason: 'Case C deny P2 while preserving P1',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: walledOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const baseDataset = buildSyntheticDataset({
+        suffix: 'A',
+        asAtDate: '2026-10-31',
+        wipAmount: 10000,
+        invoiceNet: 2000,
+        unlinkedWipAmount: 5000,
+      });
+      const tplClient = baseDataset.clients[0]!;
+      const tplMatter = baseDataset.matters[0]!;
+      const tplTime = baseDataset.timeEntries[0]!;
+      const tplInv = baseDataset.invoices[0]!;
+      await pmsRepo.importExtractDataset(ctxAdmin, {
+        ...baseDataset,
+        feeEarners: [
+          { ...baseDataset.feeEarners[0]!, fee_earner_id: 'FE-S109B-1' },
+          { ...baseDataset.feeEarners[0]!, fee_earner_id: 'FE-S109B-2', initials: 'DE', first_name: 'Dafydd', last_name: 'Evans', email: 'dafydd.s109b@example.test' },
+          { ...baseDataset.feeEarners[0]!, fee_earner_id: 'FE-S109B-3', initials: 'BR', first_name: 'Bethan', last_name: 'Rees', email: 'bethan.s109b@example.test' },
+        ],
+        clients: [
+          { ...tplClient, client_code: 'CL-S109B-OPN', client_name: templateOrg.legalName },
+          { ...tplClient, client_code: 'CL-S109B-WAL', client_name: walledOrgName },
+        ],
+        matters: [
+          { ...tplMatter, matter_code: 'MAT-S109B-OPN', client_code: 'CL-S109B-OPN', matter_description: 'Open Matter', responsible_partner_id: 'FE-S109B-1', fee_earner_id: 'FE-S109B-1' },
+          { ...tplMatter, matter_code: 'MAT-S109B-CAS', client_code: 'CL-S109B-WAL', matter_description: 'Shielded Client Cascaded Matter', responsible_partner_id: 'FE-S109B-1', fee_earner_id: 'FE-S109B-1' },
+          { ...tplMatter, matter_code: 'MAT-S109B-STF', client_code: 'CL-S109B-OPN', matter_description: 'HR Staff Matter', responsible_partner_id: 'FE-S109B-1', fee_earner_id: 'FE-S109B-1' },
+        ],
+        invoices: [
+          { ...tplInv, invoice_number: 'INV-S109B-OPN', matter_code: 'MAT-S109B-OPN', fees_net: 2000, vat: 400, total: 2400 },
+          { ...tplInv, invoice_number: 'INV-S109B-CAS', matter_code: 'MAT-S109B-CAS', fees_net: 6000, vat: 1200, total: 7200 },
+          { ...tplInv, invoice_number: 'INV-S109B-STF', matter_code: 'MAT-S109B-STF', fees_net: 4000, vat: 800, total: 4800 },
+        ],
+        timeEntries: [
+          { ...tplTime, time_id: 'TE-S109B-OPN-1', matter_code: 'MAT-S109B-OPN', fee_earner_id: 'FE-S109B-1', rate: 5000, value: 10000 },
+          { ...tplTime, time_id: 'TE-S109B-CAS-1', matter_code: 'MAT-S109B-CAS', fee_earner_id: 'FE-S109B-2', rate: 25000, value: 50000 },
+          { ...tplTime, time_id: 'TE-S109B-STF-1', matter_code: 'MAT-S109B-STF', fee_earner_id: 'FE-S109B-3', rate: 10000, value: 20000 },
+        ],
+        disbursements: [],
+        clientAccount: [],
+      });
+      await pmsRepo.putPmsLinks(ctxAdmin, [
+        { id: 'PMSL-S109B-ORG', entityType: 'organisation', onesquaredId: walledOrgId, pmsCode: 'CL-S109B-WAL', matchedBy: 'manual', matchedAt: '2026-10-31T10:00:00.000Z' },
+        { id: 'PMSL-S109B-OPN', entityType: 'matter', onesquaredId: openMatterId, pmsCode: 'MAT-S109B-OPN', matchedBy: 'manual', matchedAt: '2026-10-31T10:00:00.000Z' },
+        { id: 'PMSL-S109B-CAS', entityType: 'matter', onesquaredId: casMatterId, pmsCode: 'MAT-S109B-CAS', matchedBy: 'manual', matchedAt: '2026-10-31T10:00:00.000Z' },
+        { id: 'PMSL-S109B-STF', entityType: 'matter', onesquaredId: staffMatterId, pmsCode: 'MAT-S109B-STF', matchedBy: 'manual', matchedAt: '2026-10-31T10:00:00.000Z' },
+        { id: 'PMSL-S109B-FE1', entityType: 'employee', onesquaredId: 'P-000001', pmsCode: 'FE-S109B-1', matchedBy: 'manual', matchedAt: '2026-10-31T10:00:00.000Z' },
+        { id: 'PMSL-S109B-FE2', entityType: 'employee', onesquaredId: 'P-000002', pmsCode: 'FE-S109B-2', matchedBy: 'manual', matchedAt: '2026-10-31T10:00:00.000Z' },
+        { id: 'PMSL-S109B-FE3', entityType: 'employee', onesquaredId: 'P-000003', pmsCode: 'FE-S109B-3', matchedBy: 'manual', matchedAt: '2026-10-31T10:00:00.000Z' },
+      ]);
+
+      // Positive control: P-000001 sees walled client PMS bundle, admin links & cascaded WIP (10k + 50k + 20k = 80k)
+      const p1Ctx = makeCtxForActor('P-000001', ['partner', 'finance']);
+      const [p1ClientBundle, p1Firm, p1Links] = await Promise.all([
+        getClientPmsViewBundle('organisation', walledOrgId, p1Ctx),
+        getFirmFinance(p1Ctx),
+        loadPmsLinksAdminDataRecord({ subTab: 'organisations', page: 1, pageSize: 50 }, 'P-000001', { tenantCtx: p1Ctx }),
+      ]);
+      expect(isActionDenied(p1ClientBundle)).toBe(false);
+      if (!isActionDenied(p1ClientBundle)) {
+        expect(p1ClientBundle.link?.pmsCode).toBe('CL-S109B-WAL');
+      }
+      if (!isActionDenied(p1Firm)) {
+        expect(p1Firm.pmsDepartmentFinancials.firmTotal.unbilledWip).toBe(80000);
+      }
+      if (!isActionDenied(p1Links)) {
+        expect(p1Links.linkedRecordTitles[walledOrgId]).toBeDefined();
+      }
+
+      // Cases A (P6), B (P3 oversight), C (P2 deny): denied client bundle, zero leaked org links, excluded cascaded WIP, link/unlink refused
+      for (const [uid, roles] of [
+        ['P-000006', ['fee_earner', 'finance']],
+        ['P-000003', ['risk_compliance', 'finance', 'admin']],
+        ['P-000002', ['partner', 'finance']],
+      ] as Array<[string, readonly string[]]>) {
+        const uCtx = makeCtxForActor(uid, roles);
+        const [cBundle, rows, firm, myFin, snap] = await Promise.all([
+          getClientPmsViewBundle('organisation', walledOrgId, uCtx),
+          getMatterFinanceRows(uCtx),
+          getFirmFinance(uCtx),
+          getMyFinanceFigures(uCtx),
+          getPmsAdminSnapshot(uCtx),
+        ]);
+        expect(isActionDenied(cBundle)).toBe(true);
+        if (!isActionDenied(rows)) {
+          expect(rows.allMatterFins.some((r) => r.matter_code === 'MAT-S109B-CAS')).toBe(false);
+          expect(rows.allMatterFins.some((r) => r.matter_code === 'MAT-S109B-STF')).toBe(uid === 'P-000003');
+        }
+        if (!isActionDenied(firm)) {
+          expect(firm.pmsDepartmentFinancials.firmTotal.unbilledWip).toBe(uid === 'P-000003' ? 30000 : 10000);
+        }
+        if (!isActionDenied(myFin) && uid === 'P-000002') {
+          expect(myFin.myFeeEarnerFigures?.unbilled_wip ?? 0).toBe(0);
+        }
+        if (!isActionDenied(snap)) {
+          expect(snap.pmsClients.some((c) => c.client_code === 'CL-S109B-WAL')).toBe(false);
+          expect(snap.pmsLinks.some((l) => l.onesquaredId === walledOrgId)).toBe(false);
+          expect(JSON.stringify(snap)).not.toContain(walledOrgName);
+        }
+        if (uid === 'P-000003') {
+          const p3Links = await loadPmsLinksAdminDataRecord(
+            { subTab: 'organisations', page: 1, pageSize: 50 },
+            'P-000003',
+            { tenantCtx: uCtx },
+          );
+          if (!isActionDenied(p3Links)) {
+            expect(p3Links.linkedRecordTitles[walledOrgId]).toBeUndefined();
+            expect(JSON.stringify(p3Links)).not.toContain(walledOrgName);
+          }
+        }
+        await expect(
+          linkPmsRecord('organisation', walledOrgId, 'CL-S109B-OPN', uid, { tenantCtx: uCtx }),
+        ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        await expect(
+          unlinkPmsRecord('PMSL-S109B-ORG', uid, { tenantCtx: uCtx }),
+        ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      }
+    } finally {
+      setActiveTenantConfigForTesting(null);
+      setTestEntraSessionOverride(null);
+      await barrierRepo.clearTenantData(ctxAdmin).catch(() => undefined);
+      await pmsRepo.clearTenantData(ctxAdmin).catch(() => undefined);
+      await matterRepo.clearTenantData(ctxAdmin).catch(() => undefined);
+      await partyRepo.clearTenantData(ctxAdmin).catch(() => undefined);
+    }
+  });
 });

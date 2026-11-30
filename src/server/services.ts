@@ -13,10 +13,12 @@ export { CALENDAR_SYNC_WARNING_MESSAGE, getKeyDatesConfig };
 import {
   authorizeAndValidateConflictBarrierWrites,
   buildPerPersonBarrierContextLookup,
+  canActorAccessRegisterLinkedSubjects,
   canActorManageBarriersWithMfa,
   createEmptyViewerBarrierContext,
   createLeaverBarrierReviewTaskInTx,
   extractNotificationBarrierTargets,
+  filterAndSanitizeIntakeDuplicateMatches,
   hydrateViewerBarrierContext,
   liftInformationBarrierForMatterRecord,
   listAuditEntriesForRecord,
@@ -28,6 +30,7 @@ import {
   notifyUnassignedLeaverBarrierReviews,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
   runPostMergeBarrierSideEffects,
+  sanitizePartyDuplicateRefsForViewer,
   splitPartiesByBarrierVisibility,
   syncConflictBarrierMatchesInTx,
 } from './informationBarrierServices';
@@ -36,7 +39,6 @@ import {
   getDocumentRepository,
   getDocumentStorage,
   getEffectiveTenantConfig,
-  repointMergedEntityForTenant,
   resolveTenantContextForStoreUser,
 } from './documentGenerationServices';
 import {
@@ -11232,6 +11234,7 @@ export async function executeMerge(
   survivorId: string,
   mergedId: string,
   byId: string,
+  options?: { readonly mfaVerified?: boolean },
 ): Promise<MergeHistory & Partial<ActionDenied>> {
   let mergeCtx: TenantContext | null = null;
   return runWithAuditStagingScope(async () => {
@@ -11662,17 +11665,6 @@ export async function executeMerge(
         merged.updatedAt = now;
         merged.updatedById = byId;
 
-        // 8. Repoint generated documents and links in the same PostgreSQL transaction (R474)
-        const repoDocsUpdated = await repointMergedEntityForTenant(
-          activeMergeCtx,
-          recordType,
-          merged.id,
-          survivor.id,
-        );
-        if (repoDocsUpdated > 0 && !plan.fieldsTaken.includes('Generated documents')) {
-          plan.fieldsTaken.push('Generated documents');
-        }
-
         const mergeHistoryId = await partyRepo.allocateNextMergeHistoryId(activeMergeCtx);
         history = {
           id: mergeHistoryId,
@@ -11686,7 +11678,7 @@ export async function executeMerge(
           ...(pmsLinkConflicts.length > 0 ? { pmsLinkConflicts } : {}),
         };
 
-        await partyRepo.executeMergeInTransaction(activeMergeCtx, {
+        const mergeTxResult = await partyRepo.executeMergeInTransaction(activeMergeCtx, {
           recordType,
           survivor: plan.survivor,
           merged,
@@ -11695,6 +11687,16 @@ export async function executeMerge(
           repointedSubsidiaries,
           notesToRepoint,
           mergeHistory: history,
+          repointDocumentsInTx: async (tx) =>
+            (
+              await getDocumentRepository().repointMergedEntityWithDelta(
+                activeMergeCtx,
+                recordType,
+                merged.id,
+                survivor.id,
+                tx,
+              )
+            ).updatedCount,
           barrierMergeAuth: {
             actorId: byId,
             canManageBarriersWithMfa: canActorManageBarriersWithMfa(
@@ -11703,9 +11705,17 @@ export async function executeMerge(
               authPeople,
               teams,
               rbacConfig,
+              undefined,
+              options?.mfaVerified,
             ),
           },
         });
+        if (
+          mergeTxResult.repointedDocumentsCount > 0 &&
+          !history.fieldsTaken.includes('Generated documents')
+        ) {
+          history.fieldsTaken.push('Generated documents');
+        }
         mergeSqlApplied = true;
         for (const m of repointedMatters) {
           await putMatterWithInTxRestrictions(activeMergeCtx, m, {
@@ -11744,13 +11754,10 @@ export async function executeMerge(
         !mergeSqlApplied &&
         (mergeErr as { code?: string })?.code === 'NOT_FOUND'
       ) {
-        return {
-          ...buildActionDenied(
-            'FORBIDDEN',
-            'One or more merge targets do not exist in this tenant.',
-          ),
-          code: 'NOT_FOUND' as unknown as ActionDenialCode,
-        } as unknown as MergeHistory & Partial<ActionDenied>;
+        return buildActionDenied(
+          'FORBIDDEN',
+          'Record not found for merge.',
+        ) as unknown as MergeHistory & Partial<ActionDenied>;
       }
       if (mergeSqlApplied) {
         const session = getActiveActorSession();
@@ -12585,6 +12592,8 @@ async function canRecipientReceiveNotification(
   readonly people: readonly Person[];
   readonly recipient: Person | null;
   readonly matterIds?: readonly string[];
+  readonly targetPersonId?: string | null;
+  readonly targetOrganisationId?: string | null;
 }> {
   const partyRepo = getPartyRepository();
   const matterRepo = getMatterRepository();
@@ -12961,6 +12970,8 @@ async function canRecipientReceiveNotification(
     people: peopleForRbac,
     recipient,
     matterIds: resolvedMatterIds,
+    targetPersonId: extracted.personIds[0] ?? null,
+    targetOrganisationId: extracted.organisationIds[0] ?? null,
   };
 }
 
@@ -12996,6 +13007,8 @@ export async function enqueueNotificationEmailIfImmediate(
 
   let verifiedRecipient: Person | null | undefined = options?.recipientPerson;
   let verifiedMatterIds: readonly string[] = options?.knownMatterIds ?? [];
+  let verifiedTargetPersonId: string | null = null;
+  let verifiedTargetOrganisationId: string | null = null;
   if (!options?.accessAlreadyVerified) {
     const access = await canRecipientReceiveNotification(ctx, item, {
       tenantConfig,
@@ -13010,6 +13023,8 @@ export async function enqueueNotificationEmailIfImmediate(
     if (access.matterIds && access.matterIds.length > 0) {
       verifiedMatterIds = access.matterIds;
     }
+    verifiedTargetPersonId = access.targetPersonId ?? null;
+    verifiedTargetOrganisationId = access.targetOrganisationId ?? null;
   }
 
   const outboxRepo = getOutboxRepository();
@@ -13069,6 +13084,10 @@ export async function enqueueNotificationEmailIfImmediate(
     ...(resolvedEmailMatterIds.length > 0
       ? { relatedMatterIds: resolvedEmailMatterIds }
       : {}),
+    ...(verifiedTargetPersonId ? { targetPersonId: verifiedTargetPersonId } : {}),
+    ...(verifiedTargetOrganisationId
+      ? { targetOrganisationId: verifiedTargetOrganisationId }
+      : {}),
     createdByPersonId: options?.byId ?? item.byId ?? null,
     correlationId: ctx.correlationId,
   });
@@ -13121,6 +13140,8 @@ export async function enqueueNotificationTeamsActivityIfEnabled(
   }
 
   let verifiedTeamsMatterIds: readonly string[] = options?.knownMatterIds ?? [];
+  let verifiedTeamsTargetPersonId: string | null = null;
+  let verifiedTeamsTargetOrgId: string | null = null;
   if (!options?.accessAlreadyVerified) {
     const access = await canRecipientReceiveNotification(ctx, item, {
       tenantConfig,
@@ -13134,6 +13155,8 @@ export async function enqueueNotificationTeamsActivityIfEnabled(
     if (access.matterIds && access.matterIds.length > 0) {
       verifiedTeamsMatterIds = access.matterIds;
     }
+    verifiedTeamsTargetPersonId = access.targetPersonId ?? null;
+    verifiedTeamsTargetOrgId = access.targetOrganisationId ?? null;
   }
 
   const outboxRepo = getOutboxRepository();
@@ -13177,6 +13200,12 @@ export async function enqueueNotificationTeamsActivityIfEnabled(
       : {}),
     ...(resolvedTeamsMatterIds.length > 0
       ? { relatedMatterIds: resolvedTeamsMatterIds }
+      : {}),
+    ...(verifiedTeamsTargetPersonId
+      ? { targetPersonId: verifiedTeamsTargetPersonId }
+      : {}),
+    ...(verifiedTeamsTargetOrgId
+      ? { targetOrganisationId: verifiedTeamsTargetOrgId }
       : {}),
     correlationId: scrubbedActivity.correlationId,
     createdByPersonId: options?.byId ?? item.byId ?? null,
@@ -30706,33 +30735,8 @@ export async function getRegisterRecordDetailRecord(
         return registerServiceFailure('NOT_FOUND', 'Register record was not found.');
       }
     }
-    if (record.matterId) {
-      const [matter, regMatterBarrierCtx] = await Promise.all([
-        getMatterRepository().getMatterById<Matter>(ctx, record.matterId, {
-          includeRestricted: true,
-        }),
-        hydrateViewerBarrierContext(ctx, actor.id, [record.matterId]),
-      ]);
-      if (
-        !matter ||
-        !canPersonAccessMatter(
-          matter,
-          actor.id,
-          actor,
-          {
-            allPeople: people,
-            teams,
-            config: { rbac: rbacConfig },
-          },
-          regMatterBarrierCtx,
-        )
-      ) {
-        return registerServiceFailure(
-          'FORBIDDEN',
-          'You do not have access to the restricted matter linked to this register record.',
-        );
-      }
-    }
+    const linkedAccess = await canActorAccessRegisterLinkedSubjects({ ctx, viewerId: actor.id, actor, people, teams, rbacConfig, hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'), matterId: record.matterId, personId: record.personId, organisationId: record.organisationId, enquiryId: record.enquiryId });
+    if (!linkedAccess.allowed) return registerServiceFailure('FORBIDDEN', linkedAccess.deniedByMatter ? 'You do not have access to the restricted matter linked to this register record.' : 'You do not have access to the restricted client or enquiry linked to this register record.');
     const hasRestrictedMatterAccess = permSet.permissions.has('matter:restricted:access');
     const transitions = await registerRepo.listTransitionsForRecord(ctx, record.id, {
       viewerId: actor.id,
@@ -30784,7 +30788,6 @@ export async function createRegisterRecordService(
     const { ctx, tenantCfg, actor, people, teams, rbacConfig, permSet } =
       await resolveRegisterActorAndConfig(byId, undefined, options);
     const catRepo = getCatalogueRepository();
-    const matterRepo = getMatterRepository();
     const registerRepo = getRegisterRepository();
     const dbOverridePre = await catRepo.getModuleConfig<RegistersConfiguration>(ctx, 'registers');
     const baseRegisters = tenantCfg.registers ?? DEFAULT_REGISTERS_CONFIG;
@@ -30831,25 +30834,11 @@ export async function createRegisterRecordService(
     const matterIdClean = input.matterId?.trim() || null;
     const personIdClean = input.personId?.trim() || null;
     const organisationIdClean = input.organisationId?.trim() || null;
-    if (matterIdClean) {
-      const [matter, createRegBarrierCtx] = await Promise.all([
-        matterRepo.getMatterById<Matter>(ctx, matterIdClean, {
-          includeRestricted: true,
-        }),
-        hydrateViewerBarrierContext(ctx, actor.id, [matterIdClean]),
-      ]);
-      if (
-        !matter ||
-        !canPersonAccessMatter(
-          matter,
-          actor.id,
-          actor,
-          { allPeople: people, teams, config: { rbac: rbacConfig } },
-          createRegBarrierCtx,
-        )
-      ) {
-        return registerServiceFailure('FORBIDDEN', 'Matter not found or restricted.');
-      }
+    const enquiryIdClean = input.enquiryId?.trim() || null;
+    const hasRestrictedMatterAccess = permSet.permissions.has('matter:restricted:access');
+    if (registerTypePre.key !== 'cdd') {
+      const linkedPreAccess = await canActorAccessRegisterLinkedSubjects({ ctx, viewerId: actor.id, actor, people, teams, rbacConfig, hasRestrictedMatterAccess, matterId: matterIdClean, personId: personIdClean, organisationId: organisationIdClean, enquiryId: enquiryIdClean });
+      if (!linkedPreAccess.allowed) return registerServiceFailure('FORBIDDEN', linkedPreAccess.deniedByMatter ? 'Matter not found or restricted.' : 'Client or enquiry not found or restricted.');
     }
     if (registerTypePre.key === 'cdd' && (personIdClean || organisationIdClean)) {
       const cddAccess = await assertActorCanAccessClientCddSubject({
@@ -30934,26 +30923,9 @@ export async function createRegisterRecordService(
         const msg = `Register type "${registerTypePre.key}" is disabled or removed.`;
         throw Object.assign(new Error(msg), { code: REGISTER_DOMAIN_ERROR_CODES.TYPE_DISABLED });
       }
-      if (matterIdClean) {
-        const [matterTx, createRegTxBarrierCtx] = await Promise.all([
-          matterRepo.getMatterById<Matter>(ctx, matterIdClean, {
-            includeRestricted: true,
-          }),
-          hydrateViewerBarrierContext(ctx, actor.id, [matterIdClean]),
-        ]);
-        if (
-          !matterTx ||
-          !canPersonAccessMatter(
-            matterTx,
-            actor.id,
-            actor,
-            { allPeople: people, teams },
-            createRegTxBarrierCtx,
-          )
-        ) {
-          const msg = 'Matter not found or restricted.';
-          throw Object.assign(new Error(msg), { code: 'FORBIDDEN' });
-        }
+      if (registerTypeTx.key !== 'cdd') {
+        const linkedTxAccess = await canActorAccessRegisterLinkedSubjects({ ctx, viewerId: actor.id, actor, people, teams, rbacConfig, hasRestrictedMatterAccess, matterId: matterIdClean, personId: personIdClean, organisationId: organisationIdClean, enquiryId: enquiryIdClean });
+        if (!linkedTxAccess.allowed) throw Object.assign(new Error(linkedTxAccess.deniedByMatter ? 'Matter not found or restricted.' : 'Client or enquiry not found or restricted.'), { code: 'FORBIDDEN' });
       }
 
       const finalValidated = validateRegisterCreateInput({
@@ -31156,26 +31128,27 @@ export async function transitionRegisterRecordService(
         );
       }
     }
-    if (existingPre.matterId) {
-      const [matterPre, transPreBarrierCtx] = await Promise.all([
-        matterRepo.getMatterById<Matter>(ctx, existingPre.matterId, {
-          includeRestricted: true,
-        }),
-        hydrateViewerBarrierContext(ctx, actor.id, [existingPre.matterId]),
-      ]);
-      if (
-        !matterPre ||
-        !canPersonAccessMatter(
-          matterPre,
-          actor.id,
-          actor,
-          { allPeople: people, teams, config: { rbac: rbacConfig } },
-          transPreBarrierCtx,
-        )
-      ) {
+    const hasRestrictedMatterAccess = permSet.permissions.has('matter:restricted:access');
+    if (existingPre.registerTypeKey !== 'cdd') {
+      const linkedPreAccess = await canActorAccessRegisterLinkedSubjects({
+        ctx,
+        viewerId: actor.id,
+        actor,
+        people,
+        teams,
+        rbacConfig,
+        hasRestrictedMatterAccess,
+        matterId: existingPre.matterId,
+        personId: existingPre.personId,
+        organisationId: existingPre.organisationId,
+        enquiryId: existingPre.enquiryId,
+      });
+      if (!linkedPreAccess.allowed) {
         return registerServiceFailure(
           'FORBIDDEN',
-          'You do not have access to the restricted matter linked to this register record.',
+          linkedPreAccess.deniedByMatter
+            ? 'You do not have access to the restricted matter linked to this register record.'
+            : 'You do not have access to the restricted client or enquiry linked to this register record.',
         );
       }
     }
@@ -31459,33 +31432,38 @@ export async function transitionRegisterRecordService(
               baseRegisters,
               dbOverrideTx,
             ) ?? registerTypePre;
-          if (lockedRecord.matterId) {
-            const [matterTx, transTxBarrierCtx] = await Promise.all([
-              matterRepo.getMatterById<Matter>(ctx, lockedRecord.matterId, {
-                includeRestricted: true,
-              }),
-              hydrateViewerBarrierContext(ctx, actor.id, [lockedRecord.matterId]),
-            ]);
-            if (
-              !matterTx ||
-              !canPersonAccessMatter(
-                matterTx,
-                actor.id,
-                actor,
-                {
-                  allPeople: people,
-                  teams,
-                  config: { rbac: rbacConfig },
-                },
-                transTxBarrierCtx,
-              )
-            ) {
+          if (
+            lockedRecord.matterId ||
+            lockedRecord.personId ||
+            lockedRecord.organisationId ||
+            lockedRecord.enquiryId
+          ) {
+            const linkedTxAccess = await canActorAccessRegisterLinkedSubjects({
+              ctx,
+              viewerId: actor.id,
+              actor,
+              people,
+              teams,
+              rbacConfig,
+              hasRestrictedMatterAccess,
+              matterId: lockedRecord.matterId,
+              personId: lockedRecord.personId,
+              organisationId: lockedRecord.organisationId,
+              enquiryId: lockedRecord.enquiryId,
+            });
+            if (!linkedTxAccess.allowed) {
               throw Object.assign(
-                new Error('You do not have access to the restricted matter linked to this register record.'),
+                new Error(
+                  linkedTxAccess.deniedByMatter
+                    ? 'You do not have access to the restricted matter linked to this register record.'
+                    : 'You do not have access to the restricted client or enquiry linked to this register record.',
+                ),
                 { code: 'FORBIDDEN' },
               );
             }
+            const matterTx = linkedTxAccess.matter;
             if (
+              matterTx &&
               lockedRecord.registerTypeKey === 'high_risk_opening' &&
               (input.transitionKey === 'partner_approve' ||
                 input.transitionKey === 'compliance_approve') &&
@@ -32022,28 +32000,26 @@ export async function updateRegisterRecordDetailsService(
         'Client Due Diligence records must be updated through the Client Due Diligence workflow.',
       );
     }
-    if (existing.matterId) {
-      const [matter, editRegBarrierCtx] = await Promise.all([
-        getMatterRepository().getMatterById<Matter>(ctx, existing.matterId, {
-          includeRestricted: true,
-        }),
-        hydrateViewerBarrierContext(ctx, actor.id, [existing.matterId]),
-      ]);
-      if (
-        !matter ||
-        !canPersonAccessMatter(
-          matter,
-          actor.id,
-          actor,
-          { allPeople: people, teams, config: { rbac: rbacConfig } },
-          editRegBarrierCtx,
-        )
-      ) {
-        return registerServiceFailure(
-          'FORBIDDEN',
-          'You do not have access to the restricted matter linked to this register record.',
-        );
-      }
+    const linkedEditAccess = await canActorAccessRegisterLinkedSubjects({
+      ctx,
+      viewerId: actor.id,
+      actor,
+      people,
+      teams,
+      rbacConfig,
+      hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'),
+      matterId: existing.matterId,
+      personId: existing.personId,
+      organisationId: existing.organisationId,
+      enquiryId: existing.enquiryId,
+    });
+    if (!linkedEditAccess.allowed) {
+      return registerServiceFailure(
+        'FORBIDDEN',
+        linkedEditAccess.deniedByMatter
+          ? 'You do not have access to the restricted matter linked to this register record.'
+          : 'You do not have access to the restricted client or enquiry linked to this register record.',
+      );
     }
     const dbOverride = await catRepo.getModuleConfig<RegistersConfiguration>(ctx, 'registers');
     const baseRegisters = tenantCfg.registers ?? DEFAULT_REGISTERS_CONFIG;
@@ -36636,45 +36612,19 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
     excludeEnquiryId,
   );
 
-  const matchedDupPeopleToSplit = [
-    ...duplicatePeopleRaw.map((m) => m.record),
-    ...entityMatchesRaw.people.map((entry) => entry.person),
-  ];
-  const matchedDupOrgsToSplit = [
-    ...duplicateOrganisationsRaw.map((m) => m.record),
-    ...entityMatchesRaw.organisations.map((entry) => entry.organisation),
-  ];
-  const dupSplit =
-    matchedDupPeopleToSplit.length > 0 || matchedDupOrgsToSplit.length > 0
-      ? await splitPartiesByBarrierVisibility(ctx, actor.id, {
-          people: matchedDupPeopleToSplit,
-          organisations: matchedDupOrgsToSplit,
-        })
-      : {
-          visiblePeople: [] as Person[],
-          visibleOrganisations: [] as Organisation[],
-          hiddenPersonIds: new Set<string>(),
-          hiddenOrganisationIds: new Set<string>(),
-          hasRestrictedMatches: false,
-        };
-  const duplicatePeople = duplicatePeopleRaw.filter(
-    (m) => !dupSplit.hiddenPersonIds.has(m.record.id),
-  );
-  const duplicateOrganisations = duplicateOrganisationsRaw.filter(
-    (m) => !dupSplit.hiddenOrganisationIds.has(m.record.id),
-  );
-
-  const entityMatches = {
-    people: entityMatchesRaw.people
-      .filter((entry) => !dupSplit.hiddenPersonIds.has(entry.person.id))
-      .map((entry) => ({
-        ...entry,
-        person: sanitizePersonForClientPreview(entry.person),
-      })),
-    organisations: entityMatchesRaw.organisations.filter(
-      (entry) => !dupSplit.hiddenOrganisationIds.has(entry.organisation.id),
-    ),
-  };
+  const {
+    duplicatePeople,
+    duplicateOrganisations,
+    entityMatches,
+    hasRestrictedDuplicateMatch,
+  } = await filterAndSanitizeIntakeDuplicateMatches({
+    ctx,
+    viewerId: actor.id,
+    duplicatePeopleRaw,
+    duplicateOrganisationsRaw,
+    entityMatchesPeopleRaw: entityMatchesRaw.people,
+    entityMatchesOrgsRaw: entityMatchesRaw.organisations.map((entry) => entry),
+  });
 
   let activeLinkedEnquiries: Enquiry[] = [];
   if (input.kind === 'quote') {
@@ -36821,7 +36771,7 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
     activeLinkedEnquiries,
     possibleConflicts,
     conflictSearch,
-    ...(dupSplit.hasRestrictedMatches
+    ...(hasRestrictedDuplicateMatch
       ? {
           hasRestrictedDuplicateMatch: true,
           restrictedDuplicateWarning: RESTRICTED_DUPLICATE_WARNING_MESSAGE,
@@ -37483,9 +37433,13 @@ export async function getEntityRecordForEditRecord(
 
   if (recordType === 'organisation') {
     const org = await partyRepo.getOrganisationById<Organisation>(ctx, cleanId);
+    const [safeOrg] =
+      org && !org.mergedIntoId
+        ? await sanitizePartyDuplicateRefsForViewer(ctx, ctx.actorId, 'organisation', [org])
+        : [null];
     return {
       recordType: 'organisation',
-      organisation: org && !org.mergedIntoId ? org : null,
+      organisation: safeOrg ?? null,
     };
   }
 
@@ -37505,14 +37459,25 @@ export async function getEntityRecordForEditRecord(
       rbacConfig,
       hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'),
     });
-    return { recordType: 'person', person: filtered };
+    const [safeFiltered] = filtered
+      ? await sanitizePartyDuplicateRefsForViewer(ctx, ctx.actorId, 'person', [filtered])
+      : [filtered];
+    return { recordType: 'person', person: safeFiltered ?? filtered };
   }
 
+  const [safePerson] = await sanitizePartyDuplicateRefsForViewer(
+    ctx,
+    ctx.actorId,
+    'person',
+    [
+      sanitizePersonForClientPreview(rawPerson, {
+        preserveNonEmployeeDob: true,
+      }),
+    ],
+  );
   return {
     recordType: 'person',
-    person: sanitizePersonForClientPreview(rawPerson, {
-      preserveNonEmployeeDob: true,
-    }),
+    person: safePerson!,
   };
 }
 

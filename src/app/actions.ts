@@ -550,8 +550,10 @@ export async function dismissDuplicateAction(recordType: RecordType, recordId: s
 }
 
 export async function mergeRecordsAction(recordType: RecordType, survivorId: string, mergedId: string) {
-  return guardedAction('mergeRecordsAction', async ({ personId: byId }) => {
-    const hist = await executeMerge(recordType, survivorId, mergedId, byId);
+  return guardedAction('mergeRecordsAction', async ({ personId: byId, mfaVerified }) => {
+    const hist = await executeMerge(recordType, survivorId, mergedId, byId, {
+      mfaVerified,
+    });
 
     revalidateAll();
     return hist;

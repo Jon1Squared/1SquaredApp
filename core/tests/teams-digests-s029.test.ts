@@ -86,6 +86,7 @@ import {
   updateTenantRbacConfig,
 } from '@/server/services';
 import type { NotificationItem, Person } from '@/domain/types';
+import { createSeedStore } from '@/seed/seedStoreBuilder';
 
 // ---------------------------------------------------------------------------
 // Ephemeral ASN.1 DER self-signed cert builder (zero static keys)
@@ -2797,6 +2798,346 @@ describe('S0-29: Teams Activity Notifier, Daily/Weekly Digests & Self-Service No
       const tueOutbox = await outboxRepo.listOutboxRecords(ctx);
       expect(tueOutbox.some((r) => r.idempotencyKey === 'digest:s029-barrier-cases-ad:P-000001:2026-03-31')).toBe(true);
       expect(tueOutbox.some((r) => r.idempotencyKey === 'digest:s029-barrier-cases-ad:P-000003:2026-03-31')).toBe(false);
+    } finally {
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await outboxRepo.clearTenantData(ctx).catch(() => undefined);
+      await taskRepo.clearTenantData(ctx).catch(() => undefined);
+      await matterRepo.clearTenantData(ctx).catch(() => undefined);
+      await partyRepo.clearTenantData(ctx).catch(() => undefined);
+      await jobRunRepo.clearTenantJobRuns(ctx).catch(() => undefined);
+    }
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D & R894 (#45): Teams enqueue/drain and daily digests enforce person/organisation barriers, target attribution, client cascades, and Case D', async () => {
+    const ctx = await setupCleanMigratedTenant('s029-barrier-cases-ad');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+    const jobRunRepo = new TenantJobRunRepository();
+
+    const catcher = await startEphemeralHttpCatcher();
+    activeClosers.push(catcher.close);
+
+    const baseRaw = getActiveTenantRawBaseConfig();
+    const overlay = {
+      tenantId: 's029-barrier-cases-ad',
+      environment: 'test' as const,
+      timeZone: 'Europe/London',
+      notifications: { digestHourLocal: 8 },
+      integrations: {
+        email: {
+          provider: 'disabled' as const,
+          senderAddress: 'noreply@notalawfirm.example',
+          recipientAllowList: ['@notalawfirm.example'],
+        },
+        teams: {
+          provider: 'dev_catcher' as const,
+          teamsAppId: '76474047-ac1f-49ee-83f3-5a2a58c2b3f8',
+          recipientAllowList: ['@notalawfirm.example'],
+          devCatcher: { endpointUrl: catcher.endpointUrl },
+        },
+      },
+    };
+    const cfg: TenantConfiguration = loadAndValidateTenantConfig(baseRaw, overlay);
+    setActiveTenantConfigForTesting(baseRaw, overlay);
+
+    await barrierRepo.clearTenantData(ctx);
+    await outboxRepo.clearTenantData(ctx);
+    await taskRepo.clearTenantData(ctx);
+    await matterRepo.clearTenantData(ctx);
+    await partyRepo.clearTenantData(ctx);
+
+    try {
+      await partyRepo.putPeople(ctx, [
+        makeEmployeeRecord({
+          id: 'P-000001',
+          firstName: 'Rhian',
+          surname: 'Morgan',
+          email: 'rhian.allow@notalawfirm.example',
+          roles: ['partner'],
+          appRole: 'partner',
+          entraObjectId: 'oid-s029-ad-p1',
+        }),
+        makeEmployeeRecord({
+          id: 'P-000002',
+          firstName: 'Dafydd',
+          surname: 'Evans',
+          email: 'dafydd.denied@notalawfirm.example',
+          roles: ['partner'],
+          appRole: 'partner',
+          entraObjectId: 'oid-s029-ad-p2',
+        }),
+        makeEmployeeRecord({
+          id: 'P-000003',
+          firstName: 'Bethan',
+          surname: 'Rees',
+          email: 'bethan.risk@notalawfirm.example',
+          roles: ['risk_compliance'],
+          appRole: 'risk_compliance',
+          entraObjectId: 'oid-s029-ad-p3',
+        }),
+        makeEmployeeRecord({
+          id: 'P-000006',
+          firstName: 'Owain',
+          surname: 'Jenkins',
+          email: 'owain.unlisted@notalawfirm.example',
+          roles: ['fee_earner'],
+          appRole: 'fee_earner',
+          entraObjectId: 'oid-s029-ad-p6',
+        }),
+      ]);
+
+      const walledOrgId = 'O-S109B-TEAMS-WALLED';
+      const walledPersonId = 'P-S109B-TEAMS-WALLED';
+      const baseOrg = structuredClone(createSeedStore().organisations[0]!);
+      await partyRepo.putOrganisation(ctx, {
+        ...baseOrg,
+        id: walledOrgId,
+        legalName: 'S1-09b Shielded Teams Org Ltd',
+        mergedIntoId: null,
+      });
+      await partyRepo.putPeople(ctx, [
+        {
+          ...structuredClone(createSeedStore().people.find((p) => !p.isEmployee)!),
+          id: walledPersonId,
+          firstName: 'Sioned',
+          surname: 'ShieldedTeamsPerson',
+          isEmployee: false,
+          mergedIntoId: null,
+        } as never,
+      ]);
+
+      const cascadedTitle = 'Project Slate Client Cascaded Matter';
+      const staffTitle = 'Project Slate HR Staff Matter';
+      await matterRepo.putMatter(ctx, {
+        id: 'MAT-S029-B-CAS',
+        matterNumber: 'NLF-2026-9931',
+        title: cascadedTitle,
+        description: cascadedTitle,
+        clientId: walledOrgId,
+        statusId: 'matter_status.open',
+        practiceAreaId: 'practice_area.dispute_resolution',
+        teamId: 'TEAM-1',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000006',
+        leadFeeEarnerId: 'P-000006',
+        teamMemberIds: ['P-000001', 'P-000006'],
+        createdById: 'P-000001',
+        createdAt: '2026-01-10T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-10T09:00:00.000Z',
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        restrictedAccessUserIds: [],
+      } as never);
+      await matterRepo.putMatter(
+        ctx,
+        {
+          id: 'MAT-S029-B-STF',
+          matterNumber: 'NLF-2026-9932',
+          title: staffTitle,
+          description: staffTitle,
+          clientId: 'ORG-OPEN-TEAMS',
+          statusId: 'matter_status.open',
+          practiceAreaId: 'practice_area.dispute_resolution',
+          teamId: 'TEAM-1',
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          createdById: 'P-000001',
+          createdAt: '2026-01-10T09:00:00.000Z',
+          updatedById: 'P-000001',
+          updatedAt: '2026-01-10T09:00:00.000Z',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          restrictedAccessUserIds: ['P-000001'],
+        } as never,
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b Teams Client Wall B1',
+          reason: 'Allow P1 and P2',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [
+            { targetType: 'organisation', targetId: walledOrgId },
+            { targetType: 'person', targetId: walledPersonId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b Teams Client Deny B2',
+          reason: 'Deny P2 while keeping P1',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000001',
+          approvedByPersonId: 'P-000001',
+          targets: [
+            { targetType: 'organisation', targetId: walledOrgId },
+            { targetType: 'person', targetId: walledPersonId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      for (const pid of ['P-000001', 'P-000002', 'P-000003', 'P-000006']) {
+        await outboxRepo.upsertNotificationPreference(ctx, {
+          personId: pid,
+          notificationKind: 'task_assigned',
+          emailFrequency: 'daily_digest',
+          teamsEnabled: true,
+          digestDayOfWeek: 1,
+        });
+      }
+
+      const enqAt = '2026-03-30T06:00:00.000Z';
+      const teamsP1Org = await enqueueNotificationTeamsActivityIfEnabled(
+        ctx,
+        {
+          id: 'NTF-S109B-TEAMS-ORG-P1',
+          recipientId: 'P-000001',
+          kind: 'task_assigned',
+          title: 'Shielded org activity',
+          detail: 'Allowed by B1+B2',
+          href: `/organisations/${walledOrgId}`,
+          recordId: walledOrgId,
+          createdAt: enqAt,
+          read: false,
+          byId: 'P-000001',
+        },
+        { tenantConfig: cfg, drainImmediately: false },
+      );
+      expect(teamsP1Org?.recipientPersonId).toBe('P-000001');
+      expect(teamsP1Org?.targetOrganisationId).toBe(walledOrgId);
+
+      for (const pid of ['P-000006', 'P-000003', 'P-000002'] as const) {
+        expect(
+          await enqueueNotificationTeamsActivityIfEnabled(
+            ctx,
+            {
+              id: `NTF-S109B-TEAMS-ORG-${pid}`,
+              recipientId: pid,
+              kind: 'task_assigned',
+              title: 'Shielded org activity',
+              detail: 'Blocked by org barrier',
+              href: `/organisations/${walledOrgId}`,
+              recordId: walledOrgId,
+              createdAt: enqAt,
+              read: false,
+              byId: 'P-000001',
+            },
+            { tenantConfig: cfg, drainImmediately: false },
+          ),
+        ).toBeNull();
+      }
+
+      const dueAt = new Date().toISOString();
+      const rawPerson = await outboxRepo.enqueueTeamsActivity(ctx, {
+        idempotencyKey: 'teams:s109b-person-p6',
+        recipientPersonId: 'P-000006',
+        activityType: 'taskAssigned',
+        previewText: 'Client activity',
+        templateParameters: [{ name: 'notificationKind', value: 'task_assigned' }],
+        deepLinkPath: `/people/${walledPersonId}`,
+        targetPersonId: walledPersonId,
+        correlationId: 'corr-s109b-p6',
+        nextAttemptAt: dueAt,
+      });
+      const rawOrg = await outboxRepo.enqueueTeamsActivity(ctx, {
+        idempotencyKey: 'teams:s109b-org-p3',
+        recipientPersonId: 'P-000003',
+        activityType: 'taskAssigned',
+        previewText: 'Org activity',
+        templateParameters: [{ name: 'notificationKind', value: 'task_assigned' }],
+        deepLinkPath: `/organisations/${walledOrgId}`,
+        targetOrganisationId: walledOrgId,
+        correlationId: 'corr-s109b-p3',
+        nextAttemptAt: dueAt,
+      });
+      const rawCasMatter = await outboxRepo.enqueueTeamsActivity(ctx, {
+        idempotencyKey: 'teams:s109b-cas-p2',
+        recipientPersonId: 'P-000002',
+        activityType: 'taskAssigned',
+        previewText: 'Cascaded activity',
+        templateParameters: [{ name: 'notificationKind', value: 'task_assigned' }],
+        deepLinkPath: '/matters/MAT-S029-B-CAS',
+        matterId: 'MAT-S029-B-CAS',
+        correlationId: 'corr-s109b-p2',
+        nextAttemptAt: dueAt,
+      });
+
+      const drain1 = await drainTeamsOutboxForTenant(ctx, {
+        tenantConfig: cfg,
+        outboxRepository: outboxRepo,
+        now: new Date(Date.now() + 5_000),
+      });
+      expect(drain1.sentCount).toBe(1);
+      expect(drain1.droppedBarrierCount).toBe(3);
+      expect((await outboxRepo.getTeamsOutboxRecordById(ctx, teamsP1Org!.id))?.status).toBe('sent');
+      for (const dropped of [rawPerson, rawOrg, rawCasMatter]) {
+        const row = await outboxRepo.getTeamsOutboxRecordById(ctx, dropped.record.id);
+        expect(row?.status).toBe('dropped_barrier');
+        expect(row?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
+      }
+
+      // Daily digest filters direct person/org notifications and client-cascaded matters, while preserving Case D staff matter for P-000003
+      for (const pid of ['P-000001', 'P-000002', 'P-000003', 'P-000006'] as const) {
+        await taskRepo.putNotification(ctx, {
+          id: `NTF-S109B-DIG-ORG-${pid}`,
+          recipientId: pid,
+          kind: 'task_assigned',
+          title: `Client Digest Item: ${cascadedTitle}`,
+          detail: 'Should reach P-000001 only',
+          href: `/organisations/${walledOrgId}`,
+          recordId: walledOrgId,
+          createdAt: '2026-03-30T06:00:00.000Z',
+          read: false,
+          byId: 'P-000001',
+        });
+        await taskRepo.putNotification(ctx, {
+          id: `NTF-S109B-DIG-STF-${pid}`,
+          recipientId: pid,
+          kind: 'task_assigned',
+          title: `Staff Digest Item: ${staffTitle}`,
+          detail: 'Case D oversight allowed pre-barrier',
+          href: '/matters/MAT-S029-B-STF',
+          recordId: 'MAT-S029-B-STF',
+          matterId: 'MAT-S029-B-STF',
+          createdAt: '2026-03-30T06:05:00.000Z',
+          read: false,
+          byId: 'P-000001',
+        });
+      }
+
+      const digRun = await executeNotificationDigestsForTenant(ctx, {
+        tenantConfig: cfg,
+        now: new Date('2026-03-30T07:00:00.000Z'),
+        drainAfterCommit: false,
+      });
+      expect(digRun.outcome).toBe('executed');
+      if (digRun.outcome === 'executed') {
+        expect(digRun.result.digestEmailsQueued).toBe(2);
+      }
+      const monOutbox = await outboxRepo.listOutboxRecords(ctx);
+      const p1Mon = monOutbox.find((r) => r.idempotencyKey === 'digest:s029-barrier-cases-ad:P-000001:2026-03-30');
+      const p3Mon = monOutbox.find((r) => r.idempotencyKey === 'digest:s029-barrier-cases-ad:P-000003:2026-03-30');
+      expect(p1Mon?.htmlBody).toContain(cascadedTitle);
+      expect(p1Mon?.htmlBody).toContain(staffTitle);
+      expect(p3Mon?.htmlBody).not.toContain(cascadedTitle);
+      expect(p3Mon?.htmlBody).toContain(staffTitle);
+      expect(monOutbox.some((r) => r.recipientPersonId === 'P-000002')).toBe(false);
+      expect(monOutbox.some((r) => r.recipientPersonId === 'P-000006')).toBe(false);
     } finally {
       await barrierRepo.clearTenantData(ctx).catch(() => undefined);
       await outboxRepo.clearTenantData(ctx).catch(() => undefined);

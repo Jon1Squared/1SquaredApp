@@ -51,6 +51,11 @@ import {
 import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
 import { isLeaverPerson, isWorkingAtFirm } from '@/domain/employment';
 import { personDisplayName } from '@/domain/names';
+import type { DuplicateMatch } from '@/domain/duplicates';
+import type {
+  IntakeEntityMatchOrganisationEntry,
+  IntakeEntityMatchPeopleEntry,
+} from '@/domain/intakePreviewTypes';
 import type {
   AuditEntry,
   ConflictCheckMatch,
@@ -2775,9 +2780,42 @@ export async function previewClientBarrierImpactRecord(
   }
 }
 
+async function resolveViewerHasRestrictedMatterAccessIfNeeded(
+  ctx: TenantContext,
+  viewerId: string,
+  explicit?: boolean,
+): Promise<boolean> {
+  if (typeof explicit === 'boolean') return explicit;
+  const cleanId = viewerId.trim();
+  if (!cleanId) return false;
+  const partyRepo = getPartyRepository();
+  const hrRepo = getHrAndRbacRepository();
+  const [viewer, staffPeople, teams, rbacCfg] = await Promise.all([
+    partyRepo.getPersonById<Person>(ctx, cleanId, { includeRestricted: true }),
+    loadStaffPeople(ctx),
+    hrRepo.listAllTeams<Team>(ctx),
+    loadEffectiveTenantRbacConfig(ctx),
+  ]);
+  if (!viewer) return false;
+  const activeSession = getActiveActorSession();
+  const tokenRoles =
+    activeSession?.personId === viewer.id
+      ? activeSession.tokenRoles
+      : ctx.actorRoles;
+  return resolvePersonPermissionSet(viewer, {
+    allPeople: staffPeople,
+    teams,
+    tokenRoles,
+    tokenRolesActorId: viewer.id,
+    config: { rbac: rbacCfg },
+    context: ctx,
+  }).permissions.has('matter:restricted:access');
+}
+
 /**
  * Splits a batch of person and/or organisation candidates into visible vs barrier-hidden IDs
- * for `R900` duplicate handling and strict picker filtering (`#29`, `#40`).
+ * for `R900` duplicate handling and strict picker filtering (`#29`, `#40`), checking both
+ * direct target barriers and enquiry-origin restrictions (`createdFromEnquiryId`).
  */
 export async function splitPartiesByBarrierVisibility(
   ctx: TenantContext,
@@ -2785,6 +2823,7 @@ export async function splitPartiesByBarrierVisibility(
   input: {
     readonly people?: readonly Person[];
     readonly organisations?: readonly Organisation[];
+    readonly hasRestrictedMatterAccess?: boolean;
   },
 ): Promise<{
   readonly visiblePeople: Person[];
@@ -2806,14 +2845,38 @@ export async function splitPartiesByBarrierVisibility(
       hasRestrictedMatches: false,
     };
   }
-  const barrierCtx = await hydrateViewerBarrierContext(ctx, viewerId, {
+  const enqIds = Array.from(
+    new Set(
+      [...peopleList, ...orgList]
+        .map((r) => (r as { createdFromEnquiryId?: string | null }).createdFromEnquiryId?.trim() ?? '')
+        .filter(Boolean),
+    ),
+  );
+  const barrierPromise = hydrateViewerBarrierContext(ctx, viewerId, {
     personIds,
     organisationIds: orgIds,
   });
+  const hiddenEnqPromise =
+    enqIds.length > 0
+      ? resolveViewerHasRestrictedMatterAccessIfNeeded(
+          ctx,
+          viewerId,
+          input.hasRestrictedMatterAccess,
+        ).then((hasRestricted) =>
+          getIntakeQuoteRepository().listHiddenEnquiryIds(ctx, viewerId, {
+            ids: enqIds,
+            hasRestrictedMatterAccess: hasRestricted,
+          }),
+        )
+      : Promise.resolve([] as string[]);
+  const [barrierCtx, hiddenEnqList] = await Promise.all([barrierPromise, hiddenEnqPromise]);
+  const hiddenEnqSet = new Set(hiddenEnqList);
+
   const hiddenPersonIds = new Set<string>();
   const visiblePeople: Person[] = [];
   for (const p of peopleList) {
-    if (canPersonAccessBarrierTarget('person', p.id, viewerId, barrierCtx)) {
+    const blockedByEnq = Boolean(p.createdFromEnquiryId && hiddenEnqSet.has(p.createdFromEnquiryId));
+    if (!blockedByEnq && canPersonAccessBarrierTarget('person', p.id, viewerId, barrierCtx)) {
       visiblePeople.push(p);
     } else {
       hiddenPersonIds.add(p.id);
@@ -2822,7 +2885,9 @@ export async function splitPartiesByBarrierVisibility(
   const hiddenOrganisationIds = new Set<string>();
   const visibleOrganisations: Organisation[] = [];
   for (const o of orgList) {
-    if (canPersonAccessBarrierTarget('organisation', o.id, viewerId, barrierCtx)) {
+    const createdFromEnq = (o as { createdFromEnquiryId?: string | null }).createdFromEnquiryId;
+    const blockedByEnq = Boolean(createdFromEnq && hiddenEnqSet.has(createdFromEnq));
+    if (!blockedByEnq && canPersonAccessBarrierTarget('organisation', o.id, viewerId, barrierCtx)) {
       visibleOrganisations.push(o);
     } else {
       hiddenOrganisationIds.add(o.id);
@@ -2838,6 +2903,208 @@ export async function splitPartiesByBarrierVisibility(
 }
 
 /**
+ * Strips barrier-restricted party IDs (both direct barriers and enquiry-origin restricted contacts)
+ * from `possibleMatchIds` and `notDuplicateOf` on visible `Person` or `Organisation` records (`R900`).
+ * Issues zero DB queries when neither array is populated and remains strictly target-scoped (`R889`).
+ */
+export async function sanitizePartyDuplicateRefsForViewer<
+  T extends { possibleMatchIds: string[]; notDuplicateOf: string[] },
+>(
+  ctx: TenantContext,
+  viewerId: string,
+  recordType: 'person' | 'organisation',
+  records: readonly T[],
+  options?: { readonly hasRestrictedMatterAccess?: boolean },
+): Promise<T[]> {
+  if (records.length === 0) return [];
+  const referencedIds = Array.from(
+    new Set(
+      records
+        .flatMap((r) => [...(r.possibleMatchIds ?? []), ...(r.notDuplicateOf ?? [])])
+        .map((id) => id?.trim() ?? '')
+        .filter(Boolean),
+    ),
+  );
+  if (referencedIds.length === 0) {
+    return [...records];
+  }
+  const partyRepo = getPartyRepository();
+  const [barrierCtx, refParties] = await Promise.all([
+    hydrateViewerBarrierContext(
+      ctx,
+      viewerId,
+      recordType === 'person'
+        ? { personIds: referencedIds }
+        : { organisationIds: referencedIds },
+    ),
+    recordType === 'person'
+      ? partyRepo.listPeopleByIds<Person>(ctx, referencedIds, { includeRestricted: true })
+      : partyRepo.listOrganisationsByIds<Organisation>(ctx, referencedIds, {
+          includeRestricted: true,
+        }),
+  ]);
+  const enqIds = Array.from(
+    new Set(
+      refParties
+        .map((r) => (r as { createdFromEnquiryId?: string | null }).createdFromEnquiryId?.trim() ?? '')
+        .filter(Boolean),
+    ),
+  );
+  const hiddenEnqSet =
+    enqIds.length > 0
+      ? new Set(
+          await resolveViewerHasRestrictedMatterAccessIfNeeded(
+            ctx,
+            viewerId,
+            options?.hasRestrictedMatterAccess,
+          ).then((hasRestricted) =>
+            getIntakeQuoteRepository().listHiddenEnquiryIds(ctx, viewerId, {
+              ids: enqIds,
+              hasRestrictedMatterAccess: hasRestricted,
+            }),
+          ),
+        )
+      : new Set<string>();
+  const hiddenByEnqIds = new Set<string>(
+    refParties
+      .filter((r) => {
+        const createdFromEnq = (r as { createdFromEnquiryId?: string | null }).createdFromEnquiryId;
+        return Boolean(createdFromEnq && hiddenEnqSet.has(createdFromEnq));
+      })
+      .map((r) => r.id),
+  );
+  const isRefVisible = (id: string): boolean =>
+    !hiddenByEnqIds.has(id) && canPersonAccessBarrierTarget(recordType, id, viewerId, barrierCtx);
+
+  let anyChanged = false;
+  const result = records.map((r) => {
+    const nextPossible = (r.possibleMatchIds ?? []).filter(isRefVisible);
+    const nextNotDup = (r.notDuplicateOf ?? []).filter(isRefVisible);
+    const changed =
+      nextPossible.length !== (r.possibleMatchIds?.length ?? 0) ||
+      nextNotDup.length !== (r.notDuplicateOf?.length ?? 0);
+    if (!changed) return r;
+    anyChanged = true;
+    return {
+      ...r,
+      possibleMatchIds: nextPossible,
+      notDuplicateOf: nextNotDup,
+    };
+  });
+  return anyChanged ? result : [...records];
+}
+
+/**
+ * Filters barrier-restricted duplicate matches and sanitizes `possibleMatchIds` /
+ * `notDuplicateOf` on surviving visible candidates for intake duplicate previews (`R900`).
+ */
+export async function filterAndSanitizeIntakeDuplicateMatches(params: {
+  readonly ctx: TenantContext;
+  readonly viewerId: string;
+  readonly duplicatePeopleRaw: readonly DuplicateMatch<Person>[];
+  readonly duplicateOrganisationsRaw: readonly DuplicateMatch<Organisation>[];
+  readonly entityMatchesPeopleRaw: readonly IntakeEntityMatchPeopleEntry[];
+  readonly entityMatchesOrgsRaw: readonly IntakeEntityMatchOrganisationEntry[];
+}): Promise<{
+  readonly duplicatePeople: DuplicateMatch<Person>[];
+  readonly duplicateOrganisations: DuplicateMatch<Organisation>[];
+  readonly entityMatches: {
+    readonly people: IntakeEntityMatchPeopleEntry[];
+    readonly organisations: IntakeEntityMatchOrganisationEntry[];
+  };
+  readonly hasRestrictedDuplicateMatch: boolean;
+}> {
+  const matchedDupPeopleToSplit = [
+    ...params.duplicatePeopleRaw.map((m) => m.record),
+    ...params.entityMatchesPeopleRaw.map((entry) => entry.person),
+  ];
+  const matchedDupOrgsToSplit = [
+    ...params.duplicateOrganisationsRaw.map((m) => m.record),
+    ...params.entityMatchesOrgsRaw.map((entry) => entry.organisation),
+  ];
+  const dupSplit =
+    matchedDupPeopleToSplit.length > 0 || matchedDupOrgsToSplit.length > 0
+      ? await splitPartiesByBarrierVisibility(params.ctx, params.viewerId, {
+          people: matchedDupPeopleToSplit,
+          organisations: matchedDupOrgsToSplit,
+        })
+      : {
+          visiblePeople: [] as Person[],
+          visibleOrganisations: [] as Organisation[],
+          hiddenPersonIds: new Set<string>(),
+          hiddenOrganisationIds: new Set<string>(),
+          hasRestrictedMatches: false,
+        };
+
+  const visibleDupPeople = params.duplicatePeopleRaw.filter(
+    (m) => !dupSplit.hiddenPersonIds.has(m.record.id),
+  );
+  const visibleDupOrgs = params.duplicateOrganisationsRaw.filter(
+    (m) => !dupSplit.hiddenOrganisationIds.has(m.record.id),
+  );
+  const visibleEntityPeople = params.entityMatchesPeopleRaw.filter(
+    (entry) => !dupSplit.hiddenPersonIds.has(entry.person.id),
+  );
+  const visibleEntityOrgs = params.entityMatchesOrgsRaw.filter(
+    (entry) => !dupSplit.hiddenOrganisationIds.has(entry.organisation.id),
+  );
+
+  const [
+    sanitizedDupPeopleRecs,
+    sanitizedEntityPeopleRecs,
+    sanitizedDupOrgRecs,
+    sanitizedEntityOrgRecs,
+  ] = await Promise.all([
+    sanitizePartyDuplicateRefsForViewer(
+      params.ctx,
+      params.viewerId,
+      'person',
+      visibleDupPeople.map((m) => m.record),
+    ),
+    sanitizePartyDuplicateRefsForViewer(
+      params.ctx,
+      params.viewerId,
+      'person',
+      visibleEntityPeople.map((entry) => entry.person),
+    ),
+    sanitizePartyDuplicateRefsForViewer(
+      params.ctx,
+      params.viewerId,
+      'organisation',
+      visibleDupOrgs.map((m) => m.record),
+    ),
+    sanitizePartyDuplicateRefsForViewer(
+      params.ctx,
+      params.viewerId,
+      'organisation',
+      visibleEntityOrgs.map((entry) => entry.organisation),
+    ),
+  ]);
+
+  return {
+    duplicatePeople: visibleDupPeople.map((m, idx) => ({
+      ...m,
+      record: sanitizedDupPeopleRecs[idx]!,
+    })),
+    duplicateOrganisations: visibleDupOrgs.map((m, idx) => ({
+      ...m,
+      record: sanitizedDupOrgRecs[idx]!,
+    })),
+    entityMatches: {
+      people: visibleEntityPeople.map((entry, idx) => ({
+        ...entry,
+        person: sanitizedEntityPeopleRecs[idx]!,
+      })),
+      organisations: visibleEntityOrgs.map((entry, idx) => ({
+        ...entry,
+        organisation: sanitizedEntityOrgRecs[idx]!,
+      })),
+    },
+    hasRestrictedDuplicateMatch: dupSplit.hasRestrictedMatches,
+  };
+}
+
+/**
  * Computes whether an actor holds `barrier:manage` with MFA verified (for merge repointing auth).
  */
 export function canActorManageBarriersWithMfa(
@@ -2847,6 +3114,7 @@ export function canActorManageBarriersWithMfa(
   teams: readonly Team[],
   rbacConfig: RbacConfiguration,
   tenantCfg?: TenantConfiguration,
+  explicitMfaVerified?: boolean,
 ): boolean {
   if (!actor) return false;
   const activeSession = getActiveActorSession();
@@ -2860,9 +3128,11 @@ export function canActorManageBarriersWithMfa(
         ? activeSession.tokenRoles
         : undefined;
   const effectiveMfa =
-    ctx.mfaVerified === true ||
-    (activeSession?.personId === actor.id &&
-      (activeSession.mfaVerified ?? verifiedActorSession?.mfaVerified ?? false) === true);
+    explicitMfaVerified !== undefined
+      ? explicitMfaVerified === true
+      : ctx.mfaVerified === true ||
+        (activeSession?.personId === actor.id &&
+          (activeSession.mfaVerified ?? verifiedActorSession?.mfaVerified ?? false) === true);
   if (!effectiveMfa) return false;
   const permSet = resolvePersonPermissionSet(actor, {
     allPeople: people,
@@ -4751,6 +5021,98 @@ export async function searchBarrierTargetsRecord(
   } catch (err) {
     return mapBarrierWriteErrorToFailure(err);
   }
+}
+
+/**
+ * Verifies whether an actor may access all subject links attached to a register
+ * record (`matterId`, `personId`, `organisationId`, and `enquiryId`). Matches SQL
+ * visibility in `buildRegisterRecordVisibleSqlPredicate` so read, create, edit,
+ * and transition services never expose barrier-restricted client/enquiry links.
+ */
+export async function canActorAccessRegisterLinkedSubjects(params: {
+  readonly ctx: TenantContext;
+  readonly viewerId: string;
+  readonly actor: Person;
+  readonly people: readonly Person[];
+  readonly teams: readonly Team[];
+  readonly rbacConfig?: RbacConfiguration;
+  readonly hasRestrictedMatterAccess: boolean;
+  readonly matterId?: string | null;
+  readonly personId?: string | null;
+  readonly organisationId?: string | null;
+  readonly enquiryId?: string | null;
+}): Promise<{
+  readonly allowed: boolean;
+  readonly deniedByMatter: boolean;
+  readonly matter: Matter | null;
+}> {
+  const cleanMatterId = params.matterId?.trim() || '';
+  const cleanPersonId = params.personId?.trim() || '';
+  const cleanOrgId = params.organisationId?.trim() || '';
+  const cleanEnquiryId = params.enquiryId?.trim() || '';
+
+  if (!cleanMatterId && !cleanPersonId && !cleanOrgId && !cleanEnquiryId) {
+    return { allowed: true, deniedByMatter: false, matter: null };
+  }
+
+  const barrierPromise =
+    cleanMatterId || cleanPersonId || cleanOrgId
+      ? hydrateViewerBarrierContext(params.ctx, params.viewerId, {
+          matterIds: cleanMatterId ? [cleanMatterId] : [],
+          personIds: cleanPersonId ? [cleanPersonId] : [],
+          organisationIds: cleanOrgId ? [cleanOrgId] : [],
+        })
+      : Promise.resolve(null);
+
+  const [barrierCtx, matter, visibleEnquiry] = await Promise.all([
+    barrierPromise,
+    cleanMatterId
+      ? getMatterRepository().getMatterById<Matter>(params.ctx, cleanMatterId, {
+          includeRestricted: true,
+        })
+      : Promise.resolve<Matter | null>(null),
+    cleanEnquiryId
+      ? getIntakeQuoteRepository().getEnquiryById(params.ctx, cleanEnquiryId, {
+          viewerId: params.viewerId,
+          hasRestrictedMatterAccess: params.hasRestrictedMatterAccess,
+        })
+      : Promise.resolve(null),
+  ]);
+
+  if (
+    cleanMatterId &&
+    (!matter ||
+      !canPersonAccessMatter(
+        matter,
+        params.viewerId,
+        params.actor,
+        {
+          allPeople: params.people,
+          teams: params.teams,
+          ...(params.rbacConfig ? { config: { rbac: params.rbacConfig } } : {}),
+        },
+        barrierCtx!,
+      ))
+  ) {
+    return { allowed: false, deniedByMatter: true, matter: null };
+  }
+  if (
+    cleanPersonId &&
+    !canPersonAccessBarrierTarget('person', cleanPersonId, params.viewerId, barrierCtx!)
+  ) {
+    return { allowed: false, deniedByMatter: false, matter };
+  }
+  if (
+    cleanOrgId &&
+    !canPersonAccessBarrierTarget('organisation', cleanOrgId, params.viewerId, barrierCtx!)
+  ) {
+    return { allowed: false, deniedByMatter: false, matter };
+  }
+  if (cleanEnquiryId && !visibleEnquiry) {
+    return { allowed: false, deniedByMatter: false, matter };
+  }
+
+  return { allowed: true, deniedByMatter: false, matter };
 }
 
 export {

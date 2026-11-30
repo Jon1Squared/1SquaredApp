@@ -1061,10 +1061,13 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     entityType: 'organisation' | 'person',
     mergedId: string,
     survivorId: string,
+    existingTx?: TenantSqlClient,
   ): Promise<{
     updatedCount: number;
   }> {
-    return this.withTenantTransaction(ctx, async (tx) => {
+    const run = async (
+      tx: TenantSqlClient,
+    ): Promise<{ updatedCount: number }> => {
       const affectedDocsRes = await tx.query<DbDocumentRow>(
         `SELECT * FROM documents
          WHERE tenant_id = $1
@@ -1135,7 +1138,12 @@ export class TenantDocumentRepository extends TenantScopedRepository {
       }
 
       return { updatedCount };
-    });
+    };
+
+    if (existingTx) {
+      return run(existingTx);
+    }
+    return this.withTenantTransaction(ctx, run);
   }
 
   public async repointMergedEntity(

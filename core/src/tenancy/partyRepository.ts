@@ -2583,13 +2583,14 @@ export class TenantPartyRepository extends TenantScopedRepository {
       notesToRepoint?: readonly TenantNoteRecord[];
       mergeHistory?: TenantMergeHistoryRecord;
       auditEntries?: readonly AppendTenantAuditEntryInput[];
+      repointDocumentsInTx?: (tx: TenantSqlClient) => Promise<number>;
       barrierMergeAuth?: {
         readonly actorId: string;
         readonly canManageBarriersWithMfa: boolean;
         readonly bypassBarrierCheck?: boolean;
       };
     },
-  ): Promise<void> {
+  ): Promise<{ readonly repointedDocumentsCount: number }> {
     const { recordType } = params;
     const survivorPerson =
       params.survivorPerson ??
@@ -2629,7 +2630,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       );
     }
 
-    await this.withTenantTransaction(ctx, async (tx) => {
+    return this.withTenantTransaction(ctx, async (tx) => {
       const targetTable =
         recordType === 'person' ? 'public.people' : 'public.organisations';
       const lockIds = [survivorId, mergedId].sort();
@@ -3232,32 +3233,39 @@ export class TenantPartyRepository extends TenantScopedRepository {
       }
 
       // 6. Repoint documents & document_links (preserve distinct link_role entries per document)
-      await tx.query(
-        `UPDATE public.documents
-         SET primary_client_id = CASE WHEN primary_client_id = $3 THEN $2 ELSE primary_client_id END,
-             recipient_party_id = CASE WHEN recipient_party_id = $3 THEN $2 ELSE recipient_party_id END
-         WHERE tenant_id = $1 AND (primary_client_id = $3 OR recipient_party_id = $3)`,
-        [ctx.tenantId, survivorId, mergedId],
-      );
-      await tx.query(
-        `DELETE FROM public.document_links dl_merged
-         USING public.document_links dl_surv
-         WHERE dl_merged.tenant_id = $1
-           AND dl_surv.tenant_id = $1
-           AND dl_merged.document_id = dl_surv.document_id
-           AND dl_merged.entity_type = $2
-           AND dl_surv.entity_type = $2
-           AND dl_merged.entity_id = $3
-           AND dl_surv.entity_id = $4
-           AND dl_merged.link_role = dl_surv.link_role`,
-        [ctx.tenantId, recordType, mergedId, survivorId],
-      );
-      await tx.query(
-        `UPDATE public.document_links
-         SET entity_id = $2
-         WHERE tenant_id = $1 AND entity_type = $3 AND entity_id = $4`,
-        [ctx.tenantId, survivorId, recordType, mergedId],
-      );
+      let repointedDocumentsCount = 0;
+      if (params.repointDocumentsInTx) {
+        repointedDocumentsCount = await params.repointDocumentsInTx(tx);
+      } else {
+        const docUpd = await tx.query(
+          `UPDATE public.documents
+           SET primary_client_id = CASE WHEN primary_client_id = $3 THEN $2 ELSE primary_client_id END,
+               recipient_party_id = CASE WHEN recipient_party_id = $3 THEN $2 ELSE recipient_party_id END
+           WHERE tenant_id = $1 AND (primary_client_id = $3 OR recipient_party_id = $3)`,
+          [ctx.tenantId, survivorId, mergedId],
+        );
+        const linkDel = await tx.query(
+          `DELETE FROM public.document_links dl_merged
+           USING public.document_links dl_surv
+           WHERE dl_merged.tenant_id = $1
+             AND dl_surv.tenant_id = $1
+             AND dl_merged.document_id = dl_surv.document_id
+             AND dl_merged.entity_type = $2
+             AND dl_surv.entity_type = $2
+             AND dl_merged.entity_id = $3
+             AND dl_surv.entity_id = $4
+             AND dl_merged.link_role = dl_surv.link_role`,
+          [ctx.tenantId, recordType, mergedId, survivorId],
+        );
+        const linkUpd = await tx.query(
+          `UPDATE public.document_links
+           SET entity_id = $2
+           WHERE tenant_id = $1 AND entity_type = $3 AND entity_id = $4`,
+          [ctx.tenantId, survivorId, recordType, mergedId],
+        );
+        repointedDocumentsCount =
+          (docUpd.rowCount ?? 0) + (linkDel.rowCount ?? 0) + (linkUpd.rowCount ?? 0);
+      }
 
       // 7. Repoint enquiries (`S0-17a` + `S0-21` profile_json & snapshot sync)
       if (recordType === 'person') {
@@ -3997,7 +4005,15 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
       // 13. Record merge_history & audit_entries in the same transaction
       if (params.mergeHistory) {
-        await this.upsertMergeHistoryInTx(tx, ctx, params.mergeHistory);
+        const persistedMergeHistory: TenantMergeHistoryRecord =
+          repointedDocumentsCount > 0 &&
+          !params.mergeHistory.fieldsTaken.includes('Generated documents')
+            ? {
+                ...params.mergeHistory,
+                fieldsTaken: [...params.mergeHistory.fieldsTaken, 'Generated documents'],
+              }
+            : params.mergeHistory;
+        await this.upsertMergeHistoryInTx(tx, ctx, persistedMergeHistory);
       }
       const barrierRepointAudit: AppendTenantAuditEntryInput[] =
         deletedDuplicateBarrierTargets.rows.length > 0 ||
@@ -4041,6 +4057,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
         const auditRepo = new TenantAuditRepository();
         await auditRepo.appendAuditEntries(ctx, combinedAuditEntries);
       }
+      return { repointedDocumentsCount };
     });
   }
 

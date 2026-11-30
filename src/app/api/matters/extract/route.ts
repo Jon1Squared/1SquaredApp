@@ -32,6 +32,7 @@ import {
   getPartyRepository,
 } from '@/platform/tenantRuntime';
 import { guardedRoute } from '@/server/authorize';
+import { sanitizePartyDuplicateRefsForViewer } from '@/server/informationBarrierServices';
 import { hasPersonPermission } from '@/server/rbacRuntime';
 import { emitTenantTelemetryEvent } from '@/server/telemetry';
 import {
@@ -2524,10 +2525,27 @@ export const POST = guardedRoute(
           matchedOrgIds.has(l.organisationId),
       );
 
+      const [safeOrganisations, safePeople] = await Promise.all([
+        sanitizePartyDuplicateRefsForViewer(
+          tenantContext,
+          byId,
+          'organisation',
+          returnedOrganisations,
+          { hasRestrictedMatterAccess: hasRestrictedAccess },
+        ),
+        sanitizePartyDuplicateRefsForViewer(
+          tenantContext,
+          byId,
+          'person',
+          returnedPeople,
+          { hasRestrictedMatterAccess: hasRestrictedAccess },
+        ),
+      ]);
+
       return NextResponse.json({
         extraction: enriched,
-        organisations: returnedOrganisations,
-        people: returnedPeople,
+        organisations: safeOrganisations,
+        people: safePeople,
         links: returnedLinks,
       });
     } catch (err) {
