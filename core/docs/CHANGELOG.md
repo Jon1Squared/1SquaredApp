@@ -11,6 +11,7 @@ All notable changes to `@platform/core` and `@platform/core-api` are documented 
   - Added `'dropped_barrier'` to `EmailOutboxStatus` and `TeamsActivityOutboxStatus`, and optional outbox attribution fields (`recipientPersonId?`, `targetPersonId?`, `targetOrganisationId?`, `relatedMatterIds?` on `EmailOutboxRecord`; `matterId?`, `quoteId?`, `enquiryId?`, `targetPersonId?`, `targetOrganisationId?` on `TeamsActivityOutboxRecord`).
   - Added `InformationBarrierStatus`, `InformationBarrierSourceKind`, `InformationBarrierTargetType`, `InformationBarrierPrincipalEffect`, `InformationBarrierTargetRef`, `InformationBarrierTargetRecord`, `InformationBarrierPrincipalRecord`, and `InformationBarrierRecord`.
   - Added migration `0031_information_barriers_expand` (`CORE_REQUIRED_SCHEMA_VERSION = '0031'`), `TenantInformationBarrierRepository`, `ViewerBarrierContext` (`NO_BARRIERS_SYSTEM_CONTEXT`), unified SQL visibility helpers, and `ADR 0019 §5` SharePoint folder barrier compilation.
+  - Converged matter participant evaluation across TypeScript (`canAccessMatter`), PostgreSQL repositories (`visibilitySql.ts`), SharePoint folder compilation, document generation, and `0031` backfill onto the single canonical `MATTER_NAMED_PARTICIPANT_FIELDS` list (`responsiblePartnerId`, `supervisingPartnerId`, `leadFeeEarnerId`, `teamMemberIds` — excluding `relationshipPartnerId`, `R899` / Decision 17), converging legacy SQL Rules B–D onto Rule A (`R886`).
 
 ## 2026-11-27 — Extension API v2.6.0 (`S1-08` Money on Account Configuration, RBAC & Payment Request Contracts, ADR 0043)
 

@@ -6,7 +6,7 @@ export const quickConflictCheck: DocArticle = {
   section: 'enquiries',
   summary:
     'What the live check on the New enquiry screen compares, when it runs, how results are graded, and its limits.',
-  updated: '2026-11-15',
+  updated: '2026-11-30',
   body: `
 The quick conflict check runs on the **New enquiry** screen while you take the caller's details. It compares what you type with existing People, Organisations and matters so you can spot a likely conflict, or an existing contact, before the enquiry is saved.
 
@@ -57,7 +57,7 @@ When an enquiry is saved or converted, the server records an immutable **Enquiry
 
 - **Timestamp and actor** (\`recordedAt\`, \`recordedById\`): when the check ran and who triggered it.
 - **Searched inputs and sources** (\`searchedInput\`): the exact caller name, organisation, other parties named, email, phone, postcode, address lines, and the \`searchedSources\` list (\`matter clients\`, \`additional clients\`, \`parties\`, \`instructing contacts\`, \`billing contacts\`, \`referrer contacts\`, \`person–organisation links\`, \`parent organisations\`, \`enquiries\`, \`directory\`).
-- **Matched records and redaction**: the conflict hits, known people, and known organisations visible to the actor. Any match against a restricted or ethical-wall matter the actor is not permitted to view is redacted as **a restricted matter** so matter numbers and titles are never leaked.
+- **Matched records and redaction**: the conflict hits, known people, and known organisations visible to the actor. Any match against a restricted or barrier-protected matter the actor is not permitted to view (including where an active information barrier excludes senior oversight) is redacted uniformly as **a restricted matter** so matter numbers and titles are never leaked.
 
 ## How results are shown
 
@@ -124,8 +124,19 @@ This uses a phonetic code based on the Metaphone method, adjusted for British an
 - It doesn't confirm whether the firm can act. That decision is made at the full conflict check.
 - It only knows what has been recorded. A party that hasn't been entered in 1Squared won't be found.
 
+## Conflict check decisions and information barriers
+
+When a Risk & Compliance reviewer records a conflict decision on a matter and chooses **Information barrier** as the decision outcome, 1Squared lets them create the active barrier in the same step:
+
+- Choose an eligible **Compliance approver** (a Risk & Compliance officer or Managing Partner; eligible authorisers may approve their own barrier).
+- Build the initial **Allow-list** of colleagues permitted to work on the matter, and optionally list anyone who must be **explicitly denied** across overlapping barriers.
+- Enter a non-confidential barrier name and compliance reason (never include client or opposing party names).
+
+Saving the decision creates the active matter barrier immediately and adds an **Information barrier** badge to the matter header. For full rules on oversight access, explicit denials, and lifting barriers, see [Information barriers & ethical walls](/docs/information-barriers).
+
 ## Related
 
+- [Information barriers & ethical walls](/docs/information-barriers)
 - [Duplicate checks on People and Organisations](/docs/duplicate-checks)
 `,
 };
