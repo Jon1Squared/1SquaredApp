@@ -38,6 +38,8 @@ import {
   type TenantMigrationDefinition,
   type TenantRegistry,
 } from '@platform/core';
+import { buildMatterNamedParticipantIdsSubquerySql } from '../src/domain/rbac/barriers';
+import { buildMatterExplicitAllowJsonSql } from '../src/tenancy/visibilitySql';
 import { parsePmsWorkbookDataset } from '@/pms/importPms';
 import { loadCommittedSeedStore } from '@/seed/seedSnapshot';
 import {
@@ -4835,6 +4837,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       expect(applied.map((m) => m.version)).toEqual(['0031']);
       expect(applied[0]?.verificationMetadata).toEqual({
         migratedEthicalWallCount: 3,
+        migratedWithoutPrincipalsCount: 0,
       });
 
       const telemetryEvents = getPlatformTelemetryRecorder()
@@ -4843,6 +4846,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       expect(telemetryEvents).toHaveLength(1);
       expect(telemetryEvents[0]?.properties).toMatchObject({
         migratedEthicalWallCount: 3,
+        migratedWithoutPrincipalsCount: 0,
       });
 
       const alphaBarriers = await barrierRepo.listBarriers(ctxAlpha);
@@ -5062,6 +5066,276 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     } finally {
       await alphaDirect.end();
       await bravoDirect.end();
+    }
+  }, 45_000);
+
+  it('S1-09a (R906, R909, R910): 0031 freezes builder SQL literals, backfills internal outbox recipients, adds teams related_matter_ids_json up/down, never skips actor-less walls, enforces employee-only principals, and reports migratedWithoutPrincipalsCount', async () => {
+    const frozenAllowSql = buildMatterExplicitAllowJsonSql('m');
+    const frozenParticipantsSql = buildMatterNamedParticipantIdsSubquerySql('m2');
+    expect(
+      INFORMATION_BARRIERS_MIGRATION_0031.upSql.includes(frozenAllowSql),
+      'R906: 0031 upSql explicit allow-list SQL no longer matches buildMatterExplicitAllowJsonSql("m"). Write a new migration, never edit 0031.',
+    ).toBe(true);
+    expect(
+      INFORMATION_BARRIERS_MIGRATION_0031.upSql.includes(frozenParticipantsSql),
+      'R906: 0031 upSql named participant SQL no longer matches buildMatterNamedParticipantIdsSubquerySql("m2"). Write a new migration, never edit 0031.',
+    ).toBe(true);
+
+    const tenantAlpha = 'mig-s109a-harden-alpha';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [{ tenantId: tenantAlpha, environment: 'test' }],
+    });
+    const ctxAlpha = makeTestTenantContext(tenantAlpha);
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
+
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const matterRepo = new TenantMatterRepository();
+    const partyRepo = new TenantPartyRepository();
+    await barrierRepo.clearTenantData(ctxAlpha);
+    await matterRepo.clearTenantData(ctxAlpha);
+    await partyRepo.clearTenantData(ctxAlpha);
+
+    const seed = createSeedStore();
+    const templateEmp = seed.people.find((p) => p.isEmployee)!;
+    const makeTestPerson = (opts: {
+      id: string;
+      email: string;
+      isEmployee: boolean;
+      status?: 'Active' | 'Leaver';
+    }) => ({
+      ...templateEmp,
+      id: opts.id,
+      firstName: opts.id,
+      surname: 'Test',
+      isEmployee: opts.isEmployee,
+      entraObjectId: opts.isEmployee ? `oid-${opts.id}` : null,
+      emails: [{ id: `em-${opts.id}`, address: opts.email, typeId: null, isPrimary: true }],
+      employment: opts.isEmployee && templateEmp.employment
+        ? {
+            ...templateEmp.employment,
+            personId: opts.id,
+            status: opts.status ?? 'Active',
+            systems: {
+              ...templateEmp.employment.systems,
+              firmWorkEmail: opts.email,
+            },
+          }
+        : null,
+    });
+
+    await partyRepo.putPeople(
+      ctxAlpha,
+      [
+        makeTestPerson({ id: 'P-EMP-1', email: 'uniq-emp@alpha.example', isEmployee: true }),
+        makeTestPerson({ id: 'P-EMP-DUP1', email: 'dup-emp@alpha.example', isEmployee: true }),
+        makeTestPerson({ id: 'P-EMP-DUP2', email: 'dup-emp@alpha.example', isEmployee: true }),
+        makeTestPerson({
+          id: 'P-EMP-LEAVER',
+          email: 'leaver@alpha.example',
+          isEmployee: true,
+          status: 'Leaver',
+        }),
+        makeTestPerson({
+          id: 'P-CLIENT-ONLY',
+          email: 'client@external.example',
+          isEmployee: false,
+        }),
+      ] as unknown as import('@platform/core').TenantPersonRecord[],
+    );
+    await partyRepo.putOrganisations(
+      ctxAlpha,
+      seed.organisations.slice(0, 1) as unknown as import('@platform/core').TenantOrganisationRecord[],
+    );
+
+    await matterRepo.createMatter(ctxAlpha, {
+      ...seed.matters[0]!,
+      id: 'M-R910-NOACTOR',
+      matterNumber: 'MAT-R910-01',
+      isStaffMatter: false,
+      hasEthicalWall: true,
+      conflictClearedById: null,
+      responsiblePartnerId: null,
+      supervisingPartnerId: null,
+      leadFeeEarnerId: null,
+      teamMemberIds: [],
+      restrictedAccessUserIds: ['P-CLIENT-ONLY'],
+    });
+
+    // Roll back to 0030 so we seed pre-0031 email_outbox and matters rows, then upgrade 0030 -> 0031
+    expect(await runner.rollbackVersion(ctxAlpha, '0031')).toBe(true);
+    const direct = await createDirectMigrationClient({ ctx: ctxAlpha });
+    try {
+      await direct.query(
+        `UPDATE public.matters
+            SET is_staff_matter = FALSE,
+                has_ethical_wall = TRUE,
+                conflict_cleared_by_id = NULL,
+                responsible_partner_id = NULL,
+                supervisor_id = NULL,
+                responsible_fee_earner_id = NULL,
+                restricted_access_user_ids_json = '["P-CLIENT-ONLY"]'::jsonb,
+                opening_record_json = jsonb_build_object('hasRestrictedAccessUserIds', true)
+          WHERE tenant_id = $1 AND id = 'M-R910-NOACTOR'`,
+        [tenantAlpha],
+      );
+
+      await direct.query(
+        `DELETE FROM public.email_outbox WHERE tenant_id = $1`,
+        [tenantAlpha],
+      );
+      const outboxSeedRows = [
+        {
+          id: 'OUT-909-UNIQ',
+          tpl: 'notification.task_assigned',
+          status: 'pending',
+          attempts: 0,
+          to: ['uniq-emp@alpha.example'],
+        },
+        {
+          id: 'OUT-909-RETRY',
+          tpl: 'notification-digest-daily',
+          status: 'pending',
+          attempts: 2,
+          to: ['  UNIQ-EMP@alpha.example  '],
+        },
+        {
+          id: 'OUT-909-SENDING',
+          tpl: 'notification.approval_requested',
+          status: 'sending',
+          attempts: 1,
+          to: ['uniq-emp@alpha.example'],
+        },
+        {
+          id: 'OUT-909-DUP',
+          tpl: 'notification.task_assigned',
+          status: 'pending',
+          attempts: 0,
+          to: ['dup-emp@alpha.example'],
+        },
+        {
+          id: 'OUT-909-LEAVER',
+          tpl: 'notification.task_assigned',
+          status: 'pending',
+          attempts: 0,
+          to: ['leaver@alpha.example'],
+        },
+        {
+          id: 'OUT-909-CLIENT',
+          tpl: 'notification.task_assigned',
+          status: 'pending',
+          attempts: 0,
+          to: ['client@external.example'],
+        },
+        {
+          id: 'OUT-909-EXTERNAL-TPL',
+          tpl: 'enquiry.email',
+          status: 'pending',
+          attempts: 0,
+          to: ['uniq-emp@alpha.example'],
+        },
+      ];
+      for (const r of outboxSeedRows) {
+        await direct.query(
+          `INSERT INTO public.email_outbox (
+             tenant_id, id, idempotency_key, template_key, correlation_id,
+             recipients_json, subject, html_body, text_body, status, attempt_count
+           ) VALUES ($1, $2, $3, $4, 'corr-r909-mig', $5::jsonb, 'Sub', '<p>B</p>', 'B', $6, $7)`,
+          [
+            tenantAlpha,
+            r.id,
+            `idem-${r.id}`,
+            r.tpl,
+            JSON.stringify({ to: r.to }),
+            r.status,
+            r.attempts,
+          ],
+        );
+      }
+
+      getPlatformTelemetryRecorder().clearForTesting();
+      const up1 = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
+      expect(up1.map((m) => m.version)).toEqual(['0031']);
+      expect(up1[0]?.verificationMetadata).toEqual({
+        migratedEthicalWallCount: 1,
+        migratedWithoutPrincipalsCount: 1,
+      });
+
+      const migEvents = getPlatformTelemetryRecorder()
+        .getRecentEntries({ tenantId: tenantAlpha })
+        .filter((e) => e.eventName === 'job.migrate.ethical_walls_migrated');
+      expect(migEvents).toHaveLength(1);
+      expect(migEvents[0]?.properties).toMatchObject({
+        migratedEthicalWallCount: 1,
+        migratedWithoutPrincipalsCount: 1,
+      });
+
+      // R910: actor-less wall NOT skipped; non-employee allow-list entry excluded -> empty principals -> hidden
+      const barriers = await barrierRepo.listBarriers(ctxAlpha);
+      expect(barriers).toHaveLength(1);
+      expect(barriers[0]!.sourceKind).toBe('migrated_ethical_wall');
+      expect(barriers[0]!.sourceMatterId).toBe('M-R910-NOACTOR');
+      expect(barriers[0]!.createdByPersonId).toBeNull();
+      expect(barriers[0]!.updatedByPersonId).toBeNull();
+      expect(barriers[0]!.principals).toEqual([]);
+      const visibleToEmp = await matterRepo.listVisibleMatters(ctxAlpha, 'P-EMP-1');
+      expect(visibleToEmp.some((m) => m.id === 'M-R910-NOACTOR')).toBe(false);
+      const visibleToClient = await matterRepo.listVisibleMatters(ctxAlpha, 'P-CLIENT-ONLY');
+      expect(visibleToClient.some((m) => m.id === 'M-R910-NOACTOR')).toBe(false);
+
+      // R909 backfill results
+      const backfilled = await direct.query<{
+        id: string;
+        recipient_person_id: string | null;
+      }>(
+        `SELECT id, recipient_person_id
+           FROM public.email_outbox
+          WHERE tenant_id = $1
+          ORDER BY id ASC`,
+        [tenantAlpha],
+      );
+      expect(Object.fromEntries(backfilled.rows.map((x) => [x.id, x.recipient_person_id]))).toEqual({
+        'OUT-909-CLIENT': null,
+        'OUT-909-DUP': null,
+        'OUT-909-EXTERNAL-TPL': null,
+        'OUT-909-LEAVER': null,
+        'OUT-909-RETRY': 'P-EMP-1',
+        'OUT-909-SENDING': 'P-EMP-1',
+        'OUT-909-UNIQ': 'P-EMP-1',
+      });
+
+      // R909 Teams related_matter_ids_json exists on up, drops on down, restores on re-up
+      const teamsColUp = await direct.query(
+        `SELECT column_name
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'teams_activity_outbox'
+            AND column_name = 'related_matter_ids_json'`,
+      );
+      expect(teamsColUp.rowCount).toBe(1);
+
+      expect(await runner.rollbackVersion(ctxAlpha, '0031')).toBe(true);
+      const teamsColDown = await direct.query(
+        `SELECT column_name
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'teams_activity_outbox'
+            AND column_name = 'related_matter_ids_json'`,
+      );
+      expect(teamsColDown.rowCount).toBe(0);
+
+      const up2 = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
+      expect(up2.map((m) => m.version)).toEqual(['0031']);
+      const teamsColReup = await direct.query(
+        `SELECT column_name
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'teams_activity_outbox'
+            AND column_name = 'related_matter_ids_json'`,
+      );
+      expect(teamsColReup.rowCount).toBe(1);
+    } finally {
+      await direct.end();
     }
   }, 45_000);
 });

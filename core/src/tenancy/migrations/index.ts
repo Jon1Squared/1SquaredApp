@@ -10,13 +10,11 @@
 import crypto from 'node:crypto';
 import type * as PgTypes from 'pg';
 import type { TenantContext } from '../../api/index';
-import { buildMatterNamedParticipantIdsSubquerySql } from '../../domain/rbac/barriers';
 import { emitTenancyTelemetryEvent } from '../telemetryBridge';
 import {
   computeOrganisationLookupKeys,
   computePersonLookupKeys,
 } from '../candidateKeys';
-import { buildMatterExplicitAllowJsonSql } from '../visibilitySql';
 import {
   assertValidPostgresTenantContext,
   createDirectMigrationClient,
@@ -4388,7 +4386,7 @@ export const INFORMATION_BARRIERS_MIGRATION_0031: TenantMigrationDefinition = {
   description:
     'Expand-phase migration creating public.information_barriers, public.information_barrier_targets, public.information_barrier_principals, BAR sequence, outbox recipient/target attribution columns + dropped_barrier status, and idempotent backfill of legacy has_ethical_wall matters (ADR 0044, S1-09a, R885, R887, R888, R899, R902).',
   dependsOn: ['0009', '0010', '0013', '0014', '0019', '0020', '0028'],
-  backfillSignature: 's1-09a-0031-v1',
+  backfillSignature: 's1-09a-0031-v2',
   tablesChanged: [
     'information_barriers',
     'information_barrier_targets',
@@ -4411,9 +4409,9 @@ CREATE TABLE IF NOT EXISTS public.information_barriers (
   source_conflict_match_id TEXT NULL,
   approved_by_person_id TEXT NULL,
   approved_at TIMESTAMPTZ NULL,
-  created_by_person_id TEXT NOT NULL,
+  created_by_person_id TEXT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_by_person_id TEXT NOT NULL,
+  updated_by_person_id TEXT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   lifted_by_person_id TEXT NULL,
   lifted_at TIMESTAMPTZ NULL,
@@ -4435,6 +4433,10 @@ CREATE TABLE IF NOT EXISTS public.information_barriers (
   FOREIGN KEY (tenant_id, lifted_by_person_id)
     REFERENCES public.people (tenant_id, id)
     ON DELETE RESTRICT,
+  CONSTRAINT chk_info_barriers_actor_consistency CHECK (
+    source_kind = 'migrated_ethical_wall'
+    OR (created_by_person_id IS NOT NULL AND updated_by_person_id IS NOT NULL)
+  ),
   CONSTRAINT chk_info_barriers_approver_consistency CHECK (
     ((approved_by_person_id IS NULL) = (approved_at IS NULL))
     AND (
@@ -4471,7 +4473,7 @@ CREATE TABLE IF NOT EXISTS public.information_barrier_targets (
   barrier_id TEXT NOT NULL,
   target_type TEXT NOT NULL CHECK (target_type IN ('matter', 'person', 'organisation', 'document')),
   target_id TEXT NOT NULL,
-  added_by_person_id TEXT NOT NULL,
+  added_by_person_id TEXT NULL,
   added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (tenant_id, barrier_id, target_type, target_id),
   FOREIGN KEY (tenant_id, barrier_id)
@@ -4490,7 +4492,7 @@ CREATE TABLE IF NOT EXISTS public.information_barrier_principals (
   barrier_id TEXT NOT NULL,
   person_id TEXT NOT NULL,
   effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
-  added_by_person_id TEXT NOT NULL,
+  added_by_person_id TEXT NULL,
   added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   note TEXT NULL,
   PRIMARY KEY (tenant_id, barrier_id, person_id, effect),
@@ -4551,7 +4553,69 @@ ALTER TABLE public.teams_activity_outbox
   ADD COLUMN IF NOT EXISTS quote_id TEXT NULL,
   ADD COLUMN IF NOT EXISTS enquiry_id TEXT NULL,
   ADD COLUMN IF NOT EXISTS target_person_id TEXT NULL,
-  ADD COLUMN IF NOT EXISTS target_organisation_id TEXT NULL;
+  ADD COLUMN IF NOT EXISTS target_organisation_id TEXT NULL,
+  ADD COLUMN IF NOT EXISTS related_matter_ids_json JSONB NULL;
+
+WITH matched_internal_email_recipients AS (
+  SELECT eo.tenant_id,
+         eo.id AS outbox_id,
+         MIN(p.id) AS unique_person_id,
+         COUNT(DISTINCT p.id) AS match_count
+    FROM public.email_outbox eo
+    JOIN public.people p
+      ON p.tenant_id = eo.tenant_id
+     AND p.is_employee = TRUE
+     AND p.merged_into_id IS NULL
+    LEFT JOIN public.employee_employment_records eer
+      ON eer.tenant_id = p.tenant_id
+     AND eer.person_id = p.id
+   WHERE COALESCE(eer.employment_json->>'status', '') <> 'Leaver'
+     AND eo.status IN ('pending', 'sending')
+     AND eo.recipient_person_id IS NULL
+     AND (
+       eo.template_key LIKE 'notification.%'
+       OR eo.template_key LIKE 'notification-digest-%'
+     )
+     AND jsonb_typeof(eo.recipients_json->'to') = 'array'
+     AND jsonb_array_length(eo.recipients_json->'to') = 1
+     AND COALESCE(
+       CASE
+         WHEN jsonb_typeof(eo.recipients_json->'cc') = 'array'
+           THEN jsonb_array_length(eo.recipients_json->'cc')
+         ELSE 0
+       END,
+       0
+     ) = 0
+     AND COALESCE(
+       CASE
+         WHEN jsonb_typeof(eo.recipients_json->'bcc') = 'array'
+           THEN jsonb_array_length(eo.recipients_json->'bcc')
+         ELSE 0
+       END,
+       0
+     ) = 0
+     AND length(trim(COALESCE(eo.recipients_json->'to'->>0, ''))) > 0
+     AND (
+       lower(trim(COALESCE(p.primary_email_lower, ''))) = lower(trim(eo.recipients_json->'to'->>0))
+       OR lower(trim(COALESCE(eer.employment_json->'systems'->>'firmWorkEmail', ''))) = lower(trim(eo.recipients_json->'to'->>0))
+       OR EXISTS (
+         SELECT 1
+           FROM public.person_emails pe
+          WHERE pe.tenant_id = p.tenant_id
+            AND pe.person_id = p.id
+            AND pe.active = TRUE
+            AND lower(trim(pe.email_lower)) = lower(trim(eo.recipients_json->'to'->>0))
+       )
+     )
+   GROUP BY eo.tenant_id, eo.id
+)
+UPDATE public.email_outbox eo
+   SET recipient_person_id = mr.unique_person_id
+  FROM matched_internal_email_recipients mr
+ WHERE eo.tenant_id = mr.tenant_id
+   AND eo.id = mr.outbox_id
+   AND mr.match_count = 1
+   AND eo.recipient_person_id IS NULL;
 
 DO $$
 DECLARE
@@ -4593,7 +4657,23 @@ BEGIN
            m.responsible_partner_id,
            m.supervisor_id,
            m.responsible_fee_earner_id,
-           ${buildMatterExplicitAllowJsonSql('m')} AS allow_json
+           (
+    CASE
+      WHEN (m.opening_record_json->>'hasRestrictedAccessUserIds') = 'true'
+        THEN CASE
+          WHEN jsonb_typeof(m.opening_record_json->'restrictedAccessUserIdsFallback') = 'array'
+            THEN m.opening_record_json->'restrictedAccessUserIdsFallback'
+          WHEN jsonb_typeof(m.restricted_access_user_ids_json) = 'array'
+            THEN m.restricted_access_user_ids_json
+          ELSE '[]'::jsonb
+        END
+      WHEN (m.opening_record_json->>'hasRestrictedAccessUserIds') = 'false'
+        THEN '[]'::jsonb
+      WHEN jsonb_typeof(m.restricted_access_user_ids_json) = 'array'
+        THEN m.restricted_access_user_ids_json
+      ELSE '[]'::jsonb
+    END
+  ) AS allow_json
       FROM public.matters m
      WHERE m.has_ethical_wall = TRUE
        AND m.client_id <> 'O-KEYDATE-STUB'
@@ -4613,20 +4693,19 @@ BEGIN
     v_allow_json := COALESCE(v_m.allow_json, '[]'::jsonb);
 
     v_actor_id := COALESCE(
-      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.conflict_cleared_by_id LIMIT 1),
-      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.responsible_partner_id LIMIT 1),
-      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.supervisor_id LIMIT 1),
-      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.responsible_fee_earner_id LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.conflict_cleared_by_id AND p.is_employee = TRUE AND p.merged_into_id IS NULL LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.responsible_partner_id AND p.is_employee = TRUE AND p.merged_into_id IS NULL LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.supervisor_id AND p.is_employee = TRUE AND p.merged_into_id IS NULL LIMIT 1),
+      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id AND p.id = v_m.responsible_fee_earner_id AND p.is_employee = TRUE AND p.merged_into_id IS NULL LIMIT 1),
       (SELECT p.id
          FROM jsonb_array_elements_text(v_allow_json) AS _el(person_id)
-         JOIN public.people p ON p.tenant_id = v_m.tenant_id AND p.id = _el.person_id
-        LIMIT 1),
-      (SELECT p.id FROM public.people p WHERE p.tenant_id = v_m.tenant_id ORDER BY p.is_employee DESC, p.id ASC LIMIT 1)
+         JOIN public.people p
+           ON p.tenant_id = v_m.tenant_id
+          AND p.id = _el.person_id
+          AND p.is_employee = TRUE
+          AND p.merged_into_id IS NULL
+        LIMIT 1)
     );
-
-    IF v_actor_id IS NULL THEN
-      CONTINUE;
-    END IF;
 
     SELECT GREATEST(
       COALESCE((SELECT MAX(CASE WHEN id ~ '^BAR-[0-9]+$' THEN SUBSTRING(id FROM 5)::bigint ELSE 0 END)
@@ -4689,6 +4768,8 @@ BEGIN
         JOIN public.people p
           ON p.tenant_id = v_m.tenant_id
          AND p.id = elem.person_id
+         AND p.is_employee = TRUE
+         AND p.merged_into_id IS NULL
       ON CONFLICT DO NOTHING;
     ELSE
       INSERT INTO public.information_barrier_principals (
@@ -4697,10 +4778,20 @@ BEGIN
       SELECT DISTINCT m2.tenant_id, v_barrier_id, p.id, 'allow', v_actor_id, NOW(),
              'Migrated named participant (empty allow-list fallback)'
         FROM public.matters m2
-        CROSS JOIN LATERAL ${buildMatterNamedParticipantIdsSubquerySql('m2')} AS np
+        CROSS JOIN LATERAL (
+    SELECT m2.responsible_partner_id AS person_id FROM (VALUES (1)) AS _p_responsible_partner_id WHERE m2.responsible_partner_id IS NOT NULL AND length(trim(m2.responsible_partner_id)) > 0
+    UNION
+    SELECT m2.supervisor_id AS person_id FROM (VALUES (1)) AS _p_supervisor_id WHERE m2.supervisor_id IS NOT NULL AND length(trim(m2.supervisor_id)) > 0
+    UNION
+    SELECT m2.responsible_fee_earner_id AS person_id FROM (VALUES (1)) AS _p_responsible_fee_earner_id WHERE m2.responsible_fee_earner_id IS NOT NULL AND length(trim(m2.responsible_fee_earner_id)) > 0
+    UNION
+    SELECT tm.person_id AS person_id FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(m2.opening_record_json->'teamMemberIds') = 'array' THEN m2.opening_record_json->'teamMemberIds' ELSE '[]'::jsonb END) AS tm(person_id) WHERE length(trim(tm.person_id)) > 0
+  ) AS np
         JOIN public.people p
           ON p.tenant_id = m2.tenant_id
          AND p.id = np.person_id
+         AND p.is_employee = TRUE
+         AND p.merged_into_id IS NULL
        WHERE m2.tenant_id = v_m.tenant_id
          AND m2.id = v_m.id
       ON CONFLICT DO NOTHING;
@@ -4709,23 +4800,42 @@ BEGIN
 END $$;
 `.trim(),
   afterUpSql: async (client, ctx) => {
-    const countRes = await client.query<{ cnt: string | number }>(
-      `SELECT COUNT(*)::int AS cnt
-         FROM public.information_barriers
-        WHERE tenant_id = $1
-          AND source_kind = 'migrated_ethical_wall'`,
+    const countRes = await client.query<{
+      cnt: string | number;
+      without_principals_cnt: string | number;
+    }>(
+      `SELECT COUNT(*)::int AS cnt,
+              COUNT(*) FILTER (
+                WHERE NOT EXISTS (
+                  SELECT 1
+                    FROM public.information_barrier_principals ibp
+                   WHERE ibp.tenant_id = ib.tenant_id
+                     AND ibp.barrier_id = ib.id
+                     AND ibp.effect = 'allow'
+                )
+              )::int AS without_principals_cnt
+         FROM public.information_barriers ib
+        WHERE ib.tenant_id = $1
+          AND ib.source_kind = 'migrated_ethical_wall'`,
       [ctx.tenantId],
     );
     const migratedEthicalWallCount = Number(countRes.rows[0]?.cnt ?? 0);
+    const migratedWithoutPrincipalsCount = Number(
+      countRes.rows[0]?.without_principals_cnt ?? 0,
+    );
     emitTenancyTelemetryEvent({
       eventName: 'job.migrate.ethical_walls_migrated',
       tenantId: ctx.tenantId,
       correlationId: ctx.correlationId,
       properties: {
         migratedEthicalWallCount,
+        migratedWithoutPrincipalsCount,
       },
     });
-    return { migratedEthicalWallCount };
+    return {
+      migratedEthicalWallCount,
+      migratedWithoutPrincipalsCount,
+    };
   },
   downSql: `
 UPDATE public.email_outbox
@@ -4785,6 +4895,7 @@ ALTER TABLE public.email_outbox
   DROP COLUMN IF EXISTS recipient_person_id;
 
 ALTER TABLE public.teams_activity_outbox
+  DROP COLUMN IF EXISTS related_matter_ids_json,
   DROP COLUMN IF EXISTS target_organisation_id,
   DROP COLUMN IF EXISTS target_person_id,
   DROP COLUMN IF EXISTS enquiry_id,

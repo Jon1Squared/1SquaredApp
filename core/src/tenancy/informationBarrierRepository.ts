@@ -64,9 +64,9 @@ interface DbBarrierRow {
   source_conflict_match_id: string | null;
   approved_by_person_id: string | null;
   approved_at: Date | string | null;
-  created_by_person_id: string;
+  created_by_person_id: string | null;
   created_at: Date | string;
-  updated_by_person_id: string;
+  updated_by_person_id: string | null;
   updated_at: Date | string;
   lifted_by_person_id: string | null;
   lifted_at: Date | string | null;
@@ -79,7 +79,7 @@ interface DbBarrierTargetRow {
   barrier_id: string;
   target_type: string;
   target_id: string;
-  added_by_person_id: string;
+  added_by_person_id: string | null;
   added_at: Date | string;
 }
 
@@ -88,7 +88,7 @@ interface DbBarrierPrincipalRow {
   barrier_id: string;
   person_id: string;
   effect: string;
-  added_by_person_id: string;
+  added_by_person_id: string | null;
   added_at: Date | string;
   note: string | null;
 }

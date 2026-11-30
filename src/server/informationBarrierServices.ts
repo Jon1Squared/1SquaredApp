@@ -113,7 +113,7 @@ export interface InformationBarrierTargetView {
   readonly isAccessible: boolean;
   readonly displayLabel: string;
   readonly matterNumber: string | null;
-  readonly addedByPersonId: string;
+  readonly addedByPersonId: string | null;
   readonly addedAt: string;
 }
 
@@ -121,7 +121,7 @@ export interface InformationBarrierPrincipalView {
   readonly personId: string;
   readonly displayName: string;
   readonly effect: InformationBarrierPrincipalEffect;
-  readonly addedByPersonId: string;
+  readonly addedByPersonId: string | null;
   readonly addedAt: string;
   readonly note: string | null;
 }
@@ -137,9 +137,9 @@ export interface InformationBarrierView {
   readonly approvedByPersonId: string | null;
   readonly approvedByDisplayName: string;
   readonly approvedAt: string | null;
-  readonly createdByPersonId: string;
+  readonly createdByPersonId: string | null;
   readonly createdAt: string;
-  readonly updatedByPersonId: string;
+  readonly updatedByPersonId: string | null;
   readonly updatedAt: string;
   readonly liftedByPersonId: string | null;
   readonly liftedByDisplayName: string | null;
