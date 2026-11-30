@@ -413,11 +413,6 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
              WHEN public.matters.has_ethical_wall = TRUE THEN public.matters.is_staff_matter
              ELSE TRUE
            END,
-           has_ethical_wall = CASE
-             WHEN public.matters.client_id = 'O-KEYDATE-STUB' THEN FALSE
-             WHEN EXCLUDED.is_staff_matter = FALSE THEN FALSE
-             ELSE public.matters.has_ethical_wall
-           END,
            restricted_access_user_ids_json = EXCLUDED.restricted_access_user_ids_json,
            updated_at = NOW()`,
         [

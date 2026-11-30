@@ -4460,4 +4460,100 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
       { roles: ['risk_compliance', 'partner'], mfaVerified: true },
     );
   });
+
+  it('matter_save_preserves_derived_ethical_wall_flag', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx = testTenantCtx('P-000003');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const matterRepo = new TenantMatterRepository();
+    const keyDateRepo = new TenantKeyDateRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const draft = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R911 Derived Wall Preservation Matter',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const matterId = draft.matter!.id;
+
+        // Seed an earlier wall and lift it via liftInformationBarrierForMatterRecord so restrictionLift.ethicalWall is recorded
+        const initialBarrier = await createInformationBarrierAction({
+          name: 'R911 Initial Barrier',
+          reason: 'Initial separation prior to lift',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: matterId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect(initialBarrier).toMatchObject({ ok: true });
+        if (!('ok' in initialBarrier) || !initialBarrier.ok) return;
+
+        const liftedMatter = await liftMatterRestrictionAction(
+          matterId,
+          'ethical_wall',
+          'Initial separation ended',
+        );
+        expect(liftedMatter.errors).toBeUndefined();
+        expect(liftedMatter.matter?.hasEthicalWall).toBe(false);
+        const afterLiftRow = await matterRepo.getMatterById<Matter>(ctx, matterId, {
+          includeRestricted: true,
+        });
+        expect(afterLiftRow?.hasEthicalWall).toBe(false);
+        expect(afterLiftRow?.restrictionLift?.ethicalWall).toBeDefined();
+
+        // Now place a new active manual barrier on the same matter -> has_ethical_wall must be TRUE
+        const manualBarrier = await createInformationBarrierAction({
+          name: 'R911 Later Manual Barrier',
+          reason: 'New conflict separation after prior lift',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: matterId }],
+          principals: [
+            { personId: 'P-000003', effect: 'allow' },
+            { personId: 'P-000001', effect: 'allow' },
+          ],
+        });
+        expect(manualBarrier).toMatchObject({ ok: true });
+
+        const withManualBarrier = await matterRepo.getMatterById<Matter>(ctx, matterId, {
+          includeRestricted: true,
+        });
+        expect(withManualBarrier?.hasEthicalWall).toBe(true);
+
+        // Perform an ordinary matter edit via saveMatterRecord -> must NOT reset has_ethical_wall to FALSE
+        const edited = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R911 Derived Wall Preservation Matter (Edited)',
+            responsiblePartnerId: 'P-000001',
+          },
+          {
+            id: matterId,
+            byId: 'P-000003',
+            saveMode: 'draft',
+            expectedRowVersion: withManualBarrier!.rowVersion,
+          },
+        );
+        expect(edited.errors).toBeUndefined();
+        expect(edited.matter?.hasEthicalWall).toBe(true);
+
+        // Also call keyDateRepo.setMatterRestriction(..., isStaffMatter: false) -> must NOT clear has_ethical_wall
+        await keyDateRepo.setMatterRestriction(ctx, {
+          matterId,
+          isRestricted: false,
+          restrictedAccessUserIds: ['P-000003', 'P-000001'],
+        });
+
+        const afterEditAndKeyDateRow = await matterRepo.getMatterById<Matter>(ctx, matterId, {
+          includeRestricted: true,
+        });
+        expect(afterEditAndKeyDateRow?.hasEthicalWall).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
 });

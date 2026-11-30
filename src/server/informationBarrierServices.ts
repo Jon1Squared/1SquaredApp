@@ -2073,6 +2073,15 @@ export async function liftInformationBarrierForMatterRecord(
             ? { sqlRestrictedAccessUserIds: freshMatter.restrictedAccessUserIds }
             : {}),
         });
+        const derivedWall =
+          await barrierRepo.syncMatterDerivedEthicalWallFlagInTx(
+            tx,
+            actorCtx.ctx,
+            [matterId],
+          );
+        if (updatedMatter && derivedWall.has(matterId)) {
+          updatedMatter.hasEthicalWall = derivedWall.get(matterId)!;
+        }
       }
 
       await getAuditRepository().appendAuditEntryInTx(tx, actorCtx.ctx, {

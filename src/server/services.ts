@@ -1648,6 +1648,7 @@ async function syncAffectedMattersRestrictionsInTx(
       sqlRestrictedAccessUserIds: meta.restrictedAccessUserIds,
     });
   }
+  await getInformationBarrierRepository().syncMatterDerivedEthicalWallFlag(ctx, lockedMatters.map((m) => m.id));
 }
 
 async function putMatterWithInTxRestrictions(
@@ -1690,10 +1691,13 @@ async function putMatterWithInTxRestrictions(
     txTeams,
     effectiveTenantConfig,
   );
-  return matterRepo.putMatter<Matter>(ctx, matter, {
+  const saved = await matterRepo.putMatter<Matter>(ctx, matter, {
     expectedRowVersion: options.expectedRowVersion,
     sqlRestrictedAccessUserIds: meta.restrictedAccessUserIds,
   });
+  const derivedWall = await getInformationBarrierRepository().syncMatterDerivedEthicalWallFlag(ctx, [saved.id]);
+  if (derivedWall.has(saved.id)) saved.hasEthicalWall = derivedWall.get(saved.id)!;
+  return saved;
 }
 
 function buildMatterVisibilityForEmployeeRecord(

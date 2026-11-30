@@ -973,17 +973,22 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
 
   /**
    * Synchronises derived `public.matters.has_ethical_wall` strictly from `information_barriers` /
-   * `information_barrier_targets` (`R885`). Never modifies `restricted_access_user_ids_json`.
+   * `information_barrier_targets` (`R885`, `R911`). Never modifies `restricted_access_user_ids_json`.
    */
   public async syncMatterDerivedEthicalWallFlagInTx(
     tx: TenantSqlClient,
     ctx: TenantContext,
     matterIds: readonly string[],
-  ): Promise<void> {
+  ): Promise<Map<string, boolean>> {
+    const out = new Map<string, boolean>();
     const cleanIds = normalizeDistinctIds(matterIds);
-    if (cleanIds.length === 0) return;
+    if (cleanIds.length === 0) return out;
 
-    await tx.query(
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      has_ethical_wall: boolean;
+    }>(
       `UPDATE public.matters m
           SET has_ethical_wall = EXISTS (
             SELECT 1
@@ -1003,8 +1008,25 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
                 true
               )
         WHERE m.tenant_id = $1
-          AND m.id = ANY($2::text[])`,
+          AND m.id = ANY($2::text[])
+      RETURNING m.tenant_id, m.id, m.has_ethical_wall`,
       [ctx.tenantId, cleanIds],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+      out.set(row.id, Boolean(row.has_ethical_wall));
+    }
+    return out;
+  }
+
+  public async syncMatterDerivedEthicalWallFlag(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Map<string, boolean>> {
+    const cleanIds = normalizeDistinctIds(matterIds);
+    if (cleanIds.length === 0) return new Map();
+    return this.withTenantTransaction(ctx, (tx) =>
+      this.syncMatterDerivedEthicalWallFlagInTx(tx, ctx, cleanIds),
     );
   }
 
