@@ -14,6 +14,7 @@
 import { randomUUID } from 'node:crypto';
 import { SpanStatusCode, trace, type Attributes } from '@opentelemetry/api';
 import type { HostingMode } from '../api/index';
+import { registerTenancyTelemetryEmitter } from '../tenancy/telemetryBridge';
 
 export const TELEMETRY_SAFE_CORRELATION_ID_PATTERN =
   /^[A-Za-z0-9._:-]{1,128}$/;
@@ -336,6 +337,7 @@ export function getPlatformTelemetryRecorder(): PlatformTelemetryRecorder {
     globalTelemetryState.__oneSquaredTelemetryRecorder =
       new PlatformTelemetryRecorder();
   }
+  registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
   return globalTelemetryState.__oneSquaredTelemetryRecorder;
 }
 
@@ -384,6 +386,10 @@ export function emitTenantTelemetryEvent(params: {
     timestamp: new Date().toISOString(),
     properties: sanitisedProps,
   });
+}
+
+if (typeof window === 'undefined') {
+  registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
 }
 
 export function emitTenantTelemetryException(params: {

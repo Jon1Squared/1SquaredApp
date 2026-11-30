@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import type * as PgTypes from 'pg';
 import type { TenantContext } from '../../api/index';
 import { buildMatterNamedParticipantIdsSubquerySql } from '../../domain/rbac/barriers';
-import { emitTenantTelemetryEvent } from '../../observability/telemetry';
+import { emitTenancyTelemetryEvent } from '../telemetryBridge';
 import {
   computeOrganisationLookupKeys,
   computePersonLookupKeys,
@@ -4717,7 +4717,7 @@ END $$;
       [ctx.tenantId],
     );
     const migratedEthicalWallCount = Number(countRes.rows[0]?.cnt ?? 0);
-    emitTenantTelemetryEvent({
+    emitTenancyTelemetryEvent({
       eventName: 'job.migrate.ethical_walls_migrated',
       tenantId: ctx.tenantId,
       correlationId: ctx.correlationId,

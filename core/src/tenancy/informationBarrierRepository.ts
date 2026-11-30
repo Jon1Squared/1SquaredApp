@@ -34,7 +34,7 @@ import {
   type ViewerTargetBarrierEvaluation,
 } from '../domain/rbac/barriers';
 import { TenantAuditRepository } from './auditRepository';
-import { emitTenantTelemetryEvent } from '../observability/telemetry';
+import { emitTenancyTelemetryEvent } from './telemetryBridge';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import {
   TenantScopedRepository,
@@ -466,7 +466,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       );
       for (const mRow of mismatchRes.rows) {
         this.assertRowTenant(ctx, mRow.tenant_id, 'Matter');
-        emitTenantTelemetryEvent({
+        emitTenancyTelemetryEvent({
           eventName: 'barrier.integrity_mismatch',
           severity: 'error',
           tenantId: ctx.tenantId,
