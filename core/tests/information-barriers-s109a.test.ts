@@ -3861,4 +3861,100 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
       { roles: ['risk_compliance', 'partner'], mfaVerified: true },
     );
   });
+
+  it('create_barrier_rejects_migrated_source_kind', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const ctx = testTenantCtx('P-000003');
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R908 SourceKind Spoof Matter',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const matterId = res.matter!.id;
+
+        for (const badKind of ['migrated_ethical_wall', 'conflict_decision']) {
+          const svcAttempt = await createInformationBarrierRecord(
+            {
+              name: `Spoof ${badKind}`,
+              reason: 'Should fail R908 sourceKind check',
+              approvedByPersonId: 'P-000038',
+              targets: [{ targetType: 'matter', targetId: matterId }],
+              principals: [{ personId: 'P-000003', effect: 'allow' }],
+              sourceKind: badKind,
+            } as unknown as Parameters<typeof createInformationBarrierRecord>[0],
+            'P-000003',
+            { mfaVerified: true },
+          );
+          expect(svcAttempt).toMatchObject({
+            ok: false,
+            code: 'BARRIER_VALIDATION_ERROR',
+          });
+
+          const actionAttempt = await createInformationBarrierAction({
+            name: `Action Spoof ${badKind}`,
+            reason: 'Action should also fail R908 sourceKind check',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: matterId }],
+            principals: [{ personId: 'P-000003', effect: 'allow' }],
+            sourceKind: badKind,
+          } as unknown as Parameters<typeof createInformationBarrierAction>[0]);
+          expect(actionAttempt).toMatchObject({
+            ok: false,
+            code: 'BARRIER_VALIDATION_ERROR',
+          });
+        }
+
+        expect(await barrierRepo.listActiveBarriersForMatter(ctx, matterId)).toEqual([]);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
+
+  it('create_barrier_ignores_client_source_ids', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const ctx = testTenantCtx('P-000003');
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R908 Client SourceIds Ignore Matter',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const matterId = res.matter!.id;
+
+        const created = await createInformationBarrierAction({
+          name: 'Manual Barrier Ignoring Forged IDs',
+          reason: 'Verify sourceMatterId & sourceConflictMatchId are stripped',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: matterId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+          sourceMatterId: matterId,
+          sourceConflictMatchId: 'MCH-FORGED-001',
+        } as unknown as Parameters<typeof createInformationBarrierAction>[0]);
+        expect(created).toMatchObject({ ok: true });
+        if (!('ok' in created) || !created.ok) return;
+
+        const stored = await barrierRepo.getBarrierById(ctx, created.barrier.id);
+        expect(stored).not.toBeNull();
+        expect(stored!.sourceKind).toBe('manual');
+        expect(stored!.sourceMatterId).toBeNull();
+        expect(stored!.sourceConflictMatchId).toBeNull();
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
 });

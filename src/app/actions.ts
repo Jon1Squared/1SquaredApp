@@ -2653,7 +2653,16 @@ export async function createInformationBarrierAction(
   input: CreateInformationBarrierInput,
 ) {
   return guardedAction('createInformationBarrierAction', async (actor) => {
-    const res = await createInformationBarrierRecord(input, actor.personId, {
+    const rawSourceKind = (input as { readonly sourceKind?: unknown }).sourceKind;
+    const sanitizedInput: CreateInformationBarrierInput = {
+      name: input.name,
+      reason: input.reason,
+      approvedByPersonId: input.approvedByPersonId,
+      targets: input.targets,
+      principals: input.principals,
+      ...(rawSourceKind !== undefined ? { sourceKind: rawSourceKind } : {}),
+    } as CreateInformationBarrierInput;
+    const res = await createInformationBarrierRecord(sanitizedInput, actor.personId, {
       tenantCtx: actor.tenantContext,
       mfaVerified: actor.mfaVerified,
     });

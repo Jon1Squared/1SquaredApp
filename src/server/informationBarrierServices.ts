@@ -165,9 +165,6 @@ export interface CreateInformationBarrierInput {
   readonly approvedByPersonId: string;
   readonly targets: readonly InformationBarrierTargetRef[];
   readonly principals: readonly InformationBarrierPrincipalInput[];
-  readonly sourceKind?: Exclude<InformationBarrierSourceKind, 'migrated_ethical_wall'>;
-  readonly sourceMatterId?: string | null;
-  readonly sourceConflictMatchId?: string | null;
 }
 
 export interface UpdateInformationBarrierInput {
@@ -1295,6 +1292,15 @@ export async function createInformationBarrierRecord(
       );
     }
 
+    const rawSourceKind = (input as { readonly sourceKind?: unknown }).sourceKind;
+    if (rawSourceKind !== undefined && rawSourceKind !== 'manual') {
+      return failBarrierService(
+        'BARRIER_VALIDATION_ERROR',
+        'Manual barrier creation only supports sourceKind "manual".',
+        400,
+      );
+    }
+
     const targets = validateMatterOnlyBarrierTargets(input.targets);
     const principals = validateAndNormalisePrincipals(input.principals);
     const approverId = validateApproverIdOrThrow(
@@ -1327,9 +1333,9 @@ export async function createInformationBarrierRecord(
       const record = await repo.createBarrierInTx(tx, actorCtx.ctx, {
         name: cleanName,
         reason: cleanReason,
-        sourceKind: input.sourceKind ?? 'manual',
-        sourceMatterId: input.sourceMatterId ?? null,
-        sourceConflictMatchId: input.sourceConflictMatchId ?? null,
+        sourceKind: 'manual',
+        sourceMatterId: null,
+        sourceConflictMatchId: null,
         approvedByPersonId: approverId,
         createdByPersonId: actorCtx.actor.id,
         targets,
