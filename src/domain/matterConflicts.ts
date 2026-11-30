@@ -135,6 +135,24 @@ export function redactRecordId(tenantId: string, recordId: string): string {
   );
 }
 
+/**
+ * Generates an opaque per-run cryptographic token so restricted conflict hits cannot be
+ * reversed, correlated across conflict check runs, or dictionary-probed (`R917`).
+ */
+function generateOpaqueRestrictedTokenHex(): string {
+  const bytes = new Uint8Array(16);
+  const cryptoApi = globalThis.crypto;
+  if (!cryptoApi || typeof cryptoApi.getRandomValues !== 'function') {
+    throw new Error('CSPRNG_UNAVAILABLE: globalThis.crypto.getRandomValues is required.');
+  }
+  cryptoApi.getRandomValues(bytes);
+  let hex = '';
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
 function namesMatch(aLower: string, bLower: string): boolean {
   if (!aLower || !bLower) return false;
   return aLower === bLower || aLower.includes(bLower) || bLower.includes(aLower);
@@ -327,12 +345,14 @@ export function searchMatterConflicts(
 
   const generated: ConflictCheckMatch[] = [];
   const emittedIds = new Set<string>();
-  const pushMatch = (match: ConflictCheckMatch, fallbackKey?: string) => {
-    if (emittedIds.has(match.id)) return;
+  const pushMatch = (match: ConflictCheckMatch, fallbackKey?: string): ConflictCheckMatch | null => {
+    if (emittedIds.has(match.id)) return null;
     emittedIds.add(match.id);
     const prev =
       prevById.get(match.id) ?? (fallbackKey ? prevByKey.get(fallbackKey) : undefined);
-    generated.push(applyPreviousDecision(match, prev));
+    const stored = applyPreviousDecision(match, prev);
+    generated.push(stored);
+    return stored;
   };
 
   const personById = new Map<string, Person>();
@@ -560,58 +580,86 @@ export function searchMatterConflicts(
       return { matched: false, exact: false, via: 'name' };
     };
 
-    const emitRestrictedMatterHit = (m: Matter, exact: boolean) => {
-      const redactedId = `match-restricted-${party.id}-${redactRecordId(deps.tenantId, `${party.id}:${m.id}`)}`;
-      const fallbackKey = `${lower}__match on a restricted matter__restricted matter: refer to risk`;
-      pushMatch(
+    const emittedRestrictedByCategory = new Map<
+      'matter' | 'client' | 'enquiry',
+      ConflictCheckMatch
+    >();
+
+    const emitRestrictedCategoryHit = (
+      category: 'matter' | 'client' | 'enquiry',
+      exact: boolean,
+    ) => {
+      const existingRestricted = emittedRestrictedByCategory.get(category);
+      if (existingRestricted) {
+        if (exact && existingRestricted.strength !== 'Exact') {
+          existingRestricted.strength = 'Exact';
+        }
+        return;
+      }
+      const token = generateOpaqueRestrictedTokenHex();
+      const idPrefix =
+        category === 'matter'
+          ? 'match-restricted'
+          : category === 'client'
+            ? 'match-restricted-client'
+            : 'match-restricted-enq';
+      const redactedId = `${idPrefix}-${party.id}-${token}`;
+      const matchedRecordName =
+        category === 'matter'
+          ? 'Match on a restricted matter'
+          : category === 'client'
+            ? 'Match on a restricted client'
+            : 'Match on a restricted enquiry';
+      const whereFound =
+        category === 'matter'
+          ? 'Restricted matter: refer to Risk'
+          : category === 'client'
+            ? 'Restricted client: refer to Risk'
+            : 'Restricted enquiry: refer to Risk';
+      const note =
+        category === 'matter'
+          ? 'Match on a restricted matter — must be referred to Risk & Compliance.'
+          : category === 'client'
+            ? 'Match on a restricted client — must be referred to Risk & Compliance.'
+            : 'Match on a restricted enquiry — must be referred to Risk & Compliance.';
+      const fallbackKey = `${lower}__${matchedRecordName.toLowerCase()}__${whereFound.toLowerCase()}`;
+      const inserted = pushMatch(
         {
           id: redactedId,
           partyId: party.id,
           partyName: party.name,
           matchedRecordId: '',
-          matchedRecordName: 'Match on a restricted matter',
+          matchedRecordName,
           matchedRecordType: 'matter',
           strength: exact ? 'Exact' : 'Close',
-          whereFound: 'Restricted matter: refer to Risk',
+          whereFound,
           matterId: null,
           matterNumber: null,
           responsiblePartnerId: null,
           responsiblePartnerName: '',
           dateLabel: '',
-          matchedOn: 'Restricted matter: refer to Risk',
+          matchedOn: whereFound,
           restricted: true,
           disposition: 'potential_conflict',
-          note: 'Match on a restricted matter — must be referred to Risk & Compliance.',
+          note,
         },
         fallbackKey,
       );
+      if (inserted) {
+        emittedRestrictedByCategory.set(category, inserted);
+      }
     };
 
-    const emitRestrictedClientHit = (recordKey: string, exact: boolean) => {
-      const redactedId = `match-restricted-client-${party.id}-${redactRecordId(deps.tenantId, `${party.id}:${recordKey}`)}`;
-      const fallbackKey = `${lower}__match on a restricted client__restricted client: refer to risk`;
-      pushMatch(
-        {
-          id: redactedId,
-          partyId: party.id,
-          partyName: party.name,
-          matchedRecordId: '',
-          matchedRecordName: 'Match on a restricted client',
-          matchedRecordType: 'matter',
-          strength: exact ? 'Exact' : 'Close',
-          whereFound: 'Restricted client: refer to Risk',
-          matterId: null,
-          matterNumber: null,
-          responsiblePartnerId: null,
-          responsiblePartnerName: '',
-          dateLabel: '',
-          matchedOn: 'Restricted client: refer to Risk',
-          restricted: true,
-          disposition: 'potential_conflict',
-          note: 'Match on a restricted client — must be referred to Risk & Compliance.',
-        },
-        fallbackKey,
-      );
+    const emitRestrictedMatterHit = (_m: Matter, exact: boolean) => {
+      emitRestrictedCategoryHit('matter', exact);
+    };
+
+    const emitRestrictedClientHit = (_recordKey: string, exact: boolean) => {
+      emitRestrictedCategoryHit('client', exact);
+    };
+
+    const emitRestrictedEnquiryHit = (exact: boolean) => {
+      emitRestrictedCategoryHit('enquiry', exact);
     };
 
     const isClientVisible = (recordId: string | null | undefined): boolean => {
@@ -1209,30 +1257,7 @@ export function searchMatterConflicts(
         if (matchedOther) {
           const isExact = queryTermsLower.includes(matchedOther.toLowerCase());
           if (!deps.canViewEnquiry(enq)) {
-            const redactedId = `match-restricted-enq-${party.id}-${redactRecordId(deps.tenantId, `${party.id}:${enq.id}`)}`;
-            const fallbackKey = `${lower}__match on a restricted enquiry__restricted enquiry: refer to risk`;
-            pushMatch(
-              {
-                id: redactedId,
-                partyId: party.id,
-                partyName: party.name,
-                matchedRecordId: '',
-                matchedRecordName: 'Match on a restricted enquiry',
-                matchedRecordType: 'matter',
-                strength: isExact ? 'Exact' : 'Close',
-                whereFound: 'Restricted enquiry: refer to Risk',
-                matterId: null,
-                matterNumber: null,
-                responsiblePartnerId: null,
-                responsiblePartnerName: '',
-                dateLabel: '',
-                matchedOn: 'Restricted enquiry: refer to Risk',
-                restricted: true,
-                disposition: 'potential_conflict',
-                note: 'Match on a restricted enquiry — must be referred to Risk & Compliance.',
-              },
-              fallbackKey,
-            );
+            emitRestrictedEnquiryHit(isExact);
             continue;
           }
           if (!isClientVisible(enq.linkedPersonId) || !isClientVisible(enq.linkedOrganisationId)) {
@@ -1320,30 +1345,7 @@ export function searchMatterConflicts(
           (callerMatched && (callerHit.exact || callerEmailMatched)) ||
           (behalfMatched && Boolean(behalfHit && behalfHit.exact)) ||
           (matchedOther !== undefined && queryTermsLower.includes(matchedOther.toLowerCase()));
-        const redactedId = `match-restricted-enq-${party.id}-${redactRecordId(deps.tenantId, `${party.id}:${enq.id}`)}`;
-        const fallbackKey = `${lower}__match on a restricted enquiry__restricted enquiry: refer to risk`;
-        pushMatch(
-          {
-            id: redactedId,
-            partyId: party.id,
-            partyName: party.name,
-            matchedRecordId: '',
-            matchedRecordName: 'Match on a restricted enquiry',
-            matchedRecordType: 'matter',
-            strength: isExact ? 'Exact' : 'Close',
-            whereFound: 'Restricted enquiry: refer to Risk',
-            matterId: null,
-            matterNumber: null,
-            responsiblePartnerId: null,
-            responsiblePartnerName: '',
-            dateLabel: '',
-            matchedOn: 'Restricted enquiry: refer to Risk',
-            restricted: true,
-            disposition: 'potential_conflict',
-            note: 'Match on a restricted enquiry — must be referred to Risk & Compliance.',
-          },
-          fallbackKey,
-        );
+        emitRestrictedEnquiryHit(isExact);
         continue;
       }
 
@@ -1626,9 +1628,30 @@ export function reconcileServerConflictMatches(params: {
   reviewerDisplayName?: string | null;
   reviewedAtIso?: string | null;
 }): ConflictCheckMatch[] {
+  const restrictedStrictKey = (m: Pick<ConflictCheckMatch, 'partyId' | 'partyName' | 'matchedRecordName'>) =>
+    `${m.partyId}__${m.partyName.trim().toLowerCase()}__${(m.matchedRecordName || '').trim().toLowerCase()}`;
+  const restrictedLooseKey = (m: Pick<ConflictCheckMatch, 'partyId' | 'matchedRecordName'>) =>
+    `${m.partyId}__${(m.matchedRecordName || '').trim().toLowerCase()}`;
+
   const storedById = new Map<string, ConflictCheckMatch>();
+  const storedRestrictedByStrictKey = new Map<string, ConflictCheckMatch>();
+  const storedRestrictedByLooseKey = new Map<string, ConflictCheckMatch>();
   for (const sm of params.existingStoredMatches ?? []) {
     storedById.set(sm.id, sm);
+    if (sm.restricted) {
+      storedRestrictedByStrictKey.set(restrictedStrictKey(sm), sm);
+      storedRestrictedByLooseKey.set(restrictedLooseKey(sm), sm);
+    }
+  }
+  const submittedById = new Map<string, ConflictCheckMatch>();
+  const submittedRestrictedByStrictKey = new Map<string, ConflictCheckMatch>();
+  const submittedRestrictedByLooseKey = new Map<string, ConflictCheckMatch>();
+  for (const sub of params.submittedMatches ?? []) {
+    submittedById.set(sub.id, sub);
+    if (sub.restricted) {
+      submittedRestrictedByStrictKey.set(restrictedStrictKey(sub), sub);
+      submittedRestrictedByLooseKey.set(restrictedLooseKey(sub), sub);
+    }
   }
 
   const clearBarrierConditionFields = (match: ConflictCheckMatch) => {
@@ -1639,10 +1662,24 @@ export function reconcileServerConflictMatches(params: {
     delete match.barrierTargets;
   };
 
+  const seenRestrictedKeys = new Set<string>();
   const reconciled: ConflictCheckMatch[] = params.serverMatches.map((m) => {
+    const prior =
+      storedById.get(m.id) ??
+      (m.restricted
+        ? storedRestrictedByStrictKey.get(restrictedStrictKey(m)) ??
+          storedRestrictedByLooseKey.get(restrictedLooseKey(m))
+        : undefined);
+    const submitted = m.restricted
+      ? submittedById.get(m.id) ??
+        submittedRestrictedByStrictKey.get(restrictedStrictKey(m)) ??
+        submittedRestrictedByLooseKey.get(restrictedLooseKey(m))
+      : undefined;
+    const stableRestrictedId = prior?.id ?? (params.canReviewConditions ? submitted?.id : undefined) ?? m.id;
     const fixed: ConflictCheckMatch = m.restricted
       ? {
           ...m,
+          id: stableRestrictedId,
           matchedRecordId: '',
           matchedRecordName: m.matchedRecordName || 'Match on a restricted matter',
           matchedRecordType: 'matter',
@@ -1658,8 +1695,12 @@ export function reconcileServerConflictMatches(params: {
         }
       : { ...m };
 
+    if (fixed.restricted) {
+      seenRestrictedKeys.add(restrictedStrictKey(fixed));
+      seenRestrictedKeys.add(restrictedLooseKey(fixed));
+    }
+
     if (!params.canReviewConditions) {
-      const prior = storedById.get(fixed.id);
       clearBarrierConditionFields(fixed);
       if (prior?.reviewerDecision) {
         fixed.reviewerDecision = prior.reviewerDecision;
@@ -1677,6 +1718,17 @@ export function reconcileServerConflictMatches(params: {
         delete fixed.reviewedByName;
         delete fixed.reviewedAt;
       }
+    } else if (fixed.restricted && !fixed.reviewerDecision && submitted?.reviewerDecision) {
+      fixed.reviewerDecision = submitted.reviewerDecision;
+      fixed.reviewerConditionType =
+        submitted.reviewerDecision === 'approve_with_conditions'
+          ? submitted.reviewerConditionType ?? 'consent_obtained'
+          : null;
+      fixed.reviewerNote = submitted.reviewerNote;
+      fixed.reviewedById = params.reviewerUserId ?? submitted.reviewedById ?? null;
+      fixed.reviewedByName = params.reviewerDisplayName ?? submitted.reviewedByName ?? null;
+      fixed.reviewedAt = params.reviewedAtIso ?? submitted.reviewedAt ?? null;
+      Object.assign(fixed, extractBarrierConditionFields(submitted));
     }
     return fixed;
   });
@@ -1684,7 +1736,19 @@ export function reconcileServerConflictMatches(params: {
   const seenIds = new Set(reconciled.map((m) => m.id));
   for (const sub of params.submittedMatches ?? []) {
     if (seenIds.has(sub.id)) continue;
-    const prior = storedById.get(sub.id);
+    if (
+      sub.restricted &&
+      (seenRestrictedKeys.has(restrictedStrictKey(sub)) ||
+        seenRestrictedKeys.has(restrictedLooseKey(sub)))
+    ) {
+      continue;
+    }
+    const prior =
+      storedById.get(sub.id) ??
+      (sub.restricted
+        ? storedRestrictedByStrictKey.get(restrictedStrictKey(sub)) ??
+          storedRestrictedByLooseKey.get(restrictedLooseKey(sub))
+        : undefined);
     if (!prior && !params.canReviewConditions) {
       continue;
     }

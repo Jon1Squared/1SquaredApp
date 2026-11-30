@@ -35,6 +35,12 @@ import {
   type ViewerBarrierContext,
 } from '../src/index';
 import { isActionDenied } from '@/domain/actionResult';
+import {
+  hasUnapprovedRestrictedMatches,
+  reconcileServerConflictMatches,
+  redactRecordId,
+  searchMatterConflicts,
+} from '@/domain/matterConflicts';
 import type { MicrosoftGraphCalendarAdapter } from '@/domain/keyDateCalendarSync';
 import type { KeyDate } from '@/domain/keyDates.types';
 import type {
@@ -3432,5 +3438,179 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     }
     const allowedRow = await outboxRepo.getOutboxRecordById(ctx, clientFacingAllowed.record.id);
     expect(allowedRow?.status).toBe('sent');
+  });
+
+  it('restricted_conflict_hit_not_reversible_and_one_per_party', () => {
+    const store = createSeedStore();
+    const tenantId = 'not-a-law-firm';
+    const partyId = 'party-r917-1';
+    const partyName = 'Aurelia Vane';
+
+    const hiddenMatter1: Matter = {
+      ...store.matters[0]!,
+      id: 'M-R917-CLOSE',
+      matterNumber: 'R917-001',
+      title: 'Aurelia Vane Advisory Partial Match',
+      isStaffMatter: true,
+      restrictedAccessUserIds: ['P-000003'],
+      parties: [
+        {
+          id: 'mp-r917-1',
+          name: 'Aurelia Vane Holdings',
+          role: 'Client',
+          entityType: 'organisation',
+          linkedRecordId: null,
+        },
+      ],
+    };
+    const hiddenMatter2: Matter = {
+      ...store.matters[0]!,
+      id: 'M-R917-EXACT',
+      matterNumber: 'R917-002',
+      title: 'Aurelia Vane Exact Match',
+      isStaffMatter: true,
+      restrictedAccessUserIds: ['P-000003'],
+      parties: [
+        {
+          id: 'mp-r917-2',
+          name: 'Aurelia Vane',
+          role: 'Opponent',
+          entityType: 'person',
+          linkedRecordId: null,
+        },
+      ],
+    };
+
+    const hiddenPerson1: Person = {
+      ...store.people[0]!,
+      id: 'P-R917-CLOSE',
+      isEmployee: false,
+      firstName: 'Aurelia',
+      surname: 'Vane-Smythe',
+    };
+    const hiddenPerson2: Person = {
+      ...store.people[0]!,
+      id: 'P-R917-EXACT',
+      isEmployee: false,
+      firstName: 'Aurelia',
+      surname: 'Vane',
+    };
+
+    const hiddenEnquiry1: Enquiry = {
+      ...store.enquiries[0]!,
+      id: 'ENQ-R917-1',
+      reference: 'ENQ-R917-1',
+      receivedAt: '2026-11-10T10:00:00.000Z',
+      channelId: 'enquiry_channel.phone',
+      firstName: 'Aurelia',
+      lastName: 'Vane-Jones',
+      callingOnBehalfOf: '',
+      linkedOrganisationId: null,
+      email: 'a1@r917.invalid',
+      phone: '',
+      practiceAreaId: 'work_type.employment_and_hr',
+      summary: 'Partial match hidden enquiry',
+      notes: '',
+      otherPartiesNamed: '',
+      status: 'New',
+      assignedToId: null,
+      assignedTeamId: null,
+      linkedPersonId: null,
+      convertedMatterId: null,
+      anonymisedAt: null,
+      createdById: 'P-000003',
+      createdAt: '2026-11-10T10:00:00.000Z',
+      updatedById: 'P-000003',
+      updatedAt: '2026-11-10T10:00:00.000Z',
+    };
+    const hiddenEnquiry2: Enquiry = {
+      ...hiddenEnquiry1,
+      id: 'ENQ-R917-2',
+      reference: 'ENQ-R917-2',
+      firstName: 'Aurelia',
+      lastName: 'Vane',
+      otherPartiesNamed: 'Aurelia Vane',
+    };
+
+    const runSearch = () =>
+      searchMatterConflicts(
+        {
+          parties: [
+            {
+              id: partyId,
+              name: partyName,
+              entityType: 'person',
+              role: 'Client',
+              linkedRecordId: null,
+            },
+          ],
+        },
+        {
+          matters: [hiddenMatter1, hiddenMatter2],
+          people: [hiddenPerson1, hiddenPerson2],
+          organisations: [],
+          enquiries: [hiddenEnquiry1, hiddenEnquiry2],
+          links: [],
+          tenantId,
+          canView: () => false,
+          canViewEnquiry: () => false,
+          canViewPerson: () => false,
+          canViewOrganisation: () => false,
+        },
+      );
+
+    const run1 = runSearch();
+    const run2 = runSearch();
+
+    // At most 1 restricted hit per category per party (1 matter, 1 client, 1 enquiry), escalated to Exact
+    const restricted1 = run1.filter((m) => m.restricted);
+    const restricted2 = run2.filter((m) => m.restricted);
+    expect(restricted1).toHaveLength(3);
+    expect(restricted2).toHaveLength(3);
+
+    expect(restricted1.map((m) => m.matchedRecordName).sort()).toEqual([
+      'Match on a restricted client',
+      'Match on a restricted enquiry',
+      'Match on a restricted matter',
+    ]);
+    for (const hit of restricted1) {
+      expect(hit.strength).toBe('Exact');
+      expect(hit.matchedRecordId).toBe('');
+      expect(hit.id).toMatch(new RegExp(`^match-restricted(?:-(?:client|enq))?-${partyId}-[0-9a-f]{32}$`));
+    }
+
+    // Two consecutive runs produce non-correlated per-run CSPRNG tokens (never deterministic SHA-256)
+    const idsRun1 = new Set(restricted1.map((m) => m.id));
+    for (const hit2 of restricted2) {
+      expect(idsRun1.has(hit2.id)).toBe(false);
+    }
+    const matterHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted matter')!;
+    const clientHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted client')!;
+    const enquiryHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted enquiry')!;
+    expect(matterHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenMatter1.id}`));
+    expect(matterHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenMatter2.id}`));
+    expect(clientHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:person:${hiddenPerson1.id}`));
+    expect(clientHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:person:${hiddenPerson2.id}`));
+    expect(enquiryHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenEnquiry1.id}`));
+    expect(enquiryHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenEnquiry2.id}`));
+
+    // Reconciling a persisted Risk-approved matter preserves approved IDs & decisions across fresh CSPRNG tokens
+    const storedApproved = restricted1.map((m) => ({
+      ...m,
+      reviewerDecision: 'approve' as const,
+      reviewerConditionType: null,
+      reviewedById: 'P-000003',
+      reviewedByName: 'Bethan Rees',
+      reviewedAt: '2026-11-20T12:00:00.000Z',
+    }));
+    const approvedIds = storedApproved.map((m) => m.id);
+    const reconciledOnResave = reconcileServerConflictMatches({
+      serverMatches: run2,
+      submittedMatches: run2,
+      existingStoredMatches: storedApproved,
+      canReviewConditions: false,
+    });
+    expect(reconciledOnResave.filter((m) => m.restricted)).toHaveLength(3);
+    expect(hasUnapprovedRestrictedMatches(reconciledOnResave, approvedIds)).toBe(false);
   });
 });

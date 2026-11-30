@@ -1146,15 +1146,17 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
         expect(
           blockedMatches.some(
             (bm) =>
-              bm.id ===
-              `match-restricted-search-op-1-${redactRecordId(ctx.tenantId, `search-op-1:${staffMatter.id}`)}`,
+              /^match-restricted-search-op-1-[0-9a-f]{32}$/.test(bm.id) &&
+              !bm.id.includes(staffMatter.id) &&
+              bm.id !== `match-restricted-search-op-1-${redactRecordId(ctx.tenantId, `search-op-1:${staffMatter.id}`)}`,
           ),
         ).toBe(true);
         expect(
           blockedMatches.some(
             (bm) =>
-              bm.id ===
-              `match-restricted-search-op-2-${redactRecordId(ctx.tenantId, `search-op-2:${emptyWallMatter.id}`)}`,
+              /^match-restricted-search-op-2-[0-9a-f]{32}$/.test(bm.id) &&
+              !bm.id.includes(emptyWallMatter.id) &&
+              bm.id !== `match-restricted-search-op-2-${redactRecordId(ctx.tenantId, `search-op-2:${emptyWallMatter.id}`)}`,
           ),
         ).toBe(true);
 
