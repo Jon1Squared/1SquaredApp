@@ -1,18 +1,22 @@
 'use client';
 
-import React, { useMemo, useState, useTransition } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Lock, Plus, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react';
-import type { InformationBarrierTargetRef } from '@platform/core';
+import { Lock, Plus, Search, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react';
+import type { InformationBarrierTargetType } from '@platform/core';
 import type {
+  BarrierTargetSearchItem,
   BarriersManagementBootstrapData,
+  InformationBarrierTargetSubmission,
   InformationBarrierTargetView,
   InformationBarrierView,
 } from '@/server/informationBarrierServices';
 import {
   createInformationBarrierAction,
   liftInformationBarrierAction,
+  previewClientBarrierImpactAction,
+  searchBarrierTargetsAction,
   updateInformationBarrierAction,
 } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
@@ -24,8 +28,46 @@ const MASKED_TARGET_LABEL = 'Restricted target — outside your allow-list';
 const MIGRATED_NO_APPROVER_TEXT = 'Migrated, no approver recorded';
 const NON_CONFIDENTIAL_REMINDER =
   'Do not include confidential client or party names in the barrier name or lift reason.';
-const MATTER_ONLY_SCOPE_NOTE =
-  'Information barriers apply to matters only in this release. Client (person or organisation) and document barriers are not enabled yet.';
+const MULTI_TARGET_SCOPE_NOTE =
+  'Barriers can protect matters, individual clients, client organisations, or generated documents. Firm employees (current or former) cannot be set as person barrier targets — use their HR staff matter instead.';
+const DOCUMENT_SHAREPOINT_BOUNDARY_NOTE =
+  'Document barriers protect generated documents in 1Squared. To restrict a single file uploaded to SharePoint, place a barrier on the matter.';
+
+const TARGET_TYPE_OPTIONS: ReadonlyArray<{
+  readonly value: InformationBarrierTargetType;
+  readonly label: string;
+}> = [
+  { value: 'matter', label: 'Matter' },
+  { value: 'person', label: 'Client (person)' },
+  { value: 'organisation', label: 'Client (organisation)' },
+  { value: 'document', label: 'Generated document' },
+];
+
+function targetTypeBadgeLabel(targetType: InformationBarrierTargetType): string {
+  switch (targetType) {
+    case 'person':
+      return 'Person';
+    case 'organisation':
+      return 'Organisation';
+    case 'document':
+      return 'Document';
+    case 'matter':
+    default:
+      return 'Matter';
+  }
+}
+
+interface SelectedBarrierTargetChip {
+  readonly targetType: InformationBarrierTargetType;
+  readonly targetId: string;
+  readonly label: string;
+}
+
+interface CombinedClientCascadePreview {
+  readonly matterCount: number;
+  readonly enquiryCount: number;
+  readonly quoteCount: number;
+}
 
 type StatusFilter = 'all' | 'active' | 'lifted';
 
@@ -33,7 +75,6 @@ interface BarriersClientProps {
   initialBarriers: readonly InformationBarrierView[];
   activeEmployees: BarriersManagementBootstrapData['activeEmployees'];
   eligibleApprovers: BarriersManagementBootstrapData['eligibleApprovers'];
-  accessibleMatters: BarriersManagementBootstrapData['accessibleMatters'];
   canManage: boolean;
   mfaVerified: boolean;
   currentUserId: string;
@@ -55,7 +96,6 @@ export function BarriersClient({
   initialBarriers,
   activeEmployees,
   eligibleApprovers,
-  accessibleMatters,
   canManage,
   mfaVerified,
   currentUserId,
@@ -74,16 +114,25 @@ export function BarriersClient({
   const [nameInput, setNameInput] = useState('');
   const [reasonInput, setReasonInput] = useState('');
   const [approverIdInput, setApproverIdInput] = useState('');
-  const [selectedMatterIds, setSelectedMatterIds] = useState<string[]>([]);
+  const [selectedTargets, setSelectedTargets] = useState<readonly SelectedBarrierTargetChip[]>([]);
   const [maskedTargetsToPreserve, setMaskedTargetsToPreserve] = useState<
     readonly InformationBarrierTargetView[]
   >([]);
-  const [matterToAdd, setMatterToAdd] = useState('');
+  const [targetTypeToAdd, setTargetTypeToAdd] = useState<InformationBarrierTargetType>('matter');
+  const [targetSearchQuery, setTargetSearchQuery] = useState('');
+  const [targetSearchResults, setTargetSearchResults] = useState<
+    readonly BarrierTargetSearchItem[]
+  >([]);
+  const [targetSearchLoading, setTargetSearchLoading] = useState(false);
+  const [targetSearchError, setTargetSearchError] = useState<string | null>(null);
+  const [cascadePreview, setCascadePreview] = useState<CombinedClientCascadePreview | null>(null);
+  const [cascadePreviewLoading, setCascadePreviewLoading] = useState(false);
   const [allowPersonIds, setAllowPersonIds] = useState<string[]>([]);
   const [denyPersonIds, setDenyPersonIds] = useState<string[]>([]);
   const [allowToAdd, setAllowToAdd] = useState('');
   const [denyToAdd, setDenyToAdd] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+  const prefilledClientKeyRef = useRef<string>('');
 
   // Lift drawer state
   const [liftingBarrier, setLiftingBarrier] = useState<InformationBarrierView | null>(null);
@@ -100,10 +149,6 @@ export function BarriersClient({
   const employeeNameById = useMemo(
     () => new Map(activeEmployees.map((e) => [e.id, e.displayName])),
     [activeEmployees],
-  );
-  const matterById = useMemo(
-    () => new Map(accessibleMatters.map((m) => [m.id, m])),
-    [accessibleMatters],
   );
 
   const counts = useMemo(() => {
@@ -137,10 +182,14 @@ export function BarriersClient({
     });
   }, [barriers, statusFilter, searchQuery]);
 
-  const availableMattersToAdd = useMemo(() => {
-    const selectedSet = new Set(selectedMatterIds);
-    return accessibleMatters.filter((m) => !selectedSet.has(m.id));
-  }, [accessibleMatters, selectedMatterIds]);
+  const availableSearchResults = useMemo(() => {
+    const selectedKeys = new Set(
+      selectedTargets.map((t) => `${t.targetType}:${t.targetId}`),
+    );
+    return targetSearchResults.filter(
+      (item) => !selectedKeys.has(`${item.targetType}:${item.targetId}`),
+    );
+  }, [targetSearchResults, selectedTargets]);
 
   const availableAllowEmployees = useMemo(() => {
     const selectedSet = new Set([...allowPersonIds, ...denyPersonIds]);
@@ -152,16 +201,157 @@ export function BarriersClient({
     return activeEmployees.filter((e) => !selectedSet.has(e.id));
   }, [activeEmployees, allowPersonIds, denyPersonIds]);
 
+  const selectedClientTargetKey = useMemo(() => {
+    const personIds = selectedTargets
+      .filter((t) => t.targetType === 'person')
+      .map((t) => t.targetId)
+      .sort();
+    const orgIds = selectedTargets
+      .filter((t) => t.targetType === 'organisation')
+      .map((t) => t.targetId)
+      .sort();
+    if (personIds.length === 0 && orgIds.length === 0) return '';
+    return `p:${personIds.join(',')}|o:${orgIds.join(',')}`;
+  }, [selectedTargets]);
+
+  useEffect(() => {
+    if (!formOpen || !canManage) return;
+    let cancelled = false;
+    const handle = setTimeout(() => {
+      void (async () => {
+        setTargetSearchLoading(true);
+        setTargetSearchError(null);
+        const res = await searchBarrierTargetsAction({
+          targetType: targetTypeToAdd,
+          query: targetSearchQuery,
+          limit: 20,
+        });
+        if (cancelled) return;
+        setTargetSearchLoading(false);
+        if (isActionDenied(res) || !res.ok) {
+          setTargetSearchResults([]);
+          setTargetSearchError(
+            res.message || 'Unable to search accessible barrier targets.',
+          );
+          return;
+        }
+        setTargetSearchResults(res.items);
+      })();
+    }, targetSearchQuery.trim() ? 200 : 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(handle);
+    };
+  }, [formOpen, canManage, targetTypeToAdd, targetSearchQuery]);
+
+  useEffect(() => {
+    if (!formOpen || !canManage || !selectedClientTargetKey) {
+      return;
+    }
+    const personIds = selectedTargets
+      .filter((t) => t.targetType === 'person')
+      .map((t) => t.targetId);
+    const orgIds = selectedTargets
+      .filter((t) => t.targetType === 'organisation')
+      .map((t) => t.targetId);
+
+    let cancelled = false;
+    const handle = setTimeout(() => {
+      void (async () => {
+        setCascadePreviewLoading(true);
+        const requests = [
+          ...(personIds.length > 0
+            ? [
+                previewClientBarrierImpactAction({
+                  targetType: 'person',
+                  targetIds: personIds,
+                  excludeDenyPersonIds: denyPersonIds,
+                }),
+              ]
+            : []),
+          ...(orgIds.length > 0
+            ? [
+                previewClientBarrierImpactAction({
+                  targetType: 'organisation',
+                  targetIds: orgIds,
+                  excludeDenyPersonIds: denyPersonIds,
+                }),
+              ]
+            : []),
+        ];
+        const results = await Promise.all(requests);
+        if (cancelled) return;
+        setCascadePreviewLoading(false);
+
+        let matterCount = 0;
+        let enquiryCount = 0;
+        let quoteCount = 0;
+        const suggestedIds = new Set<string>();
+        let hadSuccess = false;
+        for (const r of results) {
+          if (!isActionDenied(r) && r.ok) {
+            hadSuccess = true;
+            matterCount += r.matterCount;
+            enquiryCount += r.enquiryCount;
+            quoteCount += r.quoteCount;
+            for (const pid of r.suggestAllowPersonIds) {
+              suggestedIds.add(pid);
+            }
+          }
+        }
+        if (!hadSuccess) {
+          setCascadePreview(null);
+          return;
+        }
+        setCascadePreview({ matterCount, enquiryCount, quoteCount });
+        if (
+          !editingBarrier &&
+          prefilledClientKeyRef.current !== selectedClientTargetKey
+        ) {
+          prefilledClientKeyRef.current = selectedClientTargetKey;
+          const denySet = new Set(denyPersonIds);
+          setAllowPersonIds((prev) => {
+            const next = new Set(prev);
+            for (const pid of suggestedIds) {
+              if (!denySet.has(pid) && employeeNameById.has(pid)) {
+                next.add(pid);
+              }
+            }
+            return Array.from(next);
+          });
+        }
+      })();
+    }, 0);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(handle);
+    };
+  }, [
+    formOpen,
+    canManage,
+    selectedClientTargetKey,
+    selectedTargets,
+    denyPersonIds,
+    editingBarrier,
+    employeeNameById,
+  ]);
+
   function openCreateDrawer() {
+    prefilledClientKeyRef.current = '';
     setLiftingBarrier(null);
     setLiftError(null);
     setEditingBarrier(null);
     setNameInput('');
     setReasonInput('');
     setApproverIdInput(defaultApproverId);
-    setSelectedMatterIds([]);
+    setSelectedTargets([]);
     setMaskedTargetsToPreserve([]);
-    setMatterToAdd('');
+    setTargetTypeToAdd('matter');
+    setTargetSearchQuery('');
+    setTargetSearchResults([]);
+    setTargetSearchError(null);
+    setCascadePreview(null);
     setAllowPersonIds([currentUserId].filter((id) => employeeNameById.has(id)));
     setDenyPersonIds([]);
     setAllowToAdd('');
@@ -171,6 +361,7 @@ export function BarriersClient({
   }
 
   function openEditDrawer(barrier: InformationBarrierView) {
+    prefilledClientKeyRef.current = '';
     setLiftingBarrier(null);
     setLiftError(null);
     setEditingBarrier(barrier);
@@ -180,13 +371,24 @@ export function BarriersClient({
       barrier.approvedByPersonId ??
         (barrier.sourceKind === 'migrated_ethical_wall' ? '' : defaultApproverId),
     );
-    setSelectedMatterIds(
+    setSelectedTargets(
       barrier.targets
-        .filter((t) => t.isAccessible && t.targetType === 'matter')
-        .map((t) => t.targetId),
+        .filter(
+          (t): t is InformationBarrierTargetView & { targetId: string } =>
+            t.isAccessible && typeof t.targetId === 'string' && t.targetId.length > 0,
+        )
+        .map((t) => ({
+          targetType: t.targetType,
+          targetId: t.targetId,
+          label: t.displayLabel,
+        })),
     );
     setMaskedTargetsToPreserve(barrier.targets.filter((t) => !t.isAccessible));
-    setMatterToAdd('');
+    setTargetTypeToAdd('matter');
+    setTargetSearchQuery('');
+    setTargetSearchResults([]);
+    setTargetSearchError(null);
+    setCascadePreview(null);
     setAllowPersonIds(
       barrier.principals.filter((p) => p.effect === 'allow').map((p) => p.personId),
     );
@@ -205,6 +407,38 @@ export function BarriersClient({
     setLiftingBarrier(barrier);
     setLiftReasonInput('');
     setLiftError(null);
+  }
+
+  function addSelectedTarget(item: BarrierTargetSearchItem) {
+    const key = `${item.targetType}:${item.targetId}`;
+    setSelectedTargets((prev) =>
+      prev.some((t) => `${t.targetType}:${t.targetId}` === key)
+        ? prev
+        : [
+            ...prev,
+            {
+              targetType: item.targetType,
+              targetId: item.targetId,
+              label: item.label,
+            },
+          ],
+    );
+  }
+
+  function removeSelectedTarget(targetType: InformationBarrierTargetType, targetId: string) {
+    setSelectedTargets((prev) => {
+      const next = prev.filter(
+        (t) => !(t.targetType === targetType && t.targetId === targetId),
+      );
+      if (
+        !next.some(
+          (t) => t.targetType === 'person' || t.targetType === 'organisation',
+        )
+      ) {
+        setCascadePreview(null);
+      }
+      return next;
+    });
   }
 
   function addAllowPerson(personId: string) {
@@ -232,20 +466,11 @@ export function BarriersClient({
       return;
     }
 
-    const targets: InformationBarrierTargetRef[] = [
-      ...selectedMatterIds.map(
-        (id): InformationBarrierTargetRef => ({ targetType: 'matter', targetId: id }),
-      ),
-      ...maskedTargetsToPreserve.map(
-        (t): InformationBarrierTargetRef => ({
-          targetType: t.targetType,
-          targetId: t.targetId,
-        }),
-      ),
-    ];
-
-    if (targets.length === 0) {
-      setFormError('Select at least one matter to protect under this information barrier.');
+    const totalTargets = selectedTargets.length + maskedTargetsToPreserve.length;
+    if (totalTargets === 0) {
+      setFormError(
+        'Select at least one matter, client, organisation, or generated document to protect under this information barrier.',
+      );
       return;
     }
 
@@ -264,13 +489,28 @@ export function BarriersClient({
 
     startTransition(async () => {
       if (editingBarrier) {
+        const updateTargets: InformationBarrierTargetSubmission[] = [
+          ...selectedTargets.map((t) => ({
+            targetType: t.targetType,
+            targetId: t.targetId,
+          })),
+          ...maskedTargetsToPreserve
+            .filter(
+              (t): t is InformationBarrierTargetView & { maskedToken: string } =>
+                typeof t.maskedToken === 'string' && t.maskedToken.length > 0,
+            )
+            .map((t) => ({
+              targetType: t.targetType,
+              maskedToken: t.maskedToken,
+            })),
+        ];
         const res = await updateInformationBarrierAction({
           barrierId: editingBarrier.id,
           expectedRowVersion: editingBarrier.rowVersion,
           name: cleanName,
           reason: cleanReason,
           approvedByPersonId: approverIdInput.trim() || null,
-          targets,
+          targets: updateTargets,
           principals,
         });
         if (isActionDenied(res) || !res.ok) {
@@ -299,7 +539,10 @@ export function BarriersClient({
           name: cleanName,
           reason: cleanReason,
           approvedByPersonId: approverIdInput.trim(),
-          targets,
+          targets: selectedTargets.map((t) => ({
+            targetType: t.targetType,
+            targetId: t.targetId,
+          })),
           principals,
         });
         if (isActionDenied(res) || !res.ok) {
@@ -362,8 +605,8 @@ export function BarriersClient({
           </h1>
           <p className="muted" style={{ marginTop: 6, maxWidth: 760 }}>
             Manage ethical walls and information barriers restricting access to confidential
-            matters. Everyone outside the allow-list is excluded, and explicit deny entries block
-            access everywhere.
+            matters, clients, organisations, and generated documents. Everyone outside the
+            allow-list is excluded, and explicit deny entries block access everywhere.
           </p>
         </div>
 
@@ -429,7 +672,7 @@ export function BarriersClient({
                 <strong>Non-confidentiality reminder:</strong> {NON_CONFIDENTIAL_REMINDER}
               </div>
               <div className="muted" style={{ marginTop: 4 }}>
-                {MATTER_ONLY_SCOPE_NOTE}
+                {MULTI_TARGET_SCOPE_NOTE}
               </div>
             </div>
 
@@ -516,44 +759,50 @@ export function BarriersClient({
               />
             </div>
 
-            {/* Protected matter targets */}
+            {/* Protected targets (Matter, Client Person, Client Organisation, Generated Document) */}
             <div className="subcard" style={{ marginBottom: 14 }}>
-              <div className="section-label" style={{ marginBottom: 8 }}>
-                Protected matters (matter target only)
+              <div className="section-label" style={{ marginBottom: 6 }}>
+                Protected targets
               </div>
+              <p
+                className="muted"
+                data-testid="barrier-document-scope-note"
+                style={{ fontSize: 12.5, marginTop: 0, marginBottom: 10 }}
+              >
+                {DOCUMENT_SHAREPOINT_BOUNDARY_NOTE}
+              </p>
+
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-                {selectedMatterIds.map((mId) => {
-                  const m = matterById.get(mId);
-                  return (
-                    <span
-                      key={mId}
-                      className="pill"
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '4px 10px',
-                        borderRadius: 999,
-                        background: 'var(--bg-subtle)',
-                        border: '1px solid var(--border-subtle)',
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <span>{m ? `${m.matterNumber} — ${m.title}` : mId}</span>
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--sm"
-                        aria-label={`Remove ${m ? m.matterNumber : mId}`}
-                        style={{ padding: '0 4px', fontSize: 12 }}
-                        onClick={() =>
-                          setSelectedMatterIds((prev) => prev.filter((id) => id !== mId))
-                        }
-                      >
-                        ×
-                      </button>
+                {selectedTargets.map((t) => (
+                  <span
+                    key={`${t.targetType}:${t.targetId}`}
+                    className="pill"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '4px 10px',
+                      borderRadius: 999,
+                      background: 'var(--bg-subtle)',
+                      border: '1px solid var(--border-subtle)',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <span className="muted" style={{ fontSize: 11, fontWeight: 600 }}>
+                      {targetTypeBadgeLabel(t.targetType)}:
                     </span>
-                  );
-                })}
+                    <span>{t.label}</span>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      aria-label={`Remove ${t.label}`}
+                      style={{ padding: '0 4px', fontSize: 12 }}
+                      onClick={() => removeSelectedTarget(t.targetType, t.targetId)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
                 {maskedTargetsToPreserve.map((_, idx) => (
                   <span
                     key={`masked-target-${idx}`}
@@ -573,43 +822,124 @@ export function BarriersClient({
                     <span>{MASKED_TARGET_LABEL}</span>
                   </span>
                 ))}
-                {selectedMatterIds.length === 0 && maskedTargetsToPreserve.length === 0 ? (
+                {selectedTargets.length === 0 && maskedTargetsToPreserve.length === 0 ? (
                   <span className="muted" style={{ fontSize: 12.5 }}>
-                    No matters selected yet.
+                    No targets selected yet.
                   </span>
                 ) : null}
               </div>
 
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <select
-                  aria-label="Select a matter to protect"
-                  className="field-select"
-                  style={{ minWidth: 280, maxWidth: 480 }}
-                  value={matterToAdd}
-                  onChange={(e) => setMatterToAdd(e.target.value)}
+              {selectedClientTargetKey && (cascadePreview || cascadePreviewLoading) ? (
+                <div
+                  className="subcard"
+                  role="status"
+                  data-testid="client-cascade-preview-banner"
+                  style={{
+                    marginBottom: 10,
+                    background: 'rgba(37, 99, 235, 0.06)',
+                    borderLeft: '4px solid var(--brand-primary, #2563eb)',
+                    fontSize: 12.5,
+                  }}
                 >
-                  <option value="">Add accessible matter…</option>
-                  {availableMattersToAdd.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.matterNumber} — {m.title}
+                  {cascadePreviewLoading && !cascadePreview ? (
+                    <span>Calculating client barrier cascade impact…</span>
+                  ) : cascadePreview ? (
+                    <span>
+                      Placing this client barrier will cascade to{' '}
+                      <strong>{cascadePreview.matterCount}</strong>{' '}
+                      {cascadePreview.matterCount === 1 ? 'matter' : 'matters'},{' '}
+                      <strong>{cascadePreview.enquiryCount}</strong>{' '}
+                      {cascadePreview.enquiryCount === 1 ? 'enquiry' : 'enquiries'}, and{' '}
+                      <strong>{cascadePreview.quoteCount}</strong>{' '}
+                      {cascadePreview.quoteCount === 1 ? 'quote' : 'quotes'}. Existing matter team
+                      members have been pre-selected on the allow-list below — review and remove
+                      anyone who should be excluded.
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 8,
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  marginBottom: 8,
+                }}
+              >
+                <select
+                  aria-label="Target type"
+                  data-testid="barrier-target-type-select"
+                  className="field-select"
+                  style={{ minWidth: 190 }}
+                  value={targetTypeToAdd}
+                  onChange={(e) => {
+                    setTargetTypeToAdd(e.target.value as InformationBarrierTargetType);
+                    setTargetSearchQuery('');
+                  }}
+                >
+                  {TARGET_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  disabled={!matterToAdd}
-                  onClick={() => {
-                    if (!matterToAdd) return;
-                    setSelectedMatterIds((prev) =>
-                      prev.includes(matterToAdd) ? prev : [...prev, matterToAdd],
-                    );
-                    setMatterToAdd('');
+                <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
+                  <input
+                    type="search"
+                    aria-label="Search accessible targets to protect"
+                    data-testid="barrier-target-search-input"
+                    className="field-input"
+                    placeholder={`Search accessible ${targetTypeBadgeLabel(targetTypeToAdd).toLowerCase()}s…`}
+                    value={targetSearchQuery}
+                    onChange={(e) => setTargetSearchQuery(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {targetSearchError ? (
+                <p
+                  role="alert"
+                  style={{ margin: '4px 0', fontSize: 12.5, color: 'var(--status-alert, #dc2626)' }}
+                >
+                  {targetSearchError}
+                </p>
+              ) : targetSearchLoading && targetSearchResults.length === 0 ? (
+                <p className="muted" style={{ margin: '4px 0', fontSize: 12.5 }}>
+                  Searching…
+                </p>
+              ) : availableSearchResults.length > 0 ? (
+                <div
+                  data-testid="barrier-target-search-results"
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: 6,
+                    marginTop: 6,
                   }}
                 >
-                  Add matter
-                </button>
-              </div>
+                  {availableSearchResults.map((item) => (
+                    <button
+                      key={`${item.targetType}:${item.targetId}`}
+                      type="button"
+                      className="btn btn--secondary btn--sm"
+                      onClick={() => addSelectedTarget(item)}
+                      style={{ fontSize: 12 }}
+                    >
+                      <Search size={11} aria-hidden="true" />
+                      <span>
+                        + {item.label}
+                        {item.subtitle ? ` (${item.subtitle})` : ''}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="muted" style={{ margin: '4px 0', fontSize: 12.5 }}>
+                  No matching accessible targets found.
+                </p>
+              )}
             </div>
 
             {/* Allow-list & Explicit deny-list */}
@@ -1025,15 +1355,32 @@ export function BarriersClient({
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                       {b.targets.map((t, idx) =>
-                        t.isAccessible ? (
-                          <Link
-                            key={`${b.id}-t-${t.targetId}`}
-                            href={`/matters/${t.targetId}`}
-                            className="btn btn--secondary btn--sm"
-                            style={{ fontSize: 12 }}
-                          >
-                            {t.displayLabel}
-                          </Link>
+                        t.isAccessible && t.targetId ? (
+                          t.targetType === 'document' ? (
+                            <a
+                              key={`${b.id}-t-${t.targetType}-${t.targetId}`}
+                              href={`/api/documents/download?documentId=${encodeURIComponent(t.targetId)}`}
+                              className="btn btn--secondary btn--sm"
+                              style={{ fontSize: 12 }}
+                            >
+                              {targetTypeBadgeLabel(t.targetType)}: {t.displayLabel}
+                            </a>
+                          ) : (
+                            <Link
+                              key={`${b.id}-t-${t.targetType}-${t.targetId}`}
+                              href={
+                                t.targetType === 'person'
+                                  ? `/people/${t.targetId}`
+                                  : t.targetType === 'organisation'
+                                    ? `/organisations/${t.targetId}`
+                                    : `/matters/${t.targetId}`
+                              }
+                              className="btn btn--secondary btn--sm"
+                              style={{ fontSize: 12 }}
+                            >
+                              {targetTypeBadgeLabel(t.targetType)}: {t.displayLabel}
+                            </Link>
+                          )
                         ) : (
                           <span
                             key={`${b.id}-masked-${idx}`}

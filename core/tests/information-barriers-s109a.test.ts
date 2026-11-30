@@ -1061,27 +1061,37 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         const b1View = listRes.barriers.find((b) => b.id === sharedBarrierId);
         expect(b1View).toBeDefined();
         const t1 = b1View!.targets.find((t) => t.targetId === matter1Id);
-        const t2 = b1View!.targets.find((t) => t.targetId === matter2Id);
-        expect(t1).toMatchObject({ isAccessible: true });
+        const t2 = b1View!.targets.find((t) => !t.isAccessible && t.targetType === 'matter');
+        expect(t1).toMatchObject({ isAccessible: true, maskedToken: null });
         expect(t2).toMatchObject({
           isAccessible: false,
+          targetId: null,
           displayLabel: BARRIER_MASKED_TARGET_LABEL,
           matterNumber: null,
         });
+        expect(typeof t2!.maskedToken).toBe('string');
+        expect(t2!.maskedToken!.length).toBeGreaterThan(10);
         expect(t2!.displayLabel).not.toContain('Masking Hidden Secret Acquisition');
+        expect(JSON.stringify(listRes)).not.toContain(matter2Id);
 
         const pageRes = await loadBarriersPageData('P-000003', { mfaVerified: true });
         expect(pageRes.status).toBe(200);
         expect(JSON.stringify(pageRes.data)).not.toContain('Masking Hidden Secret Acquisition');
+        expect(JSON.stringify(pageRes.data)).not.toContain(matter2Id);
 
         const detailB1 = await getInformationBarrierDetailAction(sharedBarrierId);
         expect(detailB1).toMatchObject({ ok: true });
+        expect(JSON.stringify(detailB1)).not.toContain(matter2Id);
+        let preservedToken: string | null = null;
         if ('ok' in detailB1 && detailB1.ok) {
-          const masked = detailB1.barrier.targets.find((t) => t.targetId === matter2Id);
+          const masked = detailB1.barrier.targets.find((t) => !t.isAccessible);
+          expect(masked?.targetId).toBeNull();
           expect(masked?.displayLabel).toBe(BARRIER_MASKED_TARGET_LABEL);
+          preservedToken = masked?.maskedToken ?? null;
         }
+        expect(preservedToken).toBeTruthy();
 
-        // Updating B1 while preserving masked target M2 keeps M2 attached in PG16
+        // Updating B1 while preserving masked target M2 via maskedToken keeps M2 attached in PG16
         const updB1 = await updateInformationBarrierAction({
           barrierId: sharedBarrierId,
           expectedRowVersion: sharedBarrierVersion,
@@ -1090,7 +1100,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
           approvedByPersonId: 'P-000038',
           targets: [
             { targetType: 'matter', targetId: matter1Id },
-            { targetType: 'matter', targetId: matter2Id },
+            { targetType: 'matter', maskedToken: preservedToken! },
           ],
           principals: [
             { personId: 'P-000049', effect: 'allow' },

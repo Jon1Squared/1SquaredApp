@@ -14,6 +14,7 @@ import {
   type GlobalSearchResponse,
   type IdentityVerificationOutcome,
   type InformationBarrierStatus,
+  type InformationBarrierTargetType,
   type IntakeEvidenceArtifactRef,
   type MatterNumberingConfig,
   type MoneyOnAccountConfiguration,
@@ -231,6 +232,7 @@ import {
   liftInformationBarrierRecord,
   listInformationBarriersForActor,
   previewClientBarrierImpactRecord,
+  searchBarrierTargetsRecord,
   updateInformationBarrierRecord,
   type CreateInformationBarrierInput,
   type LiftInformationBarrierInput,
@@ -2705,6 +2707,19 @@ export async function previewClientBarrierImpactAction(input: {
 }) {
   return guardedAction('previewClientBarrierImpactAction', async (actor) => {
     return previewClientBarrierImpactRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
+  });
+}
+
+export async function searchBarrierTargetsAction(input: {
+  readonly targetType: InformationBarrierTargetType;
+  readonly query: string;
+  readonly limit?: number;
+}) {
+  return guardedAction('searchBarrierTargetsAction', async (actor) => {
+    return searchBarrierTargetsRecord(input, actor.personId, {
       tenantCtx: actor.tenantContext,
       mfaVerified: actor.mfaVerified,
     });
