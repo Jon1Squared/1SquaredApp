@@ -829,11 +829,17 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       responsibleSolicitorId: 'P-FE-ASSIGNED',
     };
 
+    const staffDocIds: string[] = [];
     const staffBarrierFor = (viewerId: string) =>
       createViewerBarrierContextInternal({
         tenantId: ctxA.tenantId,
         viewerId,
-        coveredTargetKeys: [toBarrierTargetKey('matter', 'MAT-STAFF-01')],
+        coveredTargetKeys: [
+          toBarrierTargetKey('matter', 'MAT-STAFF-01'),
+          toBarrierTargetKey('person', 'CLI-STAFF-01'),
+          toBarrierTargetKey('organisation', 'CLI-STAFF-01'),
+          ...staffDocIds.map((docId) => toBarrierTargetKey('document', docId)),
+        ],
       });
 
     // Unassigned fee earner is blocked from generating on the restricted staff matter
@@ -916,6 +922,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
     });
 
     expect(generatedRes.status).toBe('generated');
+    staffDocIds.push(generatedRes.document!.id);
     expect(generatedRes.document?.outputFormat).toBe('pdf');
     expect(generatedRes.document?.fileName).toBe(
       'PV-STAFF-01 - Advice Letter.pdf',
@@ -1416,11 +1423,17 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
     };
     const resolveStaffMatter = (matterId: string) =>
       matterId === 'M-STAFF-CFG-1' ? staffMatterSubject : null;
+    const cfgDocIds: string[] = [];
     const cfgBarrierFor = (viewerId: string) =>
       createViewerBarrierContextInternal({
         tenantId: ctxA.tenantId,
         viewerId,
-        coveredTargetKeys: [toBarrierTargetKey('matter', 'M-STAFF-CFG-1')],
+        coveredTargetKeys: [
+          toBarrierTargetKey('matter', 'M-STAFF-CFG-1'),
+          toBarrierTargetKey('person', 'CLI-1'),
+          toBarrierTargetKey('organisation', 'CLI-1'),
+          ...cfgDocIds.map((docId) => toBarrierTargetKey('document', docId)),
+        ],
       });
 
     // R6: Unnamed partner is refused by previewTemplateVersion and generateDocumentFromTemplate when tenant config removes matter:restricted:access from partner
@@ -1485,6 +1498,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       },
     });
     expect(genOk.document).toBeDefined();
+    cfgDocIds.push(genOk.document!.id);
 
     // Unnamed partner cannot list or delete the generated document
     expect(

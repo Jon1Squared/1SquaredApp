@@ -21,6 +21,8 @@ import {
   TenantOutboxRepository,
   canAccessMatter,
   canActorAccessGeneratedDocument,
+  createViewerBarrierContextInternal,
+  toBarrierTargetKey,
   evaluateTargetBarrierAccess,
   loadAndValidateTenantConfig,
   resolveTenantFromVerifiedToken,
@@ -74,7 +76,12 @@ import { canPersonAccessBarrierTarget } from '@/server/rbacRuntime';
 import { loadEffectiveTenantRbacConfig } from '@/server/serviceSupport';
 import {
   resetAllDemoData,
+  addTaskCommentRecord,
+  logQuoteFollowUpRecord,
+  prepareQuoteConversionRecord,
   saveEnquiryRecord,
+  saveTaskRecord,
+  takeTaskRecord,
   saveMatterRecord,
   saveQuoteRecord,
   updateMatterConflictRecord,
@@ -2688,5 +2695,636 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       expect(await docRepo.getDocumentById(ctx, docR914Id, { viewerId: blockedId })).toBeNull();
     }
     expect(await matterRepo.getMatterById(ctx, 'M-R914-ORG-MATTER', { viewerId: 'P-000049' })).not.toBeNull();
+  });
+
+  it('uncovered_target_key_fails_closed', () => {
+    const tenantCfg = getActiveTenantConfiguration();
+    const tenantId = tenantCfg.tenantId;
+    const actorUserId = 'P-R915-FE';
+    const docActor = {
+      id: actorUserId,
+      tenantId,
+      roles: ['fee_earner', 'partner'],
+    };
+    const matterActorInput = {
+      context: {
+        tenantId,
+        correlationId: 'r915-unit-test',
+        actorId: actorUserId,
+        actorRoles: ['fee_earner', 'partner'],
+        actorGroups: [],
+        mfaVerified: false,
+      },
+      actor: {
+        userId: actorUserId,
+        roles: ['fee_earner', 'partner'],
+      },
+      config: {
+        ...tenantCfg,
+        environment: 'test' as const,
+      },
+    };
+    const matter = {
+      id: 'M-R915-1',
+      clientId: 'O-R915-PRIMARY',
+      additionalClientIds: ['P-R915-ADDITIONAL'],
+      isStaffMatter: false,
+      hasEthicalWall: false,
+      restrictedAccessUserIds: [],
+      responsiblePartnerId: actorUserId,
+      supervisingPartnerId: actorUserId,
+      leadFeeEarnerId: actorUserId,
+      teamMemberIds: [],
+    };
+    const doc = {
+      id: 'DOC-R915-1',
+      tenantId,
+      templateId: 'TPL-1',
+      templateCode: 'TPL-1',
+      templateVersionId: 'TPLV-1',
+      templateVersionNumber: 1,
+      title: 'R915 Test Doc',
+      fileName: 'r915.docx',
+      documentTypeKey: 'general_correspondence',
+      sourceEntityType: 'matter' as const,
+      sourceEntityId: 'M-R915-1',
+      primaryMatterId: 'M-R915-1',
+      primaryClientId: 'O-R915-PRIMARY',
+      recipientPartyId: 'P-R915-RECIP',
+      generatedByUserId: actorUserId,
+      generatedAt: '2026-11-20T10:00:00.000Z',
+      deletedAt: null,
+      deletedByUserId: null,
+      deleteReason: null,
+      isDeleted: false,
+    };
+    const makeCtxWithKeys = (coveredTargetKeys: string[]) =>
+      createViewerBarrierContextInternal({
+        tenantId,
+        viewerId: actorUserId,
+        coveredTargetKeys,
+      });
+
+    // canPersonAccessBarrierTarget fails closed when person, organisation, or document key is omitted
+    const partialCtx = makeCtxWithKeys([toBarrierTargetKey('matter', 'M-OTHER')]);
+    expect(canPersonAccessBarrierTarget('person', 'P-R915-UNCOVERED', actorUserId, partialCtx)).toBe(false);
+    expect(canPersonAccessBarrierTarget('organisation', 'O-R915-UNCOVERED', actorUserId, partialCtx)).toBe(false);
+    expect(canPersonAccessBarrierTarget('document', 'DOC-R915-UNCOVERED', actorUserId, partialCtx)).toBe(false);
+    expect(canPersonAccessBarrierTarget('matter', 'M-OTHER', actorUserId, partialCtx)).toBe(true);
+
+    // canAccessMatter fails closed when primary client or additional client key is omitted from coveredTargetKeys
+    expect(
+      canAccessMatter(
+        matterActorInput,
+        matter,
+        makeCtxWithKeys([toBarrierTargetKey('matter', matter.id)]),
+      ),
+    ).toBe(false);
+    expect(
+      canAccessMatter(
+        matterActorInput,
+        matter,
+        makeCtxWithKeys([
+          toBarrierTargetKey('matter', matter.id),
+          toBarrierTargetKey('person', matter.clientId),
+          toBarrierTargetKey('organisation', matter.clientId),
+        ]),
+      ),
+    ).toBe(false);
+    expect(
+      canAccessMatter(
+        matterActorInput,
+        matter,
+        makeCtxWithKeys([
+          toBarrierTargetKey('matter', matter.id),
+          toBarrierTargetKey('person', matter.clientId),
+          toBarrierTargetKey('organisation', matter.clientId),
+          toBarrierTargetKey('person', matter.additionalClientIds[0]!),
+          toBarrierTargetKey('organisation', matter.additionalClientIds[0]!),
+        ]),
+      ),
+    ).toBe(true);
+
+    // canActorAccessGeneratedDocument fails closed when document.id, primaryClientId, recipientPartyId, or linkedClients lack coverage
+    const matterKeys = [
+      toBarrierTargetKey('matter', matter.id),
+      toBarrierTargetKey('person', matter.clientId),
+      toBarrierTargetKey('organisation', matter.clientId),
+      toBarrierTargetKey('person', matter.additionalClientIds[0]!),
+      toBarrierTargetKey('organisation', matter.additionalClientIds[0]!),
+    ];
+    expect(
+      canActorAccessGeneratedDocument(
+        docActor,
+        doc,
+        [matter],
+        tenantCfg,
+        makeCtxWithKeys(matterKeys),
+      ),
+    ).toBe(false);
+    expect(
+      canActorAccessGeneratedDocument(
+        docActor,
+        doc,
+        [matter],
+        tenantCfg,
+        makeCtxWithKeys([...matterKeys, toBarrierTargetKey('document', doc.id)]),
+      ),
+    ).toBe(false);
+    expect(
+      canActorAccessGeneratedDocument(
+        docActor,
+        doc,
+        [matter],
+        tenantCfg,
+        makeCtxWithKeys([
+          ...matterKeys,
+          toBarrierTargetKey('document', doc.id),
+          toBarrierTargetKey('person', doc.recipientPartyId),
+          toBarrierTargetKey('organisation', doc.recipientPartyId),
+        ]),
+        {
+          linkedClients: [{ entityType: 'organisation', entityId: 'O-R915-EXTRA-LINK' }],
+        },
+      ),
+    ).toBe(false);
+    expect(
+      canActorAccessGeneratedDocument(
+        docActor,
+        doc,
+        [matter],
+        tenantCfg,
+        makeCtxWithKeys([
+          ...matterKeys,
+          toBarrierTargetKey('document', doc.id),
+          toBarrierTargetKey('person', doc.recipientPartyId),
+          toBarrierTargetKey('organisation', doc.recipientPartyId),
+          toBarrierTargetKey('organisation', 'O-R915-EXTRA-LINK'),
+        ]),
+        {
+          linkedClients: [{ entityType: 'organisation', entityId: 'O-R915-EXTRA-LINK' }],
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it('enquiry_linked_to_barriered_client_refused_on_save_before_conversion', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    let secretOrgId = '';
+    let secretPersonId = '';
+    let orgEnqId = '';
+    let personEnqId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const orgRes = await saveOrganisationAction(
+          { legalName: 'R915 Shielded Enquiry Client Ltd' },
+          {},
+        );
+        secretOrgId = (orgRes as { organisation: Organisation }).organisation.id;
+
+        const personRes = await savePersonAction(
+          { firstName: 'R915', surname: 'ShieldedEnquirer' },
+          {},
+        );
+        secretPersonId = (personRes as { person: Person }).person.id;
+
+        const orgBarrier = await createInformationBarrierAction({
+          name: 'R915 Org Enquiry Barrier',
+          reason: 'Restrict unconverted org enquiry',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: secretOrgId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((orgBarrier as { ok: boolean }).ok).toBe(true);
+
+        const personBarrier = await createInformationBarrierAction({
+          name: 'R915 Person Enquiry Barrier',
+          reason: 'Restrict unconverted person enquiry',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: secretPersonId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((personBarrier as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsTestActor('P-000003', async () => {
+      const savedOrgEnq = await saveEnquiryRecord(
+        {
+          channelId: 'enquiry_channel.phone',
+          firstName: 'Clara',
+          lastName: 'OrgContact',
+          callingOnBehalfOf: 'R915 Shielded Enquiry Client Ltd',
+          linkedOrganisationId: secretOrgId,
+          email: 'clara@r915-org.invalid',
+          phone: '07700900111',
+          practiceAreaId: 'work_type.employment_and_hr',
+          summary: 'Unconverted barriered org enquiry',
+          notes: 'Detailed confidential enquiry intake notes for org.',
+          urgencyId: 'enquiry_urgency.standard',
+          privacyNoticeGiven: true,
+        },
+        { byId: 'P-000003' },
+      );
+      expect(isActionDenied(savedOrgEnq)).toBe(false);
+      orgEnqId = savedOrgEnq.enquiry!.id;
+
+      const savedPersonEnq = await saveEnquiryRecord(
+        {
+          channelId: 'enquiry_channel.phone',
+          firstName: 'R915',
+          lastName: 'ShieldedEnquirer',
+          linkedPersonId: secretPersonId,
+          email: 'person@r915-enq.invalid',
+          phone: '07700900222',
+          practiceAreaId: 'work_type.employment_and_hr',
+          summary: 'Unconverted barriered person enquiry',
+          notes: 'Detailed confidential enquiry intake notes for person.',
+          urgencyId: 'enquiry_urgency.standard',
+          privacyNoticeGiven: true,
+        },
+        { byId: 'P-000003' },
+      );
+      expect(isActionDenied(savedPersonEnq)).toBe(false);
+      personEnqId = savedPersonEnq.enquiry!.id;
+    });
+
+    // Blocked partner P-000001 cannot edit either unconverted enquiry OR link a new enquiry to either client
+    await runAsTestActor('P-000001', async () => {
+      const editOrgRes = await saveEnquiryRecord(
+        { summary: 'Unauthorised overwrite' },
+        { id: orgEnqId, byId: 'P-000001' },
+      );
+      expect(isActionDenied(editOrgRes)).toBe(true);
+
+      const editPersonRes = await saveEnquiryRecord(
+        { summary: 'Unauthorised overwrite' },
+        { id: personEnqId, byId: 'P-000001' },
+      );
+      expect(isActionDenied(editPersonRes)).toBe(true);
+
+      const newLinkOrgRes = await saveEnquiryRecord(
+        {
+          channelId: 'enquiry_channel.phone',
+          firstName: 'Blocked',
+          lastName: 'Create',
+          linkedOrganisationId: secretOrgId,
+          email: 'blocked@r915.invalid',
+          practiceAreaId: 'work_type.employment_and_hr',
+          summary: 'Attempt linking barriered org',
+          notes: 'Attempted create linking barriered org.',
+          privacyNoticeGiven: true,
+        },
+        { byId: 'P-000001' },
+      );
+      expect(isActionDenied(newLinkOrgRes)).toBe(true);
+    });
+
+    // Allow-listed P-000003 can continue editing the unconverted enquiries
+    await runAsTestActor('P-000003', async () => {
+      const okEdit = await saveEnquiryRecord(
+        { summary: 'Permitted allow-list edit before conversion' },
+        { id: orgEnqId, byId: 'P-000003' },
+      );
+      expect(isActionDenied(okEdit)).toBe(false);
+      expect(okEdit.enquiry?.summary).toBe('Permitted allow-list edit before conversion');
+    });
+  });
+
+  it('quote_with_barriered_client_refused_on_edit_and_convert', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    let secretOrgId = '';
+    let quoteId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const orgRes = await saveOrganisationAction(
+          { legalName: 'R915 Shielded Quote Org Ltd' },
+          {},
+        );
+        secretOrgId = (orgRes as { organisation: Organisation }).organisation.id;
+
+        const barrierRes = await createInformationBarrierAction({
+          name: 'R915 Quote Client Barrier',
+          reason: 'Restrict quote linked to shielded org',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: secretOrgId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((barrierRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsTestActor('P-000003', async () => {
+      const savedQuote = await saveQuoteRecord(
+        {
+          clientType: 'existing',
+          linkedOrganisationId: secretOrgId,
+          practiceAreaId: 'work_type.employment_and_hr',
+          scope: 'Confidential advisory scope',
+          feeBasis: 'Fixed fee',
+          feeAmountExVat: 2500,
+          disbursements: [],
+        },
+        { byId: 'P-000003' },
+      );
+      expect(isActionDenied(savedQuote)).toBe(false);
+      quoteId = savedQuote.quote!.id;
+    });
+
+    // Blocked partner P-000001 cannot edit, create-linked, log follow-up, or prepare conversion on the quote
+    await runAsTestActor('P-000001', async () => {
+      const editQuoteRes = await saveQuoteRecord(
+        {
+          clientType: 'existing',
+          linkedOrganisationId: secretOrgId,
+          practiceAreaId: 'work_type.employment_and_hr',
+          scope: 'Unauthorised scope change',
+          feeBasis: 'Fixed fee',
+          feeAmountExVat: 3000,
+          disbursements: [],
+        },
+        { id: quoteId, byId: 'P-000001' },
+      );
+      expect(isActionDenied(editQuoteRes)).toBe(true);
+
+      const newLinkQuoteRes = await saveQuoteRecord(
+        {
+          clientType: 'existing',
+          linkedOrganisationId: secretOrgId,
+          practiceAreaId: 'work_type.employment_and_hr',
+          scope: 'Unauthorised new quote for barriered client',
+          feeBasis: 'Fixed fee',
+          feeAmountExVat: 1200,
+          disbursements: [],
+        },
+        { byId: 'P-000001' },
+      );
+      expect(isActionDenied(newLinkQuoteRes)).toBe(true);
+
+      const followUpRes = await logQuoteFollowUpRecord(
+        quoteId,
+        { method: 'Phone', note: 'Unauthorised follow-up', nextFollowUpDate: null },
+        'P-000001',
+      );
+      expect(isActionDenied(followUpRes)).toBe(true);
+
+      const convertRes = await prepareQuoteConversionRecord(quoteId, 'P-000001');
+      expect(convertRes.ok).toBe(false);
+    });
+
+    // Allow-listed P-000003 succeeds across edit, follow-up, and prepareQuoteConversionRecord
+    await runAsTestActor('P-000003', async () => {
+      const okEdit = await saveQuoteRecord(
+        {
+          clientType: 'existing',
+          linkedOrganisationId: secretOrgId,
+          practiceAreaId: 'work_type.employment_and_hr',
+          scope: 'Updated confidential advisory scope',
+          feeBasis: 'Fixed fee',
+          feeAmountExVat: 2800,
+          disbursements: [],
+        },
+        { id: quoteId, byId: 'P-000003' },
+      );
+      expect(isActionDenied(okEdit)).toBe(false);
+
+      const okFollowUp = await logQuoteFollowUpRecord(
+        quoteId,
+        { method: 'Phone', note: 'Allow-listed follow-up', nextFollowUpDate: null },
+        'P-000003',
+      );
+      expect(isActionDenied(okFollowUp)).toBe(false);
+
+      const okConvert = await prepareQuoteConversionRecord(quoteId, 'P-000003');
+      expect(okConvert.ok).toBe(true);
+      expect(okConvert.quoteId).toBe(quoteId);
+    });
+  });
+
+  it('task_linked_to_barriered_client_or_document_refused_on_save_take_comment', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const docRepo = new TenantDocumentRepository();
+    let secretPersonId = '';
+    let secretMatterId = '';
+    const clientCascadeDocId = 'DOC-R915-CLIENT-CASCADE';
+    const matterLinkDocId = 'DOC-R915-MATTER-LINK-CASCADE';
+    let clientTaskId = '';
+    let clientDocTaskId = '';
+    let matterDocTaskId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const personRes = await savePersonAction(
+          { firstName: 'R915', surname: 'TaskShieldedPerson' },
+          {},
+        );
+        secretPersonId = (personRes as { person: Person }).person.id;
+
+        const orgRes = await saveOrganisationAction(
+          { legalName: 'R915 Task Matter Org Ltd' },
+          {},
+        );
+        const secretOrgId = (orgRes as { organisation: Organisation }).organisation.id;
+
+        const mRes = await saveMatterRecord(
+          {
+            title: 'R915 Barriered Task Matter',
+            clientId: secretOrgId,
+            matterStatusId: 'matter_status.prospective_enquiry',
+            practiceAreaId: 'work_type.employment_and_hr',
+            workTypeSubcategoryId: 'work_type.employment_and_hr_tribunal_claims',
+            responsiblePartnerId: 'P-000003',
+            leadFeeEarnerId: 'P-000003',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        secretMatterId = mRes.matter!.id;
+
+        const pBarrier = await createInformationBarrierAction({
+          name: 'R915 Task Client Barrier',
+          reason: 'Restrict client and cascading doc tasks',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: secretPersonId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((pBarrier as { ok: boolean }).ok).toBe(true);
+
+        const mBarrier = await createInformationBarrierAction({
+          name: 'R915 Task Matter Barrier',
+          reason: 'Restrict matter and doc-link cascading tasks',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: secretMatterId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((mBarrier as { ok: boolean }).ok).toBe(true);
+
+        // Two docs with NO direct document barrier:
+        // (1) cascades via primaryClientId -> barriered person
+        await docRepo.putDocument(ctx3, {
+          id: clientCascadeDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-R915',
+          templateVersionId: 'TPLV-R915',
+          templateVersionNumber: 1,
+          title: 'Doc Cascading Via Client Only',
+          fileName: 'client-cascade.docx',
+          documentType: 'letter',
+          templateName: 'TPL-R915',
+          outputFormat: 'docx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 64,
+          fileSha256: 'hash-r915-c',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/r915-client-cascade.docx',
+          primaryClientId: secretPersonId,
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-11-20T10:00:00.000Z',
+          isDeleted: false,
+        });
+        // (2) cascades via document_links -> barriered matter
+        await docRepo.putDocument(ctx3, {
+          id: matterLinkDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-R915',
+          templateVersionId: 'TPLV-R915',
+          templateVersionNumber: 1,
+          title: 'Doc Cascading Via Document Link Only',
+          fileName: 'matter-link-cascade.docx',
+          documentType: 'letter',
+          templateName: 'TPL-R915',
+          outputFormat: 'docx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 64,
+          fileSha256: 'hash-r915-m',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/r915-matter-link-cascade.docx',
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-11-20T10:05:00.000Z',
+          isDeleted: false,
+        });
+        await docRepo.putDocumentLink(ctx3, {
+          id: 'DLNK-R915-1',
+          tenantId: ctx3.tenantId,
+          documentId: matterLinkDocId,
+          entityType: 'matter',
+          entityId: secretMatterId,
+          linkRole: 'source_matter',
+          createdAt: '2026-11-20T10:05:00.000Z',
+        });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    // Allow-listed P-000003 creates all 3 team-queued tasks on shared team TM-000009 (where P-000001 is also a member)
+    await runAsTestActor('P-000003', async () => {
+      const t1 = await saveTaskRecord(
+        {
+          title: 'Review barriered client onboarding',
+          dueAt: '2026-12-15',
+          assignedTeamId: 'TM-000009',
+          assignedPersonId: null,
+          linkedRecords: [{ recordType: 'person', recordId: secretPersonId }],
+        },
+        'P-000003',
+      );
+      expect(isActionDenied(t1)).toBe(false);
+      clientTaskId = t1.task!.id;
+
+      const t2 = await saveTaskRecord(
+        {
+          title: 'Review client-cascading document',
+          dueAt: '2026-12-15',
+          assignedTeamId: 'TM-000009',
+          assignedPersonId: null,
+          linkedRecords: [{ recordType: 'document' as never, recordId: clientCascadeDocId }],
+        },
+        'P-000003',
+      );
+      expect(isActionDenied(t2)).toBe(false);
+      clientDocTaskId = t2.task!.id;
+
+      const t3 = await saveTaskRecord(
+        {
+          title: 'Review doc-link cascading document',
+          dueAt: '2026-12-15',
+          assignedTeamId: 'TM-000009',
+          assignedPersonId: null,
+          linkedRecords: [{ recordType: 'document' as never, recordId: matterLinkDocId }],
+        },
+        'P-000003',
+      );
+      expect(isActionDenied(t3)).toBe(false);
+      matterDocTaskId = t3.task!.id;
+    });
+
+    // Blocked team member P-000001 cannot create-linked, edit, take, or comment on ANY of the 3 tasks
+    await runAsTestActor('P-000001', async () => {
+      for (const existingTaskId of [clientTaskId, clientDocTaskId, matterDocTaskId]) {
+        const editRes = await saveTaskRecord(
+          {
+            id: existingTaskId,
+            title: 'Unauthorised task update',
+            dueAt: '2026-12-20',
+            assignedTeamId: 'TM-000009',
+          },
+          'P-000001',
+        );
+        expect(isActionDenied(editRes)).toBe(true);
+
+        const takeRes = await takeTaskRecord(existingTaskId, 'P-000001');
+        expect(isActionDenied(takeRes)).toBe(true);
+
+        const commentRes = await addTaskCommentRecord(
+          existingTaskId,
+          'Unauthorised comment attempt',
+          'P-000001',
+        );
+        expect(isActionDenied(commentRes)).toBe(true);
+      }
+
+      const newClientLinkTask = await saveTaskRecord(
+        {
+          title: 'New task linking barriered client',
+          dueAt: '2026-12-15',
+          linkedRecords: [{ recordType: 'person', recordId: secretPersonId }],
+        },
+        'P-000001',
+      );
+      expect(isActionDenied(newClientLinkTask)).toBe(true);
+
+      const newDocLinkTask = await saveTaskRecord(
+        {
+          title: 'New task linking cascading doc',
+          dueAt: '2026-12-15',
+          linkedRecords: [{ recordType: 'document' as never, recordId: clientCascadeDocId }],
+        },
+        'P-000001',
+      );
+      expect(isActionDenied(newDocLinkTask)).toBe(true);
+    });
+
+    // Allow-listed P-000003 can edit, take, and comment on both client-linked and document-linked tasks
+    await runAsTestActor('P-000003', async () => {
+      for (const existingTaskId of [clientTaskId, clientDocTaskId, matterDocTaskId]) {
+        const takeOk = await takeTaskRecord(existingTaskId, 'P-000003');
+        expect(isActionDenied(takeOk)).toBe(false);
+
+        const commentOk = await addTaskCommentRecord(
+          existingTaskId,
+          'Permitted allow-listed comment',
+          'P-000003',
+        );
+        expect(isActionDenied(commentOk)).toBe(false);
+        expect(commentOk.task?.comments.some((c) => c.text === 'Permitted allow-listed comment')).toBe(true);
+      }
+    });
   });
 });

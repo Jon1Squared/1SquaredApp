@@ -11,12 +11,12 @@ import {
 import { AuthorisationError } from '@/domain/rbac';
 import type { Matter } from '@/domain/types';
 import {
-  getInformationBarrierRepository,
   getIntakeQuoteRepository,
   getMatterRepository,
 } from '@/platform/tenantRuntime';
 import { guardedRoute } from '@/server/authorize';
 import { getInitializedDocGenContext } from '@/server/documentGenerationServices';
+import { hydrateViewerBarrierContextForRecords } from '@/server/informationBarrierServices';
 import { hasPersonPermission } from '@/server/rbacRuntime';
 import { withAuthenticatedActor } from '@/server/services';
 
@@ -159,17 +159,19 @@ export const GET = guardedRoute(
         const linkedMatters = linkedMatterIds
           .map((id) => toMatterAccessSubject(referencedMattersById.get(id)!))
           .filter((s): s is NonNullable<typeof s> => Boolean(s));
-        const barrierContext =
-          await getInformationBarrierRepository().listBarrierContextForTargets(
-            ctx,
-            user.id,
-            {
-              matterIds: linkedMatterIds,
-              documentIds: [doc.id],
-              personIds: personIdsForBarrier,
-              organisationIds: organisationIdsForBarrier,
-            },
-          );
+        const barrierContext = await hydrateViewerBarrierContextForRecords(
+          ctx,
+          user.id,
+          {
+            matters: referencedMatters,
+            documents: [doc],
+            documentLinks: links,
+            matterIds: linkedMatterIds,
+            documentIds: [doc.id],
+            personIds: personIdsForBarrier,
+            organisationIds: organisationIdsForBarrier,
+          },
+        );
         const docActor = buildDocumentActorFromPerson(user, ctx);
         if (
           !canActorAccessGeneratedDocument(

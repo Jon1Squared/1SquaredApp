@@ -12,7 +12,6 @@ import {
   evaluateTargetBarrierAccess,
   hasPermission,
   requirePermission,
-  toBarrierTargetKey,
   type EntraIdRawTokenClaims,
   type PermissionKey,
   type RbacConfiguration,
@@ -306,19 +305,11 @@ export function canPersonAccessBarrierTarget(
   targetId: string | null | undefined,
   userId: string,
   barrierContext: ViewerBarrierContext,
-  options?: { readonly failClosedIfUncovered?: boolean },
 ): boolean {
   const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
   if (!cleanId) return true;
   if (!userId) return false;
   if (barrierContext.isSystemNoBarriers) return true;
-  const key = toBarrierTargetKey(targetType, cleanId);
-  if (
-    !barrierContext.coveredTargetKeys.has(key) &&
-    options?.failClosedIfUncovered !== true
-  ) {
-    return true;
-  }
   const ev = evaluateTargetBarrierAccess(
     barrierContext,
     targetType,

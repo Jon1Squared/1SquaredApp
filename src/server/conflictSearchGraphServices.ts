@@ -13,7 +13,7 @@ import type {
   PersonOrganisationLink,
   Team,
 } from '@/domain/types';
-import { hydrateViewerBarrierContext } from './informationBarrierServices';
+import { hydrateViewerBarrierContextForRecords } from './informationBarrierServices';
 import {
   canPersonAccessBarrierTarget,
   canPersonAccessMatter,
@@ -423,10 +423,11 @@ export async function loadScopedConflictSearchGraph(
     intakeRepo.listHiddenEnquiryIds(ctx, viewerId, {
       hasRestrictedMatterAccess: hasRestrictedAccess,
     }),
-    hydrateViewerBarrierContext(ctx, viewerId, {
-      matterIds: matters.map((m) => m.id),
-      personIds: Array.from(mergedPeopleMap.keys()),
-      organisationIds: Array.from(mergedOrganisationsMap.keys()),
+    hydrateViewerBarrierContextForRecords(ctx, viewerId, {
+      matters,
+      enquiries: matchedEnquiries,
+      people: mergedPeopleMap.size > 0 ? Array.from(mergedPeopleMap.values()) : [],
+      organisations: Array.from(mergedOrganisationsMap.values()),
     }),
   ]);
   const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);

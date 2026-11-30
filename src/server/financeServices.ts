@@ -38,7 +38,6 @@ import {
   getActiveTenantConfiguration,
   getCatalogueRepository,
   getHrAndRbacRepository,
-  getInformationBarrierRepository,
   getMatterRepository,
   getPartyRepository,
   getPmsRepository,
@@ -67,6 +66,7 @@ import {
   type VerifiedEntraSessionPayload,
 } from './entraAuth';
 import { canPersonAccessMatter, resolvePersonPermissionSet } from './rbacRuntime';
+import { hydrateViewerBarrierContextForRecords } from './informationBarrierServices';
 import { loadTenantCatalogueStoreView } from './serviceSupport';
 import { buildRecordVisibility, EMPTY_HIDDEN_KEY_DATE_IDS } from './visibility';
 
@@ -323,16 +323,15 @@ export async function verifyFinanceActorAndPermission(
       ...matterClientIds,
     ].filter(Boolean)),
   );
-  const barrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      tenantContext,
-      actor.id,
-      {
-        matterIds: matters.map((m) => m.id),
-        personIds: linkedPersonIds,
-        organisationIds: linkedOrganisationIds,
-      },
-    );
+  const barrierContext = await hydrateViewerBarrierContextForRecords(
+    tenantContext,
+    actor.id,
+    {
+      matters,
+      personIds: linkedPersonIds,
+      organisationIds: linkedOrganisationIds,
+    },
+  );
 
   const visibility = buildRecordVisibility(null, actor, {
     people,

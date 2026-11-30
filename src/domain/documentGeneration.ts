@@ -553,6 +553,7 @@ export function toMatterAccessSubject(
   return {
     id: matter.id,
     clientId: matter.clientId ?? undefined,
+    additionalClientIds: matter.additionalClientIds ?? [],
     isStaffMatter: Boolean(matter.isStaffMatter),
     hasEthicalWall: Boolean(matter.hasEthicalWall),
     restrictedAccessUserIds: matter.restrictedAccessUserIds ?? [],

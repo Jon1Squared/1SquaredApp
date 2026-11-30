@@ -84,6 +84,7 @@ import {
   getActiveActorSession,
   hasPersonPermission,
 } from './rbacRuntime';
+import { hydrateViewerBarrierContextForRecords } from './informationBarrierServices';
 import { loadStaffPeople } from './serviceSupport';
 import type {
   ChoiceList,
@@ -103,7 +104,6 @@ import {
   resolveVerifiedTenantConfiguration,
   getCatalogueRepository,
   getHrAndRbacRepository,
-  getInformationBarrierRepository,
   getIntakeQuoteRepository,
   getMatterRepository,
   getPartyRepository,
@@ -1110,16 +1110,15 @@ export async function getDocumentGenerationSnapshotForUser(
       referencedMatters.map((m) => [m.id, toMatterAccessSubject(m)!]),
     );
     const snapshotBarrierContext: ViewerBarrierContext =
-      await getInformationBarrierRepository().listBarrierContextForTargets(
-        ctx,
-        actor.id,
-        {
-          matterIds: referencedMatterIds,
-          documentIds: docIds,
-          personIds: personIdsForBarrier,
-          organisationIds: organisationIdsForBarrier,
-        },
-      );
+      await hydrateViewerBarrierContextForRecords(ctx, actor.id, {
+        matters: referencedMatters,
+        documents: allDocs,
+        documentLinks: allLinks,
+        matterIds: referencedMatterIds,
+        personIds: personIdsForBarrier,
+        organisationIds: organisationIdsForBarrier,
+        documentIds: docIds,
+      });
 
     const linksByDocId = new Map<string, DocumentLinkRecord[]>();
     for (const link of allLinks) {
@@ -1646,16 +1645,15 @@ export async function previewTemplateService(
   const previewOrgIds = input.organisationId?.trim()
     ? [input.organisationId.trim()]
     : [];
-  const previewBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      ctx,
-      user.id,
-      {
-        matterIds: matters.map((m) => m.id),
-        personIds: previewPersonIds,
-        organisationIds: previewOrgIds,
-      },
-    );
+  const previewBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    user.id,
+    {
+      matters,
+      personIds: previewPersonIds,
+      organisationIds: previewOrgIds,
+    },
+  );
 
   const accessibleMatters = matters.filter((m) =>
     canPersonAccessMatter(
@@ -1858,16 +1856,23 @@ export async function generateDocumentService(
       ].filter((x): x is string => typeof x === 'string' && x.trim().length > 0),
     ),
   );
-  const generateBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      ctx,
-      user.id,
-      {
-        matterIds: matter ? [matter.id] : [],
-        personIds: genPersonIds,
-        organisationIds: genOrgIds,
-      },
-    );
+  const generateBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    user.id,
+    {
+      matters: matter ? [matter] : [],
+      personIds: [
+        ...genPersonIds,
+        ...(input.recipientPartyId?.trim() ? [input.recipientPartyId.trim()] : []),
+        ...(primaryClientId?.trim() ? [primaryClientId.trim()] : []),
+      ],
+      organisationIds: [
+        ...genOrgIds,
+        ...(input.recipientPartyId?.trim() ? [input.recipientPartyId.trim()] : []),
+        ...(primaryClientId?.trim() ? [primaryClientId.trim()] : []),
+      ],
+    },
+  );
 
   let res;
   try {
@@ -2074,17 +2079,19 @@ export async function downloadGeneratedDocumentService(
     }
   }
 
-  const downloadBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      ctx,
-      actor.id,
-      {
-        matterIds: linkedMatterIds,
-        documentIds: [doc.id],
-        personIds: personIdsForBarrier,
-        organisationIds: organisationIdsForBarrier,
-      },
-    );
+  const downloadBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    actor.id,
+    {
+      matters: referencedMatters,
+      documents: [doc],
+      documentLinks: docLinks,
+      matterIds: linkedMatterIds,
+      documentIds: [doc.id],
+      personIds: personIdsForBarrier,
+      organisationIds: organisationIdsForBarrier,
+    },
+  );
 
   const referencedEnquiryIds = Array.from(
     new Set([
@@ -2197,17 +2204,19 @@ export async function deleteGeneratedDocumentService(
         .map((l) => l.entityId),
     ]),
   );
-  const deleteBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      ctx,
-      actor.id,
-      {
-        matterIds: referencedMatterIds,
-        documentIds: [documentId],
-        personIds: delPersonIds,
-        organisationIds: delOrgIds,
-      },
-    );
+  const deleteBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    actor.id,
+    {
+      matters: referencedMatters,
+      documents: existingDoc ? [existingDoc] : [],
+      documentLinks: existingLinks,
+      matterIds: referencedMatterIds,
+      documentIds: [documentId],
+      personIds: delPersonIds,
+      organisationIds: delOrgIds,
+    },
+  );
 
   return repo.withTenantTransaction(ctx, async () => {
     const deleted = await deleteGeneratedDocument({

@@ -315,6 +315,50 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
    * Hydrates a strict `ViewerBarrierContext` scoped ONLY to the provided target IDs (`R889`).
    * Never loads the whole tenant's barriers.
    */
+  public async listMatterClientIdsForBarrierTargets(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<string[]> {
+    const cleanIds = normalizeDistinctIds(matterIds);
+    if (cleanIds.length === 0) return [];
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.loadMatterClientIdsInTx(tx, ctx, cleanIds),
+    );
+  }
+
+  private async loadMatterClientIdsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<string[]> {
+    if (matterIds.length === 0) return [];
+    const matterClientRes = await tx.query<{
+      tenant_id: string;
+      client_id: string | null;
+      additional_client_ids_json: unknown;
+    }>(
+      `SELECT tenant_id, client_id, additional_client_ids_json
+         FROM public.matters
+        WHERE tenant_id = $1
+          AND id = ANY($2::text[])`,
+      [ctx.tenantId, matterIds],
+    );
+    const out = new Set<string>();
+    for (const mcRow of matterClientRes.rows) {
+      this.assertRowTenant(ctx, mcRow.tenant_id, 'Matter');
+      const cleanClientId = mcRow.client_id?.trim() ?? '';
+      if (cleanClientId) out.add(cleanClientId);
+      if (Array.isArray(mcRow.additional_client_ids_json)) {
+        for (const rawAddId of mcRow.additional_client_ids_json) {
+          const cleanAddId =
+            typeof rawAddId === 'string' ? rawAddId.trim() : '';
+          if (cleanAddId) out.add(cleanAddId);
+        }
+      }
+    }
+    return Array.from(out);
+  }
+
   public async listBarrierContextForTargets(
     ctx: TenantContext,
     viewerId: string,
@@ -333,9 +377,25 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
   ): Promise<ViewerBarrierContext> {
     const cleanViewerId = viewerId.trim();
     const matterIds = normalizeDistinctIds(targets.matterIds);
-    const personIds = normalizeDistinctIds(targets.personIds);
-    const organisationIds = normalizeDistinctIds(targets.organisationIds);
+    const expandedPersonIds = new Set<string>(
+      normalizeDistinctIds(targets.personIds),
+    );
+    const expandedOrganisationIds = new Set<string>(
+      normalizeDistinctIds(targets.organisationIds),
+    );
     const documentIds = normalizeDistinctIds(targets.documentIds);
+
+    for (const cleanClientId of await this.loadMatterClientIdsInTx(
+      tx,
+      ctx,
+      matterIds,
+    )) {
+      expandedPersonIds.add(cleanClientId);
+      expandedOrganisationIds.add(cleanClientId);
+    }
+
+    const personIds = Array.from(expandedPersonIds);
+    const organisationIds = Array.from(expandedOrganisationIds);
 
     const coveredTargetKeys = new Set<string>();
     for (const id of matterIds) {

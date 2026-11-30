@@ -156,6 +156,148 @@ export function toBarrierTargetKey(
   return `${targetType}:${targetId}`;
 }
 
+export interface BarrierTargetLookupIds {
+  readonly matterIds: string[];
+  readonly personIds: string[];
+  readonly organisationIds: string[];
+  readonly documentIds: string[];
+}
+
+export interface CollectBarrierTargetKeysInput {
+  readonly matters?: ReadonlyArray<{
+    readonly id?: string | null;
+    readonly clientId?: string | null;
+    readonly clientType?: 'person' | 'organisation' | null;
+    readonly additionalClientIds?: readonly string[] | null;
+  }>;
+  readonly enquiries?: ReadonlyArray<{
+    readonly convertedMatterId?: string | null;
+    readonly linkedPersonId?: string | null;
+    readonly linkedOrganisationId?: string | null;
+  }>;
+  readonly quotes?: ReadonlyArray<{
+    readonly convertedMatterId?: string | null;
+    readonly linkedPersonId?: string | null;
+    readonly linkedOrganisationId?: string | null;
+  }>;
+  readonly tasks?: ReadonlyArray<{
+    readonly linkedRecords?: ReadonlyArray<{
+      readonly recordType: string;
+      readonly recordId?: string | null;
+    }> | null;
+  }>;
+  readonly documents?: ReadonlyArray<{
+    readonly id?: string | null;
+    readonly primaryMatterId?: string | null;
+    readonly primaryClientId?: string | null;
+    readonly recipientPartyId?: string | null;
+  }>;
+  readonly documentLinks?: ReadonlyArray<{
+    readonly documentId?: string | null;
+    readonly entityType: string;
+    readonly entityId?: string | null;
+  }>;
+  readonly people?: ReadonlyArray<{ readonly id?: string | null }>;
+  readonly organisations?: ReadonlyArray<{ readonly id?: string | null }>;
+  readonly matterIds?: readonly (string | null | undefined)[];
+  readonly personIds?: readonly (string | null | undefined)[];
+  readonly organisationIds?: readonly (string | null | undefined)[];
+  readonly documentIds?: readonly (string | null | undefined)[];
+}
+
+/**
+ * Shared R915 helper collecting every matter, person, organisation, and document barrier
+ * target ID referenced by a bounded batch of records so every `buildRecordVisibility`,
+ * `canPersonAccessBarrierTarget`, `canAccessMatter`, and `canActorAccessGeneratedDocument`
+ * caller hydrates the full target-key closure in one canonical shape.
+ */
+export function collectBarrierTargetKeysForRecords(
+  input: CollectBarrierTargetKeysInput,
+): BarrierTargetLookupIds {
+  const matterIds = new Set<string>();
+  const personIds = new Set<string>();
+  const organisationIds = new Set<string>();
+  const documentIds = new Set<string>();
+
+  const add = (set: Set<string>, raw: string | null | undefined) => {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (clean) set.add(clean);
+  };
+  const addUntypedClient = (raw: string | null | undefined) => {
+    add(personIds, raw);
+    add(organisationIds, raw);
+  };
+
+  for (const rawId of input.matterIds ?? []) add(matterIds, rawId);
+  for (const rawId of input.personIds ?? []) add(personIds, rawId);
+  for (const rawId of input.organisationIds ?? []) add(organisationIds, rawId);
+  for (const rawId of input.documentIds ?? []) add(documentIds, rawId);
+
+  for (const m of input.matters ?? []) {
+    add(matterIds, m?.id);
+    if (m?.clientType === 'person') {
+      add(personIds, m.clientId);
+    } else if (m?.clientType === 'organisation') {
+      add(organisationIds, m.clientId);
+    } else {
+      addUntypedClient(m?.clientId);
+    }
+    if (Array.isArray(m?.additionalClientIds)) {
+      for (const addId of m.additionalClientIds) {
+        addUntypedClient(addId);
+      }
+    }
+  }
+
+  for (const e of input.enquiries ?? []) {
+    add(matterIds, e?.convertedMatterId);
+    add(personIds, e?.linkedPersonId);
+    add(organisationIds, e?.linkedOrganisationId);
+  }
+
+  for (const q of input.quotes ?? []) {
+    add(matterIds, q?.convertedMatterId);
+    add(personIds, q?.linkedPersonId);
+    add(organisationIds, q?.linkedOrganisationId);
+  }
+
+  for (const t of input.tasks ?? []) {
+    for (const lr of t?.linkedRecords ?? []) {
+      if (!lr?.recordId) continue;
+      if (lr.recordType === 'matter') add(matterIds, lr.recordId);
+      else if (lr.recordType === 'person') add(personIds, lr.recordId);
+      else if (lr.recordType === 'organisation') add(organisationIds, lr.recordId);
+      else if (lr.recordType === 'document') add(documentIds, lr.recordId);
+    }
+  }
+
+  for (const d of input.documents ?? []) {
+    add(documentIds, d?.id);
+    add(matterIds, d?.primaryMatterId);
+    addUntypedClient(d?.primaryClientId);
+    addUntypedClient(d?.recipientPartyId);
+  }
+
+  for (const link of input.documentLinks ?? []) {
+    add(documentIds, link?.documentId);
+    if (link?.entityType === 'matter') add(matterIds, link.entityId);
+    else if (link?.entityType === 'person') add(personIds, link.entityId);
+    else if (link?.entityType === 'organisation') {
+      add(organisationIds, link.entityId);
+    }
+  }
+
+  for (const p of input.people ?? []) add(personIds, p?.id);
+  for (const o of input.organisations ?? []) add(organisationIds, o?.id);
+
+  return {
+    matterIds: Array.from(matterIds),
+    personIds: Array.from(personIds),
+    organisationIds: Array.from(organisationIds),
+    documentIds: Array.from(documentIds),
+  };
+}
+
 /**
  * Internal constructor reserved for `TenantInformationBarrierRepository` and
  * `buildPerPersonBarrierContextLookup` (and controlled unit tests).

@@ -23,12 +23,15 @@ import {
   BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
   BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
   TenantDocumentRepository,
+  collectBarrierTargetKeysForRecords,
   createViewerBarrierContextInternal,
   emitTenantTelemetryEvent,
   evaluateBarriersListForViewer,
   extractEffectiveBarrierAllowedUserIds,
   toBarrierTargetKey,
   type BarrierTargetLookupInput,
+  type CollectBarrierTargetKeysInput,
+  type DocumentLinkRecord,
   type FirmAuditEntryInput,
   type FirmAuditEntryRecord,
   type GeneratedDocumentRecord,
@@ -396,6 +399,45 @@ export async function hydrateViewerBarrierContext(
     viewerId,
     input,
   );
+}
+
+/**
+ * Shared R915 helper hydrating a `ViewerBarrierContext` across the full target-key
+ * closure (matters + clients + enquiries + quotes + tasks + documents + document links).
+ */
+export async function hydrateViewerBarrierContextForRecords(
+  ctx: TenantContext,
+  viewerId: string,
+  records: CollectBarrierTargetKeysInput,
+): Promise<ViewerBarrierContext> {
+  const collected = collectBarrierTargetKeysForRecords(records);
+  return hydrateViewerBarrierContext(ctx, viewerId, collected);
+}
+
+/**
+ * Loads task-linked generated documents and their `document_links` (unfiltered by viewer)
+ * solely so server-side TS visibility can apply the full `buildDocumentVisibleSql` cascade (`R915`).
+ */
+export async function loadTaskLinkedDocumentsWithCascadeTargets(
+  ctx: TenantContext,
+  documentIds: readonly string[],
+): Promise<{
+  readonly documents: GeneratedDocumentRecord[];
+  readonly documentLinks: DocumentLinkRecord[];
+}> {
+  const cleanDocIds = Array.from(
+    new Set(documentIds.map((id) => id?.trim()).filter(Boolean) as string[]),
+  );
+  if (cleanDocIds.length === 0) {
+    return { documents: [], documentLinks: [] };
+  }
+  const docRepo = new TenantDocumentRepository();
+  const [documents, documentLinks] = await Promise.all([
+    // Reason: TS task visibility needs raw document parent/client/link fields to enforce full barrier cascade before failing closed.
+    docRepo.listDocumentsByIds(ctx, cleanDocIds, { includeRestricted: true }),
+    docRepo.listLinksForDocumentIds(ctx, cleanDocIds),
+  ]);
+  return { documents, documentLinks };
 }
 
 /**
@@ -1086,7 +1128,7 @@ async function buildBarrierViewsForViewer(params: {
 
   const partyRepo = getPartyRepository();
   const docRepo = new TenantDocumentRepository();
-  const [matters, targetPeople, targetOrgs, docsAll, docsVisible, viewerBarrierCtx] =
+  const [matters, targetPeople, targetOrgs, docsAll, docsVisible] =
     await Promise.all([
       referencedMatterIds.length > 0
         ? getMatterRepository().listMattersByIds<Matter>(ctx, referencedMatterIds, {
@@ -1114,13 +1156,21 @@ async function buildBarrierViewsForViewer(params: {
             hasRestrictedMatterAccess,
           })
         : Promise.resolve([] as GeneratedDocumentRecord[]),
-      hydrateViewerBarrierContext(ctx, actor.id, {
-        matterIds: referencedMatterIds,
-        personIds: referencedPersonIds,
-        organisationIds: referencedOrgIds,
-        documentIds: referencedDocIds,
-      }),
     ]);
+  const viewerBarrierCtx = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    actor.id,
+    {
+      matters,
+      people: targetPeople,
+      organisations: targetOrgs,
+      documents: docsAll,
+      matterIds: referencedMatterIds,
+      personIds: referencedPersonIds,
+      organisationIds: referencedOrgIds,
+      documentIds: referencedDocIds,
+    },
+  );
 
   const matterById = new Map(matters.map((m) => [m.id, m]));
   const targetPersonById = new Map<string, Person>(peopleById);
@@ -3480,30 +3530,37 @@ export async function loadActiveBarrierLookupForTargets(
   const cleanMatterIds = Array.from(
     new Set((targets.matterIds ?? []).map((id) => id.trim()).filter(Boolean)),
   );
-  const cleanPersonIds = Array.from(
-    new Set((targets.personIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  const expandedPersonIds = new Set(
+    (targets.personIds ?? []).map((id) => id.trim()).filter(Boolean),
   );
-  const cleanOrgIds = Array.from(
-    new Set(
-      (targets.organisationIds ?? []).map((id) => id.trim()).filter(Boolean),
-    ),
+  const expandedOrgIds = new Set(
+    (targets.organisationIds ?? []).map((id) => id.trim()).filter(Boolean),
   );
   const cleanDocIds = Array.from(
     new Set((targets.documentIds ?? []).map((id) => id.trim()).filter(Boolean)),
   );
   const repo = getInformationBarrierRepository();
-  const [barriersMap, nonMatterBarriers] = await Promise.all([
+  const [barriersMap, matterClientIds] =
     cleanMatterIds.length > 0
-      ? repo.listActiveBarriersForMatterIds(ctx, cleanMatterIds)
-      : Promise.resolve(new Map<string, InformationBarrierRecord[]>()),
+      ? await Promise.all([
+          repo.listActiveBarriersForMatterIds(ctx, cleanMatterIds),
+          repo.listMatterClientIdsForBarrierTargets(ctx, cleanMatterIds),
+        ])
+      : [new Map<string, InformationBarrierRecord[]>(), [] as string[]];
+  for (const clientId of matterClientIds) {
+    expandedPersonIds.add(clientId);
+    expandedOrgIds.add(clientId);
+  }
+  const cleanPersonIds = Array.from(expandedPersonIds);
+  const cleanOrgIds = Array.from(expandedOrgIds);
+  const nonMatterBarriers =
     cleanPersonIds.length > 0 || cleanOrgIds.length > 0 || cleanDocIds.length > 0
-      ? repo.listActiveBarriersForTargets(ctx, {
+      ? await repo.listActiveBarriersForTargets(ctx, {
           personIds: cleanPersonIds,
           organisationIds: cleanOrgIds,
           documentIds: cleanDocIds,
         })
-      : Promise.resolve([] as InformationBarrierRecord[]),
-  ]);
+      : ([] as InformationBarrierRecord[]);
   const dedupedBarriers = new Map<string, InformationBarrierRecord>();
   const activeBarrierMatterIds = new Set<string>();
   for (const [mId, list] of barriersMap.entries()) {
@@ -3539,13 +3596,51 @@ export async function loadActiveBarrierLookupForTargets(
   };
 }
 
+export function buildMatterBarrierLookup(
+  tenantId: string,
+  activeBarriers:
+    | ReadonlyMap<string, readonly InformationBarrierRecord[]>
+    | readonly InformationBarrierRecord[],
+  matters: ReadonlyArray<{
+    readonly id: string;
+    readonly clientId?: string | null;
+    readonly clientType?: 'person' | 'organisation' | null;
+    readonly additionalClientIds?: readonly string[] | null;
+  }>,
+  extra?: {
+    readonly personIds?: readonly string[];
+    readonly organisationIds?: readonly string[];
+    readonly documentIds?: readonly string[];
+  },
+): (personId: string) => ViewerBarrierContext {
+  const keys = collectBarrierTargetKeysForRecords({
+    matters,
+    personIds: extra?.personIds,
+    organisationIds: extra?.organisationIds,
+    documentIds: extra?.documentIds,
+  });
+  return buildPerPersonBarrierContextLookup(tenantId, activeBarriers, keys.matterIds, {
+    personIds: keys.personIds,
+    organisationIds: keys.organisationIds,
+    documentIds: keys.documentIds,
+  });
+}
+
 /**
- * Loads active matter barriers once for a bounded set of matter IDs and builds
- * a memoized per-person `ViewerBarrierContext` lookup plus active-barrier ID set.
+ * Loads active matter barriers once for a bounded set of matters (or matter IDs) and
+ * builds a memoized per-person `ViewerBarrierContext` lookup covering matter + client keys.
  */
 export async function loadActiveBarrierLookupForMatters(
   ctx: TenantContext,
-  matterIds: readonly string[],
+  matterOrIdList: ReadonlyArray<
+    | string
+    | {
+        readonly id: string;
+        readonly clientId?: string | null;
+        readonly clientType?: 'person' | 'organisation' | null;
+        readonly additionalClientIds?: readonly string[] | null;
+      }
+  >,
 ): Promise<{
   readonly activeBarriers: readonly InformationBarrierRecord[];
   readonly activeBarriersByMatterId: ReadonlyMap<
@@ -3555,39 +3650,26 @@ export async function loadActiveBarrierLookupForMatters(
   readonly activeBarrierMatterIds: ReadonlySet<string>;
   readonly getRecipientBarrierContext: (personId: string) => ViewerBarrierContext;
 }> {
-  const cleanIds = Array.from(
-    new Set(matterIds.map((id) => id.trim()).filter(Boolean)),
-  );
-  const barriersMap =
-    cleanIds.length > 0
-      ? await getInformationBarrierRepository().listActiveBarriersForMatterIds(
-          ctx,
-          cleanIds,
-        )
-      : new Map<string, InformationBarrierRecord[]>();
-  const dedupedBarriers = new Map<string, InformationBarrierRecord>();
-  const activeBarrierMatterIds = new Set<string>();
-  for (const [mId, list] of barriersMap.entries()) {
-    if (list.length > 0) {
-      activeBarrierMatterIds.add(mId);
-      for (const b of list) {
-        if (!dedupedBarriers.has(b.id)) {
-          dedupedBarriers.set(b.id, b);
-        }
-      }
+  const matterObjects: Array<{
+    readonly id: string;
+    readonly clientId?: string | null;
+    readonly clientType?: 'person' | 'organisation' | null;
+    readonly additionalClientIds?: readonly string[] | null;
+  }> = [];
+  const rawMatterIds: string[] = [];
+  for (const item of matterOrIdList) {
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (clean) rawMatterIds.push(clean);
+    } else if (item && typeof item === 'object' && item.id) {
+      matterObjects.push(item);
     }
   }
-  const activeBarriers = Array.from(dedupedBarriers.values());
-  return {
-    activeBarriers,
-    activeBarriersByMatterId: barriersMap,
-    activeBarrierMatterIds,
-    getRecipientBarrierContext: buildPerPersonBarrierContextLookup(
-      ctx.tenantId,
-      barriersMap,
-      cleanIds,
-    ),
-  };
+  const targetKeys = collectBarrierTargetKeysForRecords({
+    matters: matterObjects,
+    matterIds: rawMatterIds,
+  });
+  return loadActiveBarrierLookupForTargets(ctx, targetKeys);
 }
 
 export function buildAuditRowKey(recordType: string, recordId: string): string {
@@ -3974,25 +4056,26 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     new Set(evaluated.flatMap((e) => e.organisationIds).filter(Boolean)),
   );
   const needDirectMatterCheck = allMatterIds.filter((id) => !hiddenMatterIds.has(id));
-  const [loadedMatters, barrierCtx] =
-    needDirectMatterCheck.length > 0 || allPersonIds.length > 0 || allOrgIds.length > 0
-      ? await Promise.all([
-          needDirectMatterCheck.length > 0
-            ? getMatterRepository().listMattersByIds<Matter>(
-                ctx,
-                needDirectMatterCheck,
-                {
-                  includeRestricted: true,
-                },
-              )
-            : Promise.resolve([] as Matter[]),
-          hydrateViewerBarrierContext(ctx, viewer.id, {
-            matterIds: needDirectMatterCheck,
-            personIds: allPersonIds,
-            organisationIds: allOrgIds,
-          }),
-        ])
-      : [[] as Matter[], null];
+  const loadedMatters =
+    needDirectMatterCheck.length > 0
+      ? await getMatterRepository().listMattersByIds<Matter>(
+          ctx,
+          needDirectMatterCheck,
+          {
+            // Reason: Evaluate record-level matter/client barrier & staff-matter checks against the loaded matter fields.
+            includeRestricted: true,
+          },
+        )
+      : [];
+  const barrierCtx =
+    loadedMatters.length > 0 || allPersonIds.length > 0 || allOrgIds.length > 0
+      ? await hydrateViewerBarrierContextForRecords(ctx, viewer.id, {
+          matters: loadedMatters,
+          matterIds: needDirectMatterCheck,
+          personIds: allPersonIds,
+          organisationIds: allOrgIds,
+        })
+      : null;
   const matterById = new Map(loadedMatters.map((m) => [m.id, m]));
 
   const intakeRepo = getIntakeQuoteRepository();

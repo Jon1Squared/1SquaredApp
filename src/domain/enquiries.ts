@@ -603,12 +603,49 @@ export function runEnquiryConflictSearch(
   allConflicts: ConflictHit[];
   hasBlockingConflict: boolean;
 } {
-  const canViewPerson = barrierOptions?.canViewPerson ?? (() => true);
+  const rawCanViewPerson = barrierOptions?.canViewPerson ?? (() => true);
   const canViewOrganisation = barrierOptions?.canViewOrganisation ?? (() => true);
   const canViewEnquiry = barrierOptions?.canViewEnquiry ?? (() => true);
   const otherPartyMap = new Map<string, ConflictHit>();
   const clientAgainstPartyMap = new Map<string, ConflictHit>();
   const combinedMap = new Map<string, ConflictHit>();
+
+  const realPersonById = new Map<string, Person>();
+  for (const p of people) {
+    if (!p.mergedIntoId) {
+      realPersonById.set(p.id, p);
+    }
+  }
+  const realOrgById = new Map<string, Organisation>();
+  for (const o of organisations) {
+    if (!o.mergedIntoId) {
+      realOrgById.set(o.id, o);
+    }
+  }
+  const sourceEnquiryById = new Map<string, Enquiry>();
+  for (const e of enquiries) {
+    sourceEnquiryById.set(e.id, e);
+  }
+  // Synthetic Person records from `buildEnquiryPersonRecords` carry `id === createdFromEnquiryId === enq.id`;
+  // gate them via `canViewEnquiry(enq)` and linked client checks rather than checking `'person:' + enq.id`.
+  const canViewPerson = (p: Person): boolean => {
+    if (!realPersonById.has(p.id) && p.createdFromEnquiryId && p.id === p.createdFromEnquiryId) {
+      const sourceEnq = sourceEnquiryById.get(p.id);
+      if (sourceEnq) {
+        if (!canViewEnquiry(sourceEnq)) return false;
+        if (sourceEnq.linkedPersonId) {
+          const lp = realPersonById.get(sourceEnq.linkedPersonId);
+          if (lp && !rawCanViewPerson(lp)) return false;
+        }
+        if (sourceEnq.linkedOrganisationId) {
+          const lo = realOrgById.get(sourceEnq.linkedOrganisationId);
+          if (lo && !canViewOrganisation(lo)) return false;
+        }
+        return true;
+      }
+    }
+    return rawCanViewPerson(p);
+  };
 
   const combinedPeople = mergePeopleWithEnquiries(
     people,
@@ -2648,13 +2685,22 @@ export function findEnquiryEntityMatches(
     }
     return true;
   });
+  const realPersonIds = new Set(people.map((p) => p.id));
   const combinedPeople = mergePeopleWithEnquiries(
     people,
     visibleEnquiries,
     [],
     excludeEnquiryId,
   );
-  const nonEmployeePeople = combinedPeople.filter((p) => !p.isEmployee && canViewPerson(p));
+  const visibleEnquiryIdSet = new Set(visibleEnquiries.map((e) => e.id));
+  const nonEmployeePeople = combinedPeople.filter(
+    (p) =>
+      !p.isEmployee &&
+      ((!realPersonIds.has(p.id) &&
+        p.createdFromEnquiryId === p.id &&
+        visibleEnquiryIdSet.has(p.id)) ||
+        canViewPerson(p)),
+  );
   const visibleOrganisations = organisations.filter((o) => canViewOrganisation(o));
   const emails = input.email ? [input.email] : [];
   const phones = input.phone ? [input.phone] : [];

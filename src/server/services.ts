@@ -12,7 +12,7 @@ import {
 export { CALENDAR_SYNC_WARNING_MESSAGE, getKeyDatesConfig };
 import {
   authorizeAndValidateConflictBarrierWrites,
-  buildPerPersonBarrierContextLookup,
+  buildMatterBarrierLookup,
   canActorAccessRegisterLinkedSubjects,
   canActorManageBarriersWithMfa,
   createEmptyViewerBarrierContext,
@@ -20,11 +20,13 @@ import {
   extractNotificationBarrierTargets,
   filterAndSanitizeIntakeDuplicateMatches,
   hydrateViewerBarrierContext,
+  hydrateViewerBarrierContextForRecords,
   liftInformationBarrierForMatterRecord,
   listAuditEntriesForRecord,
   listFirmAuditEntriesPage,
   loadActiveBarrierLookupForMatters,
   loadActiveBarrierLookupForTargets,
+  loadTaskLinkedDocumentsWithCascadeTargets,
   mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
   notifyUnassignedLeaverBarrierReviews,
@@ -408,6 +410,7 @@ import {
   buildValidDocxArchive,
   calculateCddNextReviewDueIso,
   CLIENT_CARE_DOCUMENT_TYPE,
+  collectBarrierTargetKeysForRecords,
   createDefaultFirmFeeArrangementCaps,
   createRegisterDomainError,
   evaluateMatterBarrierAccess,
@@ -816,10 +819,11 @@ export async function loadFullConflictSearchGraph(
     intakeRepo.listHiddenEnquiryIds(ctx, viewerId, {
       hasRestrictedMatterAccess: hasRestrictedAccess,
     }),
-    hydrateViewerBarrierContext(ctx, viewerId, {
-      matterIds: matters.map((m) => m.id),
-      personIds: allPeopleOut.map((p) => p.id),
-      organisationIds: organisations.map((o) => o.id),
+    hydrateViewerBarrierContextForRecords(ctx, viewerId, {
+      matters,
+      enquiries,
+      people: allPeopleOut,
+      organisations,
     }),
   ]);
   const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
@@ -3821,11 +3825,10 @@ export async function createOrUpdateLink(
       `Organisation link "${input.id}" not found.`,
     ) as unknown as PersonOrganisationLink & Partial<ActionDenied>;
   }
-  if (existing && !opts?.internalSystemStep) {
-    const existingLinkBarrierCtx = await hydrateViewerBarrierContext(linkCtx, byId, {
-      personIds: [existing.personId],
-      organisationIds: [existing.organisationId],
-    });
+  const existingLinkBarrierCtx = existing && !opts?.internalSystemStep
+    ? await hydrateViewerBarrierContextForRecords(linkCtx, byId, { personIds: [existing.personId], organisationIds: [existing.organisationId] })
+    : null;
+  if (existing && !opts?.internalSystemStep && existingLinkBarrierCtx) {
     if (
       !canPersonAccessBarrierTarget('person', existing.personId, byId, existingLinkBarrierCtx) ||
       !canPersonAccessBarrierTarget(
@@ -5877,11 +5880,7 @@ async function syncHighRiskOpeningForMatterInTx(params: {
           )
         ).get(matter.id) ?? []
       : [];
-  const getPartnerBarrierCtx = buildPerPersonBarrierContextLookup(
-    ctx.tenantId,
-    partnerMatterBarriers,
-    [matter.id],
-  );
+  const getPartnerBarrierCtx = buildMatterBarrierLookup(ctx.tenantId, partnerMatterBarriers, [matter]);
   const firstPartnerTarget = partnerCandidates.find((pid) => {
     const p = people.find((x) => x.id === pid);
     if (!p) return false;
@@ -7343,6 +7342,8 @@ export async function saveMatterRecord(
     teams,
     matterRbacConfig,
   );
+  const pendingPersonIdSet = new Set(pendingPeople.map((p) => p.id));
+  const pendingOrgIdSet = new Set(pendingOrganisations.map((o) => o.id));
   const conflictPeopleMerged = dedupeById([
     ...allPeopleWithPending,
     ...conflictGraph.people,
@@ -7381,8 +7382,8 @@ export async function saveMatterRecord(
       tenantId: getActiveTenantConfiguration().tenantId,
       canView: conflictGraph.canViewMatter,
       canViewEnquiry: conflictGraph.canViewEnquiry,
-      canViewPerson: conflictGraph.canViewPerson,
-      canViewOrganisation: conflictGraph.canViewOrganisation,
+      canViewPerson: (p) => pendingPersonIdSet.has(p.id) || conflictGraph.canViewPerson(p),
+      canViewOrganisation: (o) => pendingOrgIdSet.has(o.id) || conflictGraph.canViewOrganisation(o),
     },
   );
   const reconciledConflictMatches = reconcileServerConflictMatches({
@@ -8937,11 +8938,7 @@ export async function saveMatterRecord(
             extensionCtx,
             matter.id,
           );
-          const getConflictCandidateBarrierCtx = buildPerPersonBarrierContextLookup(
-            extensionCtx.tenantId,
-            activeConflictBarriers,
-            [matter.id],
-          );
+          const getConflictCandidateBarrierCtx = buildMatterBarrierLookup(extensionCtx.tenantId, activeConflictBarriers, [matter]);
           const { team: resolvedRiskTeam, assigneeId: assignedReviewerId } =
             resolveConflictReviewTaskRouting(
               {
@@ -12906,27 +12903,19 @@ async function canRecipientReceiveNotification(
   }
 
   const resolvedMatterIds = Array.from(allMatterIds);
-  const hasEntityTargets =
-    extracted.personIds.length > 0 ||
-    extracted.organisationIds.length > 0 ||
-    extracted.documentIds.length > 0;
+  const resolvedMatters = resolvedMatterIds.map((id) => matterById.get(id)).filter((m): m is Matter => Boolean(m));
+  const targetKeys = collectBarrierTargetKeysForRecords({ matters: resolvedMatters, matterIds: resolvedMatterIds, personIds: extracted.personIds, organisationIds: extracted.organisationIds, documentIds: extracted.documentIds });
+  const hasEntityTargets = targetKeys.personIds.length > 0 || targetKeys.organisationIds.length > 0 || targetKeys.documentIds.length > 0;
   const recipientBarrierCtx =
-    resolvedMatterIds.length === 0 && !hasEntityTargets
+    targetKeys.matterIds.length === 0 && !hasEntityTargets
       ? createEmptyViewerBarrierContext(recipient.id, ctx.tenantId)
-      : !hasEntityTargets &&
-          preloaded?.activeBarriers !== undefined &&
-          resolvedMatterIds.every((id) => preloaded.matterById.has(id))
-        ? buildPerPersonBarrierContextLookup(
-            ctx.tenantId,
-            preloaded.activeBarriers,
-            resolvedMatterIds,
-          )(recipient.id)
-        : await hydrateViewerBarrierContext(ctx, recipient.id, {
-            matterIds: resolvedMatterIds,
-            personIds: extracted.personIds,
-            organisationIds: extracted.organisationIds,
-            documentIds: extracted.documentIds,
-          });
+      : preloaded?.activeBarriers !== undefined &&
+          targetKeys.matterIds.every((id) => preloaded.matterById.has(id)) &&
+          extracted.personIds.length === 0 &&
+          extracted.organisationIds.length === 0 &&
+          extracted.documentIds.length === 0
+        ? buildMatterBarrierLookup(ctx.tenantId, preloaded.activeBarriers, resolvedMatters)(recipient.id)
+        : await hydrateViewerBarrierContext(ctx, recipient.id, targetKeys);
 
   for (const pId of extracted.personIds) {
     if (!canPersonAccessBarrierTarget('person', pId, recipient.id, recipientBarrierCtx)) {
@@ -14009,6 +13998,7 @@ async function loadScopedTaskVisibilityContext(
   const candidateKeyDateIds = new Set<string>();
   const candidatePersonIds = new Set<string>();
   const candidateOrganisationIds = new Set<string>();
+  const candidateDocumentIds = new Set<string>();
 
   if (options.existingTask?.linkedKeyDateId) {
     candidateKeyDateIds.add(options.existingTask.linkedKeyDateId);
@@ -14023,7 +14013,9 @@ async function loadScopedTaskVisibilityContext(
     else if (lr.recordType === 'quote') candidateQuoteIds.add(lr.recordId);
     else if (lr.recordType === 'person') candidatePersonIds.add(lr.recordId);
     else if (lr.recordType === 'organisation') candidateOrganisationIds.add(lr.recordId);
-    else if ((lr as { recordType: string }).recordType === 'key_date') {
+    else if ((lr as { recordType: string }).recordType === 'document') {
+      candidateDocumentIds.add(lr.recordId);
+    } else if ((lr as { recordType: string }).recordType === 'key_date') {
       candidateKeyDateIds.add(lr.recordId);
     }
   }
@@ -14034,6 +14026,7 @@ async function loadScopedTaskVisibilityContext(
     directEnquiries,
     directPeople,
     organisations,
+    loadedDocBundle,
   ] = await Promise.all([
     candidateKeyDateIds.size > 0
       ? Promise.all(
@@ -14065,7 +14058,22 @@ async function loadScopedTaskVisibilityContext(
           Array.from(candidateOrganisationIds),
         )
       : Promise.resolve<Organisation[]>([]),
+    candidateDocumentIds.size > 0
+      ? loadTaskLinkedDocumentsWithCascadeTargets(
+          ctx,
+          Array.from(candidateDocumentIds),
+        )
+      : Promise.resolve({ documents: [], documentLinks: [] }),
   ]);
+
+  for (const doc of loadedDocBundle.documents) {
+    if (doc.primaryMatterId) candidateMatterIds.add(doc.primaryMatterId);
+    if (doc.primaryEnquiryId) candidateEnquiryIds.add(doc.primaryEnquiryId);
+  }
+  for (const link of loadedDocBundle.documentLinks) {
+    if (link.entityType === 'matter') candidateMatterIds.add(link.entityId);
+    else if (link.entityType === 'enquiry') candidateEnquiryIds.add(link.entityId);
+  }
 
   const loadedKeyDateById = new Map<string, KeyDate>();
   for (const kd of loadedKeyDatesList) {
@@ -14109,20 +14117,29 @@ async function loadScopedTaskVisibilityContext(
         })
       : [];
   const people = dedupeById([...staffPeople, ...directPeople]);
-  const taskAccessBarrierCtx =
-    actor && matters.length > 0
-      ? await hydrateViewerBarrierContext(
-          ctx,
-          actor.id,
-          matters.map((m) => m.id),
-        )
-      : await hydrateViewerBarrierContext(ctx, actor?.id ?? '', []);
+  const taskAccessBarrierCtx = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    actor?.id ?? '',
+    {
+      matters,
+      enquiries,
+      quotes: directQuotes,
+      tasks: [
+        ...(options.existingTask ? [{ linkedRecords: options.existingTask.linkedRecords }] : []),
+        ...(options.candidateLinks ? [{ linkedRecords: options.candidateLinks }] : []),
+      ],
+      documents: loadedDocBundle.documents,
+      documentLinks: loadedDocBundle.documentLinks,
+    },
+  );
 
   const prelimVis = buildRecordVisibility(store, actor, {
     people,
     matters,
     enquiries,
     quotes: directQuotes,
+    documents: loadedDocBundle.documents,
+    documentLinks: loadedDocBundle.documentLinks,
     teams,
     rbacConfig,
     barrierContext: taskAccessBarrierCtx,
@@ -14140,6 +14157,8 @@ async function loadScopedTaskVisibilityContext(
     matters,
     enquiries,
     quotes: directQuotes,
+    documents: loadedDocBundle.documents,
+    documentLinks: loadedDocBundle.documentLinks,
     teams,
     rbacConfig,
     barrierContext: taskAccessBarrierCtx,
@@ -14303,6 +14322,11 @@ export async function saveTaskRecord(
         const msg = 'Linked organisation not found.';
         return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
       }
+    } else if ((lr as { recordType: string }).recordType === 'document') {
+      if (!visibility.canViewDocument(lr.recordId)) {
+        const msg = 'Linked document not found or access denied.';
+        return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+      }
     }
   }
   if (
@@ -14448,13 +14472,13 @@ export async function saveTaskRecord(
       : [],
   );
 
-  const taskBarrierMatterIds = Array.from(
-    new Set([...linkedMatterIds, ...matters.map((m) => m.id)]),
-  );
-  const {
-    activeBarriers: taskActiveBarriers,
-    getRecipientBarrierContext: getTaskCandidateBarrierCtx,
-  } = await loadActiveBarrierLookupForMatters(taskCtx, taskBarrierMatterIds);
+  const taskBarrierMatterSet = new Set([...linkedMatterIds, ...matters.map((m) => m.id)]);
+  const taskBarrierMatters = matters.filter((m) => taskBarrierMatterSet.has(m.id));
+  const { activeBarriers: taskActiveBarriers, getRecipientBarrierContext: getTaskCandidateBarrierCtx } =
+    await loadActiveBarrierLookupForMatters(taskCtx, [
+      ...taskBarrierMatters,
+      ...Array.from(taskBarrierMatterSet).filter((id) => !taskBarrierMatters.some((m) => m.id === id)),
+    ]);
 
   const hasExplicitAssigneeUpdate =
     input.assignedPersonIds !== undefined || input.assignedPersonId !== undefined;
@@ -15287,13 +15311,8 @@ async function raiseAutomaticTask(
     const getAutoMemberBarrierCtx =
       autoNotificationContext.activeBarriers !== undefined &&
       autoLinkedMatterIds.every((id) => autoNotificationContext!.matterById.has(id))
-        ? buildPerPersonBarrierContextLookup(
-            ctx.tenantId,
-            autoNotificationContext.activeBarriers,
-            autoLinkedMatterIds,
-          )
-        : (await loadActiveBarrierLookupForMatters(ctx, autoLinkedMatterIds))
-            .getRecipientBarrierContext;
+        ? buildMatterBarrierLookup(ctx.tenantId, autoNotificationContext.activeBarriers, autoLinkedMatters)
+        : (await loadActiveBarrierLookupForMatters(ctx, autoLinkedMatters)).getRecipientBarrierContext;
     if (team) {
       for (const memberId of team.memberIds) {
         const member = autoNotificationContext.personById.get(memberId) ?? null;
@@ -15450,12 +15469,12 @@ export async function saveEnquiryRecord(
       })
     : null;
   const actor = people.find((p) => p.id === opts.byId) ?? null;
-  const enqMatterBarrierCtx =
-    actor && existingConvertedMatter
-      ? await hydrateViewerBarrierContext(enqCtx, actor.id, [
-          existingConvertedMatter.id,
-        ])
-      : await hydrateViewerBarrierContext(enqCtx, actor?.id ?? '', []);
+  const enqMatterBarrierCtx = await hydrateViewerBarrierContextForRecords(enqCtx, actor?.id ?? '', {
+    matters: existingConvertedMatter ? [existingConvertedMatter] : [],
+    enquiries: existing ? [existing] : [],
+    personIds: [existing?.linkedPersonId, input.linkedPersonId, existing?.referrerPersonId, input.referrerPersonId],
+    organisationIds: [existing?.linkedOrganisationId, input.linkedOrganisationId],
+  });
   const visibility = buildRecordVisibility(store, actor, {
     people,
     matters: existingConvertedMatter ? [existingConvertedMatter] : [],
@@ -22060,16 +22079,16 @@ export async function saveQuoteRecord(
     const msg = 'You do not have permission (quote:edit) to create or edit quotes.';
     return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
   }
-  const [refMatters, quoteBarrierCtx] = await Promise.all([
-    refMatterIds.length > 0
-      ? matterRepo.listMattersByIds<Matter>(ctx, refMatterIds, {
-          includeRestricted: true,
-        })
-      : Promise.resolve<Matter[]>([]),
-    actor && refMatterIds.length > 0
-      ? hydrateViewerBarrierContext(ctx, actor.id, refMatterIds)
-      : hydrateViewerBarrierContext(ctx, actor?.id ?? '', []),
-  ]);
+  const refMatters = refMatterIds.length > 0
+    ? await matterRepo.listMattersByIds<Matter>(ctx, refMatterIds, {
+        // Reason: Evaluate matter, client barrier & staff-matter visibility on quote save before failing closed.
+        includeRestricted: true,
+      })
+    : [];
+  const quoteBarrierCtx = await hydrateViewerBarrierContextForRecords(ctx, actor?.id ?? '', {
+    matters: refMatters, enquiries: refEnquiries, quotes: existing ? [existing] : [],
+    personIds: [input.linkedPersonId], organisationIds: [input.linkedOrganisationId],
+  });
   const visibility = buildRecordVisibility({ teams }, actor, {
     people: staffPeople,
     matters: refMatters,
@@ -23238,14 +23257,13 @@ async function loadScopedQuoteForEdit(
       ),
     ),
   );
-  const [refMatters, quoteDetailBarrierCtx] = await Promise.all([
-    refMatterIds.length > 0
-      ? getMatterRepository().listMattersByIds<Matter>(ctx, refMatterIds, {
-          includeRestricted: true,
-        })
-      : Promise.resolve<Matter[]>([]),
-    hydrateViewerBarrierContext(ctx, actor.id, refMatterIds),
-  ]);
+  const refMatters = refMatterIds.length > 0
+    ? await getMatterRepository().listMattersByIds<Matter>(ctx, refMatterIds, {
+        // Reason: Evaluate converted matter & linked client barrier visibility before exposing or modifying a quote.
+        includeRestricted: true,
+      })
+    : [];
+  const quoteDetailBarrierCtx = await hydrateViewerBarrierContextForRecords(ctx, actor.id, { matters: refMatters, enquiries: linkedEnq ? [linkedEnq] : [], quotes: [quote] });
   const visibility = buildRecordVisibility({ teams }, actor, {
     people,
     matters: refMatters,
@@ -24363,16 +24381,13 @@ export async function prepareQuoteConversionRecord(
       ),
     ),
   );
-  const [refMatters, quoteRiskBarrierCtx] = await Promise.all([
-    refMatterIds.length > 0
-      ? matterRepo.listMattersByIds<Matter>(ctx, refMatterIds, {
-          includeRestricted: true,
-        })
-      : Promise.resolve<Matter[]>([]),
-    actor
-      ? hydrateViewerBarrierContext(ctx, actor.id, refMatterIds)
-      : hydrateViewerBarrierContext(ctx, '', []),
-  ]);
+  const refMatters = refMatterIds.length > 0
+    ? await matterRepo.listMattersByIds<Matter>(ctx, refMatterIds, {
+        // Reason: Evaluate converted matter & linked client barrier visibility before quote conversion.
+        includeRestricted: true,
+      })
+    : [];
+  const quoteRiskBarrierCtx = await hydrateViewerBarrierContextForRecords(ctx, actor?.id ?? '', { matters: refMatters, enquiries: linkedEnq ? [linkedEnq] : [], quotes: [quote] });
   const visibility = buildRecordVisibility(store, actor, {
     people: staffPeople,
     matters: refMatters,
@@ -25610,10 +25625,7 @@ async function resolveKeyDatesActorAndData(
       hasRestrictedMatterAccess,
     });
   }
-  const barrierLookup = await loadActiveBarrierLookupForMatters(
-    ctx,
-    matters.map((m) => m.id),
-  );
+  const barrierLookup = await loadActiveBarrierLookupForMatters(ctx, matters);
   return {
     ctx,
     actor,
@@ -26294,10 +26306,7 @@ export async function proposeProvisionalKeyDateRecord(
               storeTasks.map((t) => [t.id, JSON.stringify(t)]),
             );
             let pendingTaskIdx = 0;
-            const proposeBarrierLookup = await loadActiveBarrierLookupForMatters(
-              ctx,
-              matter ? [matter.id] : [],
-            );
+            const proposeBarrierLookup = await loadActiveBarrierLookupForMatters(ctx, matter ? [matter] : []);
             syncReminderForConfirmedKeyDate({
               keyDate: kd,
               config,
@@ -26541,10 +26550,7 @@ export async function verifyProposedKeyDateRecord(
         );
         let pendingTaskIdx = 0;
         if (!isMarkedNotApplicable) {
-          const verifyBarrierLookup = await loadActiveBarrierLookupForMatters(
-            ctx,
-            matter ? [matter.id] : [],
-          );
+          const verifyBarrierLookup = await loadActiveBarrierLookupForMatters(ctx, matter ? [matter] : []);
           syncReminderForConfirmedKeyDate({
             keyDate: kd,
             config,
@@ -26794,10 +26800,7 @@ export async function supersedeConfirmedKeyDateRecord(
         const stagedAudit: AuditEntry[] = [];
         let pendingIdx = 0;
 
-        const supersedeBarrierLookup = await loadActiveBarrierLookupForMatters(
-          ctx,
-          matter ? [matter.id] : [],
-        );
+        const supersedeBarrierLookup = await loadActiveBarrierLookupForMatters(ctx, matter ? [matter] : []);
         const { supersededKeyDate, replacementKeyDate } = supersedeConfirmedKeyDate({
           existingKeyDate: existing,
           newKeyDateId,
@@ -27191,10 +27194,7 @@ export async function reassignKeyDateTeamRecord(
         const beforeTaskJsonById = new Map(
           storeTasks.map((t) => [t.id, JSON.stringify(t)]),
         );
-        const reassignBarrierLookup = await loadActiveBarrierLookupForMatters(
-          ctx,
-          matter ? [matter.id] : [],
-        );
+        const reassignBarrierLookup = await loadActiveBarrierLookupForMatters(ctx, matter ? [matter] : []);
         reassignKeyDateTeamAndOwners({
           keyDate: kd,
           tenantId: ctx.tenantId,
@@ -27491,10 +27491,7 @@ export async function acknowledgeKeyDateReminderRecord(
           storeTasks.map((t) => [t.id, JSON.stringify(t)]),
         );
         let pendingTaskIdx = 0;
-        const ackBarrierLookup = await loadActiveBarrierLookupForMatters(
-          ctx,
-          matter ? [matter.id] : [],
-        );
+        const ackBarrierLookup = await loadActiveBarrierLookupForMatters(ctx, matter ? [matter] : []);
         syncReminderForConfirmedKeyDate({
           keyDate: kd,
           config,
@@ -27673,11 +27670,8 @@ export async function executeKeyDateRemindersForTenant(
         context: ctx,
         tokenRolesActorId: options.triggeredById,
       };
-      const kdJobMatterIds = matters.map((m) => m.id);
-      const {
-        activeBarrierMatterIds: activeKdJobBarrierMatterIds,
-        getRecipientBarrierContext: getKdRecipientBarrierCtx,
-      } = await loadActiveBarrierLookupForMatters(ctx, kdJobMatterIds);
+      const { activeBarrierMatterIds: activeKdJobBarrierMatterIds, getRecipientBarrierContext: getKdRecipientBarrierCtx } =
+        await loadActiveBarrierLookupForMatters(ctx, matters);
 
       if (options.triggerSource === 'manual') {
         const actorInTx = resolveActorFromPeopleForKeyDates(
@@ -31643,10 +31637,7 @@ export async function transitionRegisterRecordService(
               includeRestricted: true,
             })
           : null;
-        const hroBarrierLookup = await loadActiveBarrierLookupForMatters(
-          ctx,
-          matterForHroNotif ? [matterForHroNotif.id] : [],
-        );
+        const hroBarrierLookup = await loadActiveBarrierLookupForMatters(ctx, matterForHroNotif ? [matterForHroNotif] : []);
         const complianceRecipients = people.filter((p) => {
           if (
             !p.isEmployee ||
@@ -33917,16 +33908,14 @@ async function assertActorCanAccessEvidenceSubject(params: {
       sourceEnquiryIds: [enq.id],
       sourceQuoteIds: [],
     });
-    const evEnqPersonIds = enq.linkedPersonId ? [enq.linkedPersonId] : [];
-    const evEnqOrgIds = enq.linkedOrganisationId ? [enq.linkedOrganisationId] : [];
-    const evEnqBarrierCtx =
-      refMatters.length > 0 || evEnqPersonIds.length > 0 || evEnqOrgIds.length > 0
-        ? await hydrateViewerBarrierContext(ctx, actor.id, {
-            matterIds: refMatters.map((m) => m.id),
-            personIds: evEnqPersonIds,
-            organisationIds: evEnqOrgIds,
-          })
-        : createEmptyViewerBarrierContext(actor.id, ctx.tenantId);
+    const evEnqBarrierCtx = await hydrateViewerBarrierContextForRecords(
+      ctx,
+      actor.id,
+      {
+        matters: refMatters,
+        enquiries: [enq],
+      },
+    );
     const visibility = buildRecordVisibility({ teams }, actor, {
       people,
       matters: refMatters,
@@ -33999,28 +33988,15 @@ async function assertActorCanAccessEvidenceSubject(params: {
             sourceQuoteIds: [quote.id],
           })
         : [];
-    const evQuotePersonIds = Array.from(
-      new Set(
-        [quote.linkedPersonId, linkedEnq?.linkedPersonId].filter(
-          (id): id is string => Boolean(id),
-        ),
-      ),
+    const evQuoteBarrierCtx = await hydrateViewerBarrierContextForRecords(
+      ctx,
+      actor.id,
+      {
+        matters: refMatters,
+        enquiries: linkedEnq ? [linkedEnq] : [],
+        quotes: [quote],
+      },
     );
-    const evQuoteOrgIds = Array.from(
-      new Set(
-        [quote.linkedOrganisationId, linkedEnq?.linkedOrganisationId].filter(
-          (id): id is string => Boolean(id),
-        ),
-      ),
-    );
-    const evQuoteBarrierCtx =
-      refMatters.length > 0 || evQuotePersonIds.length > 0 || evQuoteOrgIds.length > 0
-        ? await hydrateViewerBarrierContext(ctx, actor.id, {
-            matterIds: refMatters.map((m) => m.id),
-            personIds: evQuotePersonIds,
-            organisationIds: evQuoteOrgIds,
-          })
-        : createEmptyViewerBarrierContext(actor.id, ctx.tenantId);
     const visibility = buildRecordVisibility({ teams }, actor, {
       people,
       matters: refMatters,
@@ -34518,16 +34494,14 @@ export async function executeRegisterRemindersForTenant(
       const typeByKey = new Map(effectiveTypes.map((t) => [t.key, t] as const));
       const matterById = new Map(matters.map((m) => [m.id, m] as const));
       const personById = new Map(people.map((p) => [p.id, p] as const));
-      const regJobMatterIds = matters.map((m) => m.id);
-      const regJobPersonIds = Array.from(
-        new Set(candidates.map((c) => c.personId).filter((id): id is string => Boolean(id))),
-      );
+      const regJobTargetKeys = collectBarrierTargetKeysForRecords({
+        matters,
+        matterIds: matters.map((m) => m.id),
+        personIds: candidates.map((c) => c.personId),
+        organisationIds: candidateOrgIds,
+      });
       const { getRecipientBarrierContext: getRegRecipientBarrierCtx } =
-        await loadActiveBarrierLookupForTargets(ctx, {
-          matterIds: regJobMatterIds,
-          personIds: regJobPersonIds,
-          organisationIds: candidateOrgIds,
-        });
+        await loadActiveBarrierLookupForTargets(ctx, regJobTargetKeys);
       const rbacConfig = await loadEffectiveTenantRbacConfig(ctx, rbacOverride, tenantConfig);
       const permsByPersonId = new Map<string, ResolvedPermissionSet>();
       const getPermsForPerson = (p: Person): ResolvedPermissionSet => {
@@ -35566,13 +35540,15 @@ export async function executeNotificationDigestsForTenant(
           for (const oId of linked.organisationIds) digestOrgIdSet.add(oId);
           for (const dId of linked.documentIds) digestDocumentIdSet.add(dId);
         }
+        const digestTargetKeys = collectBarrierTargetKeysForRecords({
+          matters,
+          matterIds: Array.from(digestMatterIdSet),
+          personIds: Array.from(digestPersonIdSet),
+          organisationIds: Array.from(digestOrgIdSet),
+          documentIds: Array.from(digestDocumentIdSet),
+        });
         const { getRecipientBarrierContext: getDigestRecipientBarrierCtx } =
-          await loadActiveBarrierLookupForTargets(ctx, {
-            matterIds: Array.from(digestMatterIdSet),
-            personIds: Array.from(digestPersonIdSet),
-            organisationIds: Array.from(digestOrgIdSet),
-            documentIds: Array.from(digestDocumentIdSet),
-          });
+          await loadActiveBarrierLookupForTargets(ctx, digestTargetKeys);
 
         const markDigestSentIds: string[] = [];
         let suppressedRevokedCount = 0;

@@ -5,6 +5,7 @@
  * - Bidirectional Department <-> Practice-Area taxonomy synchronisation (P13)
  */
 import {
+  collectBarrierTargetKeysForRecords,
   type InformationBarrierRecord,
   type TenantContext,
   type TenantSqlClient,
@@ -273,10 +274,17 @@ export async function instantiateWorkTypeAutoTasksInTx(params: {
       : (await barrierRepo.listActiveBarriersForMatterIds(ctx, [matter.id])).get(
           matter.id,
         ) ?? []);
+  const autoTaskTargetKeys = collectBarrierTargetKeysForRecords({
+    matters: [matter],
+  });
   const getCandidateBarrierContext = buildPerPersonBarrierContextLookup(
     ctx.tenantId,
     activeBarriers,
-    [matter.id],
+    autoTaskTargetKeys.matterIds,
+    {
+      personIds: autoTaskTargetKeys.personIds,
+      organisationIds: autoTaskTargetKeys.organisationIds,
+    },
   );
 
   const existingKeys = new Set<string>();

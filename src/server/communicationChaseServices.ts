@@ -32,6 +32,7 @@ import {
   type RbacConfiguration,
 } from './rbacRuntime';
 import {
+  collectBarrierTargetKeysForRecords,
   formatMinorUnitsGbp,
   poundsToMinorUnits,
   resolveChasingConfiguration,
@@ -564,10 +565,17 @@ const ENGAGEMENT_LETTER_CHASE_ADAPTER: CommunicationChaseAdapter<Matter> = {
         ctx,
         [matter.id],
       );
+    const chaseTargetKeys = collectBarrierTargetKeysForRecords({
+      matters: [matter],
+    });
     const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
       ctx.tenantId,
       activeBarriersMap,
-      [matter.id],
+      chaseTargetKeys.matterIds,
+      {
+        personIds: chaseTargetKeys.personIds,
+        organisationIds: chaseTargetKeys.organisationIds,
+      },
     );
     return {
       orderedPersonIds,
@@ -973,10 +981,17 @@ const MONEY_ON_ACCOUNT_CHASE_ADAPTER: CommunicationChaseAdapter<MoneyOnAccountCh
         ctx,
         [matter.id],
       );
+    const chaseTargetKeys = collectBarrierTargetKeysForRecords({
+      matters: [matter],
+    });
     const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
       ctx.tenantId,
       activeBarriersMap,
-      [matter.id],
+      chaseTargetKeys.matterIds,
+      {
+        personIds: chaseTargetKeys.personIds,
+        organisationIds: chaseTargetKeys.organisationIds,
+      },
     );
 
     return {

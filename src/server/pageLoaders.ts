@@ -121,6 +121,7 @@ import {
 } from './rbacRuntime';
 import {
   getBarriersManagementBootstrapForActor,
+  hydrateViewerBarrierContextForRecords,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
   sanitizePartyDuplicateRefsForViewer,
   splitPartiesByBarrierVisibility,
@@ -2868,12 +2869,11 @@ export async function loadMatterDetailPageData(
       toClientPriorMatterSummary(m, { canViewCdd: canViewClientCdd }),
     );
 
-    const draftBarrierCtx =
-      await getInformationBarrierRepository().listBarrierContextForTargets(
-        ctx,
-        currentUserId,
-        { matterIds: [matter.id] },
-      );
+    const draftBarrierCtx = await hydrateViewerBarrierContextForRecords(
+      ctx,
+      currentUserId,
+      { matters: [matter] },
+    );
 
     return {
       kind: 'form',
@@ -3432,11 +3432,9 @@ export async function loadMatterFormPageData(
     ) ?? null;
 
   const existingBarrierCtx = existingMatter
-    ? await getInformationBarrierRepository().listBarrierContextForTargets(
-        ctx,
-        currentUserId,
-        { matterIds: [existingMatter.id] },
-      )
+    ? await hydrateViewerBarrierContextForRecords(ctx, currentUserId, {
+        matters: [existingMatter],
+      })
     : null;
   const canSignOffCosts =
     existingMatter && existingBarrierCtx

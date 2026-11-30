@@ -1,4 +1,9 @@
-import type { RbacConfiguration, ViewerBarrierContext } from '@platform/core';
+import type {
+  DocumentLinkRecord,
+  GeneratedDocumentRecord,
+  RbacConfiguration,
+  ViewerBarrierContext,
+} from '@platform/core';
 import {
   canPersonAccessBarrierTarget,
   canPersonAccessMatter,
@@ -9,6 +14,7 @@ export interface RecordVisibility {
   canViewMatter: (matter: Matter) => boolean;
   canViewEnquiry: (enquiry: Enquiry) => boolean;
   canViewQuote: (quote: Quote) => boolean;
+  canViewDocument: (documentId: string) => boolean;
   canViewTask: (task: Task) => boolean;
   hiddenMatterIds: ReadonlySet<string>;
   hiddenMatterSourceEnquiryIds: ReadonlySet<string>;
@@ -18,6 +24,21 @@ export interface RecordVisibility {
 }
 
 export const EMPTY_HIDDEN_KEY_DATE_IDS: ReadonlySet<string> = new Set<string>();
+
+export type VisibilityDocumentRecord = Pick<
+  GeneratedDocumentRecord,
+  | 'id'
+  | 'primaryMatterId'
+  | 'primaryEnquiryId'
+  | 'primaryClientId'
+  | 'recipientPartyId'
+  | 'isDeleted'
+>;
+
+export type VisibilityDocumentLinkRecord = Pick<
+  DocumentLinkRecord,
+  'documentId' | 'entityType' | 'entityId'
+>;
 
 export function buildRecordVisibility(
   store: { teams?: readonly Team[] } | null | undefined,
@@ -31,6 +52,8 @@ export function buildRecordVisibility(
     matters?: readonly Matter[];
     enquiries?: readonly Enquiry[];
     quotes?: readonly Quote[];
+    documents?: readonly VisibilityDocumentRecord[];
+    documentLinks?: readonly VisibilityDocumentLinkRecord[];
     rbacConfig?: RbacConfiguration;
   },
 ): RecordVisibility {
@@ -40,6 +63,20 @@ export function buildRecordVisibility(
   const allMatters = opts.matters ?? [];
   const allEnquiries = opts.enquiries ?? [];
   const allQuotes = opts.quotes ?? [];
+  const matterById = new Map<string, Matter>(allMatters.map((m) => [m.id, m]));
+  const enquiryById = new Map<string, Enquiry>(allEnquiries.map((e) => [e.id, e]));
+  const docById = new Map<string, VisibilityDocumentRecord>(
+    (opts.documents ?? []).map((d) => [d.id, d]),
+  );
+  const docLinksByDocId = new Map<string, VisibilityDocumentLinkRecord[]>();
+  for (const link of opts.documentLinks ?? []) {
+    const bucket = docLinksByDocId.get(link.documentId);
+    if (bucket) {
+      bucket.push(link);
+    } else {
+      docLinksByDocId.set(link.documentId, [link]);
+    }
+  }
   const canViewMatter = (m: Matter): boolean =>
     Boolean(userId) &&
     canPersonAccessMatter(
@@ -148,6 +185,88 @@ export function buildRecordVisibility(
 
   const { hiddenMatterKeyDateIds } = opts;
 
+  const canViewDocument = (documentId: string): boolean => {
+    const cleanDocId = typeof documentId === 'string' ? documentId.trim() : '';
+    if (!userId || !cleanDocId) return false;
+    if (
+      !canPersonAccessBarrierTarget(
+        'document',
+        cleanDocId,
+        userId,
+        opts.barrierContext,
+      )
+    ) {
+      return false;
+    }
+    const doc = docById.get(cleanDocId);
+    if (!doc || doc.isDeleted) {
+      return false;
+    }
+    if (
+      doc.primaryMatterId &&
+      (!matterById.has(doc.primaryMatterId) ||
+        hiddenMatterIds.has(doc.primaryMatterId))
+    ) {
+      return false;
+    }
+    if (
+      doc.primaryEnquiryId &&
+      (!enquiryById.has(doc.primaryEnquiryId) ||
+        hiddenEnquiryIds.has(doc.primaryEnquiryId))
+    ) {
+      return false;
+    }
+    const canViewUntypedClientId = (clientId: string | null | undefined): boolean => {
+      const cleanClientId = typeof clientId === 'string' ? clientId.trim() : '';
+      if (!cleanClientId) return true;
+      return (
+        canPersonAccessBarrierTarget(
+          'person',
+          cleanClientId,
+          userId,
+          opts.barrierContext,
+        ) &&
+        canPersonAccessBarrierTarget(
+          'organisation',
+          cleanClientId,
+          userId,
+          opts.barrierContext,
+        )
+      );
+    };
+    if (
+      !canViewUntypedClientId(doc.primaryClientId) ||
+      !canViewUntypedClientId(doc.recipientPartyId)
+    ) {
+      return false;
+    }
+    for (const link of docLinksByDocId.get(cleanDocId) ?? []) {
+      if (link.entityType === 'matter') {
+        if (!matterById.has(link.entityId) || hiddenMatterIds.has(link.entityId)) {
+          return false;
+        }
+      } else if (link.entityType === 'enquiry') {
+        if (
+          !enquiryById.has(link.entityId) ||
+          hiddenEnquiryIds.has(link.entityId)
+        ) {
+          return false;
+        }
+      } else if (
+        (link.entityType === 'person' || link.entityType === 'organisation') &&
+        !canPersonAccessBarrierTarget(
+          link.entityType,
+          link.entityId,
+          userId,
+          opts.barrierContext,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const canViewTask = (t: Task): boolean => {
     if (!userId) return false;
     if (t.linkedKeyDateId && hiddenMatterKeyDateIds.has(t.linkedKeyDateId)) {
@@ -173,12 +292,7 @@ export function buildRecordVisibility(
             opts.barrierContext,
           )) ||
         ((lr as { recordType: string }).recordType === 'document' &&
-          !canPersonAccessBarrierTarget(
-            'document',
-            lr.recordId,
-            userId,
-            opts.barrierContext,
-          )) ||
+          !canViewDocument(lr.recordId)) ||
         ((lr as { recordType: string }).recordType === 'key_date' &&
           hiddenMatterKeyDateIds.has(lr.recordId)),
     );
@@ -189,6 +303,7 @@ export function buildRecordVisibility(
     canViewMatter,
     canViewEnquiry,
     canViewQuote,
+    canViewDocument,
     canViewTask,
     hiddenMatterIds,
     hiddenMatterSourceEnquiryIds,

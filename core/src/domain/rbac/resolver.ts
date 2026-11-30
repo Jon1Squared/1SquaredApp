@@ -34,7 +34,6 @@ import {
   evaluateMatterBarrierAccess,
   evaluateTargetBarrierAccess,
   isViewerNamedMatterParticipant,
-  toBarrierTargetKey,
   type ViewerBarrierContext,
 } from './barriers';
 
@@ -671,17 +670,14 @@ export function canAccessMatter(
             ? ['person']
             : ['person', 'organisation'];
       for (const clientType of clientTypesToCheck) {
-        const key = toBarrierTargetKey(clientType, cleanClientId);
-        if (barrierContext.coveredTargetKeys.has(key)) {
-          const clientEval = evaluateTargetBarrierAccess(
-            barrierContext,
-            clientType,
-            cleanClientId,
-            resolved.actorUserId,
-          );
-          if (clientEval.hasActiveBarrier && !clientEval.allowed) {
-            return false;
-          }
+        const clientEval = evaluateTargetBarrierAccess(
+          barrierContext,
+          clientType,
+          cleanClientId,
+          resolved.actorUserId,
+        );
+        if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+          return false;
         }
       }
     }
@@ -690,17 +686,14 @@ export function canAccessMatter(
         const cleanAddId = typeof rawAddId === 'string' ? rawAddId.trim() : '';
         if (!cleanAddId) continue;
         for (const clientType of ['person', 'organisation'] as const) {
-          const key = toBarrierTargetKey(clientType, cleanAddId);
-          if (barrierContext.coveredTargetKeys.has(key)) {
-            const clientEval = evaluateTargetBarrierAccess(
-              barrierContext,
-              clientType,
-              cleanAddId,
-              resolved.actorUserId,
-            );
-            if (clientEval.hasActiveBarrier && !clientEval.allowed) {
-              return false;
-            }
+          const clientEval = evaluateTargetBarrierAccess(
+            barrierContext,
+            clientType,
+            cleanAddId,
+            resolved.actorUserId,
+          );
+          if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+            return false;
           }
         }
       }

@@ -28,7 +28,6 @@ import {
   evaluateTargetBarrierAccess,
   resolveAuthoritativeRoles,
   resolvePermissions,
-  toBarrierTargetKey,
   type ViewerBarrierContext,
 } from '../rbac/index';
 
@@ -278,7 +277,7 @@ export function canActorAccessMatterRecord(
   );
 }
 
-function isCoveredClientOrUntypedIdBlocked(
+function isClientOrUntypedIdBlocked(
   barrierContext: ViewerBarrierContext,
   actorId: string,
   targetId: string | null | undefined,
@@ -287,17 +286,14 @@ function isCoveredClientOrUntypedIdBlocked(
   const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
   if (!cleanId || barrierContext.isSystemNoBarriers) return false;
   for (const targetType of knownTypes) {
-    const key = toBarrierTargetKey(targetType, cleanId);
-    if (barrierContext.coveredTargetKeys.has(key)) {
-      const ev = evaluateTargetBarrierAccess(
-        barrierContext,
-        targetType,
-        cleanId,
-        actorId,
-      );
-      if (ev.hasActiveBarrier && !ev.allowed) {
-        return true;
-      }
+    const ev = evaluateTargetBarrierAccess(
+      barrierContext,
+      targetType,
+      cleanId,
+      actorId,
+    );
+    if (ev.hasActiveBarrier && !ev.allowed) {
+      return true;
     }
   }
   return false;
@@ -345,13 +341,7 @@ export function canActorAccessGeneratedDocument(
 
   if (!barrierContext.isSystemNoBarriers) {
     const docId = typeof document.id === 'string' ? document.id.trim() : '';
-    if (
-      docId &&
-      (barrierContext.coveredTargetKeys.has(
-        toBarrierTargetKey('document', docId),
-      ) ||
-        barrierContext.coveredTargetKeys.size === 0)
-    ) {
+    if (docId) {
       const docEval = evaluateTargetBarrierAccess(
         barrierContext,
         'document',
@@ -364,13 +354,13 @@ export function canActorAccessGeneratedDocument(
     }
 
     if (
-      isCoveredClientOrUntypedIdBlocked(
+      isClientOrUntypedIdBlocked(
         barrierContext,
         actor.id,
         document.primaryClientId,
         ['person', 'organisation'],
       ) ||
-      isCoveredClientOrUntypedIdBlocked(
+      isClientOrUntypedIdBlocked(
         barrierContext,
         actor.id,
         document.recipientPartyId,
@@ -383,32 +373,26 @@ export function canActorAccessGeneratedDocument(
     for (const linkedClient of options?.linkedClients ?? []) {
       const cleanId = linkedClient.entityId?.trim() ?? '';
       if (!cleanId) continue;
-      if (
-        barrierContext.coveredTargetKeys.has(
-          toBarrierTargetKey(linkedClient.entityType, cleanId),
-        )
-      ) {
-        const ev = evaluateTargetBarrierAccess(
-          barrierContext,
-          linkedClient.entityType,
-          cleanId,
-          actor.id,
-        );
-        if (ev.hasActiveBarrier && !ev.allowed) {
-          return false;
-        }
+      const ev = evaluateTargetBarrierAccess(
+        barrierContext,
+        linkedClient.entityType,
+        cleanId,
+        actor.id,
+      );
+      if (ev.hasActiveBarrier && !ev.allowed) {
+        return false;
       }
     }
 
     for (const enq of options?.linkedEnquiries ?? []) {
       if (
-        isCoveredClientOrUntypedIdBlocked(
+        isClientOrUntypedIdBlocked(
           barrierContext,
           actor.id,
           enq.linkedPersonId,
           ['person'],
         ) ||
-        isCoveredClientOrUntypedIdBlocked(
+        isClientOrUntypedIdBlocked(
           barrierContext,
           actor.id,
           enq.linkedOrganisationId,
