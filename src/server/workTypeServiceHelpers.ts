@@ -5,8 +5,6 @@
  * - Bidirectional Department <-> Practice-Area taxonomy synchronisation (P13)
  */
 import {
-  createViewerBarrierContextInternal,
-  evaluateBarriersListForViewer,
   type InformationBarrierRecord,
   type TenantContext,
   type TenantSqlClient,
@@ -16,6 +14,7 @@ import {
   type WorkTypeAutoTaskTrigger,
   type WorkTypesConfiguration,
 } from '@platform/core';
+import { buildPerPersonBarrierContextLookup } from './informationBarrierServices';
 import { getInformationBarrierRepository } from '@/platform/tenantRuntime';
 import type {
   AuditEntry,
@@ -274,22 +273,11 @@ export async function instantiateWorkTypeAutoTasksInTx(params: {
       : (await barrierRepo.listActiveBarriersForMatterIds(ctx, [matter.id])).get(
           matter.id,
         ) ?? []);
-  const getCandidateBarrierContext = (
-    candidatePersonId: string,
-  ): ViewerBarrierContext =>
-    createViewerBarrierContextInternal({
-      tenantId: ctx.tenantId,
-      viewerId: candidatePersonId,
-      coveredTargetKeys: [`matter:${matter.id}`],
-      evaluations: [
-        evaluateBarriersListForViewer(
-          'matter',
-          matter.id,
-          candidatePersonId,
-          activeBarriers,
-        ),
-      ],
-    });
+  const getCandidateBarrierContext = buildPerPersonBarrierContextLookup(
+    ctx.tenantId,
+    activeBarriers,
+    [matter.id],
+  );
 
   const existingKeys = new Set<string>();
   for (const task of existingTasks) {

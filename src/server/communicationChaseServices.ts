@@ -32,16 +32,14 @@ import {
   type RbacConfiguration,
 } from './rbacRuntime';
 import {
-  createViewerBarrierContextInternal,
-  evaluateBarriersListForViewer,
   formatMinorUnitsGbp,
   poundsToMinorUnits,
   resolveChasingConfiguration,
   sumMinorUnits,
   validateChasingConfig,
   validateChasingRuleSchedule,
-  type ViewerBarrierContext,
 } from '@platform/core';
+import { buildPerPersonBarrierContextLookup } from './informationBarrierServices';
 import type {
   ChasingConfiguration,
   ChasingRuleConfig,
@@ -566,23 +564,11 @@ const ENGAGEMENT_LETTER_CHASE_ADAPTER: CommunicationChaseAdapter<Matter> = {
         ctx,
         [matter.id],
       );
-    const activeBarriers = activeBarriersMap.get(matter.id) ?? [];
-    const buildCandidateBarrierContext = (
-      candidateId: string,
-    ): ViewerBarrierContext =>
-      createViewerBarrierContextInternal({
-        tenantId: ctx.tenantId,
-        viewerId: candidateId,
-        coveredTargetKeys: [`matter:${matter.id}`],
-        evaluations: [
-          evaluateBarriersListForViewer(
-            'matter',
-            matter.id,
-            candidateId,
-            activeBarriers,
-          ),
-        ],
-      });
+    const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
+      ctx.tenantId,
+      activeBarriersMap,
+      [matter.id],
+    );
     return {
       orderedPersonIds,
       canPersonAccessSubject: (candidate) =>
@@ -987,23 +973,11 @@ const MONEY_ON_ACCOUNT_CHASE_ADAPTER: CommunicationChaseAdapter<MoneyOnAccountCh
         ctx,
         [matter.id],
       );
-    const activeBarriers = activeBarriersMap.get(matter.id) ?? [];
-    const buildCandidateBarrierContext = (
-      candidateId: string,
-    ): ViewerBarrierContext =>
-      createViewerBarrierContextInternal({
-        tenantId: ctx.tenantId,
-        viewerId: candidateId,
-        coveredTargetKeys: [`matter:${matter.id}`],
-        evaluations: [
-          evaluateBarriersListForViewer(
-            'matter',
-            matter.id,
-            candidateId,
-            activeBarriers,
-          ),
-        ],
-      });
+    const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
+      ctx.tenantId,
+      activeBarriersMap,
+      [matter.id],
+    );
 
     return {
       orderedPersonIds,

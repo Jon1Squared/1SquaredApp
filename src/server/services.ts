@@ -399,7 +399,6 @@ import {
   CLIENT_CARE_DOCUMENT_TYPE,
   createDefaultFirmFeeArrangementCaps,
   createRegisterDomainError,
-  createViewerBarrierContextInternal,
   evaluateBarriersListForViewer,
   evaluateMatterBarrierAccess,
   isViewerNamedMatterParticipant,
@@ -6286,22 +6285,14 @@ async function syncHighRiskOpeningForMatterInTx(params: {
           )
         ).get(matter.id) ?? []
       : [];
+  const getPartnerBarrierCtx = buildPerPersonBarrierContextLookup(
+    ctx.tenantId,
+    partnerMatterBarriers,
+    [matter.id],
+  );
   const firstPartnerTarget = partnerCandidates.find((pid) => {
     const p = people.find((x) => x.id === pid);
     if (!p) return false;
-    const pBarrierCtx = createViewerBarrierContextInternal({
-      tenantId: ctx.tenantId,
-      viewerId: p.id,
-      coveredTargetKeys: [`matter:${matter.id}`],
-      evaluations: [
-        evaluateBarriersListForViewer(
-          'matter',
-          matter.id,
-          p.id,
-          partnerMatterBarriers,
-        ),
-      ],
-    });
     return canPersonAccessMatter(
       matter,
       p.id,
@@ -6311,7 +6302,7 @@ async function syncHighRiskOpeningForMatterInTx(params: {
         teams,
         config: { rbac: rbacConfig },
       },
-      pBarrierCtx,
+      getPartnerBarrierCtx(p.id),
     );
   });
   if (firstPartnerTarget) {

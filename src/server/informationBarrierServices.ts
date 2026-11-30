@@ -2220,12 +2220,7 @@ export function createEmptyViewerBarrierContext(
   viewerId: string,
   tenantId = '',
 ): ViewerBarrierContext {
-  return createViewerBarrierContextInternal({
-    tenantId,
-    viewerId: viewerId.trim(),
-    coveredTargetKeys: [],
-    evaluations: [],
-  });
+  return buildPerPersonBarrierContextLookup(tenantId, [], [])(viewerId);
 }
 
 /**

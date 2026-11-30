@@ -157,7 +157,8 @@ export function toBarrierTargetKey(
 }
 
 /**
- * Internal constructor reserved for `TenantInformationBarrierRepository` (and controlled unit tests).
+ * Internal constructor reserved for `TenantInformationBarrierRepository` and
+ * `buildPerPersonBarrierContextLookup` (and controlled unit tests).
  * Do NOT export from `@platform/core-api`.
  */
 export function createViewerBarrierContextInternal(params: {
@@ -165,7 +166,6 @@ export function createViewerBarrierContextInternal(params: {
   readonly viewerId: string;
   readonly coveredTargetKeys?: ReadonlySet<string> | readonly string[];
   readonly evaluations?: readonly ViewerTargetBarrierEvaluation[];
-  readonly isSystemNoBarriers?: boolean;
 }): ViewerBarrierContext {
   const coveredSet: Set<string> =
     params.coveredTargetKeys instanceof Set
@@ -180,7 +180,7 @@ export function createViewerBarrierContextInternal(params: {
   return Object.freeze({
     tenantId: params.tenantId,
     viewerId: params.viewerId,
-    isSystemNoBarriers: params.isSystemNoBarriers === true,
+    isSystemNoBarriers: false,
     coveredTargetKeys: coveredSet,
     evaluationsByTargetKey: map,
   }) as unknown as ViewerBarrierContext;
@@ -191,14 +191,13 @@ export function createViewerBarrierContextInternal(params: {
  * (`noBarriersSystemContextGuard.test.ts`, `R884`). Never use on paths that return records
  * or send notifications to users.
  */
-export const NO_BARRIERS_SYSTEM_CONTEXT: ViewerBarrierContext =
-  createViewerBarrierContextInternal({
-    tenantId: '__system__',
-    viewerId: '__system__',
-    coveredTargetKeys: [],
-    evaluations: [],
-    isSystemNoBarriers: true,
-  });
+export const NO_BARRIERS_SYSTEM_CONTEXT: ViewerBarrierContext = Object.freeze({
+  tenantId: '__system__',
+  viewerId: '__system__',
+  isSystemNoBarriers: true,
+  coveredTargetKeys: new Set<string>(),
+  evaluationsByTargetKey: new Map<string, ViewerTargetBarrierEvaluation>(),
+}) as unknown as ViewerBarrierContext;
 
 export interface TargetBarrierAccessResult {
   readonly hasActiveBarrier: boolean;
