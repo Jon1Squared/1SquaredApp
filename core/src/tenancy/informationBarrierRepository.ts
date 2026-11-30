@@ -954,6 +954,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
            FROM public.people
           WHERE tenant_id = $1
             AND id = ANY($2::text[])
+            AND is_employee = TRUE
             AND merged_into_id IS NULL
           FOR SHARE`,
         [ctx.tenantId, distinctPeople],
@@ -964,7 +965,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       if (pplRes.rows.length !== distinctPeople.length) {
         throw makeCodedError(
           BARRIER_PRINCIPAL_INVALID_CODE,
-          'One or more specified principals or actors do not exist in this tenant.',
+          'One or more specified principals or actors are not active firm employees in this tenant.',
         );
       }
     }

@@ -22,13 +22,13 @@ Information barriers (also known as ethical walls) restrict access to confidenti
 
 Barrier names, compliance reasons, and lift reasons are visible to authorised reviewers on the **Information barriers** screen and in barrier history. **Never enter client names, opposing party names, or sensitive factual details** in a barrier name or reason — use neutral internal reference descriptions (for example, *Project Harbour conflict screen* or *Corporate conflict separation 2026-11*).
 
-Historical ethical walls migrated from earlier matters appear as active barriers with the approver shown as **Migrated, no approver recorded** until an authorised reviewer records an approver when updating the barrier.
+Historical ethical walls migrated from earlier matters appear as active barriers with the approver shown as **Migrated, no approver recorded** until an authorised reviewer records an approver when updating the barrier. If a migrated ethical wall has no resolvable employees on its allow-list, the matter stays hidden from everyone until Risk & Compliance adds authorised colleagues to the barrier.
 
 ## 3. How allow-lists, explicit denials, and oversight work
 
 Unlike standard employee or staff matters (where senior oversight staff can still inspect the matter when needed), **an active information barrier overrides senior oversight completely**:
 
-1. **Strict allow-list:** Anyone who is not on an active barrier's allow-list is excluded from the matter everywhere in 1Squared — including Fee Earners, Partners, Finance staff, System Administrators, and even Risk & Compliance officers or Managing Partners who were left off the allow-list.
+1. **Strict allow-list:** Only active firm employees can be named on an allow-list or deny-list, and anyone who is not on an active barrier's allow-list is excluded from the matter everywhere in 1Squared — including Fee Earners, Partners, Finance staff, System Administrators, and even Risk & Compliance officers or Managing Partners who were left off the allow-list.
 2. **Explicit deny always wins:** Adding a colleague to the explicit **Deny-list** blocks them everywhere, overriding any allow entry — even if another overlapping barrier on the same matter allows them, and even if they are a Managing Partner or Risk & Compliance officer.
 3. **No self-denial:** You cannot add yourself to the explicit deny-list of a barrier you are creating or editing.
 4. **Masked targets for unallowed reviewers:** If a Risk & Compliance officer or Managing Partner is not on a barrier's allow-list (and is not explicitly denied), they can still see the barrier record on **Information barriers**, with the protected matter displayed as **Restricted target — outside your allow-list**. If they are explicitly denied on that barrier, the barrier itself is hidden from them.

@@ -687,6 +687,7 @@ export function mapConflictBarrierError(err: unknown): {
 
 function validateAndNormalisePrincipals(
   principals: readonly InformationBarrierPrincipalInput[],
+  people?: readonly Person[],
 ): InformationBarrierPrincipalInput[] {
   if (!Array.isArray(principals)) {
     throw makeCodedBarrierError(
@@ -695,6 +696,9 @@ function validateAndNormalisePrincipals(
       400,
     );
   }
+  const peopleById = people
+    ? new Map(people.map((person) => [person.id, person]))
+    : null;
   const effectsByPerson = new Map<string, InformationBarrierPrincipalInput>();
   for (const p of principals) {
     const cleanPersonId = typeof p?.personId === 'string' ? p.personId.trim() : '';
@@ -711,6 +715,16 @@ function validateAndNormalisePrincipals(
         `Invalid principal effect for "${cleanPersonId}".`,
         400,
       );
+    }
+    if (peopleById) {
+      const person = peopleById.get(cleanPersonId);
+      if (!person || person.mergedIntoId || !person.isEmployee) {
+        throw makeCodedBarrierError(
+          'BARRIER_PRINCIPAL_INVALID',
+          `Principal "${cleanPersonId}" must be an active firm employee.`,
+          400,
+        );
+      }
     }
     const prev = effectsByPerson.get(cleanPersonId);
     if (prev && prev.effect !== p.effect) {
@@ -1302,7 +1316,10 @@ export async function createInformationBarrierRecord(
     }
 
     const targets = validateMatterOnlyBarrierTargets(input.targets);
-    const principals = validateAndNormalisePrincipals(input.principals);
+    const principals = validateAndNormalisePrincipals(
+      input.principals,
+      actorCtx.people,
+    );
     const approverId = validateApproverIdOrThrow(
       input.approvedByPersonId ?? '',
       actorCtx.people,
@@ -1414,7 +1431,10 @@ export async function updateInformationBarrierRecord(
     }
 
     const targets = validateMatterOnlyBarrierTargets(input.targets);
-    const principals = validateAndNormalisePrincipals(input.principals);
+    const principals = validateAndNormalisePrincipals(
+      input.principals,
+      actorCtx.people,
+    );
     const cleanName = (input.name ?? '').trim();
     const cleanReason = (input.reason ?? '').trim();
     if (!cleanName || !cleanReason) {
@@ -1696,18 +1716,21 @@ export async function createOrSyncConflictInformationBarrierInTx(
     input.name?.trim() ||
     `Conflict barrier (${input.sourceConflictMatchId.slice(-8)})`;
 
-  const principals = validateAndNormalisePrincipals([
-    ...input.allowPersonIds.map((personId) => ({
-      personId,
-      effect: 'allow' as const,
-      note: 'Conflict decision allow-list',
-    })),
-    ...(input.denyPersonIds ?? []).map((personId) => ({
-      personId,
-      effect: 'deny' as const,
-      note: 'Conflict decision deny-list',
-    })),
-  ]);
+  const principals = validateAndNormalisePrincipals(
+    [
+      ...input.allowPersonIds.map((personId) => ({
+        personId,
+        effect: 'allow' as const,
+        note: 'Conflict decision allow-list',
+      })),
+      ...(input.denyPersonIds ?? []).map((personId) => ({
+        personId,
+        effect: 'deny' as const,
+        note: 'Conflict decision deny-list',
+      })),
+    ],
+    input.people,
+  );
 
   const repo = getInformationBarrierRepository();
   const existing = await repo.listActiveBarriersForConflictMatchInTx(

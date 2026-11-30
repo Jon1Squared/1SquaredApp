@@ -4328,4 +4328,136 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
     expect(cancelledPending?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
     expect(await barrierRepo.countActiveBarriers(ctx)).toBeGreaterThanOrEqual(2);
   });
+
+  it('r910_rejects_non_employee_client_contact_principals_on_create_update_and_repo', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx = testTenantCtx('P-000003');
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = new TenantPartyRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    const template = createSeedStore().people.find((p) => !p.isEmployee) ?? createSeedStore().people[0]!;
+    const clientContactId = 'P-R910-CONTACT';
+    await partyRepo.putPerson(ctx, {
+      ...template,
+      id: clientContactId,
+      firstName: 'Reginald',
+      middleNames: '',
+      surname: 'Contact',
+      preferredName: '',
+      emails: [
+        {
+          id: 'em-r910-contact',
+          address: 'reginald.contact@client-r910.example',
+          typeId: null,
+          isPrimary: true,
+        },
+      ],
+      isEmployee: false,
+      employeeRoleId: null,
+      departmentId: null,
+      roles: [],
+      employment: null,
+      entraObjectId: null,
+      mergedIntoId: null,
+      createdById: 'P-000003',
+      updatedById: 'P-000003',
+    });
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const draft = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R910 Non-Employee Principal Rejection Matter',
+            responsiblePartnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const matterId = draft.matter!.id;
+
+        for (const effect of ['allow', 'deny'] as const) {
+          const createRes = await createInformationBarrierAction({
+            name: `R910 Contact ${effect}`,
+            reason: 'Must reject client contacts as barrier principals',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: matterId }],
+            principals: [
+              { personId: 'P-000003', effect: 'allow' },
+              { personId: clientContactId, effect },
+            ],
+          });
+          expect(createRes).toMatchObject({
+            ok: false,
+            code: 'BARRIER_PRINCIPAL_INVALID',
+          });
+        }
+
+        const validCreated = await createInformationBarrierAction({
+          name: 'R910 Valid Barrier',
+          reason: 'Baseline valid employee-only barrier',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: matterId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect(validCreated).toMatchObject({ ok: true });
+        if (!('ok' in validCreated) || !validCreated.ok) return;
+
+        for (const effect of ['allow', 'deny'] as const) {
+          const updateRes = await updateInformationBarrierAction({
+            barrierId: validCreated.barrier.id,
+            expectedRowVersion: validCreated.barrier.rowVersion,
+            name: 'R910 Valid Barrier',
+            reason: 'Updated reason must still reject client contacts',
+            targets: [{ targetType: 'matter', targetId: matterId }],
+            principals: [
+              { personId: 'P-000003', effect: 'allow' },
+              { personId: clientContactId, effect },
+            ],
+          });
+          expect(updateRes).toMatchObject({
+            ok: false,
+            code: 'BARRIER_PRINCIPAL_INVALID',
+          });
+        }
+
+        // Repository layer also rejects non-employee principals even if called directly.
+        await expect(
+          barrierRepo.withTenantTransaction(ctx, (tx) =>
+            barrierRepo.createBarrierInTx(tx, ctx, {
+              name: 'Direct Repo Contact Reject',
+              reason: 'Direct repo employee guard',
+              sourceKind: 'manual',
+              approvedByPersonId: 'P-000038',
+              createdByPersonId: 'P-000003',
+              targets: [{ targetType: 'matter', targetId: matterId }],
+              principals: [
+                { personId: 'P-000003', effect: 'allow' },
+                { personId: clientContactId, effect: 'allow' },
+              ],
+            }),
+          ),
+        ).rejects.toMatchObject({ code: BARRIER_PRINCIPAL_INVALID_CODE });
+
+        await expect(
+          barrierRepo.withTenantTransaction(ctx, (tx) =>
+            barrierRepo.updateBarrierInTx(tx, ctx, {
+              barrierId: validCreated.barrier.id,
+              expectedRowVersion: validCreated.barrier.rowVersion,
+              name: 'Direct Repo Contact Reject Update',
+              reason: 'Direct repo update guard',
+              updatedByPersonId: 'P-000003',
+              targets: [{ targetType: 'matter', targetId: matterId }],
+              principals: [
+                { personId: 'P-000003', effect: 'allow' },
+                { personId: clientContactId, effect: 'deny' },
+              ],
+            }),
+          ),
+        ).rejects.toMatchObject({ code: BARRIER_PRINCIPAL_INVALID_CODE });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
 });
