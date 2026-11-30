@@ -68,8 +68,10 @@ import {
   BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE,
   MIGRATED_NO_APPROVER_LABEL,
   SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
+  authorizeAndValidateConflictBarrierWrites,
   createInformationBarrierRecord,
   getActiveInformationBarrierCountForAdmin,
+  liftInformationBarrierForMatterRecord,
   listAuditEntriesForRecord,
   listFirmAuditEntriesPage,
 } from '@/server/informationBarrierServices';
@@ -102,7 +104,9 @@ import {
   liftInformationBarrierAction,
   liftMatterRestrictionAction,
   listInformationBarriersAction,
+  saveMatterAction,
   updateInformationBarrierAction,
+  updateMatterConflictRecordAction,
 } from '@/app/actions';
 
 const BASE_LOW_RISK_ANSWERS: Record<string, string> = {
@@ -2986,5 +2990,569 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
     expect(batchIndexedExecMs).toBeLessThan(500);
     expect(listNodes.some((n) => n.includes('Index'))).toBe(true);
     expect(batchIndexedNodes.some((n) => n.includes('Index'))).toBe(true);
+  });
+
+  it('conflict_decision_barrier_refused_for_admin_with_risk_view', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const partyRepo = new TenantPartyRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const sysCtx = testTenantCtx('P-000003');
+
+    let targetMatterId = '';
+    let existingMatterObj: Matter | null = null;
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R905 Admin Conflict Barrier Test Matter',
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        expect(res.errors).toBeUndefined();
+        targetMatterId = res.matter!.id;
+        existingMatterObj = res.matter!;
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const huwBefore = await partyRepo.getPersonById<Person>(sysCtx, 'P-000004');
+    expect(huwBefore).not.toBeNull();
+    await partyRepo.putPerson(sysCtx, {
+      ...huwBefore!,
+      employeeRoleId: 'employee_role.system_administrator',
+      roles: ['admin'],
+    });
+
+    const buildConflictPayload = (
+      conditionType: 'information_barrier' | 'consent_obtained',
+    ): ConflictCheckRecordInput => ({
+      status: 'Referred',
+      outcomeLabel: 'Approved with conditions',
+      declarationConfirmed: true,
+      reviewerMessage: `Conflict review condition: ${conditionType}`,
+      lastRunAtDisplay: null,
+      lastRunById: null,
+      lastRunByName: null,
+      parties: [
+        {
+          id: 'party-r905-1',
+          name: existingMatterObj!.clientId,
+          role: 'Client',
+          entityType: 'organisation',
+          linkedRecordId: existingMatterObj!.clientId,
+        },
+      ],
+      matches: [
+        {
+          id: 'MCH-R905-ADMIN',
+          partyId: 'party-r905-1',
+          partyName: 'Client Co',
+          matchedRecordId: 'M-000001',
+          matchedRecordName: 'Other Matter',
+          matchedRecordType: 'matter',
+          strength: 'Exact',
+          whereFound: 'matter clients',
+          matterId: 'M-000001',
+          matterNumber: 'MAT-0001',
+          responsiblePartnerId: 'P-000001',
+          responsiblePartnerName: 'Rhian Morgan',
+          dateLabel: '01/11/2026',
+          disposition: 'potential_conflict',
+          note: 'R905 match',
+          reviewerDecision: 'approve_with_conditions',
+          reviewerConditionType: conditionType,
+          ...(conditionType === 'information_barrier'
+            ? {
+                barrierName: 'Admin Escalation Barrier Attempt',
+                barrierApprovedByPersonId: 'P-000038',
+                barrierAllowPersonIds: ['P-000004'],
+              }
+            : {}),
+        },
+      ],
+      runs: [],
+      comments: [],
+    });
+
+    try {
+      await runAsActionActor(
+        'P-000004',
+        async () => {
+          const barrierRecord = buildConflictPayload('information_barrier');
+
+          const svcConflict = await updateMatterConflictRecord(
+            targetMatterId,
+            barrierRecord,
+            'P-000004',
+            { mfaVerified: true },
+          );
+          expect(svcConflict.matter).toBeNull();
+          expect(svcConflict.code).toBe('FORBIDDEN');
+
+          const actionConflict = await updateMatterConflictRecordAction(
+            targetMatterId,
+            barrierRecord,
+          );
+          expect(actionConflict.matter).toBeNull();
+          expect((actionConflict as { code?: string }).code).toBe('FORBIDDEN');
+
+          const svcSaveExisting = await saveMatterRecord(
+            {
+              ...existingMatterObj!,
+              conflictCheckRecord: barrierRecord,
+            },
+            {
+              id: targetMatterId,
+              byId: 'P-000004',
+              saveMode: 'draft',
+              mfaVerified: true,
+            },
+          );
+          expect(svcSaveExisting.matter).toBeNull();
+          expect(svcSaveExisting.code).toBe('FORBIDDEN');
+
+          const actionSaveNew = await saveMatterAction(
+            {
+              ...cloneSeedMatterTemplate(),
+              title: 'New Matter Admin Barrier Attempt',
+              conflictCheckRecord: barrierRecord,
+            },
+            { saveMode: 'draft' },
+          );
+          expect(actionSaveNew.matter).toBeNull();
+          expect((actionSaveNew as { code?: string }).code).toBe('FORBIDDEN');
+
+          const activeAfterRefusal = await barrierRepo.listActiveBarriersForMatter(
+            sysCtx,
+            targetMatterId,
+          );
+          expect(activeAfterRefusal).toEqual([]);
+
+          // Non-barrier condition decision (`consent_obtained`) still succeeds for risk:view without barrier:manage
+          const nonBarrierRes = await updateMatterConflictRecord(
+            targetMatterId,
+            {
+              ...buildConflictPayload('consent_obtained'),
+              status: 'Approved',
+            },
+            'P-000004',
+            { mfaVerified: true },
+          );
+          expect(nonBarrierRes.errors).toBeUndefined();
+          expect(nonBarrierRes.matter?.conflictCheckRecord?.status).toBe('Approved');
+        },
+        { roles: ['admin'], mfaVerified: true },
+      );
+    } finally {
+      await partyRepo.putPerson(sysCtx, huwBefore!);
+    }
+  });
+
+  it('conflict_decision_barrier_requires_mfa', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const sysCtx = testTenantCtx('P-000003');
+
+    let targetMatter: Matter | null = null;
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R905 MFA Check Matter',
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        expect(res.errors).toBeUndefined();
+        targetMatter = res.matter!;
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const barrierConflictPayload: ConflictCheckRecordInput = {
+      status: 'Referred',
+      outcomeLabel: 'Approved with conditions',
+      declarationConfirmed: true,
+      reviewerMessage: 'MFA-required conflict barrier',
+      lastRunAtDisplay: null,
+      lastRunById: null,
+      lastRunByName: null,
+      parties: [
+        {
+          id: 'party-r905-mfa',
+          name: targetMatter!.clientId,
+          role: 'Client',
+          entityType: 'organisation',
+          linkedRecordId: targetMatter!.clientId,
+        },
+      ],
+      matches: [
+        {
+          id: 'MCH-R905-MFA',
+          partyId: 'party-r905-mfa',
+          partyName: 'Client Co',
+          matchedRecordId: 'M-000001',
+          matchedRecordName: 'Other Matter',
+          matchedRecordType: 'matter',
+          strength: 'Exact',
+          whereFound: 'matter clients',
+          matterId: 'M-000001',
+          matterNumber: 'MAT-0001',
+          responsiblePartnerId: 'P-000001',
+          responsiblePartnerName: 'Rhian Morgan',
+          dateLabel: '01/11/2026',
+          disposition: 'potential_conflict',
+          note: 'R905 MFA test match',
+          reviewerDecision: 'approve_with_conditions',
+          reviewerConditionType: 'information_barrier',
+          barrierName: 'MFA Gated Conflict Wall',
+          barrierApprovedByPersonId: 'P-000038',
+          barrierAllowPersonIds: ['P-000003', 'P-000001'],
+        },
+      ],
+      runs: [],
+      comments: [],
+    };
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const conflictNoMfa = await updateMatterConflictRecord(
+          targetMatter!.id,
+          barrierConflictPayload,
+          'P-000003',
+          { mfaVerified: false },
+        );
+        expect(conflictNoMfa.matter).toBeNull();
+        expect(conflictNoMfa.code).toBe('MFA_REQUIRED');
+
+        const saveNoMfa = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R905 New Matter No MFA',
+            conflictCheckRecord: barrierConflictPayload,
+          },
+          { byId: 'P-000003', saveMode: 'draft', mfaVerified: false },
+        );
+        expect(saveNoMfa.matter).toBeNull();
+        expect(saveNoMfa.code).toBe('MFA_REQUIRED');
+
+        expect(
+          await barrierRepo.listActiveBarriersForMatter(sysCtx, targetMatter!.id),
+        ).toEqual([]);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: false },
+    );
+
+    // Control: with MFA=true, the exact same payload succeeds
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const conflictWithMfa = await updateMatterConflictRecord(
+          targetMatter!.id,
+          barrierConflictPayload,
+          'P-000003',
+          { mfaVerified: true },
+        );
+        expect(conflictWithMfa.errors).toBeUndefined();
+        expect(conflictWithMfa.matter).not.toBeNull();
+        const created = await barrierRepo.listActiveBarriersForMatter(
+          sysCtx,
+          targetMatter!.id,
+        );
+        expect(created).toHaveLength(1);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
+
+  it('conflict_decision_barrier_rejects_other_matter_targets', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const sysCtx = testTenantCtx('P-000003');
+
+    let sourceMatter: Matter | null = null;
+    let otherMatterId = '';
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const m1 = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R905 Source Matter',
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        const m2 = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R905 Other Unrelated Matter',
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        expect(m1.errors).toBeUndefined();
+        expect(m2.errors).toBeUndefined();
+        sourceMatter = m1.matter!;
+        otherMatterId = m2.matter!.id;
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const buildPayload = (
+          extraMatchFields: Partial<ConflictCheckRecordInput['matches'][number]>,
+        ): ConflictCheckRecordInput => ({
+          status: 'Referred',
+          outcomeLabel: 'Approved with conditions',
+          declarationConfirmed: true,
+          reviewerMessage: 'R905 scope check',
+          lastRunAtDisplay: null,
+          lastRunById: null,
+          lastRunByName: null,
+          parties: [
+            {
+              id: 'party-r905-scope',
+              name: sourceMatter!.clientId,
+              role: 'Client',
+              entityType: 'organisation',
+              linkedRecordId: sourceMatter!.clientId,
+            },
+          ],
+          matches: [
+            {
+              id: 'MCH-R905-SCOPE',
+              partyId: 'party-r905-scope',
+              partyName: 'Client Co',
+              matchedRecordId: otherMatterId,
+              matchedRecordName: 'Other Matter',
+              matchedRecordType: 'matter',
+              strength: 'Exact',
+              whereFound: 'matter clients',
+              matterId: otherMatterId,
+              matterNumber: 'MAT-OTHER',
+              responsiblePartnerId: 'P-000001',
+              responsiblePartnerName: 'Rhian Morgan',
+              dateLabel: '01/11/2026',
+              disposition: 'potential_conflict',
+              note: 'Cross-matter scope check',
+              reviewerDecision: 'approve_with_conditions',
+              reviewerConditionType: 'information_barrier',
+              barrierName: 'Cross-Matter Wall Attempt',
+              barrierAllowPersonIds: ['P-000003'],
+              ...extraMatchFields,
+            },
+          ],
+          runs: [],
+          comments: [],
+        });
+
+        // 1. Cross-matter barrierTargets on existing matter -> VALIDATION_ERROR
+        const crossTargetUpdate = await updateMatterConflictRecord(
+          sourceMatter!.id,
+          buildPayload({
+            barrierApprovedByPersonId: 'P-000038',
+            barrierTargets: [
+              { targetType: 'matter', targetId: sourceMatter!.id },
+              { targetType: 'matter', targetId: otherMatterId },
+            ],
+          }),
+          'P-000003',
+          { mfaVerified: true },
+        );
+        expect(crossTargetUpdate.matter).toBeNull();
+        expect(crossTargetUpdate.code).toBe('VALIDATION_ERROR');
+        expect(
+          await barrierRepo.listActiveBarriersForMatter(sysCtx, otherMatterId),
+        ).toEqual([]);
+
+        // 2. Cross-matter barrierTargets on saveMatterRecord (new matter) -> VALIDATION_ERROR
+        const crossTargetNewMatter = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R905 New Matter Cross Target',
+            conflictCheckRecord: buildPayload({
+              barrierApprovedByPersonId: 'P-000038',
+              barrierTargets: [{ targetType: 'matter', targetId: otherMatterId }],
+            }),
+          },
+          { byId: 'P-000003', saveMode: 'draft', mfaVerified: true },
+        );
+        expect(crossTargetNewMatter.matter).toBeNull();
+        expect(crossTargetNewMatter.code).toBe('VALIDATION_ERROR');
+
+        // 3. Omitting barrierApprovedByPersonId defaults approvedByPersonId to actor (P-000003), not reviewedById
+        const defaultApproverRes = await updateMatterConflictRecord(
+          sourceMatter!.id,
+          buildPayload({
+            reviewedById: 'P-000038',
+            barrierAllowPersonIds: ['P-000003', 'P-000001'],
+            barrierDenyPersonIds: ['P-000038'],
+            barrierTargets: [{ targetType: 'matter', targetId: sourceMatter!.id }],
+          }),
+          'P-000003',
+          { mfaVerified: true },
+        );
+        expect(defaultApproverRes.errors).toBeUndefined();
+        const activeBarriers = await barrierRepo.listActiveBarriersForMatter(
+          sysCtx,
+          sourceMatter!.id,
+        );
+        expect(activeBarriers).toHaveLength(1);
+        expect(activeBarriers[0]!.approvedByPersonId).toBe('P-000003');
+        expect(activeBarriers[0]!.targets).toEqual([
+          expect.objectContaining({ targetType: 'matter', targetId: sourceMatter!.id }),
+        ]);
+
+        // 4. Denied actor (P-000038) cannot view/modify via conflict path OR via barrier write gate
+        const modifyPayload = buildPayload({
+          barrierApprovedByPersonId: 'P-000038',
+          barrierAllowPersonIds: ['P-000038'],
+          barrierDenyPersonIds: [],
+        });
+        const deniedModify = await runAsActionActor(
+          'P-000038',
+          () =>
+            updateMatterConflictRecord(
+              sourceMatter!.id,
+              modifyPayload,
+              'P-000038',
+              { mfaVerified: true },
+            ),
+          { roles: ['managing_partner', 'partner'], mfaVerified: true },
+        );
+        expect(deniedModify.matter).toBeNull();
+
+        const tenantCfgNow = getActiveTenantConfiguration();
+        const partyRepo = new TenantPartyRepository();
+        const actor38 = (await partyRepo.getPersonById<Person>(sysCtx, 'P-000038'))!;
+        const directGate = await authorizeAndValidateConflictBarrierWrites({
+          ctx: makeIsolatedCtx(tenantCfgNow.tenantId, 'P-000038', ['managing_partner', 'partner']),
+          actor: actor38,
+          people: [actor38],
+          teams: [],
+          rbacConfig: tenantCfgNow.rbac,
+          tenantCfg: tenantCfgNow,
+          explicitMfaVerified: true,
+          sourceMatterId: sourceMatter!.id,
+          submittedMatches: modifyPayload.matches,
+          reconciledMatches: modifyPayload.matches,
+          storedMatches: [],
+          isNewMatter: false,
+        });
+        expect(directGate).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+        const reloadedAfterDeny = await barrierRepo.listActiveBarriersForMatter(
+          sysCtx,
+          sourceMatter!.id,
+        );
+        expect(reloadedAfterDeny).toHaveLength(1);
+        expect(reloadedAfterDeny[0]!.rowVersion).toBe(activeBarriers[0]!.rowVersion);
+        expect(reloadedAfterDeny[0]!.principals.some((p) => p.personId === 'P-000038' && p.effect === 'deny')).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+  });
+
+  it('matter_lift_same_refusal_for_missing_and_existing_matter', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const partyRepo = new TenantPartyRepository();
+    const sysCtx = testTenantCtx('P-000003');
+
+    let existingMatterId = '';
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const res = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            title: 'R905 Lift Existence Check Matter',
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        expect(res.errors).toBeUndefined();
+        existingMatterId = res.matter!.id;
+        await createInformationBarrierAction({
+          name: 'Existence Hiding Lift Wall',
+          reason: 'Verify same refusal for existing vs missing matter',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: existingMatterId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const huwBefore = await partyRepo.getPersonById<Person>(sysCtx, 'P-000004');
+    expect(huwBefore).not.toBeNull();
+    await partyRepo.putPerson(sysCtx, {
+      ...huwBefore!,
+      employeeRoleId: 'employee_role.system_administrator',
+      roles: ['admin'],
+    });
+
+    try {
+      // Non-barrier:manage actor gets identical refusal for existing vs missing matter
+      await runAsActionActor(
+        'P-000004',
+        async () => {
+          const existingRefusal = await liftInformationBarrierForMatterRecord(
+            existingMatterId,
+            'Trying to probe or lift',
+            'P-000004',
+            { mfaVerified: true },
+          );
+          const missingRefusal = await liftInformationBarrierForMatterRecord(
+            'M-NONEXISTENT-999999',
+            'Trying to probe or lift',
+            'P-000004',
+            { mfaVerified: true },
+          );
+          expect(existingRefusal.matter).toBeNull();
+          expect(existingRefusal.errors?.permission).toBeTruthy();
+          expect(existingRefusal).toEqual(missingRefusal);
+        },
+        { roles: ['admin'], mfaVerified: true },
+      );
+
+      // barrier:manage actor without MFA gets identical refusal for existing vs missing matter
+      await runAsActionActor(
+        'P-000003',
+        async () => {
+          const existingMfaRefusal = await liftInformationBarrierForMatterRecord(
+            existingMatterId,
+            'No MFA lift',
+            'P-000003',
+            { mfaVerified: false },
+          );
+          const missingMfaRefusal = await liftInformationBarrierForMatterRecord(
+            'M-NONEXISTENT-999999',
+            'No MFA lift',
+            'P-000003',
+            { mfaVerified: false },
+          );
+          expect(existingMfaRefusal.matter).toBeNull();
+          expect(existingMfaRefusal.errors?.mfa).toContain('MFA_REQUIRED');
+          expect(existingMfaRefusal).toEqual(missingMfaRefusal);
+        },
+        { roles: ['risk_compliance', 'partner'], mfaVerified: false },
+      );
+    } finally {
+      await partyRepo.putPerson(sysCtx, huwBefore!);
+    }
   });
 });

@@ -228,6 +228,7 @@ interface MatterFormClientProps {
     readonly displayName: string;
     readonly jobTitle: string;
   }>;
+  canManageBarriers?: boolean;
   enableAiMatterExtraction?: boolean;
   aiProviderChoice?: 'azure_openai_uk' | 'anthropic' | 'disabled';
   enableMatterCostsGovernance?: boolean;
@@ -339,6 +340,7 @@ export function MatterFormClient({
   initialSignOffEstimateGbp = null,
   suggestedMatterGovernanceAssignees,
   eligibleBarrierApprovers,
+  canManageBarriers = false,
   enableAiMatterExtraction = false,
   aiProviderChoice = 'disabled',
   enableMatterCostsGovernance = false,
@@ -11510,35 +11512,38 @@ export function MatterFormClient({
                                     >
                                       Consent obtained
                                     </button>
-                                      <button
-                                        type="button"
-                                        className={`conflict-demo-pill ${
-                                          m.reviewerConditionType ===
-                                          'information_barrier'
-                                            ? 'conflict-demo-pill--active'
-                                            : ''
-                                        }`}
-                                        onClick={() =>
-                                          updateMatch(m.id, {
-                                            reviewerConditionType:
-                                              'information_barrier' as ConflictConditionType,
-                                            barrierApprovedByPersonId:
-                                              m.barrierApprovedByPersonId ??
-                                              defaultBarrierApproverId,
-                                            barrierAllowPersonIds:
-                                              m.barrierAllowPersonIds ??
-                                              defaultBarrierAllowIds,
-                                            barrierDenyPersonIds:
-                                              m.barrierDenyPersonIds ?? [],
-                                          })
-                                        }
-                                      >
-                                        Information barrier
-                                      </button>
+                                      {canManageBarriers ? (
+                                        <button
+                                          type="button"
+                                          className={`conflict-demo-pill ${
+                                            m.reviewerConditionType ===
+                                            'information_barrier'
+                                              ? 'conflict-demo-pill--active'
+                                              : ''
+                                          }`}
+                                          onClick={() =>
+                                            updateMatch(m.id, {
+                                              reviewerConditionType:
+                                                'information_barrier' as ConflictConditionType,
+                                              barrierApprovedByPersonId:
+                                                m.barrierApprovedByPersonId ??
+                                                defaultBarrierApproverId,
+                                              barrierAllowPersonIds:
+                                                m.barrierAllowPersonIds ??
+                                                defaultBarrierAllowIds,
+                                              barrierDenyPersonIds:
+                                                m.barrierDenyPersonIds ?? [],
+                                            })
+                                          }
+                                        >
+                                          Information barrier
+                                        </button>
+                                      ) : null}
                                     </div>
                                   ) : null}
 
-                                  {m.reviewerDecision ===
+                                  {canManageBarriers &&
+                                  m.reviewerDecision ===
                                     'approve_with_conditions' &&
                                   m.reviewerConditionType ===
                                     'information_barrier' ? (
@@ -11822,7 +11827,8 @@ export function MatterFormClient({
                                       className="field-label"
                                       style={{ fontSize: 12 }}
                                     >
-                                      {m.reviewerDecision ===
+                                      {canManageBarriers &&
+                                      m.reviewerDecision ===
                                         'approve_with_conditions' &&
                                       m.reviewerConditionType ===
                                         'information_barrier'

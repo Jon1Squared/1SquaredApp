@@ -343,6 +343,351 @@ export function validateMatterOnlyBarrierTargets(
   return cleaned;
 }
 
+function validateConflictBarrierTargetScope(
+  targets: readonly InformationBarrierTargetRef[] | undefined,
+  sourceMatterId: string | null | undefined,
+): InformationBarrierTargetRef[] | undefined {
+  if (!targets || targets.length === 0) {
+    return undefined;
+  }
+  const validated = validateMatterOnlyBarrierTargets(targets);
+  const cleanSourceId = sourceMatterId?.trim() || '';
+  if (!cleanSourceId || validated.some((t) => t.targetId !== cleanSourceId)) {
+    throw makeCodedBarrierError(
+      'VALIDATION_ERROR',
+      'A conflict-decision information barrier can only target its source matter. Additional targets can be added later on Information Barriers.',
+      400,
+    );
+  }
+  return validated;
+}
+
+function matchHasExplicitBarrierConfig(match: ConflictCheckMatch): boolean {
+  return Boolean(
+    match.reviewerConditionType === 'information_barrier' ||
+      (typeof match.barrierName === 'string' && match.barrierName.trim().length > 0) ||
+      (typeof match.barrierApprovedByPersonId === 'string' &&
+        match.barrierApprovedByPersonId.trim().length > 0) ||
+      (Array.isArray(match.barrierAllowPersonIds) &&
+        match.barrierAllowPersonIds.length > 0) ||
+      (Array.isArray(match.barrierDenyPersonIds) &&
+        match.barrierDenyPersonIds.length > 0) ||
+      (Array.isArray(match.barrierTargets) && match.barrierTargets.length > 0),
+  );
+}
+
+function sameNormalizedStringList(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  const normA = Array.from(
+    new Set((a ?? []).map((s) => s.trim()).filter(Boolean)),
+  ).sort();
+  const normB = Array.from(
+    new Set((b ?? []).map((s) => s.trim()).filter(Boolean)),
+  ).sort();
+  if (normA.length !== normB.length) return false;
+  return normA.every((val, idx) => val === normB[idx]);
+}
+
+function sameConflictBarrierTargets(
+  a: readonly InformationBarrierTargetRef[] | undefined,
+  b: readonly InformationBarrierTargetRef[] | undefined,
+): boolean {
+  const norm = (list: readonly InformationBarrierTargetRef[] | undefined) =>
+    Array.from(
+      new Set(
+        (list ?? [])
+          .filter((t) => Boolean(t?.targetId?.trim()))
+          .map((t) => `${t.targetType}:${t.targetId.trim()}`),
+      ),
+    ).sort();
+  const normA = norm(a);
+  const normB = norm(b);
+  if (normA.length !== normB.length) return false;
+  return normA.every((val, idx) => val === normB[idx]);
+}
+
+function isSameStoredConflictBarrierMatch(
+  candidate: ConflictCheckMatch,
+  stored: ConflictCheckMatch | undefined,
+): boolean {
+  if (!stored) return false;
+  if (
+    stored.reviewerDecision !== 'approve_with_conditions' ||
+    stored.reviewerConditionType !== 'information_barrier'
+  ) {
+    return false;
+  }
+  return (
+    candidate.reviewerDecision === stored.reviewerDecision &&
+    candidate.reviewerConditionType === stored.reviewerConditionType &&
+    (candidate.reviewerNote?.trim() ?? '') === (stored.reviewerNote?.trim() ?? '') &&
+    (candidate.barrierName?.trim() ?? '') === (stored.barrierName?.trim() ?? '') &&
+    (candidate.barrierApprovedByPersonId?.trim() ?? '') ===
+      (stored.barrierApprovedByPersonId?.trim() ?? '') &&
+    sameNormalizedStringList(
+      candidate.barrierAllowPersonIds,
+      stored.barrierAllowPersonIds,
+    ) &&
+    sameNormalizedStringList(
+      candidate.barrierDenyPersonIds,
+      stored.barrierDenyPersonIds,
+    ) &&
+    sameConflictBarrierTargets(candidate.barrierTargets, stored.barrierTargets)
+  );
+}
+
+/**
+ * Identifies conflict matches in a save/conflict-update payload that attempt to create or modify
+ * an `information_barrier` condition (`R905`), inspecting BOTH raw submitted matches (before
+ * `reconcileServerConflictMatches` could drop unprivileged fields) and reconciled matches.
+ */
+export function resolveConflictBarrierWriteMatches(params: {
+  readonly submittedMatches?: readonly ConflictCheckMatch[];
+  readonly reconciledMatches: readonly ConflictCheckMatch[];
+  readonly storedMatches?: readonly ConflictCheckMatch[];
+  readonly priorLiftedMatchIds?: ReadonlySet<string>;
+  readonly isNewMatter: boolean;
+}): {
+  readonly writeAttemptMatches: ConflictCheckMatch[];
+  readonly syncableBarrierMatches: ConflictCheckMatch[];
+} {
+  if (params.submittedMatches === undefined) {
+    return { writeAttemptMatches: [], syncableBarrierMatches: [] };
+  }
+  const storedById = new Map((params.storedMatches ?? []).map((m) => [m.id, m]));
+  const reconciledById = new Map(params.reconciledMatches.map((m) => [m.id, m]));
+  const seenAttemptIds = new Set<string>();
+  const writeAttemptMatches: ConflictCheckMatch[] = [];
+
+  for (const sub of params.submittedMatches) {
+    if (!matchHasExplicitBarrierConfig(sub)) continue;
+    const stored = storedById.get(sub.id);
+    if (!params.isNewMatter && isSameStoredConflictBarrierMatch(sub, stored)) {
+      continue;
+    }
+    seenAttemptIds.add(sub.id);
+    writeAttemptMatches.push(reconciledById.get(sub.id) ?? sub);
+  }
+
+  for (const rec of params.reconciledMatches) {
+    if (seenAttemptIds.has(rec.id)) continue;
+    if (!matchHasExplicitBarrierConfig(rec)) continue;
+    if (params.priorLiftedMatchIds?.has(rec.id)) continue;
+    const stored = storedById.get(rec.id);
+    if (!params.isNewMatter && isSameStoredConflictBarrierMatch(rec, stored)) {
+      continue;
+    }
+    seenAttemptIds.add(rec.id);
+    writeAttemptMatches.push(rec);
+  }
+
+  const syncableBarrierMatches = params.reconciledMatches.filter(
+    (m) =>
+      m.reviewerConditionType === 'information_barrier' &&
+      !params.priorLiftedMatchIds?.has(m.id) &&
+      (params.isNewMatter || seenAttemptIds.has(m.id)),
+  );
+
+  return { writeAttemptMatches, syncableBarrierMatches };
+}
+
+/**
+ * Enforces `R905` for conflict-decision barrier writes BEFORE any database mutation:
+ * requires `barrier:manage`, `mfaVerified === true`, non-denial on any existing active barrier
+ * for the target match/matter, and source-matter-only targets.
+ */
+export async function authorizeAndValidateConflictBarrierWrites(params: {
+  readonly ctx: TenantContext;
+  readonly actor: Person;
+  readonly people: readonly Person[];
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration;
+  readonly tenantCfg: TenantConfiguration;
+  readonly explicitMfaVerified?: boolean;
+  readonly sourceMatterId?: string | null;
+  readonly submittedMatches?: readonly ConflictCheckMatch[];
+  readonly reconciledMatches: readonly ConflictCheckMatch[];
+  readonly storedMatches?: readonly ConflictCheckMatch[];
+  readonly priorLiftedMatchIds?: ReadonlySet<string>;
+  readonly isNewMatter: boolean;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly writeMatchesToSync: ConflictCheckMatch[];
+      readonly effectiveMfa: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly errors: Record<string, string>;
+    }
+> {
+  const { writeAttemptMatches, syncableBarrierMatches } =
+    resolveConflictBarrierWriteMatches({
+      submittedMatches: params.submittedMatches,
+      reconciledMatches: params.reconciledMatches,
+      storedMatches: params.storedMatches,
+      priorLiftedMatchIds: params.priorLiftedMatchIds,
+      isNewMatter: params.isNewMatter,
+    });
+
+  if (writeAttemptMatches.length === 0) {
+    return {
+      ok: true,
+      writeMatchesToSync: [],
+      effectiveMfa: params.explicitMfaVerified ?? params.ctx.mfaVerified === true,
+    };
+  }
+
+  const activeSession = getActiveActorSession();
+  const verifiedActorSession = activeSession?.verifiedSession as
+    | VerifiedEntraSessionPayload
+    | undefined;
+  const effectiveTokenRoles =
+    params.ctx.actorRoles && params.ctx.actorRoles.length > 0
+      ? params.ctx.actorRoles
+      : activeSession?.personId === params.actor.id
+        ? activeSession.tokenRoles
+        : undefined;
+  const effectiveMfa =
+    params.explicitMfaVerified ??
+    (params.ctx.mfaVerified === true ||
+      (activeSession?.personId === params.actor.id &&
+        (activeSession.mfaVerified ??
+          verifiedActorSession?.mfaVerified ??
+          false) === true));
+
+  const permSet = resolvePersonPermissionSet(params.actor, {
+    allPeople: params.people,
+    teams: params.teams,
+    tokenRoles: effectiveTokenRoles,
+    tokenRolesActorId: params.actor.id,
+    mfaVerified: effectiveMfa,
+    config: { ...params.tenantCfg, rbac: params.rbacConfig },
+  });
+
+  if (
+    !permSet.permissions.has('barrier:manage') &&
+    !permSet.mfaPendingPermissions.has('barrier:manage')
+  ) {
+    const msg =
+      'Forbidden: barrier:manage permission is required to create or change conflict-decision information barriers.';
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      message: msg,
+      errors: { permission: msg },
+    };
+  }
+  if (!effectiveMfa || !permSet.permissions.has('barrier:manage')) {
+    const msg =
+      'MFA_REQUIRED: Multi-factor authentication is required to create or change conflict-decision information barriers.';
+    return {
+      ok: false,
+      code: 'MFA_REQUIRED',
+      message: msg,
+      errors: { mfa: msg },
+    };
+  }
+
+  for (const bm of writeAttemptMatches) {
+    if (bm.barrierTargets && bm.barrierTargets.length > 0) {
+      try {
+        validateConflictBarrierTargetScope(
+          bm.barrierTargets,
+          params.isNewMatter ? null : params.sourceMatterId,
+        );
+      } catch (err) {
+        const coded = err as { code?: string };
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Invalid conflict-decision information barrier target.';
+        return {
+          ok: false,
+          code: coded.code ?? 'VALIDATION_ERROR',
+          message: msg,
+          errors: { barrier: msg },
+        };
+      }
+    }
+  }
+
+  const cleanSourceMatterId = !params.isNewMatter
+    ? params.sourceMatterId?.trim() || ''
+    : '';
+  if (cleanSourceMatterId) {
+    const activeBarriers =
+      await getInformationBarrierRepository().listActiveBarriersForMatter(
+        params.ctx,
+        cleanSourceMatterId,
+      );
+    const attemptMatchIds = new Set(writeAttemptMatches.map((m) => m.id));
+    for (const existingBarrier of activeBarriers) {
+      if (
+        (!existingBarrier.sourceConflictMatchId ||
+          attemptMatchIds.has(existingBarrier.sourceConflictMatchId)) &&
+        checkActorDeniedOnBarrier(existingBarrier, params.actor.id)
+      ) {
+        const msg = `${SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE}: You are explicitly denied by an active information barrier on this matter and cannot modify it.`;
+        return {
+          ok: false,
+          code: 'FORBIDDEN',
+          message: msg,
+          errors: { permission: msg, barrier: msg },
+        };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    writeMatchesToSync: syncableBarrierMatches,
+    effectiveMfa,
+  };
+}
+
+/**
+ * Maps coded barrier write errors thrown inside `saveMatterRecord` / `updateMatterConflictRecord`
+ * transactions into consistent action failure payloads (`R905`).
+ */
+export function mapConflictBarrierError(err: unknown): {
+  readonly code: string;
+  readonly message: string;
+  readonly errors: Record<string, string>;
+} | null {
+  const errCode = (err as { code?: string })?.code;
+  if (!errCode) {
+    return null;
+  }
+  const msg = err instanceof Error ? err.message : `${errCode}`;
+  if (errCode === SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE) {
+    return {
+      code: 'FORBIDDEN',
+      message: msg,
+      errors: { permission: msg, barrier: msg },
+    };
+  }
+  if (
+    errCode === BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE ||
+    errCode === 'BARRIER_APPROVER_INVALID' ||
+    errCode === 'BARRIER_VALIDATION_ERROR' ||
+    errCode === 'BARRIER_PRINCIPAL_INVALID' ||
+    errCode === 'BARRIER_TARGET_INVALID' ||
+    errCode === 'VALIDATION_ERROR'
+  ) {
+    return {
+      code: errCode,
+      message: msg,
+      errors: { barrier: msg },
+    };
+  }
+  return null;
+}
+
 function validateAndNormalisePrincipals(
   principals: readonly InformationBarrierPrincipalInput[],
 ): InformationBarrierPrincipalInput[] {
@@ -1323,11 +1668,16 @@ export async function createOrSyncConflictInformationBarrierInTx(
   readonly barrier: InformationBarrierRecord;
   readonly affectedMatterIds: readonly string[];
 }> {
-  const targets = validateMatterOnlyBarrierTargets(
-    input.targets && input.targets.length > 0
-      ? input.targets
-      : [{ targetType: 'matter', targetId: input.sourceMatterId }],
+  const scopedTargets = validateConflictBarrierTargetScope(
+    input.targets,
+    input.sourceMatterId,
   );
+  const targets =
+    scopedTargets && scopedTargets.length > 0
+      ? scopedTargets
+      : validateMatterOnlyBarrierTargets([
+          { targetType: 'matter', targetId: input.sourceMatterId },
+        ]);
   const approverId = validateApproverIdOrThrow(
     input.approvedByPersonId?.trim() || input.actorId,
     input.people,
@@ -1447,7 +1797,7 @@ export async function syncConflictBarrierMatchesInTx(params: {
       ...(bm.barrierName ? { name: bm.barrierName } : {}),
       reason: bm.reviewerNote?.trim() || params.fallbackReason,
       approvedByPersonId:
-        bm.barrierApprovedByPersonId ?? bm.reviewedById ?? params.actorId,
+        bm.barrierApprovedByPersonId?.trim() || params.actorId,
       actorId: params.actorId,
       ...(bm.barrierTargets && bm.barrierTargets.length > 0
         ? { targets: bm.barrierTargets }
@@ -1509,25 +1859,6 @@ export async function liftInformationBarrierForMatterRecord(
     };
   }
 
-  const matterRepo = getMatterRepository();
-  const barrierRepo = getInformationBarrierRepository();
-  const [matter, activeBarriers] = await Promise.all([
-    matterRepo.getMatterById<Matter>(actorCtx.ctx, matterId, {
-      includeRestricted: true,
-    }),
-    barrierRepo.listActiveBarriersForMatter(actorCtx.ctx, matterId),
-  ]);
-
-  if (!matter) {
-    return {
-      matter: null,
-      errors: {
-        access: 'Matter not found or restricted.',
-        permission: 'Matter not found or restricted.',
-      },
-    };
-  }
-
   const hasPermissionWithoutMfa =
     actorCtx.permSet.permissions.has('barrier:manage') ||
     actorCtx.permSet.mfaPendingPermissions.has('barrier:manage');
@@ -1546,6 +1877,25 @@ export async function liftInformationBarrierForMatterRecord(
       matter: null,
       errors: {
         mfa: 'MFA_REQUIRED: Multi-factor authentication is required to lift a staff matter or information barrier restriction.',
+      },
+    };
+  }
+
+  const matterRepo = getMatterRepository();
+  const barrierRepo = getInformationBarrierRepository();
+  const [matter, activeBarriers] = await Promise.all([
+    matterRepo.getMatterById<Matter>(actorCtx.ctx, matterId, {
+      includeRestricted: true,
+    }),
+    barrierRepo.listActiveBarriersForMatter(actorCtx.ctx, matterId),
+  ]);
+
+  if (!matter) {
+    return {
+      matter: null,
+      errors: {
+        access: 'Matter not found or restricted.',
+        permission: 'Matter not found or restricted.',
       },
     };
   }

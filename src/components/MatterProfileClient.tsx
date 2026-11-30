@@ -4382,7 +4382,8 @@ export function MatterProfileClient({
                                         : 'Declined'}
                                   </strong>
                                   {m.reviewerNote ? ` — ${m.reviewerNote}` : ''}
-                                  {m.reviewerDecision === 'approve_with_conditions' &&
+                                  {userPermissions.includes('barrier:manage') &&
+                                  m.reviewerDecision === 'approve_with_conditions' &&
                                   m.reviewerConditionType === 'information_barrier' &&
                                   (m.barrierName ||
                                     m.barrierApprovedByPersonId ||

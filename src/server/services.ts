@@ -11,6 +11,7 @@ import {
 } from './keyDateCalendarSyncService';
 export { CALENDAR_SYNC_WARNING_MESSAGE, getKeyDatesConfig };
 import {
+  authorizeAndValidateConflictBarrierWrites,
   buildPerPersonBarrierContextLookup,
   createEmptyViewerBarrierContext,
   hydrateViewerBarrierContext,
@@ -18,6 +19,7 @@ import {
   listAuditEntriesForRecord,
   listFirmAuditEntriesPage,
   loadActiveBarrierLookupForMatters,
+  mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
   syncConflictBarrierMatchesInTx,
 } from './informationBarrierServices';
@@ -6775,6 +6777,7 @@ export async function saveMatterRecord(
     saveMode?: 'draft' | 'submit_cleared' | 'submit_referred';
     source?: 'pms_import';
     expectedRowVersion?: number;
+    mfaVerified?: boolean;
   },
 ): Promise<{
   matter: Matter | null;
@@ -7802,6 +7805,17 @@ export async function saveMatterRecord(
     reviewerDisplayName: actorHasRiskView ? personDisplayName(actingUser) : null,
     reviewedAtIso: now,
   });
+  const saveBarrierAuth = await authorizeAndValidateConflictBarrierWrites({
+    ctx: extensionCtx, actor: actingUser, people: allPeopleWithPending, teams,
+    rbacConfig: matterRbacConfig, tenantCfg, explicitMfaVerified: opts.mfaVerified,
+    sourceMatterId: existing?.id ?? null, submittedMatches: submittedConflictRecord?.matches,
+    reconciledMatches: reconciledConflictMatches, storedMatches: existing?.conflictCheckRecord?.matches,
+    priorLiftedMatchIds: new Set(existing?.restrictionLift?.ethicalWall?.liftedBarrierMatchIds ?? []),
+    isNewMatter: !existing,
+  });
+  if (!saveBarrierAuth.ok) {
+    return { matter: null, code: saveBarrierAuth.code, message: saveBarrierAuth.message, errors: saveBarrierAuth.errors };
+  }
 
   const existingSnapshot = existing?.fieldValues?.['matterOpeningSnapshot'] as
     | { saveMode?: string; capturedAt?: string }
@@ -9056,28 +9070,16 @@ export async function saveMatterRecord(
         expectedRowVersion: expectedRowVersionForPut,
       });
       matter = saved;
-      if (hasUnliftedBarrierCondition) {
+      if (hasUnliftedBarrierCondition && saveBarrierAuth.writeMatchesToSync.length > 0) {
         const syncedIds = await syncConflictBarrierMatchesInTx({
-          tx,
-          ctx: extensionCtx,
-          matter,
-          barrierMatches: unliftedSaveBarrierMatches,
-          actorId: opts.byId,
-          people: allPeopleWithPending,
-          teams,
-          rbacConfig: matterRbacConfig,
-          tenantCfg,
-          fallbackReason:
-            matter.conflictCheckRecord?.reviewerMessage?.trim() ||
+          tx, ctx: { ...extensionCtx, mfaVerified: saveBarrierAuth.effectiveMfa }, matter,
+          barrierMatches: saveBarrierAuth.writeMatchesToSync, actorId: opts.byId,
+          people: allPeopleWithPending, teams, rbacConfig: matterRbacConfig, tenantCfg,
+          fallbackReason: matter.conflictCheckRecord?.reviewerMessage?.trim() ||
             `Conflict decision barrier (${matter.conflictCheckRecord?.outcomeLabel || matter.conflictCheckRecord?.status || 'Active'})`,
         });
-        for (const mId of syncedIds) {
-          saveBarrierAffectedMatterIds.add(mId);
-        }
-        matter =
-          (await matterRepo.getMatterById<Matter>(extensionCtx, matter.id, {
-            includeRestricted: true,
-          })) ?? matter;
+        syncedIds.forEach((mId) => saveBarrierAffectedMatterIds.add(mId));
+        matter = (await matterRepo.getMatterById<Matter>(extensionCtx, matter.id, { includeRestricted: true })) ?? matter;
       }
 
       if (isClosedOrArchivedMatterStatus(matter.matterStatusId, inTxDbValues)) {
@@ -9567,17 +9569,8 @@ export async function saveMatterRecord(
         },
       };
     }
-    const barrierErrCode = (err as { code?: string })?.code;
-    if (
-      barrierErrCode === 'BARRIER_TARGET_TYPE_NOT_ENABLED_YET' ||
-      barrierErrCode === 'SELF_DENIAL_OVERRIDE_FORBIDDEN' ||
-      barrierErrCode === 'BARRIER_APPROVER_INVALID' ||
-      barrierErrCode === 'BARRIER_VALIDATION_ERROR' ||
-      barrierErrCode === 'BARRIER_PRINCIPAL_INVALID'
-    ) {
-      const msg = err instanceof Error ? err.message : `${barrierErrCode}`;
-      return { matter: null, code: barrierErrCode, message: msg, errors: { barrier: msg } };
-    }
+    const barrierErr = mapConflictBarrierError(err);
+    if (barrierErr) return { matter: null, ...barrierErr };
     throw err;
   } finally {
     if (!auditFlushed) {
@@ -10093,6 +10086,7 @@ export async function updateMatterConflictRecord(
   matterId: string,
   record: ConflictCheckRecordInput | ConflictCheckRecord,
   byId: string,
+  options?: { readonly mfaVerified?: boolean },
 ): Promise<{
   matter: Matter | null;
   code?: string;
@@ -10322,6 +10316,18 @@ export async function updateMatterConflictRecord(
     reviewerDisplayName: actorHasRiskView ? actorDisplayName : null,
     reviewedAtIso: nowCheckIso,
   });
+  const conflictBarrierAuth = await authorizeAndValidateConflictBarrierWrites({
+    ctx: conflictCtx, actor: actingUser, people: staffPeople, teams,
+    rbacConfig: conflictRbacConfig, tenantCfg: tenantCfgForConflict,
+    explicitMfaVerified: options?.mfaVerified, sourceMatterId: matter.id,
+    submittedMatches: record.matches, reconciledMatches,
+    storedMatches: storedConflictRecord.matches,
+    priorLiftedMatchIds: new Set(matter.restrictionLift?.ethicalWall?.liftedBarrierMatchIds ?? []),
+    isNewMatter: false,
+  });
+  if (!conflictBarrierAuth.ok) {
+    return { matter: null, code: conflictBarrierAuth.code, message: conflictBarrierAuth.message, errors: conflictBarrierAuth.errors };
+  }
 
   if (
     record.status === 'Cleared' &&
@@ -10675,28 +10681,16 @@ export async function updateMatterConflictRecord(
         saved = await putMatterWithInTxRestrictions(conflictCtx, freshMatter, {
           expectedRowVersion: freshRowVersion,
         });
-        if (hasUnliftedBarrierCondition) {
+        if (hasUnliftedBarrierCondition && conflictBarrierAuth.writeMatchesToSync.length > 0) {
           const syncedIds = await syncConflictBarrierMatchesInTx({
-            tx,
-            ctx: conflictCtx,
-            matter: saved,
-            barrierMatches: unliftedBarrierMatches,
-            actorId: byId,
-            people,
-            teams,
-            rbacConfig: conflictRbacConfig,
-            tenantCfg: tenantCfgForConflict,
-            fallbackReason:
-              sanitisedRecord.reviewerMessage?.trim() ||
+            tx, ctx: { ...conflictCtx, mfaVerified: conflictBarrierAuth.effectiveMfa },
+            matter: saved, barrierMatches: conflictBarrierAuth.writeMatchesToSync, actorId: byId,
+            people, teams, rbacConfig: conflictRbacConfig, tenantCfg: tenantCfgForConflict,
+            fallbackReason: sanitisedRecord.reviewerMessage?.trim() ||
               `Conflict decision barrier (${sanitisedRecord.outcomeLabel || sanitisedRecord.status})`,
           });
-          for (const mId of syncedIds) {
-            barrierAffectedMatterIds.add(mId);
-          }
-          saved =
-            (await matterRepo.getMatterById<Matter>(conflictCtx, saved.id, {
-              includeRestricted: true,
-            })) ?? saved;
+          syncedIds.forEach((mId) => barrierAffectedMatterIds.add(mId));
+          saved = (await matterRepo.getMatterById<Matter>(conflictCtx, saved.id, { includeRestricted: true })) ?? saved;
         }
         if (inTxWarnings.length > 0) {
           warnings.push(...inTxWarnings);
@@ -10784,22 +10778,8 @@ export async function updateMatterConflictRecord(
         errors: { openingGate: OPENING_GATE_INCONSISTENT_USER_MESSAGE },
       };
     }
-    const errCode = (err as { code?: string })?.code;
-    if (
-      errCode === 'BARRIER_TARGET_TYPE_NOT_ENABLED_YET' ||
-      errCode === 'SELF_DENIAL_OVERRIDE_FORBIDDEN' ||
-      errCode === 'BARRIER_APPROVER_INVALID' ||
-      errCode === 'BARRIER_VALIDATION_ERROR' ||
-      errCode === 'BARRIER_PRINCIPAL_INVALID'
-    ) {
-      const msg = err instanceof Error ? err.message : `${errCode}`;
-      return {
-        matter: null,
-        code: errCode,
-        message: msg,
-        errors: { barrier: msg },
-      };
-    }
+    const barrierErr = mapConflictBarrierError(err);
+    if (barrierErr) return { matter: null, ...barrierErr };
     throw err;
   }
   if (conflictTxEarlyResult) {

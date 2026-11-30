@@ -424,7 +424,7 @@ export async function saveMatterAction(
     expectedRowVersion?: number;
   } = {},
 ) {
-  return guardedAction('saveMatterAction', async ({ personId: byId }) => {
+  return guardedAction('saveMatterAction', async ({ personId: byId, mfaVerified }) => {
     const expectedRowVersion =
       opts.expectedRowVersion !== undefined
         ? opts.expectedRowVersion
@@ -450,6 +450,7 @@ export async function saveMatterAction(
       saveMode: opts.saveMode,
       expectedRowVersion,
       byId,
+      mfaVerified,
     });
     revalidateAll();
     return res;
@@ -488,11 +489,16 @@ export async function updateMatterConflictRecordAction(
   matterId: string,
   record: ConflictCheckRecordInput,
 ) {
-  return guardedAction('updateMatterConflictRecordAction', async ({ personId: byId }) => {
-    const res = await updateMatterConflictRecord(matterId, record, byId);
-    revalidateAll();
-    return res;
-  });
+  return guardedAction(
+    'updateMatterConflictRecordAction',
+    async ({ personId: byId, mfaVerified }) => {
+      const res = await updateMatterConflictRecord(matterId, record, byId, {
+        mfaVerified,
+      });
+      revalidateAll();
+      return res;
+    },
+  );
 }
 
 export async function saveLinkAction(input: {
