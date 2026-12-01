@@ -15,8 +15,8 @@ import {
   buildMatterBarrierLookup,
   canActorAccessRegisterLinkedSubjects,
   canActorManageBarriersWithMfa,
+  createAllLeaverBarrierReviewTasksInTx,
   createEmptyViewerBarrierContext,
-  createLeaverBarrierReviewTaskInTx,
   extractNotificationBarrierTargets,
   filterAndSanitizeIntakeDuplicateMatches,
   findUnavailableMatterSavePartyRefusal,
@@ -27,15 +27,23 @@ import {
   listFirmAuditEntriesPage,
   loadActiveBarrierLookupForMatters,
   loadActiveBarrierLookupForTargets,
+  loadLeaverOwnedPartiesForHandover,
   loadTaskLinkedDocumentsWithCascadeTargets,
   loadTaskTargetBarrierLookup,
   mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
   notifyUnassignedLeaverBarrierReviews,
   prepareMatterSaveEnquiryReferences,
+  resolveAutomaticTaskAssignment,
+  resolveConflictReviewTaskRoutingWithBarriers,
+  resolveLeaverTasksWithBarrierChecksInTx,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
   runPostMergeBarrierSideEffects,
+  sanitizeEnquiryContactTaskAssignments,
   sanitizePartyDuplicateRefsForViewer,
+  sanitizeRegisterSignOffTaskAssignee,
+  sanitizeSystemTaskAssignment,
+  sanitizeTasksForSystemWriteInPlace,
   splitPartiesByBarrierVisibility,
   validateTaskAssigneesAndTeamAccess,
   syncConflictBarrierMatchesInTx,
@@ -600,9 +608,6 @@ import {
   type MatterOpeningGateRecord,
   type PartnerCostSignOffRecord,
 } from '@/domain/matterFieldValues';
-import {
-  resolveConflictReviewTaskRouting,
-} from './conflictReview';
 import {
   isTenantContextInput,
   verifyFinanceActorAndPermission,
@@ -1597,7 +1602,13 @@ export async function reassignLeaverOwnedRecords(
   fromLeaverId: string,
   toEmployeeId: string,
   byId: string,
-): Promise<{ reassignedCount: number; errors?: Record<string, string> } & Partial<ActionDenied>> {
+): Promise<
+  {
+    reassignedCount: number;
+    unassignedBarrierReviewCount?: number;
+    errors?: Record<string, string>;
+  } & Partial<ActionDenied>
+> {
   const pendingLifecycleSyncs: Array<{
     matter: Matter;
     previousMatter: Matter;
@@ -1612,8 +1623,7 @@ export async function reassignLeaverOwnedRecords(
   const hrRepo = getHrAndRbacRepository();
   const [
     staffPeople,
-    ownedExternalPeople,
-    organisations,
+    ownedParties,
     matters,
     tasks,
     enquiries,
@@ -1621,11 +1631,7 @@ export async function reassignLeaverOwnedRecords(
     rbacConfig,
   ] = await Promise.all([
     loadStaffPeople(reassignCtx),
-    partyRepo.listPeopleOwnedByPerson<Person>(reassignCtx, fromLeaverId),
-    partyRepo.listOrganisationsOwnedByPerson<Organisation>(
-      reassignCtx,
-      fromLeaverId,
-    ),
+    loadLeaverOwnedPartiesForHandover(reassignCtx, fromLeaverId),
     matterRepo.listMattersUnfilteredByIdsOrSources<Matter>(reassignCtx, {
       ownerPersonId: fromLeaverId,
     }),
@@ -1636,6 +1642,7 @@ export async function reassignLeaverOwnedRecords(
     hrRepo.listAllTeams<Team>(reassignCtx),
     loadEffectiveTenantRbacConfig(reassignCtx),
   ]);
+  const { ownedExternalPeople, organisations } = ownedParties;
   const people = dedupeById([...staffPeople, ...ownedExternalPeople]);
   const now = new Date().toISOString();
   const actor = people.find((p) => p.id === byId) ?? null;
@@ -1699,7 +1706,6 @@ export async function reassignLeaverOwnedRecords(
         prevOrg: Organisation;
       }> = [];
       const changedMatters: Array<{ matter: Matter; prevMatter: Matter | null }> = [];
-      const changedTasks: Array<{ task: Task; prevTask: Task }> = [];
       const changedEnquiries: Array<{ enquiry: Enquiry; prevEnquiry: Enquiry }> = [];
 
       for (const p of people) {
@@ -1836,40 +1842,28 @@ export async function reassignLeaverOwnedRecords(
         }
       }
 
-      for (const t of tasks) {
-        if (t.status === 'Done' || t.status === 'Cancelled') continue;
-        const prevTask = structuredClone(t);
-        let taskChanged = false;
-        if (t.assignedPersonId === fromLeaverId) {
-          t.assignedPersonId = toEmployeeId;
-          count++;
-          taskChanged = true;
-        }
-        if (Array.isArray(t.assignedPersonIds) && t.assignedPersonIds.includes(fromLeaverId)) {
-          t.assignedPersonIds = Array.from(
-            new Set(t.assignedPersonIds.map((id) => (id === fromLeaverId ? toEmployeeId : id))),
-          );
-          if (!taskChanged) {
-            count++;
-            taskChanged = true;
-          }
-        }
-        if (taskChanged) {
-          t.updatedAt = now;
-          t.updatedById = byId;
-          changedTasks.push({ task: t, prevTask });
-          writeAudit(store, {
-            recordType: 'task',
-            recordId: t.id,
-            action: 'assign',
-            field: 'Leaver reassignment (Assigned to)',
-            oldValue: `${fromName} (${fromLeaverId})`,
-            newValue: `${toName} (${toEmployeeId})`,
-            byId,
-            at: now,
-          });
-        }
-      }
+      const leaverTaskOutcome = await resolveLeaverTasksWithBarrierChecksInTx(
+        reassignCtx,
+        tx,
+        {
+          fromLeaverId,
+          toEmployeeId,
+          fromName,
+          toName,
+          byId,
+          nowIso: now,
+          tasks,
+          matters,
+          enquiries,
+          people,
+          teams,
+          rbacConfig,
+          writeAuditFn: (entry) => writeAudit(store, entry),
+        },
+      );
+      const changedTasks = leaverTaskOutcome.changedTasks;
+      count += leaverTaskOutcome.reassignedTaskCount;
+      unassignedBarrierReviewCount += leaverTaskOutcome.unassignedTaskBarrierCount;
 
       for (const e of enquiries) {
         if (!isEnquiryOpen(e)) continue;
@@ -1922,8 +1916,8 @@ export async function reassignLeaverOwnedRecords(
         await intakeRepo.putEnquiry(reassignCtx, e);
       }
 
-      // Decisions 13 & 15 (#27): For reassigned barriered matters where new owner is blocked,
-      // raise one idempotent Risk & Compliance review task stating moved task/enquiry counts only.
+      // Decisions 13 & 15 (#27) & R935: For reassigned barriered matters and clients where
+      // new owner is blocked, raise count-only Risk & Compliance review tasks.
       const tenantCfgForReassign = getActiveTenantConfiguration();
       const reviewTaskTypeId =
         store.values.find(
@@ -1951,15 +1945,17 @@ export async function reassignLeaverOwnedRecords(
         tenantCfgForReassign.timeZone || 'Europe/London',
       ).localDate;
 
-      for (const { matter: m } of changedMatters) {
-        const reviewOutcome = await createLeaverBarrierReviewTaskInTx(reassignCtx, {
-          matterId: m.id,
+      unassignedBarrierReviewCount += await createAllLeaverBarrierReviewTasksInTx(
+        reassignCtx,
+        tx,
+        {
           toEmployeeId,
-          activeBarriersForMatter: activeBarriersByMatterId.get(m.id) ?? [],
-          movedTaskCount: changedTasks.filter(({ task: ct }) =>
-            ct.linkedRecords.some((lr) => lr.recordType === 'matter' && lr.recordId === m.id),
-          ).length,
-          movedEnquiryCount: changedEnquiries.filter(({ enquiry: ce }) => ce.convertedMatterId === m.id).length,
+          changedMatters,
+          changedPeople,
+          changedOrganisations,
+          changedTasks,
+          changedEnquiries,
+          activeBarriersByMatterId,
           people,
           teams,
           rbacConfig,
@@ -1969,9 +1965,8 @@ export async function reassignLeaverOwnedRecords(
           dueDateYmd,
           byId,
           nowIso: now,
-        });
-        if (reviewOutcome === 'created_unassigned') unassignedBarrierReviewCount += 1;
-      }
+        },
+      );
 
       await flushStagedAuditEntries(reassignCtx);
 
@@ -2025,7 +2020,7 @@ export async function reassignLeaverOwnedRecords(
       // Operational admin alert failure must not fail committed leaver reassignment.
     }
   }
-  return { reassignedCount: count };
+  return { reassignedCount: count, unassignedBarrierReviewCount };
 }
 
 export async function savePersonRecord(
@@ -8937,23 +8932,6 @@ export async function saveMatterRecord(
         if (opts.saveMode === 'submit_referred') {
           const configuredTeamKey = tenantCfg.conflictReview?.assigneeTeamKey?.trim() || null;
           const configuredRoleKey = tenantCfg.conflictReview?.assigneeRoleKey?.trim() || null;
-          const activeConflictBarriers = await getInformationBarrierRepository().listActiveBarriersForMatter(
-            extensionCtx,
-            matter.id,
-          );
-          const getConflictCandidateBarrierCtx = buildMatterBarrierLookup(extensionCtx.tenantId, activeConflictBarriers, [matter]);
-          const { team: resolvedRiskTeam, assigneeId: assignedReviewerId } =
-            resolveConflictReviewTaskRouting(
-              {
-                people: allPeopleWithPending,
-                teams,
-                orgStructure: store.orgStructure,
-              },
-              tenantCfg.conflictReview,
-              matter,
-              getConflictCandidateBarrierCtx,
-            );
-
           const existingReviewTask = tasks.find(
             (t) =>
               t.status !== 'Done' &&
@@ -8961,73 +8939,31 @@ export async function saveMatterRecord(
               t.linkedRecords.some((r) => r.recordType === 'matter' && r.recordId === matter.id) &&
               t.autoTrigger === 'conflict_check_review',
           );
-
-          const existingAssignee = existingReviewTask?.assignedPersonId
-            ? allPeopleWithPending.find(
-                (p) =>
-                  p.id === existingReviewTask.assignedPersonId &&
-                  p.isEmployee &&
-                  isWorkingAtFirm(p) &&
-                  !p.mergedIntoId,
-              ) ?? null
-            : null;
-          const keepExistingAssignee =
-            existingAssignee !== null &&
-            canPersonAccessMatter(
-              matter,
-              existingAssignee.id,
-              existingAssignee,
-              {
-                allPeople: allPeopleWithPending,
-                teams,
-                config: { rbac: matterRbacConfig },
-              },
-              getConflictCandidateBarrierCtx(existingAssignee.id),
-            ) &&
-            (hasPersonPermission(existingAssignee, 'risk:view', {
-              allPeople: allPeopleWithPending,
-              teams,
-              config: { rbac: matterRbacConfig },
-            }) ||
-              Boolean(resolvedRiskTeam && resolvedRiskTeam.memberIds.includes(existingAssignee.id)));
-          const effectiveReviewerId = keepExistingAssignee
-            ? existingAssignee!.id
-            : assignedReviewerId;
-
-          if (!effectiveReviewerId) {
-            console.warn(
-              JSON.stringify({
-                level: 'warn',
-                event: 'conflict_review_task_unassigned',
-                tenantId: extensionCtx.tenantId,
-                correlationId: extensionCtx.correlationId,
-                matterId: matter.id,
-                configuredTeamKey,
-                configuredRoleKey,
-                assignedTeamId: resolvedRiskTeam?.id ?? null,
-              }),
-            );
-          }
-
-          const isRestrictedMatter = Boolean(matter.isStaffMatter || matter.hasEthicalWall);
-          const canIncludeMatterNames = !isRestrictedMatter || Boolean(effectiveReviewerId);
-          const linkedRecords: TaskLinkedRecord[] = [{ recordType: 'matter', recordId: matter.id }];
-          if (canIncludeMatterNames) {
-            if (clientOrg) linkedRecords.push({ recordType: 'organisation', recordId: clientOrg.id });
-            else if (clientPerson) linkedRecords.push({ recordType: 'person', recordId: clientPerson.id });
-          }
-          const riskTaskTitle = canIncludeMatterNames
-            ? `Conflict review · ${clientLabel} — ${matter.title}`
-            : `Conflict review required: ${matter.id}`;
-          const riskTaskDescription = canIncludeMatterNames
-            ? matter.conflictCheckRecord?.reviewerMessage ||
-              `Referred to Risk & Compliance for conflict review on ${clientLabel}.`
-            : `Referred for conflict review on restricted matter ${matter.id}.`;
+          const {
+            effectiveReviewerId,
+            effectiveRiskTeamId,
+            linkedRecords,
+            riskTaskTitle,
+            riskTaskDescription,
+          } = await resolveConflictReviewTaskRoutingWithBarriers(extensionCtx, {
+            matter,
+            people: allPeopleWithPending,
+            teams,
+            orgStructure: store.orgStructure,
+            conflictReviewConfig: tenantCfg.conflictReview,
+            rbacConfig: matterRbacConfig,
+            existingReviewTask,
+            clientOrg,
+            clientPerson,
+            clientLabel,
+            configuredTeamKey,
+            configuredRoleKey,
+          });
 
           if (existingReviewTask) {
             existingReviewTask.title = riskTaskTitle;
             existingReviewTask.description = riskTaskDescription;
-            existingReviewTask.assignedTeamId = resolvedRiskTeam?.id ?? null;
+            existingReviewTask.assignedTeamId = effectiveRiskTeamId;
             existingReviewTask.assignedPersonId = effectiveReviewerId;
             if (Array.isArray(existingReviewTask.assignedPersonIds)) {
               existingReviewTask.assignedPersonIds = effectiveReviewerId
@@ -9049,7 +8985,7 @@ export async function saveMatterRecord(
               taskTypeId: conflictTaskTypeId,
               priorityId: highTaskPriorityId,
               dueAt: today,
-              assignedTeamId: resolvedRiskTeam?.id ?? null,
+              assignedTeamId: effectiveRiskTeamId,
               assignedPersonId: effectiveReviewerId,
               status: 'To do',
               linkedRecords,
@@ -14371,7 +14307,7 @@ export async function saveTaskRecord(
     ),
   );
 
-  if (!input.assignedTeamId && cleanPersonIds.length === 0) {
+  if (!opts?.internalSystemStep && !input.assignedTeamId && cleanPersonIds.length === 0) {
     return { error: 'Task must be assigned to a team, a person, or both.' };
   }
 
@@ -15074,6 +15010,8 @@ async function raiseAutomaticTask(
     now: string;
     overridePriorityId?: string;
     preloadedNotificationContext?: NotificationAccessContext;
+    knownMatters?: readonly Matter[];
+    knownEnquiries?: readonly Enquiry[];
   },
 ): Promise<Task> {
   const taskRepo = getTaskWorkflowRepository();
@@ -15104,6 +15042,15 @@ async function raiseAutomaticTask(
     valueBySystemKey(store.values, 'task_priority', 'normal')?.id ??
     vid('task_priority', 'Normal');
 
+  const sanitizedAuto = await resolveAutomaticTaskAssignment(ctx, {
+    linkedRecords: opts.linkedRecords,
+    assignedPersonId: opts.assignedPersonId,
+    assignedTeamId: opts.assignedTeamId,
+    preloadedNotificationContext: opts.preloadedNotificationContext,
+    knownMatters: opts.knownMatters,
+    knownEnquiries: opts.knownEnquiries,
+  });
+
   const id = await taskRepo.allocateNextTaskId(ctx);
   const task: Task = {
     id,
@@ -15113,8 +15060,8 @@ async function raiseAutomaticTask(
     taskTypeId: resolvedTaskTypeId,
     priorityId: opts.overridePriorityId || tpl?.priorityId || defaultPriorityId,
     dueAt: opts.dueAt,
-    assignedTeamId: opts.assignedTeamId,
-    assignedPersonId: opts.assignedPersonId,
+    assignedTeamId: sanitizedAuto.assignedTeamId,
+    assignedPersonId: sanitizedAuto.assignedPersonId,
     status: 'To do',
     linkedRecords: opts.linkedRecords,
     createdById: opts.byId,
@@ -16143,6 +16090,20 @@ export async function assignEnquiryRecord(
   enq.updatedAt = now;
   enq.updatedById = byId;
 
+  const assignCallBackTypeId = valueBySystemKey(store.values, 'task_type', 'call_back')?.id;
+  const { openContactTasks, sanitizedContactAssignments } =
+    await sanitizeEnquiryContactTaskAssignments(enqCtx, {
+      enquiry: enq,
+      tasks,
+      assignedToId,
+      assignedTeamId,
+      callBackTaskTypeId: assignCallBackTypeId,
+      people,
+      teams,
+      rbacConfig,
+      matters,
+    });
+
   await intakeRepo.withTenantTransaction(enqCtx, async () => {
     await intakeRepo.putEnquiry(enqCtx, enq);
 
@@ -16160,34 +16121,28 @@ export async function assignEnquiryRecord(
 
     // Automatic task rule: When enquiry is assigned to someone, the open contact task moves to them (due unchanged)
     if (assignedToId) {
-      const assignCallBackTypeId = valueBySystemKey(
-        store.values,
-        'task_type',
-        'call_back',
-      )?.id;
-      for (const t of tasks) {
-        const isLinked = t.linkedRecords.some((lr) => lr.recordType === 'enquiry' && lr.recordId === enq.id);
-        const isContactTask =
-          t.autoTrigger === 'enquiry_contact' ||
-          (t.autoTrigger == null && Boolean(assignCallBackTypeId && t.taskTypeId === assignCallBackTypeId));
-        if (isLinked && isContactTask && isTaskOpen(t)) {
-          const prevTaskPerson = t.assignedPersonId;
-          t.assignedPersonId = assignedToId;
-          if (assignedTeamId) t.assignedTeamId = assignedTeamId;
-          t.updatedAt = now;
-          t.updatedById = byId;
-          await taskRepo.putTask(enqCtx, t);
-          writeAudit(store, {
-            recordType: 'task',
-            recordId: t.id,
-            action: 'assign',
-            field: 'Assigned to (from enquiry assignment)',
-            oldValue: prevTaskPerson ? ctx.nameOf(prevTaskPerson) : 'Team queue',
-            newValue: newAssignee,
-            byId,
-            at: now,
-          });
-        }
+      for (const t of openContactTasks) {
+        const prevTaskPerson = t.assignedPersonId;
+        const sanitizedTaskTarget = sanitizedContactAssignments.get(t.id);
+        t.assignedPersonId = sanitizedTaskTarget?.assignedPersonId ?? null;
+        t.assignedTeamId = sanitizedTaskTarget
+          ? sanitizedTaskTarget.assignedTeamId
+          : null;
+        t.updatedAt = now;
+        t.updatedById = byId;
+        await taskRepo.putTask(enqCtx, t);
+        writeAudit(store, {
+          recordType: 'task',
+          recordId: t.id,
+          action: 'assign',
+          field: 'Assigned to (from enquiry assignment)',
+          oldValue: prevTaskPerson ? ctx.nameOf(prevTaskPerson) : 'Team queue',
+          newValue: t.assignedPersonId
+            ? newAssignee
+            : 'Unassigned (barrier review required)',
+          byId,
+          at: now,
+        });
       }
 
       const assignEnqPreloaded = buildNotificationAccessContext({
@@ -16738,6 +16693,7 @@ export async function closeEnquiryRecord(
             description: `Send a non-engagement letter confirming ${enq.reference} was closed as ${input.targetStatus} (${reasonLabel}).`,
             byId,
             now,
+            knownEnquiries: [enq],
           },
         );
       }
@@ -17366,7 +17322,7 @@ async function finalizeEnquiryConversionToMatter(
   const existingTasks = dedupeById([...enqTasksPre, ...matterTasksPre]);
   if (kdConfig.enabled) {
     const keyDateRepo = getKeyDateRepository();
-    await keyDateRepo.withTenantTransaction(ctx, async () => {
+    await keyDateRepo.withTenantTransaction(ctx, async (tx) => {
       const [existingEnquiryKds, teams] = await Promise.all([
         keyDateRepo.listKeyDatesForEnquiry(ctx, enq.id, byId, { forUpdate: true }),
         getHrAndRbacRepository().listAllTeams<Team>(ctx),
@@ -17398,11 +17354,19 @@ async function finalizeEnquiryConversionToMatter(
         nextAuditId: () => 'AU-PENDING',
       });
 
-      for (const wt of workingTasks) {
+      const changedWorkingTasks = workingTasks.filter((wt) => {
         const prev = prevTaskById.get(wt.id);
-        if (!prev || JSON.stringify(prev) !== JSON.stringify(wt)) {
-          await taskRepo.putTask(ctx, wt);
-        }
+        return !prev || JSON.stringify(prev) !== JSON.stringify(wt);
+      });
+      await sanitizeTasksForSystemWriteInPlace(ctx, changedWorkingTasks, {
+        tx,
+        teams,
+        knownMatters: [matter],
+        knownEnquiries: [enq],
+        knownKeyDates: carried,
+      });
+      for (const wt of changedWorkingTasks) {
+        await taskRepo.putTask(ctx, wt);
       }
 
       for (const entry of carriedAudits) {
@@ -17455,6 +17419,8 @@ async function finalizeEnquiryConversionToMatter(
             ? [{ recordType: 'person' as const, recordId: matter.clientId }]
             : [{ recordType: 'organisation' as const, recordId: matter.clientId }]),
         ],
+        knownMatters: [matter],
+        knownEnquiries: [enq],
         description: `Complete client due diligence (AML), issue engagement letter and confirm retainer monies on account for ${matter.matterNumber} (created from ${enq.reference}).`,
         byId,
         now,
@@ -19924,8 +19890,19 @@ export async function requestMatterBill(
     );
   }
 
-  const assignedPersonId = targetMatter.leadFeeEarnerId ?? null;
-  const assignedTeamId = targetMatter.owningTeamId ?? null;
+  const linkedRecords: TaskLinkedRecord[] = [
+    { recordType: 'matter', recordId: targetMatter.id },
+  ];
+  const sanitizedBillTask = await sanitizeSystemTaskAssignment(ctx, {
+    linkedRecords,
+    candidatePersonIds: [targetMatter.leadFeeEarnerId],
+    candidateTeamId: targetMatter.owningTeamId ?? null,
+    people,
+    teams,
+    knownMatters: [targetMatter],
+  });
+  const assignedPersonId = sanitizedBillTask.assignedPersonId;
+  const assignedTeamId = sanitizedBillTask.assignedTeamId;
   if (!assignedPersonId) {
     emitTenantTelemetryEvent({
       eventName: 'finance.draft_bill_approval_task_unassigned',
@@ -19943,9 +19920,6 @@ export async function requestMatterBill(
       }),
     );
   }
-  const linkedRecords: TaskLinkedRecord[] = [
-    { recordType: 'matter', recordId: targetMatter.id },
-  ];
 
   const res = await saveTaskRecord(
     {
@@ -20247,9 +20221,18 @@ export async function recordInvoiceCreditControlAction(
   const nowIso = new Date().toISOString();
 
   if (input.actionType === 'escalate') {
-    const partnerId =
+    const rawPartnerId =
       matter.responsiblePartnerId ?? matter.supervisingPartnerId ?? null;
-    const assignedTeamId = matter.owningTeamId ?? null;
+    const sanitizedEsc = await sanitizeSystemTaskAssignment(ctx, {
+      linkedRecords,
+      candidatePersonIds: [rawPartnerId],
+      candidateTeamId: matter.owningTeamId ?? null,
+      people,
+      teams,
+      knownMatters: [matter],
+    });
+    const partnerId = sanitizedEsc.assignedPersonId;
+    const assignedTeamId = sanitizedEsc.assignedTeamId;
     if (!partnerId) {
       emitTenantTelemetryEvent({
         eventName: 'finance.credit_control_escalation_task_unassigned',
@@ -25661,6 +25644,9 @@ async function commitKeyDateDomainWritesInPostgres(params: {
 }): Promise<void> {
   const keyDateRepo = getKeyDateRepository();
   const taskRepo = getTaskWorkflowRepository();
+  await sanitizeTasksForSystemWriteInPlace(params.ctx, params.tasksToUpsert ?? [], {
+    knownKeyDates: params.keyDatesToUpsert,
+  });
   await keyDateRepo.withTenantTransaction(params.ctx, async (tx) => {
     for (const deletedKdId of params.reminderStatesToDeleteKeyDateIds ?? []) {
       await keyDateRepo.removeReminderState(params.ctx, deletedKdId);
@@ -26814,6 +26800,15 @@ export async function supersedeConfirmedKeyDateRecord(
         const changedTasks = storeTasks.filter(
           (t) => beforeTaskJsonById.get(t.id) !== JSON.stringify(t),
         );
+        await sanitizeTasksForSystemWriteInPlace(ctx, changedTasks, {
+          tx,
+          people,
+          teams,
+          rbacConfig: personRbacOptions.config?.rbac,
+          knownMatters: matter ? [matter] : undefined,
+          knownEnquiries: enquiry ? [enquiry] : undefined,
+          knownKeyDates: [supersededKeyDate, replacementKeyDate],
+        });
         const currentIds = new Set(storeTasks.map((t) => t.id));
         const deletedTaskIds = [...beforeTaskJsonById.keys()].filter(
           (id) => !currentIds.has(id),
@@ -31501,13 +31496,12 @@ export async function transitionRegisterRecordService(
             'Partner requested discussion before sign-off.',
         );
         await runWithAuditStagingScope(async () => {
-          const linkedRecords: TaskLinkedRecord[] = [];
-          if (outcome.updatedRecord.matterId) {
-            linkedRecords.push({
-              recordType: 'matter',
-              recordId: outcome.updatedRecord.matterId,
-            });
-          }
+          const sanitizedSignOff = await sanitizeRegisterSignOffTaskAssignee(ctx, {
+            record: outcome.updatedRecord,
+            people,
+            teams,
+            rbacConfig,
+          });
           await saveTaskRecord(
             {
               title: `Discuss partner sign-off: ${outcome.updatedRecord.title}`,
@@ -31515,8 +31509,8 @@ export async function transitionRegisterRecordService(
               taskTypeId: vid('task_type', 'Review'),
               priorityId: vid('task_priority', 'High'),
               dueAt: toIsoDate(new Date()),
-              assignedPersonId: outcome.updatedRecord.ownerId,
-              linkedRecords,
+              assignedPersonId: sanitizedSignOff.assignedPersonId,
+              linkedRecords: sanitizedSignOff.linkedRecords,
             },
             actor.id,
             { internalSystemStep: true },

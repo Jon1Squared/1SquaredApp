@@ -1602,20 +1602,25 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         const firstRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
         expect(firstRun.errors).toBeUndefined();
         expect(firstRun.reassignedCount).toBeGreaterThan(0);
+        // Both movedTaskId (matter-linked) and the auto-created enquiry_contact task on movedEnquiryId
+        // (whose convertedMatterId is barrieredMatterId) are blocked for recipientId and stay unassigned.
+        expect(firstRun.unassignedBarrierReviewCount).toBe(2);
 
         // Idempotent second run
         const secondRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
         expect(secondRun.errors).toBeUndefined();
+        expect(secondRun.unassignedBarrierReviewCount).toBe(0);
 
         // 1. Barrier allow-list was NOT widened (recipientId not added)
         const barrierAfter = await barrierRepo.getBarrierById(ctx, barrierId);
         expect(barrierAfter?.principals.some((p) => p.personId === recipientId)).toBe(false);
 
-        // 2. Ownership moved in DB, yet moved open task & open enquiry remain HIDDEN from recipient
+        // 2. Barriered task stayed unassigned (R935), while open enquiry moved in DB and both remain HIDDEN from recipient
         const movedTaskRaw = await taskRepo.getTaskById<Task>(ctx, movedTaskId, {
           includeRestricted: true,
         });
-        expect(movedTaskRaw?.assignedPersonId).toBe(recipientId);
+        expect(movedTaskRaw?.assignedPersonId).toBeNull();
+        expect(movedTaskRaw?.assignedPersonIds ?? []).toEqual([]);
 
         const visibleTasksRecipient = await taskRepo.listVisibleTasks<Task>(ctx, recipientId);
         expect(visibleTasksRecipient.some((t) => t.id === movedTaskId)).toBe(false);

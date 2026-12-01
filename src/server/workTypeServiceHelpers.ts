@@ -29,7 +29,7 @@ import type {
   Team,
 } from '@/domain/types';
 import { addWorkingDays, formatDate, toIsoDate, type WorkingHoursConfig } from '@/domain/dates';
-import { isLeaverPerson } from '@/domain/employment';
+import { isWorkingAtFirm } from '@/domain/employment';
 import { resolveEmployeeRoles } from '@/domain/homeConfig';
 import {
   calculateDestructionDate,
@@ -104,6 +104,7 @@ export function resolveAssigneeForWorkTypeAutoTask(
   people: readonly Person[],
   teams: readonly Team[],
   getCandidateBarrierContext: (candidatePersonId: string) => ViewerBarrierContext,
+  options?: { readonly hasActiveBarrier?: boolean },
 ): { assignedPersonId: string | null; assignedTeamId: string | null } {
   const peopleById = new Map(people.map((p) => [p.id, p]));
   const assignedTeamId = matter.owningTeamId || null;
@@ -167,7 +168,7 @@ export function resolveAssigneeForWorkTypeAutoTask(
       person &&
         person.isEmployee &&
         !person.mergedIntoId &&
-        !isLeaverPerson(person) &&
+        isWorkingAtFirm(person) &&
         canPersonAccessMatter(
           matter,
           person.id,
@@ -180,13 +181,37 @@ export function resolveAssigneeForWorkTypeAutoTask(
         ),
     );
 
+  const hasPermittedTeamMember =
+    !team ||
+    !Array.from(new Set([...team.memberIds, ...team.leadIds])).some(Boolean)
+      ? false
+      : Array.from(new Set([...team.memberIds, ...team.leadIds])).some((id) =>
+          isEligiblePerson(peopleById.get(id)),
+        );
+  const probeBarrierPersonId =
+    orderedCandidateIds[0] ?? team?.memberIds[0] ?? team?.leadIds[0] ?? '';
+  const hasBarrierOnRecord =
+    options?.hasActiveBarrier ??
+    (probeBarrierPersonId
+      ? getCandidateBarrierContext(probeBarrierPersonId).coveredTargetKeys.size > 0
+      : false);
+  const resolvedTeamId =
+    assignedTeamId &&
+    (hasBarrierOnRecord ||
+      Boolean(matter.isStaffMatter) ||
+      Boolean(matter.hasEthicalWall) ||
+      (matter.restrictedAccessUserIds?.length ?? 0) > 0) &&
+    !hasPermittedTeamMember
+      ? null
+      : assignedTeamId;
+
   // 1. First pass: honour configured ownerRoleKey + strict matter visibility gate.
   for (const candidateId of orderedCandidateIds) {
     const candidate = peopleById.get(candidateId);
     if (!isEligiblePerson(candidate)) continue;
     const roles = resolveEmployeeRoles(candidate, [...teams]);
     if (roles.includes(template.ownerRoleKey)) {
-      return { assignedPersonId: candidate.id, assignedTeamId };
+      return { assignedPersonId: candidate.id, assignedTeamId: resolvedTeamId };
     }
   }
 
@@ -199,11 +224,11 @@ export function resolveAssigneeForWorkTypeAutoTask(
     if (!fallbackId) continue;
     const candidate = peopleById.get(fallbackId);
     if (isEligiblePerson(candidate)) {
-      return { assignedPersonId: candidate.id, assignedTeamId };
+      return { assignedPersonId: candidate.id, assignedTeamId: resolvedTeamId };
     }
   }
 
-  return { assignedPersonId: null, assignedTeamId };
+  return { assignedPersonId: null, assignedTeamId: resolvedTeamId };
 }
 
 export async function instantiateWorkTypeAutoTasksInTx(params: {
@@ -264,19 +289,23 @@ export async function instantiateWorkTypeAutoTasksInTx(params: {
     return { createdTasks: [], source: resolved.source };
   }
 
+  const autoTaskTargetKeys = collectBarrierTargetKeysForRecords({
+    matters: [matter],
+  });
   const barrierRepo = getInformationBarrierRepository();
   const activeBarriers =
     params.activeBarriers ??
     (tx
-      ? (await barrierRepo.listActiveBarriersForMatterIdsInTx(tx, ctx, [matter.id])).get(
-          matter.id,
-        ) ?? []
-      : (await barrierRepo.listActiveBarriersForMatterIds(ctx, [matter.id])).get(
-          matter.id,
-        ) ?? []);
-  const autoTaskTargetKeys = collectBarrierTargetKeysForRecords({
-    matters: [matter],
-  });
+      ? await barrierRepo.listActiveBarriersForTargetsInTx(tx, ctx, {
+          matterIds: autoTaskTargetKeys.matterIds,
+          personIds: autoTaskTargetKeys.personIds,
+          organisationIds: autoTaskTargetKeys.organisationIds,
+        })
+      : await barrierRepo.listActiveBarriersForTargets(ctx, {
+          matterIds: autoTaskTargetKeys.matterIds,
+          personIds: autoTaskTargetKeys.personIds,
+          organisationIds: autoTaskTargetKeys.organisationIds,
+        }));
   const getCandidateBarrierContext = buildPerPersonBarrierContextLookup(
     ctx.tenantId,
     activeBarriers,
@@ -315,6 +344,7 @@ export async function instantiateWorkTypeAutoTasksInTx(params: {
       people,
       teams,
       getCandidateBarrierContext,
+      { hasActiveBarrier: activeBarriers.length > 0 },
     );
 
     const taskId = await taskRepo.allocateNextTaskId(ctx);

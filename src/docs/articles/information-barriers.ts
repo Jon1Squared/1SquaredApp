@@ -6,7 +6,7 @@ export const informationBarriersArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'How matter, client (person or organisation), and generated-document information barriers protect confidential work, how client barriers cascade across matters and quotes, who can preview, create, and lift barriers with multi-factor authentication, and what happens to conflict checks, folders, notifications, and leavers.',
-  updated: '2026-11-30',
+  updated: '2026-12-01',
   body: `
 Information barriers (also known as ethical walls) restrict access to confidential matters, clients (people and organisations), and generated documents so that only explicitly approved colleagues in the firm can see the protected records and their related tasks, key dates, documents, financial figures, notifications, and audit history.
 
@@ -74,7 +74,7 @@ When a conflict or separation requirement ends, an MFA-verified Risk & Complianc
 
 - **SharePoint matter folders and uploaded files:** While an information barrier is active on a matter (either directly or cascaded from an active barrier on its primary or joint client), its SharePoint folder breaks permission inheritance and grants access only to the barrier's allowed users, omitting general firm oversight groups. Generated-document barriers apply only to generated documents created in 1Squared; to restrict a single uploaded file, put a barrier on the matter.
 - **Queued emails and alerts:** Automated digests, reminders, and queued outbound notifications re-check active matter, client, and document barriers right before delivery so a colleague placed behind a barrier after an alert was queued never receives restricted details.
-- **Leaver reassignments:** Reassigning a leaver's work to a new owner **never** automatically adds that colleague to an active barrier's allow-list. Open tasks and enquiries on a barriered matter or client move to the new owner so work is not stranded, stay hidden from them unless they already have barrier access, and 1Squared creates a review task for **Risk & Compliance** showing **only the counts** of moved tasks and enquiries (never confidential titles or client names). Staff matters without an active barrier keep the normal direct handover.
+- **Leaver reassignments:** Reassigning a leaver's work to a new owner **never** automatically adds that colleague to an active barrier's allow-list. Open tasks linked to a barriered matter, client (person or organisation), enquiry, quote, key date, or generated document that the new owner is blocked from seeing stay unassigned and are counted in an unassigned barrier review alert so nothing is quietly stranded in a hidden queue, while permitted open tasks and open enquiries continue with the handover. For both barriered matters and barriered clients, 1Squared creates a review task for **Risk & Compliance** showing **only the counts** of affected open tasks and enquiries (never confidential titles or client names). Staff matters without an active barrier keep the normal direct handover.
 
 ## Related guides
 

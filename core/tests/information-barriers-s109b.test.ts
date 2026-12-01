@@ -58,12 +58,15 @@ import type {
 import {
   getActiveTenantConfiguration,
   getAuditRepository,
+  getChasingRepository,
   getHrAndRbacRepository,
   getIntakeQuoteRepository,
   getKeyDateRepository,
   getMatterRepository,
+  getMoneyOnAccountRepository,
   getPartyRepository,
   getPmsRepository,
+  getRegisterRepository,
   getTaskWorkflowRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
@@ -104,18 +107,31 @@ import { loadEffectiveTenantRbacConfig } from '@/server/serviceSupport';
 import {
   resetAllDemoData,
   addTaskCommentRecord,
+  assignEnquiryRecord,
+  closeEnquiryRecord,
+  createOrProposeKeyDateRecord,
+  createRegisterRecordService,
+  executeCommunicationChasesForTenant,
+  executeKeyDateRemindersForTenant,
   extractConflictSignalsFromParties,
   loadScopedConflictSearchGraphForParity,
   logQuoteFollowUpRecord,
+  prepareEnquiryConversion,
   prepareQuoteConversionRecord,
+  reassignLeaverOwnedRecords,
+  recordInvoiceCreditControlAction,
+  requestMatterBill,
   runMatterConflictSearchRecord,
   saveEnquiryRecord,
   saveTaskRecord,
+  supersedeConfirmedKeyDateRecord,
   takeTaskRecord,
+  transitionRegisterRecordService,
   saveMatterRecord,
   saveQuoteRecord,
   updateMatterConflictRecord,
 } from '@/server/services';
+import { instantiateWorkTypeAutoTasksInTx } from '@/server/workTypeServiceHelpers';
 import { buildRecordVisibility } from '@/server/visibility';
 import {
   runAsTestActor,
@@ -125,6 +141,7 @@ import {
 import { testDataResetContext } from '@/test/testTenantContexts';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
 import {
+  createAndSendMoneyOnAccountRequestAction,
   createInformationBarrierAction,
   dismissDuplicateAction,
   getInformationBarrierDetailAction,
@@ -136,6 +153,7 @@ import {
   previewClientBarrierImpactAction,
   previewIntakeDuplicatesAndConflictsAction,
   runMatterConflictSearchAction,
+  saveMoneyOnAccountConfigAction,
   saveOrganisationAction,
   savePersonAction,
   searchBarrierTargetsAction,
@@ -6101,4 +6119,1226 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       { roles: ['partner', 'fee_earner'] },
     );
   });
+
+  it('leaver_handover_leaves_client_barriered_task_unassigned_and_counts_it', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const partyRepo = getPartyRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const docRepo = new TenantDocumentRepository();
+
+    const leaverId = 'P-000039';
+    const recipientId = 'P-000040';
+    const leaverPerson = await partyRepo.getPersonById<Person>(ctx3, leaverId);
+    expect(leaverPerson).not.toBeNull();
+
+    let visPersonId = '';
+    let barPersonId = '';
+    let barOrgId = '';
+    const barDocId = 'DOC-R935-LEAVER';
+    let personBarrierId = '';
+    let orgBarrierId = '';
+    let openPermittedTaskId = '';
+    let clientBarrieredTaskId = '';
+    let orgBarrieredTaskId = '';
+    let docBarrieredTaskId = '';
+    let coAssignedClientTaskId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const vp = await savePersonAction({ firstName: 'R935', surname: 'VisibleClient' }, {});
+        visPersonId = (vp as { person: Person }).person.id;
+        const bp = await savePersonAction({ firstName: 'R935', surname: 'BarrieredClient' }, {});
+        barPersonId = (bp as { person: Person }).person.id;
+        const bo = await saveOrganisationAction({ legalName: 'R935 Secret Client Org Ltd' }, {});
+        barOrgId = (bo as { organisation: Organisation }).organisation.id;
+
+        // Assign leaver as owner of both barriered client person and organisation
+        const bpLoaded = await partyRepo.getPersonById<Person>(ctx3, barPersonId, {
+          includeRestricted: true,
+        });
+        await partyRepo.putPerson(ctx3, {
+          ...bpLoaded!,
+          relationshipOwnerId: leaverId,
+          recordOwnerId: leaverId,
+        });
+        const boLoaded = await partyRepo.getOrganisationById<Organisation>(ctx3, barOrgId, {
+          includeRestricted: true,
+        });
+        await partyRepo.putOrganisation(ctx3, {
+          ...boLoaded!,
+          relationshipPartnerId: leaverId,
+          recordOwnerId: leaverId,
+        });
+
+        await docRepo.putDocument(ctx3, {
+          id: barDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-R935',
+          templateVersionId: 'TPLV-R935',
+          templateVersionNumber: 1,
+          title: 'R935 Secret Generated Doc',
+          fileName: 'r935-secret.docx',
+          documentType: 'letter',
+          templateName: 'TPL-R935',
+          outputFormat: 'docx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 64,
+          fileSha256: 'hash-r935-doc',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/r935-secret.docx',
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-11-25T10:00:00.000Z',
+          isDeleted: false,
+        });
+
+        // Create tasks BEFORE activating barriers so P-000039 and P-000003 can link freely
+        const tOk = await saveTaskRecord(
+          {
+            title: 'R935 Unbarriered Leaver Task',
+            dueAt: '2026-12-20',
+            assignedPersonId: leaverId,
+            assignedPersonIds: [leaverId],
+            linkedRecords: [{ recordType: 'person', recordId: visPersonId }],
+          },
+          'P-000003',
+        );
+        openPermittedTaskId = tOk.task!.id;
+
+        const tPerson = await saveTaskRecord(
+          {
+            title: 'R935 Barriered Client Person Task',
+            dueAt: '2026-12-20',
+            assignedPersonId: leaverId,
+            assignedPersonIds: [leaverId],
+            linkedRecords: [{ recordType: 'person', recordId: barPersonId }],
+          },
+          'P-000003',
+        );
+        clientBarrieredTaskId = tPerson.task!.id;
+
+        const tOrg = await saveTaskRecord(
+          {
+            title: 'R935 Barriered Client Org Task',
+            dueAt: '2026-12-20',
+            assignedPersonId: leaverId,
+            assignedPersonIds: [leaverId],
+            linkedRecords: [{ recordType: 'organisation', recordId: barOrgId }],
+          },
+          'P-000003',
+        );
+        orgBarrieredTaskId = tOrg.task!.id;
+
+        const tDoc = await saveTaskRecord(
+          {
+            title: 'R935 Barriered Document Task',
+            dueAt: '2026-12-20',
+            assignedPersonId: leaverId,
+            assignedPersonIds: [leaverId],
+            linkedRecords: [{ recordType: 'document' as never, recordId: barDocId }],
+          },
+          'P-000003',
+        );
+        docBarrieredTaskId = tDoc.task!.id;
+
+        const tCo = await saveTaskRecord(
+          {
+            title: 'R935 Co-assigned Client Task',
+            dueAt: '2026-12-20',
+            assignedPersonId: leaverId,
+            assignedPersonIds: [leaverId, 'P-000001'],
+            linkedRecords: [{ recordType: 'person', recordId: barPersonId }],
+          },
+          'P-000003',
+        );
+        coAssignedClientTaskId = tCo.task!.id;
+
+        const bPerson = await createInformationBarrierAction({
+          name: 'R935 Person Barrier',
+          reason: 'Block recipient from client person',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: barPersonId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+          ],
+        });
+        expect((bPerson as { ok: boolean }).ok).toBe(true);
+        personBarrierId = (bPerson as { barrier: { id: string } }).barrier.id;
+
+        const bOrg = await createInformationBarrierAction({
+          name: 'R935 Org Barrier',
+          reason: 'Block recipient from client org',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: barOrgId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((bOrg as { ok: boolean }).ok).toBe(true);
+        orgBarrierId = (bOrg as { barrier: { id: string } }).barrier.id;
+
+        const bDoc = await createInformationBarrierAction({
+          name: 'R935 Doc Barrier',
+          reason: 'Block recipient from generated doc',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'document', targetId: barDocId }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect((bDoc as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    await partyRepo.putPerson(ctx3, {
+      ...leaverPerson!,
+      activeEmployee: false,
+      employment: {
+        ...leaverPerson!.employment,
+        status: 'Leaver',
+      },
+    });
+
+    await runAsActionActor(
+      'P-000004',
+      async () => {
+        const firstRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
+        expect(firstRun.errors).toBeUndefined();
+        expect(firstRun.unassignedBarrierReviewCount).toBe(3);
+
+        const secondRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
+        expect(secondRun.errors).toBeUndefined();
+        expect(secondRun.unassignedBarrierReviewCount).toBe(0);
+
+        // Positive case: unbarriered task moves to replacement owner
+        const movedOk = await taskRepo.getTaskById<Task>(ctx3, openPermittedTaskId, {
+          includeRestricted: true,
+        });
+        expect(movedOk?.assignedPersonId).toBe(recipientId);
+        expect(movedOk?.assignedPersonIds).toEqual([recipientId]);
+
+        // Blocked cases: client person, client org, and generated document tasks remain unassigned
+        for (const blockedTaskId of [clientBarrieredTaskId, orgBarrieredTaskId, docBarrieredTaskId]) {
+          const tRaw = await taskRepo.getTaskById<Task>(ctx3, blockedTaskId, {
+            includeRestricted: true,
+          });
+          expect(tRaw?.assignedPersonId).toBeNull();
+          expect(tRaw?.assignedPersonIds ?? []).toEqual([]);
+        }
+
+        // Co-assigned task drops leaver and blocked recipient, preserving allow-listed co-assignee P-000001
+        const coRaw = await taskRepo.getTaskById<Task>(ctx3, coAssignedClientTaskId, {
+          includeRestricted: true,
+        });
+        expect(coRaw?.assignedPersonId).toBe('P-000001');
+        expect(coRaw?.assignedPersonIds).toEqual(['P-000001']);
+
+        // Count-only R&C barrier review tasks created for both leaver-owned client person and client org
+        const allRcTasks = await taskRepo.listVisibleTasks<Task>(ctx3, 'P-000003', {
+          includeRestricted: true,
+        });
+        const personReview = allRcTasks.find(
+          (t) =>
+            t.idempotencyKey ===
+            `barrier-leaver-reassignment:${personBarrierId}:person:${barPersonId}:${recipientId}`,
+        );
+        const orgReview = allRcTasks.find(
+          (t) =>
+            t.idempotencyKey ===
+            `barrier-leaver-reassignment:${orgBarrierId}:organisation:${barOrgId}:${recipientId}`,
+        );
+        expect(personReview).toBeDefined();
+        expect(orgReview).toBeDefined();
+        expect(personReview!.description).toContain('2 open tasks');
+        expect(personReview!.description).not.toContain('BarrieredClient');
+        expect(orgReview!.description).toContain('1 open task');
+        expect(orgReview!.description).not.toContain('R935 Secret Client Org Ltd');
+      },
+      { roles: ['admin', 'partner'], mfaVerified: true },
+    );
+  });
+
+  it('R935: conflict_check_review and work_type_auto tasks enforce client barriers and clear blocked team queues', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const taskRepo = getTaskWorkflowRepository();
+    const matterRepo = getMatterRepository();
+    const seed = loadCommittedSeedStore();
+
+    let blockedOrgId = '';
+    let allowedOrgId = '';
+
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const bo = await saveOrganisationAction({ legalName: 'R935 Conflict Blocked Org Ltd' }, {});
+        blockedOrgId = (bo as { organisation: Organisation }).organisation.id;
+        const ao = await saveOrganisationAction({ legalName: 'R935 Conflict Allowed Org Ltd' }, {});
+        allowedOrgId = (ao as { organisation: Organisation }).organisation.id;
+      },
+      { roles: ['partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        // Barrier 1: blocks TM-000009 (Risk team & P-000003) and blocks P-000002; allows ONLY P-000001
+        const b1 = await createInformationBarrierAction({
+          name: 'R935 Conflict & AutoTask Blocked Barrier',
+          reason: 'Blocks risk team and fee earner on blockedOrgId',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: blockedOrgId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        });
+        expect((b1 as { ok: boolean }).ok).toBe(true);
+
+        // Barrier 2: allows P-000003 (Risk & Compliance) and P-000001 on allowedOrgId
+        const b2 = await createInformationBarrierAction({
+          name: 'R935 Conflict Allowed Barrier',
+          reason: 'Allows R&C reviewer on allowedOrgId',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: allowedOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+          ],
+        });
+        expect((b2 as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const tmpl = cloneSeedMatterTemplate();
+        const seedMatterFieldValues = structuredClone(
+          createSeedStore().matters[0]!.fieldValues,
+        );
+        // Blocked matter: saveMode submit_referred -> conflict_check_review task leaves assignee & team null + neutral title
+        const referredBlockedRes = await saveMatterRecord(
+          {
+            ...tmpl,
+            fieldValues: structuredClone(seedMatterFieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'R935 Referred Blocked Matter',
+            clientId: blockedOrgId,
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000001',
+            teamMemberIds: ['P-000001'],
+          },
+          { byId: 'P-000001', saveMode: 'submit_referred' },
+        );
+        expect(referredBlockedRes.errors).toBeUndefined();
+        const blockedMatterId = referredBlockedRes.matter!.id;
+        const blockedReviewTask = (
+          await taskRepo.listTasksLinkedToRecord<Task>(ctx3, 'matter', blockedMatterId)
+        ).find((t) => t.autoTrigger === 'conflict_check_review');
+        expect(blockedReviewTask).toBeDefined();
+        expect(blockedReviewTask?.assignedPersonId).toBeNull();
+        // P-000001 is on TM-000009 and allowed on blockedOrgId -> team queue remains TM-000009 while R&C assignee stays null
+        expect(blockedReviewTask?.assignedTeamId).toBe('TM-000009');
+        expect(blockedReviewTask?.title).toBe(`Conflict review required: ${blockedMatterId}`);
+
+        // Second blocked org allowing ONLY P-000005 (not in TM-000009) -> clears BOTH assignee AND TM-000009 team queue
+        let noRiskTeamOrgId = '';
+        await runAsActionActor(
+          'P-000005',
+          async () => {
+            const o = await saveOrganisationAction({ legalName: 'R935 Zero Risk Member Org Ltd' }, {});
+            noRiskTeamOrgId = (o as { organisation: Organisation }).organisation.id;
+          },
+          { roles: ['partner', 'fee_earner'], mfaVerified: true },
+        );
+        await runAsActionActor(
+          'P-000003',
+          async () => {
+            const b = await createInformationBarrierAction({
+              name: 'R935 Conflict Zero Team Member Barrier',
+              reason: 'Excludes every TM-000009 member',
+              approvedByPersonId: 'P-000038',
+              targets: [{ targetType: 'organisation', targetId: noRiskTeamOrgId }],
+              principals: [{ personId: 'P-000005', effect: 'allow' }],
+            });
+            expect((b as { ok: boolean }).ok).toBe(true);
+          },
+          { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+        );
+        await runAsActionActor(
+          'P-000005',
+          async () => {
+            const zeroTeamReferred = await saveMatterRecord(
+              {
+                ...tmpl,
+                fieldValues: structuredClone(seedMatterFieldValues),
+                engagementLetterStatus: 'Not started',
+                title: 'R935 Zero Risk Team Matter',
+                clientId: noRiskTeamOrgId,
+                responsiblePartnerId: 'P-000005',
+                supervisingPartnerId: 'P-000005',
+                leadFeeEarnerId: 'P-000005',
+                teamMemberIds: ['P-000005'],
+              },
+              { byId: 'P-000005', saveMode: 'submit_referred' },
+            );
+            expect(zeroTeamReferred.errors).toBeUndefined();
+            const ztTask = (
+              await taskRepo.listTasksLinkedToRecord<Task>(
+                ctx3,
+                'matter',
+                zeroTeamReferred.matter!.id,
+              )
+            ).find((t) => t.autoTrigger === 'conflict_check_review');
+            expect(ztTask).toBeDefined();
+            expect(ztTask?.assignedPersonId).toBeNull();
+            expect(ztTask?.assignedTeamId).toBeNull();
+            expect(ztTask?.title).toBe(
+              `Conflict review required: ${zeroTeamReferred.matter!.id}`,
+            );
+          },
+          { roles: ['partner', 'fee_earner'], mfaVerified: true },
+        );
+
+        // Permitted matter: conflict_check_review keeps P-000003 & TM-000009
+        const referredAllowedRes = await saveMatterRecord(
+          {
+            ...tmpl,
+            fieldValues: structuredClone(seedMatterFieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'R935 Referred Allowed Matter',
+            clientId: allowedOrgId,
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000001',
+            teamMemberIds: ['P-000001'],
+          },
+          { byId: 'P-000001', saveMode: 'submit_referred' },
+        );
+        expect(referredAllowedRes.errors).toBeUndefined();
+        const allowedReviewTask = (
+          await taskRepo.listTasksLinkedToRecord<Task>(
+            ctx3,
+            'matter',
+            referredAllowedRes.matter!.id,
+          )
+        ).find((t) => t.autoTrigger === 'conflict_check_review');
+        expect(allowedReviewTask?.assignedPersonId).toBe('P-000003');
+        expect(allowedReviewTask?.assignedTeamId).toBe('TM-000009');
+
+        // Work-type auto tasks: team with zero allowed members + blocked candidates -> unassigned & team cleared
+        const zeroAllowedTeam = seed.teams.find(
+          (tm) => tm.active && !tm.memberIds.includes('P-000001') && !tm.leadIds.includes('P-000001'),
+        )!;
+        expect(zeroAllowedTeam).toBeDefined();
+        const blockedAutoMatterId = 'M-R935-AUTO-BLK';
+        const blockedAutoMatter = makeMinimalMatter({
+          id: blockedAutoMatterId,
+          matterNumber: 'R935-AUTO-1',
+          title: 'R935 AutoTask Blocked Matter',
+          clientId: noRiskTeamOrgId,
+          responsiblePartnerId: 'P-000002',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000002',
+        });
+        blockedAutoMatter.owningTeamId = zeroAllowedTeam.id;
+        await matterRepo.putMatter(ctx3, blockedAutoMatter, { expectedRowVersion: null });
+
+        const allowedAutoMatterId = 'M-R935-AUTO-OK';
+        const allowedAutoMatter = makeMinimalMatter({
+          id: allowedAutoMatterId,
+          matterNumber: 'R935-AUTO-2',
+          title: 'R935 AutoTask Allowed Matter',
+          clientId: allowedOrgId,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+        });
+        await matterRepo.putMatter(ctx3, allowedAutoMatter, { expectedRowVersion: null });
+
+        const baseWtCfg = getActiveTenantConfiguration().workTypes!;
+        const sampleWtTpl = baseWtCfg.defaults.autoTaskTemplates[0] ?? {
+          id: 'wt-tpl-r935',
+          title: 'R935 Opening Checklist',
+          trigger: 'matter_open' as const,
+          dueWorkingDaysOffset: 3,
+          priorityId: 'task_priority.normal' as const,
+          ownerRoleKey: 'fee_earner' as const,
+        };
+        const syntheticWorkTypesCfg = {
+          defaults: {
+            ...baseWtCfg.defaults,
+            autoTaskTemplates: [
+              {
+                ...sampleWtTpl,
+                id: 'wt-tpl-r935',
+                title: 'R935 Opening Checklist',
+                trigger: 'matter_open' as const,
+              },
+            ],
+          },
+          items: [],
+        };
+        const workingHoursCfg = {
+          workDayStart: '09:00',
+          workDayEnd: '17:30',
+          workingDays: [1, 2, 3, 4, 5],
+          emergencyHours: 2,
+          bankHolidays: [],
+        };
+
+        const blockedAutoRes = await instantiateWorkTypeAutoTasksInTx({
+          ctx: ctx3,
+          matter: blockedAutoMatter,
+          people: seed.people.filter((p) => p.id !== 'P-000005'),
+          teams: seed.teams,
+          existingTasks: [],
+          workTypesConfig: syntheticWorkTypesCfg,
+          values: seed.values,
+          workingHoursConfig: workingHoursCfg,
+          trigger: 'matter_open',
+          byId: 'P-000001',
+          nowIso: '2026-12-01T09:00:00.000Z',
+          taskRepo: {
+            allocateNextTaskId: () => taskRepo.allocateNextTaskId(ctx3),
+            putTask: (c, t) => taskRepo.putTask(c, t),
+          },
+          writeAuditFn: () => {},
+          pushNotificationFn: async () => null,
+        });
+        expect(blockedAutoRes.createdTasks).toHaveLength(1);
+        expect(blockedAutoRes.createdTasks[0]!.assignedPersonId).toBeNull();
+        expect(blockedAutoRes.createdTasks[0]!.assignedTeamId).toBeNull();
+
+        const allowedAutoRes = await instantiateWorkTypeAutoTasksInTx({
+          ctx: ctx3,
+          matter: allowedAutoMatter,
+          people: seed.people,
+          teams: seed.teams,
+          existingTasks: [],
+          workTypesConfig: syntheticWorkTypesCfg,
+          values: seed.values,
+          workingHoursConfig: workingHoursCfg,
+          trigger: 'matter_open',
+          byId: 'P-000001',
+          nowIso: '2026-12-01T09:00:00.000Z',
+          taskRepo: {
+            allocateNextTaskId: () => taskRepo.allocateNextTaskId(ctx3),
+            putTask: (c, t) => taskRepo.putTask(c, t),
+          },
+          writeAuditFn: () => {},
+          pushNotificationFn: async () => null,
+        });
+        expect(allowedAutoRes.createdTasks).toHaveLength(1);
+        expect(allowedAutoRes.createdTasks[0]!.assignedPersonId).toBe('P-000001');
+      },
+      { roles: ['partner', 'fee_earner'], mfaVerified: true },
+    );
+  });
+
+  it('R935: enquiry auto-tasks, enquiry reassignment, non-engagement closing, and enquiry conversion enforce client barriers', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx1 = testTenantCtx('P-000001');
+    const taskRepo = getTaskWorkflowRepository();
+    const keyDateRepo = getKeyDateRepository();
+    const seed = loadCommittedSeedStore();
+
+    let barOrgId = '';
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const bo = await saveOrganisationAction({ legalName: 'R935 Enquiry Shielded Org Ltd' }, {});
+        barOrgId = (bo as { organisation: Organisation }).organisation.id;
+      },
+      { roles: ['partner', 'fee_earner'], mfaVerified: true },
+    );
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        // Barrier allows P-000001 only; blocks P-000002 & P-000008 and teams without P-000001
+        const b = await createInformationBarrierAction({
+          name: 'R935 Enquiry Client Wall',
+          reason: 'Block non-allowed assignees from enquiry automatic tasks',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: barOrgId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        });
+        expect((b as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const zeroAllowedTeam = seed.teams.find(
+      (tm) => tm.active && !tm.memberIds.includes('P-000001') && !tm.leadIds.includes('P-000001'),
+    )!;
+    expect(zeroAllowedTeam).toBeDefined();
+
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        // 1. saveEnquiryRecord -> automatic enquiry_contact task clears blocked assignee & blocked team
+        const e1Res = await saveEnquiryRecord(
+          {
+            takenById: 'P-000001',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R935',
+            lastName: 'ContactBlocked',
+            callingOnBehalfOf: 'R935 Enquiry Shielded Org Ltd',
+            email: 'r935-e1@example.invalid',
+            phone: '029 2018 9351',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R935 Barriered Contact Task Check',
+            notes: 'Verify blocked assignee on enquiry_contact',
+            linkedOrganisationId: barOrgId,
+            assignedToId: 'P-000002',
+            assignedTeamId: zeroAllowedTeam.id,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000001' },
+        );
+        expect(e1Res.errors).toBeUndefined();
+        const enq1Id = e1Res.enquiry!.id;
+        const contactTask1 = (
+          await taskRepo.listTasksLinkedToRecord<Task>(ctx1, 'enquiry', enq1Id)
+        ).find((t) => t.autoTrigger === 'enquiry_contact');
+        expect(contactTask1).toBeDefined();
+        expect(contactTask1?.assignedPersonId).toBeNull();
+        expect(contactTask1?.assignedTeamId).toBeNull();
+
+        // 2. assignEnquiryRecord -> assigning to blocked P-000002 + zeroAllowedTeam keeps contact task unassigned;
+        // positive control assigning to allow-listed P-000001 moves the open contact task to P-000001
+        await assignEnquiryRecord(enq1Id, 'P-000002', zeroAllowedTeam.id, 'P-000001');
+        const afterBlockedAssign = await taskRepo.getTaskById<Task>(ctx1, contactTask1!.id, {
+          includeRestricted: true,
+        });
+        expect(afterBlockedAssign?.assignedPersonId).toBeNull();
+        expect(afterBlockedAssign?.assignedTeamId).toBeNull();
+
+        await assignEnquiryRecord(enq1Id, 'P-000001', null, 'P-000001');
+        const afterAllowedAssign = await taskRepo.getTaskById<Task>(ctx1, contactTask1!.id, {
+          includeRestricted: true,
+        });
+        expect(afterAllowedAssign?.assignedPersonId).toBe('P-000001');
+
+        // 3. closeEnquiryRecord -> non_engagement_letter clears blocked prior assignee & team
+        const eCloseRes = await saveEnquiryRecord(
+          {
+            takenById: 'P-000001',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R935',
+            lastName: 'NonEngagement',
+            callingOnBehalfOf: 'R935 Enquiry Shielded Org Ltd',
+            email: 'r935-eclose@example.invalid',
+            phone: '029 2018 9352',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R935 Non-Engagement Task Check',
+            notes: 'Closing enquiry on barriered org',
+            linkedOrganisationId: barOrgId,
+            assignedToId: 'P-000002',
+            assignedTeamId: zeroAllowedTeam.id,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000001' },
+        );
+        const declineReasonId = seed.values.find(
+          (v) =>
+            v.listKey === 'enquiry_close_reason' &&
+            v.active &&
+            v.systemKey !== 'went_elsewhere' &&
+            v.systemKey !== 'no_response',
+        )?.id;
+        expect(declineReasonId).toBeTruthy();
+        const closedRes = await closeEnquiryRecord(
+          eCloseRes.enquiry!.id,
+          {
+            targetStatus: 'Declined',
+            closeReasonId: declineReasonId!,
+            closeNotes: 'Capacity declined',
+          },
+          'P-000001',
+        );
+        expect(closedRes.nonEngagementTask).toBeTruthy();
+        expect(closedRes.nonEngagementTask?.assignedPersonId).toBeNull();
+        expect(closedRes.nonEngagementTask?.assignedTeamId).toBeNull();
+
+        // 4. finalizeEnquiryConversionToMatter -> carried key-date reminder & complete_matter_opening respect barrier
+        const eConvRes = await saveEnquiryRecord(
+          {
+            takenById: 'P-000001',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R935',
+            lastName: 'ConvertBarrier',
+            callingOnBehalfOf: 'R935 Enquiry Shielded Org Ltd',
+            email: 'r935-econv@example.invalid',
+            phone: '029 2018 9353',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R935 Conversion Check',
+            notes: 'Converting barriered enquiry',
+            linkedOrganisationId: barOrgId,
+            assignedToId: 'P-000002',
+            assignedTeamId: zeroAllowedTeam.id,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000001' },
+        );
+        const convEnqId = eConvRes.enquiry!.id;
+
+        // Add confirmed enquiry key date (>90 days out so createOrPropose does not emit a duplicate reminder)
+        // and attach a pre-conversion reminder task assigned to blocked P-000002
+        const enqKdRes = await createOrProposeKeyDateRecord(
+          {
+            enquiryId: convEnqId,
+            keyDateTypeId: 'limitation',
+            title: 'R935 Carried Enquiry Key Date',
+            dueDate: '2027-06-15',
+            teamId: zeroAllowedTeam.id,
+            responsiblePersonIds: ['P-000002'],
+          },
+          'P-000001',
+        );
+        expect(enqKdRes.ok).toBe(true);
+        const enqKd = await keyDateRepo.getKeyDateById(ctx1, enqKdRes.keyDate!.id, 'P-000001');
+        expect(enqKd).not.toBeNull();
+        const preCreatedEnqKdTasks = await taskRepo.listTasksByIdsOrIdempotencyKeys<Task>(ctx1, {
+          keyDateIds: [enqKd!.id],
+        });
+        expect(preCreatedEnqKdTasks.length).toBe(1);
+        expect(preCreatedEnqKdTasks[0]!.assignedPersonId).toBeNull();
+        expect(preCreatedEnqKdTasks[0]!.assignedPersonIds ?? []).toEqual([]);
+        expect(preCreatedEnqKdTasks[0]!.assignedTeamId).toBeNull();
+        // Overwrite the pre-existing enquiry key-date reminder task with stale pre-barrier assignees
+        // to prove carryEnquiryKeyDatesToMatter + finalizeEnquiryConversionToMatter sanitisation.
+        const carriedPreTaskId = preCreatedEnqKdTasks[0]!.id;
+        await taskRepo.putTask(ctx1, {
+          ...preCreatedEnqKdTasks[0]!,
+          assignedTeamId: zeroAllowedTeam.id,
+          assignedPersonId: 'P-000002',
+          assignedPersonIds: ['P-000002'],
+        });
+
+        const prepConv = await prepareEnquiryConversion(
+          convEnqId,
+          { useOrganisationId: barOrgId },
+          'P-000001',
+        );
+        expect(prepConv.ok).toBe(true);
+        const convMatterRes = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            fieldValues: structuredClone(createSeedStore().matters[0]!.fieldValues),
+            conflictCheckRecord: {
+              status: 'Cleared' as const,
+              outcomeLabel: 'Cleared by fee earner' as const,
+              declarationConfirmed: true,
+              reviewerMessage: '',
+              lastRunAtDisplay: '01 Dec 2026',
+              lastRunById: 'P-000001',
+              lastRunByName: 'Partner One',
+              submittedAtDisplay: '01 Dec 2026',
+              submittedById: 'P-000001',
+              submittedByName: 'Partner One',
+              approvedAtDisplay: null,
+              approvedById: null,
+              approvedByName: null,
+              parties: [],
+              matches: [],
+              comments: [],
+              runs: [],
+            },
+            engagementLetterStatus: 'Not started',
+            title: 'R935 Converted Blocked Matter',
+            clientId: barOrgId,
+            sourceEnquiryId: convEnqId,
+            responsiblePartnerId: 'P-000002',
+            supervisingPartnerId: 'P-000002',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: [],
+          },
+          { byId: 'P-000001', saveMode: 'submit_cleared' },
+        );
+        expect(convMatterRes.errors).toBeUndefined();
+        const convMatterId = convMatterRes.matter!.id;
+
+        const convMatterTasks = await taskRepo.listTasksLinkedToRecord<Task>(
+          ctx1,
+          'matter',
+          convMatterId,
+        );
+        const completeOpeningTask = convMatterTasks.find(
+          (t) => t.autoTrigger === 'complete_matter_opening',
+        );
+        expect(completeOpeningTask).toBeDefined();
+        expect(completeOpeningTask?.assignedPersonId).toBeNull();
+        expect(completeOpeningTask?.assignedTeamId).toBeNull();
+
+        const carriedTaskAfter = await taskRepo.getTaskById<Task>(ctx1, carriedPreTaskId, {
+          includeRestricted: true,
+        });
+        expect(carriedTaskAfter?.linkedRecords.some((lr) => lr.recordType === 'matter' && lr.recordId === convMatterId)).toBe(true);
+        expect(carriedTaskAfter?.assignedPersonId).toBeNull();
+        expect(carriedTaskAfter?.assignedPersonIds ?? []).toEqual([]);
+        expect(carriedTaskAfter?.assignedTeamId).toBeNull();
+      },
+      { roles: ['partner', 'fee_earner', 'admin'], mfaVerified: true },
+    );
+  });
+
+  it('R935: finance tasks, register discuss sign-off, key-date write/supersede reminders, and money-on-account quote chase respect active barriers', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx1 = testTenantCtx('P-000001');
+    const matterRepo = getMatterRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const iqRepo = getIntakeQuoteRepository();
+    const seed = loadCommittedSeedStore();
+
+    const zeroAllowedTeam = seed.teams.find(
+      (tm) => tm.active && !tm.memberIds.includes('P-000001') && !tm.leadIds.includes('P-000001'),
+    )!;
+    expect(zeroAllowedTeam).toBeDefined();
+
+    // Seed M-000013 (clientId on seeded invoice PV/2026/0040, HAR001): ensure lead/partner are P-000002 (blocked) & owningTeamId is zeroAllowedTeam
+    const seedTargetMatter = (await matterRepo.getMatterById<Matter>(ctx1, 'M-000013', {
+      includeRestricted: true,
+    }))!;
+    expect(seedTargetMatter).toBeDefined();
+    await matterRepo.putMatter(
+      ctx1,
+      {
+        ...seedTargetMatter,
+        responsiblePartnerId: 'P-000002',
+        supervisingPartnerId: 'P-000002',
+        leadFeeEarnerId: 'P-000002',
+        owningTeamId: zeroAllowedTeam.id,
+        teamMemberIds: ['P-000001', 'P-000002'],
+      },
+      { expectedRowVersion: seedTargetMatter.rowVersion ?? null },
+    );
+
+    let quoteOrgId = '';
+    const barQuoteId = 'QTE-R935-MOA';
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        // Barrier on M-000013 allowing ONLY P-000001 & P-000003 (blocks P-000002 & zeroAllowedTeam)
+        const bMatter = await createInformationBarrierAction({
+          name: 'R935 Finance & KD Barrier',
+          reason: 'Blocks P-000002 from finance, sign-off, and key-date reminder tasks',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: 'M-000013' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+          ],
+        });
+        expect((bMatter as { ok: boolean }).ok).toBe(true);
+
+        // Separate client org + quote barriered from P-000002 (allows P-000001 & P-000003) for MoA quoteId test
+        const qo = await saveOrganisationAction({ legalName: 'R935 MoA Quote Org Ltd' }, {});
+        quoteOrgId = (qo as { organisation: Organisation }).organisation.id;
+        await iqRepo.putQuote(ctx1, {
+          ...structuredClone(seed.quotes[0]!),
+          id: barQuoteId,
+          reference: barQuoteId,
+          status: 'Sent',
+          linkedPersonId: null,
+          linkedOrganisationId: quoteOrgId,
+          linkedEnquiryId: null,
+          convertedMatterId: null,
+        });
+        const bQuoteOrg = await createInformationBarrierAction({
+          name: 'R935 MoA Quote Barrier',
+          reason: 'Blocks P-000002 on linked quote while leaving matter unbarriered',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: quoteOrgId }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+          ],
+        });
+        expect((bQuoteOrg as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        // 1. requestMatterBill: P-000002 & zeroAllowedTeam blocked -> null/null
+        const billRes = await requestMatterBill(seedTargetMatter.matterNumber, 'P-000001');
+        expect(isActionDenied(billRes)).toBe(false);
+        if (!isActionDenied(billRes)) {
+          const billTask = await taskRepo.getTaskById<Task>(ctx1, billRes.taskId!, {
+            includeRestricted: true,
+          });
+          expect(billTask?.assignedPersonId).toBeNull();
+          expect(billTask?.assignedTeamId).toBeNull();
+        }
+
+        // 2. recordInvoiceCreditControlAction ('escalate'): P-000002 & zeroAllowedTeam blocked -> null/null
+        const ccRes = await recordInvoiceCreditControlAction(
+          {
+            invoiceNumber: 'PV/2026/0040',
+            matterCode: seedTargetMatter.matterNumber,
+            clientCode: 'HAR001',
+            actionType: 'escalate',
+            note: 'R935 barriered credit control escalation check',
+          },
+          'P-000001',
+        );
+        expect(isActionDenied(ccRes)).toBe(false);
+        if (!isActionDenied(ccRes)) {
+          const ccTask = await taskRepo.getTaskById<Task>(ctx1, ccRes.taskId!, {
+            includeRestricted: true,
+          });
+          expect(ccTask?.assignedPersonId).toBeNull();
+          expect(ccTask?.assignedTeamId).toBeNull();
+        }
+
+        // 3. transitionRegisterRecordService ('sign_off' + 'discuss'): blocked owner P-000002 -> unassigned task
+        // Create as allow-listed P-000003 so P-000001 is a distinct approver (not self-approval)
+        const signOffCreated = await runAsActionActor(
+          'P-000003',
+          () =>
+            createRegisterRecordService(
+              {
+                registerTypeKey: 'sign_off',
+                title: 'R935 Sign-Off Barriered Owner',
+                matterId: 'M-000013',
+                assignedApproverId: 'P-000001',
+                fieldValues: { signOffKind: 'write_off', subtitle: 'R935 test' },
+              },
+              'P-000003',
+            ),
+          { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+        );
+        if (!signOffCreated.ok) throw new Error(signOffCreated.message);
+        const regRepo = getRegisterRepository();
+        await regRepo.withTenantTransaction(ctx1, async (tx) => {
+          await tx.query(
+            `UPDATE register_records SET owner_id = $1 WHERE tenant_id = $2 AND id = $3`,
+            ['P-000002', ctx1.tenantId, signOffCreated.record.id],
+          );
+        });
+        const discussed = await transitionRegisterRecordService(
+          {
+            recordId: signOffCreated.record.id,
+            transitionKey: 'discuss',
+            comment: 'Discuss barriered sign-off',
+          },
+          'P-000001',
+        );
+        expect(discussed.ok).toBe(true);
+        const signOffTask = (
+          await taskRepo.listTasksLinkedToRecord<Task>(ctx1, 'matter', 'M-000013')
+        ).find((t) => t.title.includes('R935 Sign-Off Barriered Owner'));
+        expect(signOffTask).toBeDefined();
+        expect(signOffTask?.assignedPersonId).toBeNull();
+
+        // 4. Key-date create (commitKeyDateDomainWritesInPostgres) & supersede (supersedeConfirmedKeyDateRecord)
+        // & reminder scheduler sweep for pre-barrier key dates on M-000013
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const todayPlus1 = new Date(Date.now() + 24 * 60 * 60 * 1000)
+          .toISOString()
+          .slice(0, 10);
+        const kdCreated = await createOrProposeKeyDateRecord(
+          {
+            matterId: 'M-000013',
+            keyDateTypeId: 'court_deadline',
+            title: 'R935 KeyDate Barrier Check',
+            dueDate: todayPlus1,
+            teamId: zeroAllowedTeam.id,
+            responsiblePersonIds: ['P-000001'],
+          },
+          'P-000001',
+        );
+        expect(kdCreated, JSON.stringify(kdCreated)).toMatchObject({ ok: true });
+        const kdTasksAfterCreate = await taskRepo.listTasksByIdsOrIdempotencyKeys<Task>(ctx1, {
+          keyDateIds: [kdCreated.keyDate!.id],
+        });
+        expect(kdTasksAfterCreate.length).toBeGreaterThan(0);
+        for (const rt of kdTasksAfterCreate) {
+          expect(rt.assignedPersonIds ?? []).not.toContain('P-000002');
+          expect(rt.assignedPersonId).toBe('P-000001');
+          expect(rt.assignedTeamId).toBeNull();
+        }
+
+        const kdSuperseded = await supersedeConfirmedKeyDateRecord(
+          kdCreated.keyDate!.id,
+          {
+            title: 'R935 KeyDate Superseded Check',
+            dueDate: todayPlus1,
+            teamId: zeroAllowedTeam.id,
+            responsiblePersonIds: ['P-000001'],
+          },
+          'Updated date preserving barrier checks',
+          'P-000001',
+        );
+        expect(kdSuperseded, JSON.stringify(kdSuperseded)).toMatchObject({ ok: true });
+        const kdTasksAfterSupersede = await taskRepo.listTasksByIdsOrIdempotencyKeys<Task>(ctx1, {
+          keyDateIds: [kdSuperseded.replacementKeyDate!.id],
+        });
+        expect(kdTasksAfterSupersede.length).toBeGreaterThan(0);
+        for (const rt of kdTasksAfterSupersede) {
+          expect(rt.assignedPersonIds ?? []).not.toContain('P-000002');
+          expect(rt.assignedPersonId).toBe('P-000001');
+          expect(rt.assignedTeamId).toBeNull();
+        }
+
+        // Pre-barrier key dates on M-000013 processed by reminder scheduler:
+        // (a) all-blocked P-000002 + zeroAllowedTeam suppresses task creation (R29/R97 fail-closed)
+        // (b) mixed ['P-000001', 'P-000002'] + zeroAllowedTeam keeps P-000001, strips P-000002, and clears blocked team queue
+        const keyDateRepo = getKeyDateRepository();
+        const preBarrierKd = makeSampleKeyDate({
+          id: 'KD-R935-PRE',
+          matterId: 'M-000013',
+          keyDateTypeId: 'milestone',
+          category: 'internal_milestone',
+          title: 'R935 Pre-Barrier Reminder Target',
+          dueDate: todayIso,
+          teamId: zeroAllowedTeam.id,
+          responsiblePersonIds: ['P-000002'],
+          status: 'confirmed',
+          version: 1,
+        });
+        const preBarrierMixedKd = makeSampleKeyDate({
+          id: 'KD-R935-PRE-MIXED',
+          matterId: 'M-000013',
+          keyDateTypeId: 'milestone',
+          category: 'internal_milestone',
+          title: 'R935 Pre-Barrier Mixed Reminder Target',
+          dueDate: todayIso,
+          teamId: zeroAllowedTeam.id,
+          responsiblePersonIds: ['P-000001', 'P-000002'],
+          status: 'confirmed',
+          version: 1,
+        });
+        await keyDateRepo.putKeyDate(ctx1, preBarrierKd, {
+          expectedVersion: null,
+          hasRestrictedMatterAccess: true,
+        });
+        await keyDateRepo.putKeyDate(ctx1, preBarrierMixedKd, {
+          expectedVersion: null,
+          hasRestrictedMatterAccess: true,
+        });
+        const kdSweep = await executeKeyDateRemindersForTenant(ctx1, {
+          triggerSource: 'manual',
+          triggeredById: 'P-000004',
+        });
+        expect(kdSweep.outcome).toBe('executed');
+        const preKdTasks = await taskRepo.listTasksByIdsOrIdempotencyKeys<Task>(ctx1, {
+          keyDateIds: ['KD-R935-PRE'],
+        });
+        expect(preKdTasks.length).toBe(0);
+        const preMixedKdTasks = await taskRepo.listTasksByIdsOrIdempotencyKeys<Task>(ctx1, {
+          keyDateIds: ['KD-R935-PRE-MIXED'],
+        });
+        expect(preMixedKdTasks.length).toBeGreaterThan(0);
+        for (const rt of preMixedKdTasks) {
+          expect(rt.assignedPersonId).toBe('P-000001');
+          expect(rt.assignedPersonIds ?? []).toEqual(['P-000001']);
+          expect(rt.assignedTeamId).toBeNull();
+        }
+      },
+      { roles: ['partner', 'fee_earner', 'finance'], mfaVerified: true },
+    );
+
+    // 5. Money on Account chase escalation with barriered request.quoteId:
+    // Matter is unbarriered so P-000002 CAN access matter, yet quote's org barrier excludes P-000002
+    // -> MoA chase escalation must skip P-000002 and fall through to allow-listed P-000001.
+    const visOrgRes = await runAsActionActor(
+      'P-000001',
+      () => saveOrganisationAction({ legalName: 'R935 Unbarriered MoA Org Ltd' }, {}),
+      { roles: ['partner'], mfaVerified: true },
+    );
+    const visOrgId = (visOrgRes as { organisation: Organisation }).organisation.id;
+    const rawBaseCfg = getActiveTenantConfiguration();
+    const rawJson = notALawFirmConfig;
+    const moaTestCfg = loadAndValidateTenantConfig(
+      {
+        ...rawJson,
+        tenantId: rawBaseCfg.tenantId,
+        moneyOnAccount: {
+          ...rawJson.moneyOnAccount,
+          enabled: true,
+          paymentReferencePrefix: 'NALF',
+          clientAccount: {
+            accountName: 'Updated Client Account',
+            bankName: 'Updated Clearing Bank',
+            sortCode: '12-34-56',
+            accountNumber: '87654321',
+            iban: 'GB29NWBK60161331926819',
+            bic: 'NWBKGB2L',
+            allowDemoPlaceholderDetails: false,
+          },
+        },
+        chasing: {
+          engagementLetter: {
+            enabled: false,
+            sendEmails: false,
+            firstChaseDays: 7,
+            secondChaseDays: 14,
+            escalateTaskDays: 21,
+          },
+          quote: {
+            enabled: false,
+            sendEmails: false,
+            firstChaseDays: 7,
+            secondChaseDays: 14,
+            escalateTaskDays: 21,
+          },
+          moneyOnAccount: {
+            enabled: true,
+            sendEmails: true,
+            firstChaseDays: 7,
+            secondChaseDays: 14,
+            escalateTaskDays: 21,
+          },
+        },
+        integrations: {
+          ...rawJson.integrations,
+          email: {
+            provider: 'dev_catcher',
+            senderAddress: 'noreply@s109b-moa-test.example',
+          },
+        },
+      },
+      {},
+      'test',
+      'multi_tenant',
+    );
+    setActiveTenantConfigForTesting(moaTestCfg as unknown as Record<string, unknown>);
+    try {
+      await runAsActionActor(
+        'P-000004',
+        () =>
+          saveMoneyOnAccountConfigAction(
+            {
+              enabled: true,
+              paymentReferencePrefix: 'NALF',
+              clientAccount: {
+                accountName: 'Updated Client Account',
+                bankName: 'Updated Clearing Bank',
+                sortCode: '12-34-56',
+                accountNumber: '87654321',
+                iban: 'GB29NWBK60161331926819',
+                bic: 'NWBKGB2L',
+                allowDemoPlaceholderDetails: false,
+              },
+            },
+            'Enable MoA for R935 quote chase test',
+          ),
+        { roles: ['admin'], mfaVerified: true },
+      );
+
+      const moaMatterRes = await runAsActionActor(
+        'P-000002',
+        () =>
+          saveMatterRecord(
+            {
+              ...cloneSeedMatterTemplate(),
+              fieldValues: structuredClone(createSeedStore().matters[0]!.fieldValues),
+              conflictCheckRecord: {
+                status: 'Cleared' as const,
+                outcomeLabel: 'Cleared by fee earner' as const,
+                declarationConfirmed: true,
+                reviewerMessage: '',
+                lastRunAtDisplay: '01 Dec 2026',
+                lastRunById: 'P-000002',
+                lastRunByName: 'Fee Earner Two',
+                submittedAtDisplay: '01 Dec 2026',
+                submittedById: 'P-000002',
+                submittedByName: 'Fee Earner Two',
+                approvedAtDisplay: null,
+                approvedById: null,
+                approvedByName: null,
+                parties: [],
+                matches: [],
+                comments: [],
+                runs: [],
+              },
+              engagementLetterStatus: 'Not started',
+              title: 'R935 MoA Quote Chase Matter',
+              clientId: visOrgId,
+              responsiblePartnerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              leadFeeEarnerId: 'P-000002',
+              teamMemberIds: ['P-000001', 'P-000002'],
+              retainerMoniesOnAccountPence: 25_000,
+            },
+            { byId: 'P-000002', saveMode: 'submit_cleared' },
+          ),
+        { roles: ['fee_earner', 'partner'], mfaVerified: false },
+      );
+      expect(moaMatterRes.errors).toBeUndefined();
+      const moaMatterId = moaMatterRes.matter!.id;
+
+      const sentMoa = await runAsActionActor(
+        'P-000002',
+        () =>
+          createAndSendMoneyOnAccountRequestAction({
+            matterId: moaMatterId,
+            requestedAmountPence: 25_000,
+            recipientEmail: 'moa-r935@example.invalid',
+            recipientName: 'MoA Client',
+            idempotencyKey: 'r935-moa-quote-chase',
+          }),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      if (!sentMoa.ok) throw new Error(String(sentMoa.error));
+
+      // Attach barriered quoteId to the MoA request
+      const moaRepo = getMoneyOnAccountRepository();
+      await moaRepo.withTenantTransaction(ctx1, async (tx) => {
+        await tx.query(
+          `UPDATE money_on_account_requests SET quote_id = $1 WHERE tenant_id = $2 AND id = $3`,
+          [barQuoteId, ctx1.tenantId, sentMoa.request.id],
+        );
+      });
+      const chasingRepo = getChasingRepository();
+      const activeChase = await chasingRepo.getActiveChaseForEntity(ctx1, {
+        entityKind: 'money_on_account',
+        entityId: sentMoa.request.id,
+      });
+      expect(activeChase).not.toBeNull();
+      const sentAtDate = new Date(activeChase!.sentAt);
+      const addDays = (d: Date, days: number) =>
+        new Date(d.getTime() + days * 24 * 60 * 60 * 1000);
+      const dummySender: EmailSender = {
+        provider: 'dev_catcher',
+        send: async () => ({
+          status: 'sent',
+          provider: 'dev_catcher',
+          providerMessageId: 'r935-msg',
+        }),
+      };
+
+      for (const offsetDays of [7, 14, 21]) {
+        const res = await executeCommunicationChasesForTenant(ctx1, {
+          triggerSource: 'manual',
+          triggeredById: 'P-000004',
+          tenantConfig: moaTestCfg,
+          emailSender: dummySender,
+          now: addDays(sentAtDate, offsetDays),
+        });
+        expect(res.outcome).toBe('executed');
+      }
+
+      const moaTasks = await taskRepo.listTasksLinkedToRecord<Task>(ctx1, 'matter', moaMatterId);
+      const escTask = moaTasks.find(
+        (t) =>
+          t.autoTrigger === 'communication_chase_escalation' &&
+          t.title.includes(sentMoa.request.paymentReference),
+      );
+      expect(escTask).toBeDefined();
+      expect(escTask?.assignedPersonId).toBe('P-000001');
+      expect(escTask?.assignedPersonId).not.toBe('P-000002');
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  }, 60_000);
 });
