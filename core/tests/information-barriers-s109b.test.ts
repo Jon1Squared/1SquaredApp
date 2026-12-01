@@ -1349,6 +1349,39 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       },
       { expectedRowVersion: null },
     );
+    await matterRepo.putMatter(
+      ctx3,
+      {
+        ...makeMinimalMatter({
+          id: 'M-S109B-PREV-STAFF',
+          matterNumber: 'NLF-PREV-S',
+          title: 'Staff Matter Title Never Shown',
+          clientId: previewOrgId,
+          responsiblePartnerId: 'P-000008',
+          leadFeeEarnerId: 'P-000008',
+          teamMemberIds: ['P-000008'],
+        }),
+        isStaffMatter: true,
+        restrictedAccessUserIds: ['P-000008'],
+      },
+      { expectedRowVersion: null },
+    );
+
+    const hiddenPreviewOrgId = 'ORG-S109B-PREV-HIDDEN';
+    const hiddenPreviewPerId = 'PER-S109B-PREV-HIDDEN';
+    await partyRepo.putOrganisation(
+      ctx3,
+      makeClientOrganisation(hiddenPreviewOrgId, 'Hidden Preview Client Org Ltd'),
+    );
+    await partyRepo.putPerson(
+      ctx3,
+      makeClientPerson({
+        id: hiddenPreviewPerId,
+        firstName: 'Hidden',
+        surname: 'Previewer',
+        email: 'hidden-previewer@example.invalid',
+      }),
+    );
 
     // Pre-existing barrier excluding P-000003 from M-S109B-PREV-1 must still be counted without leaking its title/ID
     const barrierRepo = new TenantInformationBarrierRepository();
@@ -1360,6 +1393,20 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         createdByPersonId: 'P-000038',
         approvedByPersonId: 'P-000038',
         targets: [{ targetType: 'matter', targetId: 'M-S109B-PREV-1' }],
+        principals: [{ personId: 'P-000001', effect: 'allow' }],
+      }),
+    );
+    await barrierRepo.withTenantTransaction(ctx3, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctx3, {
+        name: 'Hidden Preview Client Wall',
+        reason: 'Hide target clients from P-000003 impact preview',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000001',
+        approvedByPersonId: 'P-000001',
+        targets: [
+          { targetType: 'organisation', targetId: hiddenPreviewOrgId },
+          { targetType: 'person', targetId: hiddenPreviewPerId },
+        ],
         principals: [{ personId: 'P-000001', effect: 'allow' }],
       }),
     );
@@ -1401,23 +1448,40 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         });
         expect((preview as { ok: boolean }).ok).toBe(true);
         if ('ok' in preview && preview.ok) {
-          expect(preview.matterCount).toBe(3);
+          expect(preview.matterCount).toBe(4);
           expect(preview.enquiryCount).toBe(1);
           expect(preview.quoteCount).toBe(1);
           expect(preview.suggestAllowPersonIds).toEqual(['P-000001', 'P-000006']);
           expect(preview.suggestAllowPersonIds).not.toContain('P-000002');
           expect(preview.suggestAllowPersonIds).not.toContain('P-000039');
           expect(preview.suggestAllowPersonIds).not.toContain('P-000005');
+          expect(preview.suggestAllowPersonIds).not.toContain('P-000008');
 
           const serialised = JSON.stringify(preview);
           expect(serialised).not.toContain(secretTitleDirect);
           expect(serialised).not.toContain(secretTitleJoint);
           expect(serialised).not.toContain(closedTitle);
+          expect(serialised).not.toContain('Staff Matter Title Never Shown');
           expect(serialised).not.toContain('M-S109B-PREV-1');
           expect(serialised).not.toContain('M-S109B-PREV-2');
+          expect(serialised).not.toContain('M-S109B-PREV-STAFF');
           expect(serialised).not.toContain('ENQ-S109B-PREV-1');
           expect(serialised).not.toContain('QTE-S109B-PREV-1');
         }
+
+        const hiddenOrgPreview = await previewClientBarrierImpactAction({
+          targetType: 'organisation',
+          targetIds: [hiddenPreviewOrgId],
+        });
+        expect((hiddenOrgPreview as { ok: boolean }).ok).toBe(false);
+        expect((hiddenOrgPreview as { code?: string }).code).toBe('BARRIER_TARGET_INVALID');
+
+        const hiddenPerPreview = await previewClientBarrierImpactAction({
+          targetType: 'person',
+          targetIds: [hiddenPreviewPerId],
+        });
+        expect((hiddenPerPreview as { ok: boolean }).ok).toBe(false);
+        expect((hiddenPerPreview as { code?: string }).code).toBe('BARRIER_TARGET_INVALID');
       },
       { roles: ['risk_compliance', 'partner'], mfaVerified: true },
     );

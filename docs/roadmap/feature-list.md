@@ -1,6 +1,6 @@
 # 1Squared feature list and status
 
-This is the master backlog for 1Squared. The Word document is a copy for sharing; when the two differ, this file wins. Last updated 27 November 2026.
+This is the master backlog for 1Squared. The Word document is a copy for sharing; when the two differ, this file wins. Last updated 1 December 2026.
 
 Stage 0 exit signed off on 22 November 2026; see [`stage-0-exit-report.md`](stage-0-exit-report.md).
 

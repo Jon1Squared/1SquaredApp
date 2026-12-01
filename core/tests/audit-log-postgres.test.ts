@@ -2175,6 +2175,7 @@ describe('S0-15: firm audit log on PostgreSQL (R405, R406, R413, R418)', () => {
       expect((await runWithRoles(p1, ['admin', 'partner'], () => listAuditEntriesForRecord('person', walledPersonId, p1.id, { tokenRoles: ['admin', 'partner'] }))).some((e) => e.field === perMarker)).toBe(true);
       expect((await runWithRoles(p1, ['admin', 'partner'], () => listAuditEntriesForRecord('organisation', walledOrgId, p1.id, { tokenRoles: ['admin', 'partner'] }))).some((e) => e.field === orgMarker)).toBe(true);
       expect((await runWithRoles(p1, ['admin', 'partner'], () => listAuditEntriesForRecord('document' as never, walledDocId, p1.id, { tokenRoles: ['admin', 'partner'] }))).some((e) => e.field === docMarker)).toBe(true);
+      expect((await runWithRoles(p1, ['admin', 'partner'], () => listAuditEntriesForRecord('client_rate_override' as never, rateOverrideId, p1.id, { tokenRoles: ['admin', 'partner'] }))).some((e) => e.recordId === rateOverrideId)).toBe(true);
 
       // Pure Admin (no barrier:view), Case B (P-000003 oversight), and Case C (P-000002 B1+B2 deny):
       // all hide person, organisation, document, and client_rate_override rows; Case D staffMarker stays visible to P3/pureAdmin pre-B3

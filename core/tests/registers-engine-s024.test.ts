@@ -2796,7 +2796,10 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
           () => listRegistersWorkspaceDataRecord({}, pid),
           { roles, mfaVerified: true },
         );
-        expect('records' in ws && ws.records.some((r) => r.id === recId)).toBe(false);
+        expect('records' in ws).toBe(true);
+        if ('records' in ws) {
+          expect(ws.records.some((r) => r.id === recId)).toBe(false);
+        }
         const det = await runAsActionActor(
           pid,
           () => getRegisterRecordDetailRecord(recId, pid),

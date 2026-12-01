@@ -23,14 +23,14 @@ Information barriers (also known as ethical walls) restrict access to confidenti
 You can place an active barrier on four kinds of target on the **Information barriers** screen (choosing records via live barrier-aware search):
 
 1. **Matters:** Restricts the matter, its tasks, key dates, generated documents, audit history, SharePoint folder access, and financial summaries to the barrier's allow-list.
-2. **People (external contacts and individual clients):** Protects the person's directory profile, notes, links, negotiated fee rate schedules, associated enquiries and quotes (both before and after conversion to a matter), and **cascades automatically** to every matter where that person is the primary client or a joint client. Firm employees and leavers (anyone who holds or held an employment record) **cannot** be targeted with a person barrier; put the barrier on the relevant matter instead.
+2. **People (external contacts and individual clients):** Protects the person's directory profile, notes, links, negotiated fee rate schedules, associated enquiries and quotes (both before and after conversion to a matter), and **cascades automatically** to every matter where that person is the primary client or a joint client. Firm employees and former staff (anyone who holds or held an employment record, or carries active or former staff markers) **cannot** be targeted with a person barrier; put the barrier on the relevant matter instead.
 3. **Organisations:** Protects the organisation's profile, notes, links, corporate-group client rate schedules, associated enquiries and quotes, and **cascades automatically** to every matter where that organisation is the primary client or a joint client.
 4. **Generated documents:** Restricts a specific document produced by Document Generation (removing it from lists, search results, and downloads for excluded colleagues) while leaving the parent matter and its SharePoint folder visible to the matter team. To restrict a single uploaded file, put a barrier on the matter.
 
 ### Previewing client barrier impact and pre-filling the team
 
 Before saving a **Person** or **Organisation** barrier, Risk & Compliance officers and Managing Partners see an **impact preview** showing:
-- how many linked matters (as primary or joint client) and open enquiries will be protected automatically; and
+- how many linked matters (as primary or joint client), open enquiries, and active quotes will be protected automatically; and
 - a suggested **Allow-list** pre-filled with the eligible firm colleagues currently working on those open matters (excluding anyone already blocked on the deny-list).
 
 The preview never reveals restricted titles, client names, or matters hidden from the reviewer by another barrier.

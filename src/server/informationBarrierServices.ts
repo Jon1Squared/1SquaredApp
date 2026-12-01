@@ -1547,6 +1547,9 @@ export async function listInformationBarriersForActor(
       rbacConfig: actorCtx.rbacConfig,
       tokenRoles: actorCtx.tokenRoles,
       barriers: nonDeniedBarriers,
+      hasRestrictedMatterAccess: actorCtx.permSet.permissions.has(
+        'matter:restricted:access',
+      ),
     });
     return { ok: true, barriers: views };
   } catch (err) {
@@ -1595,6 +1598,9 @@ export async function getInformationBarrierDetailForActor(
       rbacConfig: actorCtx.rbacConfig,
       tokenRoles: actorCtx.tokenRoles,
       barriers: [barrier],
+      hasRestrictedMatterAccess: actorCtx.permSet.permissions.has(
+        'matter:restricted:access',
+      ),
     });
     return { ok: true, barrier: view! };
   } catch (err) {
@@ -2037,6 +2043,9 @@ export async function updateInformationBarrierRecord(
       rbacConfig: actorCtx.rbacConfig,
       tokenRoles: actorCtx.tokenRoles,
       barriers: [txResult.barrier],
+      hasRestrictedMatterAccess: actorCtx.permSet.permissions.has(
+        'matter:restricted:access',
+      ),
     });
     return {
       ok: true,
@@ -2166,6 +2175,9 @@ export async function liftInformationBarrierRecord(
       rbacConfig: actorCtx.rbacConfig,
       tokenRoles: actorCtx.tokenRoles,
       barriers: [txResult.barrier],
+      hasRestrictedMatterAccess: actorCtx.permSet.permissions.has(
+        'matter:restricted:access',
+      ),
     });
     return {
       ok: true,
@@ -2737,6 +2749,9 @@ export async function getBarriersManagementBootstrapForActor(
       rbacConfig: actorCtx.rbacConfig,
       tokenRoles: actorCtx.tokenRoles,
       barriers: nonDeniedBarriers,
+      hasRestrictedMatterAccess: actorCtx.permSet.permissions.has(
+        'matter:restricted:access',
+      ),
     });
 
     const activeEmployees = actorCtx.people
@@ -2852,9 +2867,7 @@ export async function previewClientBarrierImpactRecord(
         cleanIds.map((targetId) => ({ targetType: 'person' as const, targetId })),
         actorCtx.people,
       );
-      const found = await partyRepo.listPeopleByIds<Person>(actorCtx.ctx, cleanIds, {
-        includeRestricted: true, // Reason: pending removal in Suggestion 1 (temporarily validates target existence).
-      });
+      const found = await partyRepo.listPeopleByIds<Person>(actorCtx.ctx, cleanIds);
       if (found.length !== cleanIds.length) {
         return failBarrierService(
           'BARRIER_TARGET_INVALID',
@@ -2880,7 +2893,6 @@ export async function previewClientBarrierImpactRecord(
       const found = await partyRepo.listOrganisationsByIds<Organisation>(
         actorCtx.ctx,
         cleanIds,
-        { includeRestricted: true }, // Reason: pending removal in Suggestion 1 (temporarily validates target existence).
       );
       if (found.length !== cleanIds.length) {
         return failBarrierService(
@@ -2910,16 +2922,15 @@ export async function previewClientBarrierImpactRecord(
     );
     const suggestSet = new Set<string>();
     for (const row of impact.matterTeamRows) {
-      if (!row.isOpen) continue;
-      const candidates =
-        row.isStaffMatter || row.restrictedAccessUserIds.length > 0
-          ? row.restrictedAccessUserIds
-          : [
-              row.responsiblePartnerId,
-              row.supervisingPartnerId,
-              row.leadFeeEarnerId,
-              ...row.teamMemberIds,
-            ];
+      if (!row.isOpen || row.isStaffMatter || row.restrictedAccessUserIds.length > 0) {
+        continue;
+      }
+      const candidates = [
+        row.responsiblePartnerId,
+        row.supervisingPartnerId,
+        row.leadFeeEarnerId,
+        ...row.teamMemberIds,
+      ];
       for (const pid of candidates) {
         const cleanPid = pid?.trim() ?? '';
         if (cleanPid && activeEmployeeIds.has(cleanPid) && !denySet.has(cleanPid)) {

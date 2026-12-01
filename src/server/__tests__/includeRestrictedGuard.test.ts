@@ -28,7 +28,7 @@ const MAX_INCLUDE_RESTRICTED_BY_FILE: Readonly<Record<string, IncludeRestrictedC
   'src/server/documentGenerationServices.ts': { max: 5, maxUncommented: 4 },
   'src/server/documentStoreServices.ts': { max: 2, maxUncommented: 0 },
   'src/server/engagementServices.ts': { max: 1, maxUncommented: 1 },
-  'src/server/informationBarrierServices.ts': { max: 24, maxUncommented: 12 },
+  'src/server/informationBarrierServices.ts': { max: 22, maxUncommented: 12 },
   'src/server/keyDateCalendarSyncService.ts': { max: 4, maxUncommented: 4 },
   'src/server/moneyOnAccountServices.ts': { max: 7, maxUncommented: 7 },
   'src/server/pageLoaders.ts': { max: 2, maxUncommented: 0 },
@@ -36,7 +36,7 @@ const MAX_INCLUDE_RESTRICTED_BY_FILE: Readonly<Record<string, IncludeRestrictedC
   'src/server/storePostgresImport.ts': { max: 2, maxUncommented: 0 },
 };
 
-const MAX_TOTAL_INCLUDE_RESTRICTED = 206;
+const MAX_TOTAL_INCLUDE_RESTRICTED = 204;
 
 function collectProductionSourceFiles(dir: string): string[] {
   const results: string[] = [];
