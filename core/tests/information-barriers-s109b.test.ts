@@ -4384,7 +4384,8 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           { byId: 'P-000002', saveMode: 'draft' },
         );
         expect(tamperedPartyRes.matter).toBeNull();
-        expect(tamperedPartyRes.code).toBe('FORBIDDEN');
+        expect(tamperedPartyRes.code).toBe('NOT_FOUND');
+        expect(tamperedPartyRes.message?.toLowerCase()).not.toContain('barrier');
 
         const tamperedClientRes = await saveMatterRecord(
           {
@@ -4402,7 +4403,8 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           { byId: 'P-000002', saveMode: 'draft' },
         );
         expect(tamperedClientRes.matter).toBeNull();
-        expect(tamperedClientRes.code).toBe('FORBIDDEN');
+        expect(tamperedClientRes.code).toBe('NOT_FOUND');
+        expect(tamperedClientRes.message?.toLowerCase()).not.toContain('barrier');
       },
       { roles: ['partner', 'fee_earner'] },
     );
@@ -5284,6 +5286,140 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           const commentOk = await addTaskCommentRecord(taskId, 'R926 Allowed Comment', 'P-000001');
           expect(isActionDenied(commentOk)).toBe(false);
           expect(commentOk.task?.comments.some((c) => c.text === 'R926 Allowed Comment')).toBe(true);
+        }
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+  });
+
+  it('matter_save_barriered_and_missing_party_ids_indistinguishable', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    let barrieredPersonId = '';
+    let barrieredOrgId = '';
+    let visibleClientId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const pRes = await savePersonAction({ firstName: 'R927', surname: 'ShieldedPerson' }, {});
+        barrieredPersonId = (pRes as { person: Person }).person.id;
+        const oRes = await saveOrganisationAction({ legalName: 'R927 Shielded Org Ltd' }, {});
+        barrieredOrgId = (oRes as { organisation: Organisation }).organisation.id;
+        const visRes = await saveOrganisationAction({ legalName: 'R927 Visible Client Ltd' }, {});
+        visibleClientId = (visRes as { organisation: Organisation }).organisation.id;
+
+        const bRes = await createInformationBarrierAction({
+          name: 'R927 Party Oracle Block',
+          reason: 'Verify hidden and missing party IDs produce identical outcomes',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: barrieredPersonId },
+            { targetType: 'organisation', targetId: barrieredOrgId },
+          ],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const seedTemplate = cloneSeedMatterTemplate();
+    const seedMatterFieldValues = structuredClone(
+      createSeedStore().matters[0]!.fieldValues,
+    );
+    const buildPayload = (
+      overrides: Partial<Parameters<typeof saveMatterRecord>[0]>,
+    ): Parameters<typeof saveMatterRecord>[0] => ({
+      ...seedTemplate,
+      fieldValues: structuredClone(seedMatterFieldValues),
+      engagementLetterStatus: 'Not started',
+      title: 'R927 Oracle Indistinguishability Check',
+      clientId: visibleClientId,
+      responsiblePartnerId: 'P-000001',
+      supervisingPartnerId: 'P-000001',
+      leadFeeEarnerId: 'P-000002',
+      teamMemberIds: ['P-000001', 'P-000002'],
+      parties: [],
+      ...overrides,
+    });
+
+    const barrieredClientPayload = buildPayload({ clientId: barrieredPersonId });
+    const missingClientPayload = buildPayload({ clientId: 'P-DOES-NOT-EXIST-927' });
+    const barrieredPartyPayload = buildPayload({
+      parties: [
+        {
+          id: 'mp-r927-1',
+          name: 'Unrelated Display Label',
+          role: 'Opponent',
+          entityType: 'organisation',
+          linkedRecordId: barrieredOrgId,
+        },
+      ],
+    });
+    const missingPartyPayload = buildPayload({
+      parties: [
+        {
+          id: 'mp-r927-2',
+          name: 'Unrelated Display Label',
+          role: 'Opponent',
+          entityType: 'organisation',
+          linkedRecordId: 'ORG-DOES-NOT-EXIST-927',
+        },
+      ],
+    });
+    const barrieredAdditionalPayload = buildPayload({ additionalClientIds: [barrieredOrgId] });
+    const missingAdditionalPayload = buildPayload({ additionalClientIds: ['ORG-MISSING-927'] });
+    const barrieredContactPayload = buildPayload({ instructingContactId: barrieredPersonId });
+    const missingContactPayload = buildPayload({ instructingContactId: 'P-MISSING-927' });
+
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const pairs = [
+          [barrieredClientPayload, missingClientPayload],
+          [barrieredPartyPayload, missingPartyPayload],
+          [barrieredAdditionalPayload, missingAdditionalPayload],
+          [barrieredContactPayload, missingContactPayload],
+        ] as const;
+
+        for (const [barrieredPayload, missingPayload] of pairs) {
+          const barrieredRes = await saveMatterRecord(barrieredPayload, {
+            byId: 'P-000002',
+            saveMode: 'draft',
+          });
+          const missingRes = await saveMatterRecord(missingPayload, {
+            byId: 'P-000002',
+            saveMode: 'draft',
+          });
+          expect(barrieredRes.matter).toBeNull();
+          expect(missingRes.matter).toBeNull();
+          expect(barrieredRes.code).toBe('NOT_FOUND');
+          expect(missingRes.code).toBe('NOT_FOUND');
+          expect(barrieredRes.code).toBe(missingRes.code);
+          expect(barrieredRes.message).toBe(missingRes.message);
+          expect(barrieredRes.errors).toEqual(missingRes.errors);
+          expect(barrieredRes.message?.toLowerCase()).not.toContain('barrier');
+        }
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+
+    // Positive control: allow-listed P-000001 succeeds with the exact same barriered payloads
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        for (const payload of [
+          barrieredClientPayload,
+          barrieredPartyPayload,
+          barrieredAdditionalPayload,
+          barrieredContactPayload,
+        ]) {
+          const allowedRes = await saveMatterRecord(payload, {
+            byId: 'P-000001',
+            saveMode: 'draft',
+          });
+          expect(allowedRes.errors).toBeUndefined();
+          expect(allowedRes.matter).not.toBeNull();
         }
       },
       { roles: ['partner', 'fee_earner'] },

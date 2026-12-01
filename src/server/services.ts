@@ -19,6 +19,7 @@ import {
   createLeaverBarrierReviewTaskInTx,
   extractNotificationBarrierTargets,
   filterAndSanitizeIntakeDuplicateMatches,
+  findUnavailableMatterSavePartyRefusal,
   hydrateViewerBarrierContext,
   hydrateViewerBarrierContextForRecords,
   liftInformationBarrierForMatterRecord,
@@ -6816,39 +6817,11 @@ export async function saveMatterRecord(
     ...people, ...directMatterPeople, ...extraEnquiryPeople, ...visibleUnnamedParties.visiblePeople,
   ]);
   const organisations = dedupeById([...directMatterOrgs, ...visibleUnnamedParties.visibleOrganisations]);
-  const existingRefIdSet = new Set(
-    [
-      existing?.clientId, ...(existing?.additionalClientIds ?? []),
-      existing?.instructingContactId, existing?.billingContactId, existing?.referrerContactId,
-      ...(existing?.parties ?? []).map((p) => p.linkedRecordId),
-    ].filter((id): id is string => Boolean(id?.trim())),
-  );
-  const newExplicitInputRefIds = Array.from(
-    new Set(
-      [
-        input.clientId, ...(input.additionalClientIds ?? []),
-        input.instructingContactId, input.billingContactId, input.referrerContactId,
-        ...(input.parties ?? []).map((p) => p.linkedRecordId),
-      ].filter(
-        (id): id is string =>
-          Boolean(id?.trim()) && !id!.startsWith('ENQ-') && !existingRefIdSet.has(id!) &&
-          !scopedPeopleForMatter.some((p) => p.id === id) && !organisations.some((o) => o.id === id),
-      ),
-    ),
-  );
-  if (newExplicitInputRefIds.length > 0 && opts.source !== 'pms_import') {
-    const explicitBarrierCtx = await hydrateViewerBarrierContextForRecords(
-      extensionCtx, opts.byId, { personIds: newExplicitInputRefIds, organisationIds: newExplicitInputRefIds },
-    );
-    const blockedRef = newExplicitInputRefIds.find(
-      (id) => !canPersonAccessBarrierTarget('person', id, opts.byId, explicitBarrierCtx) ||
-        !canPersonAccessBarrierTarget('organisation', id, opts.byId, explicitBarrierCtx),
-    );
-    if (blockedRef) {
-      const msg = 'You cannot link a party protected by an active information barrier.';
-      return { matter: null, code: 'FORBIDDEN', message: msg, errors: { parties: msg } };
-    }
-  }
+  const unavailablePartyRefusal = findUnavailableMatterSavePartyRefusal({
+    input, existing, visiblePeople: scopedPeopleForMatter, visibleOrganisations: organisations,
+    skipVisibilityCheck: opts.source === 'pms_import',
+  });
+  if (unavailablePartyRefusal) return unavailablePartyRefusal;
   const enquiriesBase: Enquiry[] = directMatterEnquiries;
   const quotes: Quote[] = directMatterQuotes;
 

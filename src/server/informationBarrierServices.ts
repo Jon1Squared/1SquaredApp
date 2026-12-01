@@ -5480,6 +5480,61 @@ export async function prepareMatterSaveEnquiryReferences(
   return { allEnquiryIds, refusal: null };
 }
 
+/**
+ * Refuses newly introduced non-`ENQ-` party references on matter save whose
+ * target record is hidden from the viewer or does not exist (`R927`), using the
+ * same generic `NOT_FOUND` response as `prepareMatterSaveEnquiryReferences`.
+ */
+export function findUnavailableMatterSavePartyRefusal(params: {
+  readonly input: Parameters<typeof collectMatterSaveEnquiryIds>[0];
+  readonly existing?: Parameters<typeof collectMatterSaveEnquiryIds>[1];
+  readonly visiblePeople: ReadonlyArray<{ readonly id: string }>;
+  readonly visibleOrganisations: ReadonlyArray<{ readonly id: string }>;
+  readonly skipVisibilityCheck: boolean;
+}): {
+  readonly matter: null;
+  readonly code: 'NOT_FOUND';
+  readonly message: string;
+  readonly errors: { readonly parties: string };
+} | null {
+  if (params.skipVisibilityCheck) return null;
+  const visibleIds = new Set<string>([
+    ...params.visiblePeople.map((p) => p.id),
+    ...params.visibleOrganisations.map((o) => o.id),
+  ]);
+  const existingRefIdSet = new Set(
+    [
+      params.existing?.clientId,
+      ...(params.existing?.additionalClientIds ?? []),
+      params.existing?.instructingContactId,
+      params.existing?.billingContactId,
+      params.existing?.referrerContactId,
+      ...(params.existing?.parties ?? []).map((p) => p.linkedRecordId),
+    ]
+      .map((id) => (typeof id === 'string' ? id.trim() : ''))
+      .filter(Boolean),
+  );
+  const hasUnavailable = [
+    params.input.clientId,
+    ...(params.input.additionalClientIds ?? []),
+    params.input.instructingContactId,
+    params.input.billingContactId,
+    params.input.referrerContactId,
+    ...(params.input.parties ?? []).map((p) => p.linkedRecordId),
+  ].some((raw) => {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    return (
+      Boolean(clean) &&
+      !clean.startsWith('ENQ-') &&
+      !existingRefIdSet.has(clean) &&
+      !visibleIds.has(clean)
+    );
+  });
+  if (!hasUnavailable) return null;
+  const message = 'One or more selected parties could not be found.';
+  return { matter: null, code: 'NOT_FOUND', message, errors: { parties: message } };
+}
+
 export {
   extractEffectiveBarrierAllowedUserIds,
   type FirmAuditEntryInput,
