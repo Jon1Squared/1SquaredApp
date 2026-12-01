@@ -4859,10 +4859,10 @@ export class TenantPartyRepository extends TenantScopedRepository {
       await expandMergeHistoryIds(seedPersonIds, seedOrgIds);
       const [directPeople, directOrgs] = await Promise.all([
         this.listPeopleByIds<TPerson>(ctx, Array.from(seedPersonIds), {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: conflict candidate loader must detect restricted matches before domain redaction.
         }),
         this.listOrganisationsByIds<TOrg>(ctx, Array.from(seedOrgIds), {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: conflict candidate loader must detect restricted matches before domain redaction.
         }),
       ]);
       for (const p of directPeople) personMap.set(p.id, p);
@@ -4978,10 +4978,10 @@ export class TenantPartyRepository extends TenantScopedRepository {
       if (missingChainPersonIds.length > 0 || missingChainOrgIds.length > 0) {
         const [chainPeople, chainOrgs] = await Promise.all([
           this.listPeopleByIds<TPerson>(ctx, missingChainPersonIds, {
-            includeRestricted: true,
+            includeRestricted: true, // Reason: resolve merge-chain survivors so conflict redaction still catches merged restricted parties.
           }),
           this.listOrganisationsByIds<TOrg>(ctx, missingChainOrgIds, {
-            includeRestricted: true,
+            includeRestricted: true, // Reason: resolve merge-chain survivors so conflict redaction still catches merged restricted parties.
           }),
         ]);
         for (const p of chainPeople) personMap.set(p.id, p);
@@ -4997,7 +4997,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       const groupOrgs = await this.expandCorporateGroupOrganisationIds<TOrg>(
         ctx,
         Array.from(orgMap.keys()),
-        { includeRestricted: true },
+        { includeRestricted: true }, // Reason: corporate-group conflict detection includes restricted parents/subsidiaries for redacted hits.
       );
       for (const o of groupOrgs) orgMap.set(o.id, o);
     }
@@ -5005,7 +5005,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
     const linksHop1 = await this.listLinksForEntities<TLink>(ctx, {
       personIds: Array.from(personMap.keys()),
       organisationIds: Array.from(orgMap.keys()),
-      includeRestricted: true,
+      includeRestricted: true, // Reason: link-based conflict detection must see barriered links for redacted hits before caller scoping (`R918`).
     });
 
     const missingPersonIds = new Set<string>();
@@ -5020,16 +5020,16 @@ export class TenantPartyRepository extends TenantScopedRepository {
     if (missingPersonIds.size > 0 || missingOrgIds.size > 0) {
       const [extraPeople, extraOrgs, groupOrgsHop2] = await Promise.all([
         this.listPeopleByIds<TPerson>(ctx, Array.from(missingPersonIds), {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: hydrate linked conflict candidates prior to barrier redaction.
         }),
         this.listOrganisationsByIds<TOrg>(ctx, Array.from(missingOrgIds), {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: hydrate linked conflict candidates prior to barrier redaction.
         }),
         missingOrgIds.size > 0
           ? this.expandCorporateGroupOrganisationIds<TOrg>(
               ctx,
               Array.from(missingOrgIds),
-              { includeRestricted: true },
+              { includeRestricted: true }, // Reason: expand corporate-group conflict closure before barrier redaction.
             )
           : Promise.resolve([]),
       ]);
@@ -5042,7 +5042,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
     const allLinks = await this.listLinksForEntities<TLink>(ctx, {
       personIds: Array.from(personMap.keys()),
       organisationIds: Array.from(orgMap.keys()),
-      includeRestricted: true,
+      includeRestricted: true, // Reason: supply full candidate links to redacted conflict search (`R918`).
     });
 
     const peopleOut = Array.from(personMap.values());

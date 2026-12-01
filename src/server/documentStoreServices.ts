@@ -929,7 +929,7 @@ async function loadMatterByIdForAccessCheck(
   matterId: string,
 ): Promise<Matter | null> {
   return getMatterRepository().getMatterById<Matter>(ctx, matterId, {
-    includeRestricted: true,
+    includeRestricted: true, // Reason: SharePoint permission-sync reconciles barriered matter folder state directly (`canPersonAccessMatter` applied downstream).
   });
 }
 

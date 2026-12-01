@@ -65,7 +65,7 @@ export async function evaluateTeamsRecipientAllowList(
   const person = await partyRepo.getPersonById<TenantPersonRecord>(
     ctx,
     cleanPersonId,
-    { includeRestricted: true },
+    { includeRestricted: true }, // Reason: Teams outbox allow-list checks employee employment/Entra fields before separate barrier enforcement.
   );
   const entraObjectId = person?.entraObjectId?.trim() ?? '';
   const employmentStatus =

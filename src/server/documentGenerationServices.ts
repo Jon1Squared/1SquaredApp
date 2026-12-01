@@ -2002,7 +2002,7 @@ export async function downloadGeneratedDocumentService(
   const actor = buildDocumentActorFromPerson(user, ctx);
 
   const doc = await repo.getDocumentById(ctx, documentId, {
-    includeRestricted: true,
+    includeRestricted: true, // Reason: doc download/context access evaluator inspects `doc.primaryMatterId` and links before enforcing barrier checks.
   });
   if (!doc || doc.isDeleted) {
     throw new Error('DOCUMENT_NOT_FOUND: Document not found.');

@@ -1563,7 +1563,7 @@ export async function loadPersonDetailPageData(
     }) as Promise<Person[]>,
     person.possibleMatchIds.length > 0
       ? partyRepo.listPeopleByIds<Person>(ctx, person.possibleMatchIds, {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: inspect possible-match candidates through `splitPartiesByBarrierVisibility` to surface only the redacted duplicate warning.
         })
       : Promise.resolve<Person[]>([]),
     listAuditEntriesForRecord('person', person.id, currentUserId, { limit: 200 }),
@@ -2214,7 +2214,7 @@ export async function loadOrganisationDetailPageData(
       ? partyRepo.listOrganisationsByIds<Organisation>(
           ctx,
           organisation.possibleMatchIds,
-          { includeRestricted: true },
+          { includeRestricted: true }, // Reason: inspect possible-match candidates through `splitPartiesByBarrierVisibility` to surface only the redacted duplicate warning.
         )
       : Promise.resolve<Organisation[]>([]),
     listAuditEntriesForRecord('organisation', organisation.id, currentUserId, {

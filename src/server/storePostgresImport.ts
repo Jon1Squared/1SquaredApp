@@ -932,7 +932,7 @@ export async function importFirmStoreModulesToPostgres(
         (
           await docRepo.listDocuments(ctx, {
             includeDeleted: true,
-            includeRestricted: true,
+            includeRestricted: true, // Reason: seed/import verifier must count every persisted tenant document regardless of barriers.
           })
         ).map((d) => d.id),
       );
@@ -977,7 +977,7 @@ export async function importFirmStoreModulesToPostgres(
       verifyDocRepo.listAllTemplateVersions(ctx),
       verifyDocRepo.listDocuments(ctx, {
         includeDeleted: true,
-        includeRestricted: true,
+        includeRestricted: true, // Reason: seed/import verifier must count every persisted tenant document regardless of barriers.
       }),
       verifyDocRepo.listAllDocumentLinks(ctx),
       verifyDocRepo.listUsageEvents(ctx),

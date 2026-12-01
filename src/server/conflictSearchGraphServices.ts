@@ -142,14 +142,14 @@ export async function loadScopedConflictSearchGraph(
   const [seedPeopleLoaded, seedOrgsLoaded] = await Promise.all([
     (signals.linkedPersonIds ?? []).length > 0
       ? partyRepo.listPeopleByIds<Person>(ctx, signals.linkedPersonIds ?? [], {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: detect direct restricted conflict matches; signals filtered by seedBarrierCtx (`R918`).
         })
       : Promise.resolve<Person[]>([]),
     (signals.linkedOrganisationIds ?? []).length > 0
       ? partyRepo.listOrganisationsByIds<Organisation>(
           ctx,
           signals.linkedOrganisationIds ?? [],
-          { includeRestricted: true },
+          { includeRestricted: true }, // Reason: detect direct restricted conflict matches; signals filtered by seedBarrierCtx (`R918`).
         )
       : Promise.resolve<Organisation[]>([]),
   ]);
@@ -288,7 +288,7 @@ export async function loadScopedConflictSearchGraph(
       ? await partyRepo.expandCorporateGroupOrganisationIds<Organisation>(
           ctx,
           seedOrgIds,
-          { includeRestricted: true },
+          { includeRestricted: true }, // Reason: detect restricted corporate-group conflict hits from visible seed orgs (`R918`).
         )
       : [];
   for (const o of corpGroupOrgs) {
@@ -320,7 +320,7 @@ export async function loadScopedConflictSearchGraph(
       ? await partyRepo.listLinksForEntities<PersonOrganisationLink>(ctx, {
           personIds: preLinkPersonIds,
           organisationIds: preLinkOrgIds,
-          includeRestricted: true,
+          includeRestricted: true, // Reason: detect restricted links from visible reachable entities before redaction (`R918`).
         })
       : [];
 
@@ -355,14 +355,14 @@ export async function loadScopedConflictSearchGraph(
     const [cpPeople, cpOrgs, cpGroupOrgs] = await Promise.all([
       missingCounterpartPersonIds.length > 0
         ? partyRepo.listPeopleByIds<Person>(ctx, missingCounterpartPersonIds, {
-            includeRestricted: true,
+            includeRestricted: true, // Reason: detect restricted link counterparts before redaction (`R918`).
           })
         : Promise.resolve<Person[]>([]),
       missingCounterpartOrgIds.length > 0
         ? partyRepo.listOrganisationsByIds<Organisation>(
             ctx,
             missingCounterpartOrgIds,
-            { includeRestricted: true },
+            { includeRestricted: true }, // Reason: detect restricted link counterparts before redaction (`R918`).
           )
         : Promise.resolve<Organisation[]>([]),
       preLinkOrgIds.length > 0 && missingCounterpartOrgIds.length > 0
@@ -373,7 +373,7 @@ export async function loadScopedConflictSearchGraph(
                 (l) => l.organisationId === id && reachableVisiblePersonIds.has(l.personId),
               ),
             ),
-            { includeRestricted: true },
+            { includeRestricted: true }, // Reason: detect restricted corporate-group counterparts before redaction (`R918`).
           )
         : Promise.resolve<Organisation[]>([]),
     ]);
@@ -494,7 +494,7 @@ export async function loadScopedConflictSearchGraph(
   const matters =
     matchedMatterIds.length > 0
       ? await matterRepo.listMattersByIds<Matter>(ctx, matchedMatterIds, {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: supply matched matters to redacted conflict search (`canViewMatter` gates output).
         })
       : [];
   for (const m of matters) {
@@ -538,12 +538,12 @@ export async function loadScopedConflictSearchGraph(
   const [missingPeople, missingOrgs] = await Promise.all([
     missingPersonIds.length > 0
       ? partyRepo.listPeopleByIds<Person>(ctx, missingPersonIds, {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: hydrate matter/enquiry participants so `canViewMatter`/`canViewPerson` evaluate client barriers cleanly.
         })
       : Promise.resolve<Person[]>([]),
     missingOrgIds.length > 0
       ? partyRepo.listOrganisationsByIds<Organisation>(ctx, missingOrgIds, {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: hydrate matter/enquiry participants so `canViewMatter`/`canViewOrganisation` evaluate client barriers cleanly.
         })
       : Promise.resolve<Organisation[]>([]),
   ]);

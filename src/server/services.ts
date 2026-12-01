@@ -790,9 +790,9 @@ export async function loadFullConflictSearchGraph(
   const intakeRepo = getIntakeQuoteRepository();
 
   const [peopleRaw, organisations, links, matters, enquiries] = await Promise.all([
-    partyRepo.listAllPeople<Person>(ctx, { includeRestricted: true }),
-    partyRepo.listAllOrganisations<Organisation>(ctx, { includeRestricted: true }),
-    partyRepo.listAllLinks<PersonOrganisationLink>(ctx, { includeRestricted: true }),
+    partyRepo.listAllPeople<Person>(ctx, { includeRestricted: true }), // Reason: full conflict graph flags restricted matches before redaction in `searchMatterConflicts`.
+    partyRepo.listAllOrganisations<Organisation>(ctx, { includeRestricted: true }), // Reason: full conflict graph flags restricted matches before redaction in `searchMatterConflicts`.
+    partyRepo.listAllLinks<PersonOrganisationLink>(ctx, { includeRestricted: true }), // Reason: full conflict graph evaluates person-org links prior to `canViewPerson`/`canViewOrganisation`.
     matterRepo.listAllMattersUnfiltered<Matter>(ctx),
     intakeRepo.listAllEnquiriesUnfiltered<Enquiry>(ctx),
   ]);
@@ -11120,10 +11120,10 @@ export async function dismissDuplicateMatch(
     siblingIdsToLoad.length > 0
       ? recordType === 'person'
         ? otherKnownCandidate
-          ? await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad, { includeRestricted: true })
+          ? await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad, { includeRestricted: true }) // Reason: known duplicate candidates require restricted-match referral error.
           : await partyRepo.listPeopleByIds<Person>(dupCtx, siblingIdsToLoad)
         : otherKnownCandidate
-          ? await partyRepo.listOrganisationsByIds<Organisation>(dupCtx, siblingIdsToLoad, { includeRestricted: true })
+          ? await partyRepo.listOrganisationsByIds<Organisation>(dupCtx, siblingIdsToLoad, { includeRestricted: true }) // Reason: known duplicate candidates require restricted-match referral error.
           : await partyRepo.listOrganisationsByIds<Organisation>(dupCtx, siblingIdsToLoad)
       : [];
   const siblingSplit =
@@ -34508,7 +34508,7 @@ export async function executeRegisterRemindersForTenant(
           ? await partyRepo.listOrganisationsByIds<Organisation>(
               ctx,
               candidateOrgIds,
-              { includeRestricted: true },
+              { includeRestricted: true }, // Reason: background CDD register job syncs client statuses before actor-facing visibility filtering.
             )
           : [];
       const orgById = new Map(candidateOrganisations.map((o) => [o.id, o] as const));

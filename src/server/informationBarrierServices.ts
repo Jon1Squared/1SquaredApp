@@ -1132,22 +1132,22 @@ async function buildBarrierViewsForViewer(params: {
     await Promise.all([
       referencedMatterIds.length > 0
         ? getMatterRepository().listMattersByIds<Matter>(ctx, referencedMatterIds, {
-            includeRestricted: true,
+            includeRestricted: true, // Reason: buildBarrierViewsForViewer masks restricted target labels for unallowed reviewers.
           })
         : Promise.resolve([] as Matter[]),
       referencedPersonIds.length > 0
         ? partyRepo.listPeopleByIds<Person>(ctx, referencedPersonIds, {
-            includeRestricted: true,
+            includeRestricted: true, // Reason: buildBarrierViewsForViewer masks restricted target labels for unallowed reviewers.
           })
         : Promise.resolve([] as Person[]),
       referencedOrgIds.length > 0
         ? partyRepo.listOrganisationsByIds<Organisation>(ctx, referencedOrgIds, {
-            includeRestricted: true,
+            includeRestricted: true, // Reason: buildBarrierViewsForViewer masks restricted target labels for unallowed reviewers.
           })
         : Promise.resolve([] as Organisation[]),
       referencedDocIds.length > 0
         ? docRepo.listDocumentsByIds(ctx, referencedDocIds, {
-            includeRestricted: true,
+            includeRestricted: true, // Reason: buildBarrierViewsForViewer masks restricted target labels for unallowed reviewers.
           })
         : Promise.resolve([] as GeneratedDocumentRecord[]),
       referencedDocIds.length > 0
@@ -2852,7 +2852,7 @@ export async function previewClientBarrierImpactRecord(
         actorCtx.people,
       );
       const found = await partyRepo.listPeopleByIds<Person>(actorCtx.ctx, cleanIds, {
-        includeRestricted: true,
+        includeRestricted: true, // Reason: pending removal in Suggestion 1 (temporarily validates target existence).
       });
       if (found.length !== cleanIds.length) {
         return failBarrierService(
@@ -2874,7 +2874,7 @@ export async function previewClientBarrierImpactRecord(
       const found = await partyRepo.listOrganisationsByIds<Organisation>(
         actorCtx.ctx,
         cleanIds,
-        { includeRestricted: true },
+        { includeRestricted: true }, // Reason: pending removal in Suggestion 1 (temporarily validates target existence).
       );
       if (found.length !== cleanIds.length) {
         return failBarrierService(
@@ -2948,7 +2948,7 @@ async function resolveViewerHasRestrictedMatterAccessIfNeeded(
   const partyRepo = getPartyRepository();
   const hrRepo = getHrAndRbacRepository();
   const [viewer, staffPeople, teams, rbacCfg] = await Promise.all([
-    partyRepo.getPersonById<Person>(ctx, cleanId, { includeRestricted: true }),
+    partyRepo.getPersonById<Person>(ctx, cleanId, { includeRestricted: true }), // Reason: resolve viewer's employee/RBAC record for barrier target search authorisation.
     loadStaffPeople(ctx),
     hrRepo.listAllTeams<Team>(ctx),
     loadEffectiveTenantRbacConfig(ctx),
@@ -3095,9 +3095,9 @@ export async function sanitizePartyDuplicateRefsForViewer<
         : { organisationIds: referencedIds },
     ),
     recordType === 'person'
-      ? partyRepo.listPeopleByIds<Person>(ctx, referencedIds, { includeRestricted: true })
+      ? partyRepo.listPeopleByIds<Person>(ctx, referencedIds, { includeRestricted: true }) // Reason: inspect `createdFromEnquiryId` cascade before masking duplicate refs for viewer.
       : partyRepo.listOrganisationsByIds<Organisation>(ctx, referencedIds, {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: inspect `createdFromEnquiryId` cascade before masking duplicate refs for viewer.
         }),
   ]);
   const enqIds = Array.from(
@@ -5258,7 +5258,7 @@ export async function canActorAccessRegisterLinkedSubjects(params: {
     barrierPromise,
     cleanMatterId
       ? getMatterRepository().getMatterById<Matter>(params.ctx, cleanMatterId, {
-          includeRestricted: true,
+          includeRestricted: true, // Reason: conflict barrier pre-check loads target matter to validate approver/target coherence before saving.
         })
       : Promise.resolve<Matter | null>(null),
     cleanEnquiryId
