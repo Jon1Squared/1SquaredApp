@@ -15398,21 +15398,21 @@ export async function saveEnquiryRecord(
       ? partyRepo.getPersonById<Person>(enqCtx, input.referrerPersonId)
       : Promise.resolve<Person | null>(null),
   ]);
-  const existingConvertedMatter = existing?.convertedMatterId
-    ? await matterRepo.getMatterById<Matter>(enqCtx, existing.convertedMatterId, {
-        includeRestricted: true,
+  const existingConvertedMatters = existing
+    ? await matterRepo.listMattersUnfilteredByIdsOrSources<Matter>(enqCtx, {
+        ids: existing.convertedMatterId ? [existing.convertedMatterId] : [], sourceEnquiryIds: [existing.id], sourceQuoteIds: [],
       })
-    : null;
+    : [];
   const actor = people.find((p) => p.id === opts.byId) ?? null;
   const enqMatterBarrierCtx = await hydrateViewerBarrierContextForRecords(enqCtx, actor?.id ?? '', {
-    matters: existingConvertedMatter ? [existingConvertedMatter] : [],
+    matters: existingConvertedMatters,
     enquiries: existing ? [existing] : [],
     personIds: [existing?.linkedPersonId, input.linkedPersonId, existing?.referrerPersonId, input.referrerPersonId],
     organisationIds: [existing?.linkedOrganisationId, input.linkedOrganisationId],
   });
   const visibility = buildRecordVisibility(store, actor, {
     people,
-    matters: existingConvertedMatter ? [existingConvertedMatter] : [],
+    matters: existingConvertedMatters,
     enquiries: existing ? [existing] : [],
     quotes: [],
     teams,
@@ -22014,10 +22014,9 @@ export async function saveQuoteRecord(
     const msg = 'You do not have permission (quote:edit) to create or edit quotes.';
     return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
   }
-  const refMatters = refMatterIds.length > 0
-    ? await matterRepo.listMattersByIds<Matter>(ctx, refMatterIds, {
-        // Reason: Evaluate matter, client barrier & staff-matter visibility on quote save before failing closed.
-        includeRestricted: true,
+  const refMatters = refMatterIds.length > 0 || refEnquiries.length > 0 || existing
+    ? await matterRepo.listMattersUnfilteredByIdsOrSources<Matter>(ctx, {
+        ids: refMatterIds, sourceEnquiryIds: refEnquiries.map((e) => e.id), sourceQuoteIds: existing ? [existing.id] : [],
       })
     : [];
   const quoteBarrierCtx = await hydrateViewerBarrierContextForRecords(ctx, actor?.id ?? '', {
@@ -23192,12 +23191,9 @@ async function loadScopedQuoteForEdit(
       ),
     ),
   );
-  const refMatters = refMatterIds.length > 0
-    ? await getMatterRepository().listMattersByIds<Matter>(ctx, refMatterIds, {
-        // Reason: Evaluate converted matter & linked client barrier visibility before exposing or modifying a quote.
-        includeRestricted: true,
-      })
-    : [];
+  const refMatters = await getMatterRepository().listMattersUnfilteredByIdsOrSources<Matter>(ctx, {
+    ids: refMatterIds, sourceEnquiryIds: linkedEnq ? [linkedEnq.id] : [], sourceQuoteIds: [quote.id],
+  });
   const quoteDetailBarrierCtx = await hydrateViewerBarrierContextForRecords(ctx, actor.id, { matters: refMatters, enquiries: linkedEnq ? [linkedEnq] : [], quotes: [quote] });
   const visibility = buildRecordVisibility({ teams }, actor, {
     people,
@@ -24316,12 +24312,9 @@ export async function prepareQuoteConversionRecord(
       ),
     ),
   );
-  const refMatters = refMatterIds.length > 0
-    ? await matterRepo.listMattersByIds<Matter>(ctx, refMatterIds, {
-        // Reason: Evaluate converted matter & linked client barrier visibility before quote conversion.
-        includeRestricted: true,
-      })
-    : [];
+  const refMatters = await matterRepo.listMattersUnfilteredByIdsOrSources<Matter>(ctx, {
+    ids: refMatterIds, sourceEnquiryIds: linkedEnq ? [linkedEnq.id] : [], sourceQuoteIds: [quote.id],
+  });
   const quoteRiskBarrierCtx = await hydrateViewerBarrierContextForRecords(ctx, actor?.id ?? '', { matters: refMatters, enquiries: linkedEnq ? [linkedEnq] : [], quotes: [quote] });
   const visibility = buildRecordVisibility(store, actor, {
     people: staffPeople,

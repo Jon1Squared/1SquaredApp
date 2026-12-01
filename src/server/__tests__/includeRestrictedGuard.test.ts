@@ -36,11 +36,11 @@ const MAX_INCLUDE_RESTRICTED_BY_FILE: Readonly<Record<string, IncludeRestrictedC
   'src/server/keyDateCalendarSyncService.ts': { max: 4, maxUncommented: 4 },
   'src/server/moneyOnAccountServices.ts': { max: 7, maxUncommented: 7 },
   'src/server/pageLoaders.ts': { max: 2, maxUncommented: 0 },
-  'src/server/services.ts': { max: 123, maxUncommented: 114 },
+  'src/server/services.ts': { max: 119, maxUncommented: 113 },
   'src/server/storePostgresImport.ts': { max: 2, maxUncommented: 0 },
 };
 
-const EXACT_TOTAL_INCLUDE_RESTRICTED = 205;
+const EXACT_TOTAL_INCLUDE_RESTRICTED = 201;
 
 export interface PassThroughSpec {
   readonly file: string;

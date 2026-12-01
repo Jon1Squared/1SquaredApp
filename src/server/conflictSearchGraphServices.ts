@@ -242,6 +242,13 @@ export async function loadScopedConflictSearchGraph(
   // never expand into linked unbarriered organisations or people (`R918`).
   const reachableVisiblePersonIds = new Set<string>(visibleDirectPersonIds);
   const reachableVisibleOrgIds = new Set<string>(visibleDirectOrgIds);
+  const childrenByParentOrgId = new Map<string, Organisation[]>();
+  for (const org of mergedOrganisationsMap.values()) {
+    if (!org.parentOrganisationId) continue;
+    const list = childrenByParentOrgId.get(org.parentOrganisationId) ?? [];
+    list.push(org);
+    childrenByParentOrgId.set(org.parentOrganisationId, list);
+  }
   let expandedReachable = true;
   while (expandedReachable) {
     expandedReachable = false;
@@ -249,9 +256,8 @@ export async function loadScopedConflictSearchGraph(
       if (!canSeePass1Org(o.id) || reachableVisibleOrgIds.has(o.id)) continue;
       const parentVisible =
         Boolean(o.parentOrganisationId && reachableVisibleOrgIds.has(o.parentOrganisationId));
-      const childVisible = Array.from(mergedOrganisationsMap.values()).some(
-        (child) =>
-          child.parentOrganisationId === o.id && reachableVisibleOrgIds.has(child.id),
+      const childVisible = (childrenByParentOrgId.get(o.id) ?? []).some((child) =>
+        reachableVisibleOrgIds.has(child.id),
       );
       if (parentVisible || childVisible) {
         reachableVisibleOrgIds.add(o.id);

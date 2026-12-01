@@ -1088,15 +1088,18 @@ export async function getDocumentGenerationSnapshotForUser(
         },
       );
       const intakeQuoteRepo = getIntakeQuoteRepository();
+      const trimmedEnquiryIds = Array.from(
+        new Set(referencedEnquiryIds.map((enqId) => enqId.trim()).filter(Boolean)),
+      );
       const hiddenEnquiryIdSet = new Set(
         await intakeQuoteRepo.listHiddenEnquiryIds(ctx, actor.id, {
-          ids: referencedEnquiryIds,
+          ids: trimmedEnquiryIds,
           hasRestrictedMatterAccess,
         }),
       );
-      for (const enqId of referencedEnquiryIds) {
-        if (!hiddenEnquiryIdSet.has(enqId)) {
-          accessibleEnquiryIds.add(enqId);
+      for (const cleanEnqId of trimmedEnquiryIds) {
+        if (!hiddenEnquiryIdSet.has(cleanEnqId)) {
+          accessibleEnquiryIds.add(cleanEnqId);
         }
       }
     }

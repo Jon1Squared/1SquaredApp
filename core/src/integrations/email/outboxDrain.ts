@@ -138,10 +138,16 @@ export async function drainEmailOutboxForTenant(
           { outboxId: row.id },
         );
         if (barrierCheck.blocked) {
+          const dropReasonCode =
+            barrierCheck.reasonCode ?? 'BARRIER_RECIPIENT_BLOCKED';
+          const dropReasonText =
+            dropReasonCode === 'UNRECOGNISED_OUTBOX_TEMPLATE'
+              ? `Held back email outbox delivery ${row.id} at drain time because template key "${row.templateKey}" is unrecognised without a recipient person ID.`
+              : `Blocked email outbox delivery ${row.id} at drain time because recipient access is blocked by an active information barrier (template=${row.templateKey}).`;
           const dropRes = await outboxRepo.markOutboxDroppedBarrier(ctx, {
             id: row.id,
             claimToken: row.claimToken,
-            reasonCode: 'BARRIER_RECIPIENT_BLOCKED',
+            reasonCode: dropReasonCode,
             droppedAt: now,
             auditEntries: [
               {
@@ -153,7 +159,7 @@ export async function drainEmailOutboxForTenant(
                 newValue: 'dropped_barrier',
                 byId: actorId,
                 at: now.toISOString(),
-                reason: `Blocked email outbox delivery ${row.id} at drain time because recipient access is blocked by an active information barrier (template=${row.templateKey}).`,
+                reason: dropReasonText,
               },
             ],
           });

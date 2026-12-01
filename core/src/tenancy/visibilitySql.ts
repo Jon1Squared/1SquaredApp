@@ -588,7 +588,11 @@ export function buildPersonHasStaffOrLeaverMarkerSqlPredicate(alias = 'p'): stri
     OR (
       ${alias}.permission_overrides_json IS NOT NULL
       AND (
-        (jsonb_typeof(${alias}.permission_overrides_json) = 'object' AND ${alias}.permission_overrides_json <> '{}'::jsonb)
+        (jsonb_typeof(${alias}.permission_overrides_json) = 'object' AND (
+          (jsonb_typeof(${alias}.permission_overrides_json -> 'grant') = 'array' AND jsonb_array_length(${alias}.permission_overrides_json -> 'grant') > 0)
+          OR (jsonb_typeof(${alias}.permission_overrides_json -> 'revoke') = 'array' AND jsonb_array_length(${alias}.permission_overrides_json -> 'revoke') > 0)
+          OR ((${alias}.permission_overrides_json - 'grant' - 'revoke') <> '{}'::jsonb)
+        ))
         OR (jsonb_typeof(${alias}.permission_overrides_json) = 'array' AND jsonb_array_length(${alias}.permission_overrides_json) > 0)
       )
     )

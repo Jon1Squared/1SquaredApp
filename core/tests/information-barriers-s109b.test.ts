@@ -57,6 +57,7 @@ import type {
 } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
+  getAuditRepository,
   getHrAndRbacRepository,
   getIntakeQuoteRepository,
   getKeyDateRepository,
@@ -127,6 +128,7 @@ import {
   createInformationBarrierAction,
   dismissDuplicateAction,
   getInformationBarrierDetailAction,
+  liftInformationBarrierAction,
   listClientPriorMattersAction,
   listClientRateOverridesAction,
   listInformationBarriersAction,
@@ -165,7 +167,7 @@ function makeIsolatedCtx(
 async function runAsActionActor<T>(
   actorId: string,
   fn: () => Promise<T>,
-  options?: { roles?: readonly string[]; mfaVerified?: boolean },
+  options?: { roles?: readonly string[]; mfaVerified?: boolean; tenantId?: string },
 ): Promise<T> {
   setTestActorSession(actorId, options);
   try {
@@ -2136,6 +2138,16 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       }),
       isEmployee: true,
     });
+    await partyRepo.putPerson(ctxBravo, {
+      ...makeClientPerson({
+        id: 'P-BRAVO-RC',
+        firstName: 'Bev',
+        surname: 'BravoRisk',
+        email: 'bev@bravo.example.invalid',
+      }),
+      isEmployee: true,
+      roles: ['risk_compliance', 'partner'],
+    });
 
     await matterRepo.putMatter(
       ctxAlpha,
@@ -2257,7 +2269,10 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           principals: [{ personId: 'P-BRAVO-RC', effect: 'allow' }],
         }),
       ),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      code: 'BARRIER_NOT_FOUND',
+      message: `BARRIER_NOT_FOUND: Information barrier "${alphaBarrier.id}" was not found.`,
+    });
     await expect(
       barrierRepo.withTenantTransaction(ctxBravo, (tx) =>
         barrierRepo.liftBarrierInTx(tx, ctxBravo, {
@@ -2267,7 +2282,10 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           liftReason: 'Cross-tenant lift attempt',
         }),
       ),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      code: 'BARRIER_NOT_FOUND',
+      message: `BARRIER_NOT_FOUND: Information barrier "${alphaBarrier.id}" was not found.`,
+    });
     const alphaBarrierAfterTamper = await barrierRepo.getBarrierById(ctxAlpha, alphaBarrier.id);
     expect(alphaBarrierAfterTamper?.status).toBe('active');
     expect(alphaBarrierAfterTamper?.name).toBe('Alpha Multi-Target Barrier');
@@ -2289,6 +2307,87 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       evaluateTargetBarrierAccess(bravoCtxCheck, 'document', 'DOC-SHARED-99', 'P-BRAVO-RC')
         .hasActiveBarrier,
     ).toBe(false);
+
+    // Suggestion 9: Action-level cross-tenant probes run inside Tenant Bravo (switching active tenant
+    // config for test isolation) fail closed against Alpha IDs and leaks.
+    const originalTenantCfg = getActiveTenantConfiguration();
+    const bravoTenantCfg = loadAndValidateTenantConfig(
+      {
+        ...notALawFirmConfig,
+        tenantId: 'tenant-bravo',
+        hostingMode: 'multi_tenant',
+      },
+      undefined,
+      'test',
+    ) as TenantConfiguration;
+    setActiveTenantConfigForTesting(bravoTenantCfg as unknown as Record<string, unknown>);
+    try {
+      await runAsActionActor(
+        'P-BRAVO-RC',
+        async () => {
+          const bravoPreviewSameId = await previewClientBarrierImpactAction({
+            targetType: 'organisation',
+            targetIds: [orgAlpha.id],
+          });
+          expect(bravoPreviewSameId).toMatchObject({
+            ok: true,
+            matterCount: 0,
+            enquiryCount: 0,
+            quoteCount: 0,
+            suggestAllowPersonIds: [],
+          });
+
+          const bravoPreviewMissing = await previewClientBarrierImpactAction({
+            targetType: 'organisation',
+            targetIds: ['ORG-ALPHA-ONLY-99'],
+          });
+          expect((bravoPreviewMissing as { ok: boolean }).ok).toBe(false);
+          expect((bravoPreviewMissing as { code?: string }).code).toBe('BARRIER_TARGET_INVALID');
+
+          const bravoPrior = await listClientPriorMattersAction([orgAlpha.id]);
+          expect(isActionDenied(bravoPrior)).toBe(false);
+          if (!isActionDenied(bravoPrior)) {
+            expect(bravoPrior.matters.some((m) => m.id === 'M-ALPHA-99')).toBe(false);
+          }
+
+          const bravoDetail = await getInformationBarrierDetailAction(alphaBarrier.id);
+          expect((bravoDetail as { ok: boolean }).ok).toBe(false);
+          expect((bravoDetail as { code?: string }).code).toBe('BARRIER_NOT_FOUND');
+
+          const bravoSearchDoc = await searchBarrierTargetsAction({
+            targetType: 'document',
+            query: 'Alpha Secret Doc',
+          });
+          expect(
+            (bravoSearchDoc as { ok: true; items: readonly BarrierTargetSearchItem[] }).items.some(
+              (d) => d.targetId === 'DOC-SHARED-99',
+            ),
+          ).toBe(false);
+
+          const bravoActionUpdate = await updateInformationBarrierAction({
+            barrierId: alphaBarrier.id,
+            expectedRowVersion: alphaBarrier.rowVersion,
+            name: 'Bravo Action Tamper',
+            reason: 'Cross-tenant action update attempt',
+            targets: [{ targetType: 'organisation', targetId: orgBravo.id }],
+            principals: [{ personId: 'P-BRAVO-RC', effect: 'allow' }],
+          });
+          expect((bravoActionUpdate as { ok: boolean }).ok).toBe(false);
+          expect((bravoActionUpdate as { code?: string }).code).toBe('BARRIER_NOT_FOUND');
+
+          const bravoActionLift = await liftInformationBarrierAction({
+            barrierId: alphaBarrier.id,
+            expectedRowVersion: alphaBarrier.rowVersion,
+            liftReason: 'Cross-tenant action lift attempt',
+          });
+          expect((bravoActionLift as { ok: boolean }).ok).toBe(false);
+          expect((bravoActionLift as { code?: string }).code).toBe('BARRIER_NOT_FOUND');
+        },
+        { roles: ['risk_compliance', 'partner'], mfaVerified: true, tenantId: 'tenant-bravo' },
+      );
+    } finally {
+      setActiveTenantConfigForTesting(originalTenantCfg as unknown as Record<string, unknown>);
+    }
 
     // Forged TenantContext claim fails closed even if caller passes tenant-alpha ID under wrong claim signature
     expect(() =>
@@ -3071,6 +3170,10 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       expect(await docRepo.getDocumentById(ctx, docR914Id, { viewerId: blockedId })).toBeNull();
     }
     expect(await matterRepo.getMatterById(ctx, 'M-R914-ORG-MATTER', { viewerId: 'P-000049' })).not.toBeNull();
+    // Suggestion 1: Allow-listed P-000049 retains access to enquiry, quote, and document too
+    expect(await iqRepo.getEnquiryById(ctx, orgEnqId, { viewerId: 'P-000049' })).not.toBeNull();
+    expect(await iqRepo.getQuoteById(ctx, orgQuoteId, { viewerId: 'P-000049' })).not.toBeNull();
+    expect(await docRepo.getDocumentById(ctx, docR914Id, { viewerId: 'P-000049' })).not.toBeNull();
   });
 
   it('uncovered_target_key_fails_closed', () => {
@@ -3779,6 +3882,16 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         [ctx.tenantId, emptyTemplate.record.id],
       ),
     );
+    const internalMissingRecipient = await outboxRepo.enqueueEmail(ctx, {
+      idempotencyKey: 'r916-internal-missing-recipient',
+      templateKey: 'notification.task_due_soon',
+      recipients: { to: ['staff@notalawfirm.example'] },
+      subject: 'Internal Missing Recipient R916 Secret',
+      htmlBody: '<p>Internal missing recipient</p>',
+      textBody: 'Internal missing recipient',
+      recipientPersonId: null,
+      nextAttemptAt: new Date(Date.now() - 1000).toISOString(),
+    });
     const clientFacingAllowed = await outboxRepo.enqueueEmail(ctx, {
       idempotencyKey: 'r916-client-facing-allowed',
       templateKey: 'communication.chase.quote.step1',
@@ -3808,18 +3921,34 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     });
 
     expect(drainRes.sentCount).toBe(1);
-    expect(drainRes.droppedBarrierCount).toBe(3);
+    expect(drainRes.droppedBarrierCount).toBe(4);
     expect(deliveredSubjects).toEqual(['Your quote from Pembroke Vaughan']);
 
-    for (const blockedId of [
-      unknownTemplate.record.id,
+    for (const unknownId of [unknownTemplate.record.id, emptyTemplate.record.id]) {
+      const row = await outboxRepo.getOutboxRecordById(ctx, unknownId);
+      expect(row?.status).toBe('dropped_barrier');
+      expect(row?.lastErrorCode).toBe('UNRECOGNISED_OUTBOX_TEMPLATE');
+    }
+    for (const missingRecipientId of [
       internalPrefix.record.id,
-      emptyTemplate.record.id,
+      internalMissingRecipient.record.id,
     ]) {
-      const row = await outboxRepo.getOutboxRecordById(ctx, blockedId);
+      const row = await outboxRepo.getOutboxRecordById(ctx, missingRecipientId);
       expect(row?.status).toBe('dropped_barrier');
       expect(row?.lastErrorCode).toBe('BARRIER_RECIPIENT_BLOCKED');
     }
+
+    const unknownAuditEntries = await getAuditRepository().listAuditEntriesForRecord(
+      ctx,
+      'email_outbox',
+      unknownTemplate.record.id,
+    );
+    expect(unknownAuditEntries.length).toBeGreaterThan(0);
+    expect(unknownAuditEntries[0]?.reason).toContain('unrecognised');
+    expect(unknownAuditEntries[0]?.reason).not.toContain(
+      'blocked by an active information barrier',
+    );
+
     const allowedRow = await outboxRepo.getOutboxRecordById(ctx, clientFacingAllowed.record.id);
     expect(allowedRow?.status).toBe('sent');
   });
@@ -3996,6 +4125,37 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     });
     expect(reconciledOnResave.filter((m) => m.restricted)).toHaveLength(3);
     expect(hasUnapprovedRestrictedMatches(reconciledOnResave, approvedIds)).toBe(false);
+
+    // Suggestion 3: Permitted viewer receives real unredacted hits without restriction placeholders
+    const visibleHits = searchMatterConflicts(
+      {
+        parties: [
+          {
+            id: partyId,
+            name: partyName,
+            entityType: 'person',
+            role: 'Client',
+            linkedRecordId: null,
+          },
+        ],
+      },
+      {
+        matters: [hiddenMatter1, hiddenMatter2],
+        people: [hiddenPerson1, hiddenPerson2],
+        organisations: [],
+        enquiries: [hiddenEnquiry1, hiddenEnquiry2],
+        links: [],
+        tenantId,
+        canView: () => true,
+        canViewEnquiry: () => true,
+        canViewPerson: () => true,
+        canViewOrganisation: () => true,
+      },
+    );
+    expect(visibleHits.every((h) => !h.restricted)).toBe(true);
+    expect(visibleHits.some((h) => h.matchedRecordId === hiddenMatter2.id)).toBe(true);
+    expect(visibleHits.some((h) => h.matchedRecordId === hiddenPerson2.id)).toBe(true);
+    expect(visibleHits.some((h) => h.matchedRecordId === hiddenEnquiry2.id)).toBe(true);
   });
 
   it('conflict_search_does_not_expand_via_barriered_party_signals', async () => {

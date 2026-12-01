@@ -2627,6 +2627,9 @@ export class TenantOutboxRepository extends TenantScopedRepository {
   ): Promise<{
     readonly blocked: boolean;
     readonly recipientPersonId: string | null;
+    readonly reasonCode?:
+      | 'BARRIER_RECIPIENT_BLOCKED'
+      | 'UNRECOGNISED_OUTBOX_TEMPLATE';
   }> {
     const outboxId = params.outboxId?.trim() ?? '';
     if (!outboxId) {
@@ -2689,11 +2692,17 @@ export class TenantOutboxRepository extends TenantScopedRepository {
       const recipientPersonId = row.recipient_person_id?.trim() || '';
       if (!recipientPersonId) {
         const normalizedTemplateKey = row.template_key?.trim().toLowerCase() || '';
-        if (
-          !CLIENT_FACING_OUTBOX_TEMPLATE_KEY_SET.has(normalizedTemplateKey) ||
-          isInternalOutboxTemplateKey(row.template_key ?? '')
-        ) {
-          return { blocked: true, recipientPersonId: null };
+        if (!CLIENT_FACING_OUTBOX_TEMPLATE_KEY_SET.has(normalizedTemplateKey)) {
+          const isKnownInternal =
+            INTERNAL_OUTBOX_TEMPLATE_KEY_SET.has(normalizedTemplateKey) ||
+            normalizedTemplateKey.startsWith('internal_');
+          return {
+            blocked: true,
+            recipientPersonId: null,
+            reasonCode: isKnownInternal
+              ? 'BARRIER_RECIPIENT_BLOCKED'
+              : 'UNRECOGNISED_OUTBOX_TEMPLATE',
+          };
         }
         return { blocked: false, recipientPersonId: null };
       }
