@@ -53,6 +53,7 @@ import type {
   Organisation,
   Person,
   Quote,
+  Task,
 } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
@@ -62,6 +63,7 @@ import {
   getMatterRepository,
   getPartyRepository,
   getPmsRepository,
+  getTaskWorkflowRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
@@ -2350,6 +2352,8 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     const matterRepo = getMatterRepository();
     const iqRepo = getIntakeQuoteRepository();
     const docRepo = new TenantDocumentRepository();
+    const kdRepo = getKeyDateRepository();
+    const taskRepo = getTaskWorkflowRepository();
     const rbacCfg: RbacConfiguration = await loadEffectiveTenantRbacConfig(ctx);
 
     await barrierRepo.clearTenantData(ctx);
@@ -2526,6 +2530,53 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     await iqRepo.putQuote(ctx, preQuote);
     await iqRepo.putQuote(ctx, postQuote);
 
+    const preEnqKd = makeSampleKeyDate({
+      id: 'KD-S109B-PAR-ENQ',
+      matterId: undefined,
+      enquiryId: preEnq.id,
+      title: 'Parity Barriered Enquiry Key Date',
+    });
+    await kdRepo.putKeyDate(ctx, preEnqKd, { expectedVersion: null });
+    let enqKdFieldTask!: Task;
+    let enqKdRecordTask!: Task;
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const tfRes = await saveTaskRecord(
+          {
+            title: 'Parity Field-Linked Enquiry KeyDate Task',
+            dueAt: '2026-12-20',
+            assignedTeamId: 'TM-000009',
+            assignedPersonId: null,
+            linkedKeyDateId: preEnqKd.id,
+            linkedRecords: [],
+          },
+          'P-000001',
+        );
+        expect(isActionDenied(tfRes)).toBe(false);
+        enqKdFieldTask = tfRes.task!;
+
+        const trBase = await saveTaskRecord(
+          {
+            title: 'Parity Record-Linked Enquiry KeyDate Task',
+            dueAt: '2026-12-20',
+            assignedTeamId: 'TM-000009',
+            assignedPersonId: null,
+            linkedRecords: [],
+          },
+          'P-000001',
+        );
+        expect(isActionDenied(trBase)).toBe(false);
+        enqKdRecordTask = {
+          ...trBase.task!,
+          linkedKeyDateId: null,
+          linkedRecords: [{ recordType: 'key_date' as never, recordId: preEnqKd.id }],
+        };
+        await taskRepo.putTask(ctx, enqKdRecordTask);
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+
     const m1Raw = (await matterRepo.getMatterById<Matter>(ctx, 'M-000001', {
       includeRestricted: true,
     }))!;
@@ -2543,9 +2594,24 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           documentIds: [docWalledId],
         },
       );
+      const prelimVis = buildRecordVisibility(null, personObj, {
+        tokenRoles: v.actorRoles,
+        hiddenKeyDateIds: new Set<string>(),
+        barrierContext: bCtx,
+        people,
+        teams: seed.teams,
+        matters: [matterClientCol, matterAddlCol, m1Raw],
+        enquiries: [preEnq, postEnq],
+        quotes: [preQuote, postQuote],
+        rbacConfig: rbacCfg,
+      });
+      const hiddenKeyDateIds = await kdRepo.listHiddenKeyDateIdsForMattersAndEnquiries(ctx, {
+        hiddenMatterIds: prelimVis.hiddenMatterIds,
+        hiddenEnquiryIds: prelimVis.hiddenEnquiryIds,
+      });
       const vis = buildRecordVisibility(null, personObj, {
         tokenRoles: v.actorRoles,
-        hiddenMatterKeyDateIds: new Set<string>(),
+        hiddenKeyDateIds,
         barrierContext: bCtx,
         people,
         teams: seed.teams,
@@ -2662,6 +2728,20 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           mismatches.push(`quote(${q.id})/${v.key}: sql=${sqlQ} ts=${tsQ}`);
         }
         expect(sqlQ).toBe(v.key === 'allow');
+      }
+
+      // 5. Tasks linked to key dates on barriered enquiry (linkedKeyDateId & key_date linkedRecord)
+      const sqlVisibleTasks = await taskRepo.listVisibleTasks<Task>(ctx, v.personId, {
+        hasRestrictedMatterAccess: v.hasRestrictedMatterAccess,
+      });
+      const sqlVisibleTaskIds = new Set(sqlVisibleTasks.map((t) => t.id));
+      for (const kdTask of [enqKdFieldTask, enqKdRecordTask]) {
+        const sqlTask = sqlVisibleTaskIds.has(kdTask.id);
+        const tsTask = vis.canViewTask(kdTask);
+        if (sqlTask !== tsTask) {
+          mismatches.push(`task(${kdTask.id})/${v.key}: sql=${sqlTask} ts=${tsTask}`);
+        }
+        expect(sqlTask).toBe(v.key === 'allow');
       }
     }
 
@@ -5033,5 +5113,180 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       { includeRestricted: true },
     );
     expect(enqAfterAllowed?.linkedPersonId).toBe(barrieredPersonId);
+  });
+
+  it('task_linked_to_key_date_on_barriered_enquiry_refused_on_save_take_comment', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const kdRepo = getKeyDateRepository();
+    const taskRepo = getTaskWorkflowRepository();
+
+    let barrieredPersonId = '';
+    let hiddenEnquiryId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const pRes = await savePersonAction(
+          { firstName: 'R926', surname: 'EnquiryClient' },
+          {},
+        );
+        expect(isActionDenied(pRes)).toBe(false);
+        barrieredPersonId = (pRes as { person: Person }).person.id;
+
+        const enqRes = await saveEnquiryRecord(
+          {
+            takenById: 'P-000003',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R926',
+            lastName: 'EnquiryClient',
+            callingOnBehalfOf: '',
+            email: 'r926-client@example.invalid',
+            phone: '029 2018 9260',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R926 Hidden Enquiry With Key Date',
+            notes: 'Hidden enquiry for key date task check',
+            linkedPersonId: barrieredPersonId,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        );
+        expect(enqRes.errors).toBeUndefined();
+        hiddenEnquiryId = enqRes.enquiry!.id;
+
+        const bRes = await createInformationBarrierAction({
+          name: 'R926 Enquiry KeyDate Task Wall',
+          reason: 'Hide enquiry key dates and linked tasks from blocked users',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: barrieredPersonId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    const kdEnq = makeSampleKeyDate({
+      id: 'KD-R926-ENQ-1',
+      matterId: undefined,
+      enquiryId: hiddenEnquiryId,
+      title: 'R926 Hidden Enquiry Key Date',
+    });
+    await kdRepo.putKeyDate(testTenantCtx('P-000001'), kdEnq, { expectedVersion: null });
+
+    let fieldLinkedTaskId = '';
+    let recordLinkedTaskId = '';
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const tfRes = await saveTaskRecord(
+          {
+            title: 'R926 Field-Linked Task',
+            dueAt: '2026-12-20',
+            assignedTeamId: 'TM-000009',
+            assignedPersonId: null,
+            linkedKeyDateId: kdEnq.id,
+            linkedRecords: [],
+          },
+          'P-000001',
+        );
+        expect(isActionDenied(tfRes)).toBe(false);
+        fieldLinkedTaskId = tfRes.task!.id;
+
+        const trBaseRes = await saveTaskRecord(
+          {
+            title: 'R926 Record-Linked Task',
+            dueAt: '2026-12-20',
+            assignedTeamId: 'TM-000009',
+            assignedPersonId: null,
+            linkedRecords: [],
+          },
+          'P-000001',
+        );
+        expect(isActionDenied(trBaseRes)).toBe(false);
+        recordLinkedTaskId = trBaseRes.task!.id;
+        await taskRepo.putTask(testTenantCtx('P-000001'), {
+          ...trBaseRes.task!,
+          linkedKeyDateId: null,
+          linkedRecords: [{ recordType: 'key_date' as never, recordId: kdEnq.id }],
+        });
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+
+    const newFieldTaskPayload = {
+      title: 'R926 New Field KeyDate Task',
+      dueAt: '2026-12-22',
+      assignedTeamId: 'TM-000009',
+      assignedPersonId: null,
+      linkedKeyDateId: kdEnq.id,
+      linkedRecords: [],
+    };
+    const newRecordTaskPayload = {
+      title: 'R926 New Record KeyDate Task',
+      dueAt: '2026-12-22',
+      assignedTeamId: 'TM-000009',
+      assignedPersonId: null,
+      linkedRecords: [{ recordType: 'key_date' as never, recordId: kdEnq.id }],
+    };
+    const buildEditPayload = (taskId: string) => ({
+      id: taskId,
+      title: 'R926 Edited Enquiry KeyDate Task',
+      dueAt: '2026-12-23',
+      assignedTeamId: 'TM-000009',
+    });
+
+    // Blocked user P-000002 is refused on create, edit, take, and comment for both forms
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const createFieldDenied = await saveTaskRecord(newFieldTaskPayload, 'P-000002');
+        expect(createFieldDenied.code).toBe('FORBIDDEN');
+
+        const createRecordDenied = await saveTaskRecord(newRecordTaskPayload, 'P-000002');
+        expect(createRecordDenied.code).toBe('FORBIDDEN');
+
+        for (const taskId of [fieldLinkedTaskId, recordLinkedTaskId]) {
+          const editDenied = await saveTaskRecord(buildEditPayload(taskId), 'P-000002');
+          expect(editDenied.code).toBe('FORBIDDEN');
+
+          const takeDenied = await takeTaskRecord(taskId, 'P-000002');
+          expect(takeDenied.code).toBe('FORBIDDEN');
+
+          const commentDenied = await addTaskCommentRecord(taskId, 'R926 Blocked Comment', 'P-000002');
+          expect(commentDenied.code).toBe('FORBIDDEN');
+        }
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+
+    // Positive control: allow-listed P-000001 succeeds with identical payloads across create, edit, take, comment
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const createFieldOk = await saveTaskRecord(newFieldTaskPayload, 'P-000001');
+        expect(isActionDenied(createFieldOk)).toBe(false);
+        expect(createFieldOk.task?.id).toBeTruthy();
+
+        const createRecordOk = await saveTaskRecord(newRecordTaskPayload, 'P-000001');
+        expect(isActionDenied(createRecordOk)).toBe(false);
+        expect(createRecordOk.task?.id).toBeTruthy();
+
+        for (const taskId of [fieldLinkedTaskId, recordLinkedTaskId]) {
+          const editOk = await saveTaskRecord(buildEditPayload(taskId), 'P-000001');
+          expect(isActionDenied(editOk)).toBe(false);
+          expect(editOk.task?.title).toBe('R926 Edited Enquiry KeyDate Task');
+
+          const takeOk = await takeTaskRecord(taskId, 'P-000001');
+          expect(isActionDenied(takeOk)).toBe(false);
+
+          const commentOk = await addTaskCommentRecord(taskId, 'R926 Allowed Comment', 'P-000001');
+          expect(isActionDenied(commentOk)).toBe(false);
+          expect(commentOk.task?.comments.some((c) => c.text === 'R926 Allowed Comment')).toBe(true);
+        }
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
   });
 });

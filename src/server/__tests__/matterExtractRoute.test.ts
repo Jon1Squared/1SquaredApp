@@ -490,7 +490,7 @@ describe('S0-06: POST /api/matters/extract permissions, tenant settings, B10, an
 
     const visibility = buildRecordVisibility(store, feeEarner, {
       enquiries: [hiddenEnq, visibleEnq],
-      hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+      hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
       barrierContext: createViewerBarrierContextInternal({
         tenantId: 'not-a-law-firm',
         viewerId: feeEarner.id,

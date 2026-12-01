@@ -4368,15 +4368,19 @@ export async function listAuditEntriesForRecord(
     if (!t || hiddenTaskIds.includes(t.id)) {
       return [];
     }
-    const hiddenMatterIds = new Set(
-      await matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
+    const [hiddenMatterIds, hiddenEnquiryIds] = await Promise.all([
+      matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
         hasRestrictedMatterAccess: hasRestrictedAccess,
       }),
-    );
-    const hiddenKdIds = await getKeyDateRepository().listHiddenKeyDateIdsForMatters(
-      ctx,
-      hiddenMatterIds,
-    );
+      getIntakeQuoteRepository().listHiddenEnquiryIds(ctx, viewer.id, {
+        hasRestrictedMatterAccess: hasRestrictedAccess,
+      }),
+    ]);
+    const hiddenKdIds =
+      await getKeyDateRepository().listHiddenKeyDateIdsForMattersAndEnquiries(
+        ctx,
+        { hiddenMatterIds, hiddenEnquiryIds },
+      );
     if (
       (t.linkedKeyDateId && hiddenKdIds.has(t.linkedKeyDateId)) ||
       t.linkedRecords.some(
@@ -4388,21 +4392,29 @@ export async function listAuditEntriesForRecord(
       return [];
     }
   } else if (recordType === 'key_date') {
-    const hiddenMatterIds = new Set(
-      await matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
+    const [hiddenMatterIdList, hiddenEnquiryIdList] = await Promise.all([
+      matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
         hasRestrictedMatterAccess: hasRestrictedAccess,
       }),
-    );
-    const hiddenMatterKeyDateIds =
-      await getKeyDateRepository().listHiddenKeyDateIdsForMatters(
+      getIntakeQuoteRepository().listHiddenEnquiryIds(ctx, viewer.id, {
+        hasRestrictedMatterAccess: hasRestrictedAccess,
+      }),
+    ]);
+    const hiddenMatterIds = new Set(hiddenMatterIdList);
+    const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
+    const hiddenKeyDateIds =
+      await getKeyDateRepository().listHiddenKeyDateIdsForMattersAndEnquiries(
         ctx,
-        hiddenMatterIds,
+        { hiddenMatterIds, hiddenEnquiryIds },
       );
-    if (hiddenMatterKeyDateIds.has(recordId)) {
+    if (hiddenKeyDateIds.has(recordId)) {
       return [];
     }
     const prefix = recordId.split(':')[0];
-    if (prefix && hiddenMatterIds.has(prefix)) {
+    if (
+      prefix &&
+      (hiddenMatterIds.has(prefix) || hiddenEnquiryIds.has(prefix))
+    ) {
       return [];
     }
   } else if (recordType === 'person') {
@@ -4607,10 +4619,10 @@ export async function listFirmAuditEntriesPage(
   const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
   const hiddenQuoteIds = new Set(hiddenQuoteIdList);
   const hiddenTaskIds = new Set(hiddenTaskIdList);
-  const hiddenMatterKeyDateIds =
-    await getKeyDateRepository().listHiddenKeyDateIdsForMatters(
+  const hiddenKeyDateIds =
+    await getKeyDateRepository().listHiddenKeyDateIdsForMattersAndEnquiries(
       ctx,
-      hiddenMatterIds,
+      { hiddenMatterIds, hiddenEnquiryIds },
     );
   const canPayroll = hasEmployeePermission(
     viewer,
@@ -4644,9 +4656,9 @@ export async function listFirmAuditEntriesPage(
       return false;
     }
     if (a.recordType === 'key_date') {
-      if (hiddenMatterKeyDateIds.has(a.recordId)) return false;
+      if (hiddenKeyDateIds.has(a.recordId)) return false;
       const prefix = a.recordId.split(':')[0];
-      if (prefix && hiddenMatterIds.has(prefix)) return false;
+      if (prefix && (hiddenMatterIds.has(prefix) || hiddenEnquiryIds.has(prefix))) return false;
     }
     if (a.recordType === 'employee_payroll' && !canPayroll) {
       return false;

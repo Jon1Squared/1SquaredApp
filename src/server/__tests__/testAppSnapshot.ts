@@ -219,22 +219,23 @@ async function getAppSnapshotInScope(
   ]);
 
   const hiddenMatterIds = new Set(hiddenMatterIdList);
-  const hiddenMatterKeyDateIds = await keyDateRepo.listHiddenKeyDateIdsForMatters(
-    snapshotTenantCtx,
-    hiddenMatterIds,
-  );
   const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
+  const hiddenKeyDateIds =
+    await keyDateRepo.listHiddenKeyDateIdsForMattersAndEnquiries(
+      snapshotTenantCtx,
+      { hiddenMatterIds, hiddenEnquiryIds },
+    );
   const hiddenQuoteIds = new Set(hiddenQuoteIdList);
   const hiddenTaskIds = new Set(hiddenTaskIdList);
 
   const visibleTasks: Task[] = [];
   for (const t of rawVisibleTasks) {
     const linksToHiddenKd =
-      Boolean(t.linkedKeyDateId && hiddenMatterKeyDateIds.has(t.linkedKeyDateId)) ||
+      Boolean(t.linkedKeyDateId && hiddenKeyDateIds.has(t.linkedKeyDateId)) ||
       t.linkedRecords.some(
         (lr) =>
           (lr as { recordType: string }).recordType === 'key_date' &&
-          hiddenMatterKeyDateIds.has(lr.recordId),
+          hiddenKeyDateIds.has(lr.recordId),
       );
     if (linksToHiddenKd) {
       hiddenTaskIds.add(t.id);

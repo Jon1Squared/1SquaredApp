@@ -339,7 +339,7 @@ export async function verifyFinanceActorAndPermission(
     matters,
     teams,
     tokenRoles,
-    hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+    hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
     barrierContext,
   });
   const hiddenMatterIds = visibility.hiddenMatterIds;

@@ -45,7 +45,7 @@ export function buildRecordVisibility(
   user: Person | null | undefined,
   opts: {
     tokenRoles?: readonly string[];
-    hiddenMatterKeyDateIds: ReadonlySet<string>;
+    hiddenKeyDateIds: ReadonlySet<string>;
     barrierContext: ViewerBarrierContext;
     teams?: readonly Team[];
     people?: readonly Person[];
@@ -183,7 +183,7 @@ export function buildRecordVisibility(
     }
   }
 
-  const { hiddenMatterKeyDateIds } = opts;
+  const { hiddenKeyDateIds } = opts;
 
   const canViewDocument = (documentId: string): boolean => {
     const cleanDocId = typeof documentId === 'string' ? documentId.trim() : '';
@@ -269,7 +269,7 @@ export function buildRecordVisibility(
 
   const canViewTask = (t: Task): boolean => {
     if (!userId) return false;
-    if (t.linkedKeyDateId && hiddenMatterKeyDateIds.has(t.linkedKeyDateId)) {
+    if (t.linkedKeyDateId && hiddenKeyDateIds.has(t.linkedKeyDateId)) {
       return false;
     }
     const linksToHidden = t.linkedRecords.some(
@@ -294,7 +294,7 @@ export function buildRecordVisibility(
         ((lr as { recordType: string }).recordType === 'document' &&
           !canViewDocument(lr.recordId)) ||
         ((lr as { recordType: string }).recordType === 'key_date' &&
-          hiddenMatterKeyDateIds.has(lr.recordId)),
+          hiddenKeyDateIds.has(lr.recordId)),
     );
     return !linksToHidden;
   };

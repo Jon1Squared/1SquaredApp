@@ -14172,14 +14172,13 @@ async function loadScopedTaskVisibilityContext(
     teams,
     rbacConfig,
     barrierContext: taskAccessBarrierCtx,
-    hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+    hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
   });
   const hiddenKdIds =
-    prelimVis.hiddenMatterIds.size > 0
-      ? await getKeyDateRepository().listHiddenKeyDateIdsForMatters(
-          ctx,
-          prelimVis.hiddenMatterIds,
-        )
+    prelimVis.hiddenMatterIds.size > 0 || prelimVis.hiddenEnquiryIds.size > 0
+      ? await getKeyDateRepository().listHiddenKeyDateIdsForMattersAndEnquiries(ctx, {
+          hiddenMatterIds: prelimVis.hiddenMatterIds, hiddenEnquiryIds: prelimVis.hiddenEnquiryIds,
+        })
       : EMPTY_HIDDEN_KEY_DATE_IDS;
   const visibility = buildRecordVisibility(store, actor, {
     people,
@@ -14191,7 +14190,7 @@ async function loadScopedTaskVisibilityContext(
     teams,
     rbacConfig,
     barrierContext: taskAccessBarrierCtx,
-    hiddenMatterKeyDateIds: hiddenKdIds,
+    hiddenKeyDateIds: hiddenKdIds,
   });
 
   return {
@@ -15511,7 +15510,7 @@ export async function saveEnquiryRecord(
     quotes: [],
     teams,
     barrierContext: enqMatterBarrierCtx,
-    hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+    hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
     rbacConfig,
   });
   if (opts.id && !existing) {
@@ -22125,7 +22124,7 @@ export async function saveQuoteRecord(
     quotes: existing ? [existing] : [],
     teams,
     barrierContext: quoteBarrierCtx,
-    hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+    hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
     rbacConfig,
   });
   const now = new Date();
@@ -23300,7 +23299,7 @@ async function loadScopedQuoteForEdit(
     quotes: [quote],
     teams,
     barrierContext: quoteDetailBarrierCtx,
-    hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+    hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
     rbacConfig,
   });
   if (!visibility.canViewQuote(quote)) {
@@ -24424,7 +24423,7 @@ export async function prepareQuoteConversionRecord(
     quotes: [quote],
     teams,
     barrierContext: quoteRiskBarrierCtx,
-    hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+    hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
     rbacConfig,
   });
   if (!visibility.canViewQuote(quote)) {
@@ -33952,7 +33951,7 @@ async function assertActorCanAccessEvidenceSubject(params: {
       quotes: [],
       teams,
       barrierContext: evEnqBarrierCtx,
-      hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+      hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
       rbacConfig,
     });
     if (
@@ -34033,7 +34032,7 @@ async function assertActorCanAccessEvidenceSubject(params: {
       quotes: [quote],
       teams,
       barrierContext: evQuoteBarrierCtx,
-      hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+      hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
       rbacConfig,
     });
     if (

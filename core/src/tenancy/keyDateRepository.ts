@@ -879,11 +879,28 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     });
   }
 
-  public async listHiddenKeyDateIdsForMatters(
+  public async listHiddenKeyDateIdsForMattersAndEnquiries(
     ctx: TenantContext,
-    hiddenMatterIds: ReadonlySet<string>,
+    opts: {
+      hiddenMatterIds?: Iterable<string>;
+      hiddenEnquiryIds?: Iterable<string>;
+    },
   ): Promise<ReadonlySet<string>> {
-    if (hiddenMatterIds.size === 0) {
+    const matterIds = Array.from(
+      new Set(
+        Array.from(opts.hiddenMatterIds ?? [])
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    const enquiryIds = Array.from(
+      new Set(
+        Array.from(opts.hiddenEnquiryIds ?? [])
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    if (matterIds.length === 0 && enquiryIds.length === 0) {
       return new Set<string>();
     }
     return this.withTenantReadTransaction(ctx, async (tx) => {
@@ -891,8 +908,11 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         `SELECT tenant_id, id
          FROM key_dates
          WHERE tenant_id = $1
-           AND matter_id = ANY($2::text[])`,
-        [ctx.tenantId, Array.from(hiddenMatterIds)],
+           AND (
+             (cardinality($2::text[]) > 0 AND matter_id = ANY($2::text[]))
+             OR (cardinality($3::text[]) > 0 AND enquiry_id = ANY($3::text[]))
+           )`,
+        [ctx.tenantId, matterIds, enquiryIds],
       );
       const out = new Set<string>();
       for (const row of res.rows) {
@@ -900,6 +920,15 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         out.add(row.id);
       }
       return out;
+    });
+  }
+
+  public async listHiddenKeyDateIdsForMatters(
+    ctx: TenantContext,
+    hiddenMatterIds: ReadonlySet<string>,
+  ): Promise<ReadonlySet<string>> {
+    return this.listHiddenKeyDateIdsForMattersAndEnquiries(ctx, {
+      hiddenMatterIds,
     });
   }
 

@@ -1399,7 +1399,7 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
         { matterIds: matters.map((m) => m.id) },
       );
       const legacyVis = buildRecordVisibility({ teams }, viewerPerson, {
-        hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+        hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
         barrierContext,
         teams,
         people: allPeopleOut,
