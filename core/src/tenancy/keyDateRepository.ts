@@ -37,6 +37,12 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 
+export interface KeyDateBarrierTargetRef {
+  readonly id: string;
+  readonly matterId?: string;
+  readonly enquiryId?: string;
+}
+
 export interface MatterRestrictionMetadata {
   matterId: string;
   isRestricted: boolean;
@@ -1305,6 +1311,41 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     return options?.forUpdate
       ? this.withTenantTransaction(ctx, run)
       : this.withTenantReadTransaction(ctx, run);
+  }
+
+  public async listKeyDateTargetRefsByIds(
+    ctx: TenantContext,
+    keyDateIds: readonly string[],
+    tx?: TenantSqlClient,
+  ): Promise<KeyDateBarrierTargetRef[]> {
+    const cleanIds = Array.from(
+      new Set(keyDateIds.map((id) => id?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const run = async (sqlTx: TenantSqlClient): Promise<KeyDateBarrierTargetRef[]> => {
+      const res = await sqlTx.query<{
+        id: string;
+        tenant_id: string;
+        matter_id: string | null;
+        enquiry_id: string | null;
+      }>(
+        `SELECT id, tenant_id, matter_id, enquiry_id
+           FROM public.key_dates
+          WHERE tenant_id = $1
+            AND id = ANY($2::text[])
+          ORDER BY id ASC`,
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDateBarrierTargetRef');
+        return {
+          id: r.id,
+          ...(r.matter_id ? { matterId: r.matter_id } : {}),
+          ...(r.enquiry_id ? { enquiryId: r.enquiry_id } : {}),
+        };
+      });
+    };
+    return tx ? run(tx) : this.withTenantReadTransaction(ctx, run);
   }
 
   public async listKeyDatesByMatterIdsForCalendarSync(

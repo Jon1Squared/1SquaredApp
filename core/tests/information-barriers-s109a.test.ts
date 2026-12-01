@@ -1602,9 +1602,8 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         const firstRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
         expect(firstRun.errors).toBeUndefined();
         expect(firstRun.reassignedCount).toBeGreaterThan(0);
-        // Both movedTaskId (matter-linked) and the auto-created enquiry_contact task on movedEnquiryId
-        // (whose convertedMatterId is barrieredMatterId) are blocked for recipientId and stay unassigned.
-        expect(firstRun.unassignedBarrierReviewCount).toBe(2);
+        // R937 / Decision 13: eligible R&C reviewers exist for barrierId, so the single review task is assigned.
+        expect(firstRun.unassignedBarrierReviewCount).toBe(0);
 
         // Idempotent second run
         const secondRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
@@ -1615,12 +1614,12 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         const barrierAfter = await barrierRepo.getBarrierById(ctx, barrierId);
         expect(barrierAfter?.principals.some((p) => p.personId === recipientId)).toBe(false);
 
-        // 2. Barriered task stayed unassigned (R935), while open enquiry moved in DB and both remain HIDDEN from recipient
+        // 2. Decision 13 (R937): barriered task moved to recipient in DB, while open enquiry moved too, and both remain HIDDEN from recipient
         const movedTaskRaw = await taskRepo.getTaskById<Task>(ctx, movedTaskId, {
           includeRestricted: true,
         });
-        expect(movedTaskRaw?.assignedPersonId).toBeNull();
-        expect(movedTaskRaw?.assignedPersonIds ?? []).toEqual([]);
+        expect(movedTaskRaw?.assignedPersonId).toBe(recipientId);
+        expect(movedTaskRaw?.assignedPersonIds).toEqual([recipientId]);
 
         const visibleTasksRecipient = await taskRepo.listVisibleTasks<Task>(ctx, recipientId);
         expect(visibleTasksRecipient.some((t) => t.id === movedTaskId)).toBe(false);
@@ -1718,10 +1717,12 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         expect(rt.title).toContain(barrierId);
         expect(rt.title).not.toContain(barrieredMatterId);
         expect(rt.title).not.toContain(barrieredMatterTitle);
-        expect(rt.description).toContain('1 open task');
+        expect(rt.description).toContain('2 open tasks');
         expect(rt.description).toContain('1 open enquiry');
+        expect(rt.description).toContain('1 matter');
         expect(rt.description).not.toContain(barrieredMatterId);
         expect(rt.description).not.toContain(barrieredMatterTitle);
+        expect(rt.idempotencyKey).toBe(`barrier-leaver-reassignment:${barrierId}:${recipientId}`);
         expect(rt.linkedRecords).toEqual([
           { recordType: 'information_barrier', recordId: barrierId },
         ]);
@@ -4906,17 +4907,22 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         expect(barrierTasks[0]!.assignedPersonId).toBeNull();
         expect(barrierTasks[0]!.assignedPersonIds).toEqual([]);
 
-        const adminNotifs = await taskRepo.listNotificationsForUser(ctx, 'P-000004');
-        const alertNotif = adminNotifs.find(
+        const rcNotifs = await taskRepo.listNotificationsForUser(ctx, rcHolders[0]!);
+        const alertNotif = rcNotifs.find(
           (n) => n.recordId === 'ADMIN-BARRIER-REVIEW',
         );
         expect(alertNotif).toBeDefined();
-        expect(alertNotif!.href).toBe('/admin');
-        expect(alertNotif!.detail).toContain('1 information barrier review task');
+        expect(alertNotif!.href).toBe('/barriers');
+        expect(alertNotif!.detail).toBe(
+          '1 reassigned record needs an information barrier review, but no eligible Risk & Compliance reviewer was available.',
+        );
         expect(alertNotif!.detail).not.toContain(matterId);
         expect(alertNotif!.detail).not.toContain(secretMatterTitle);
         expect(alertNotif!.detail).not.toContain(barrierId);
         expect(alertNotif!.detail).not.toContain('Confidential Suggestion 3 Barrier');
+
+        const adminOnlyNotifs = await taskRepo.listNotificationsForUser(ctx, 'P-000001');
+        expect(adminOnlyNotifs.some((n) => n.recordId === 'ADMIN-BARRIER-REVIEW')).toBe(false);
 
         const events = getPlatformTelemetryRecorder()
           .getRecentEntries({ tenantId: ctx.tenantId })

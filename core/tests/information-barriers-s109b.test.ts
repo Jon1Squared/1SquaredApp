@@ -94,6 +94,7 @@ import {
   createInformationBarrierRecord,
   liftInformationBarrierRecord,
   listAuditEntriesForRecord,
+  notifyUnassignedLeaverBarrierReviews,
   updateInformationBarrierRecord,
   type BarrierTargetSearchItem,
   type InformationBarrierView,
@@ -103,7 +104,7 @@ import {
   loadOrganisationDetailPageData,
   loadPersonDetailPageData,
 } from '@/server/pageLoaders';
-import { canPersonAccessBarrierTarget } from '@/server/rbacRuntime';
+import { canPersonAccessBarrierTarget, resolvePersonPermissionSet } from '@/server/rbacRuntime';
 import { loadEffectiveTenantRbacConfig } from '@/server/serviceSupport';
 import {
   resetAllDemoData,
@@ -6254,142 +6255,184 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     );
   });
 
-  it('leaver_handover_leaves_client_barriered_task_unassigned_and_counts_it', async () => {
+  it('leaver_handover_moves_barriered_tasks_hidden_and_raises_count_only_review_per_barrier', async () => {
     await resetAllDemoData('P-000003', testDataResetContext());
     const ctx3 = testTenantCtx('P-000003');
     const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
     const taskRepo = getTaskWorkflowRepository();
+    const hrRepo = getHrAndRbacRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
     const docRepo = new TenantDocumentRepository();
 
     const leaverId = 'P-000039';
     const recipientId = 'P-000040';
     const leaverPerson = await partyRepo.getPersonById<Person>(ctx3, leaverId);
     expect(leaverPerson).not.toBeNull();
+    const [allStaff, teams, rbacCfg] = await Promise.all([
+      partyRepo.listAllPeople<Person>(ctx3),
+      hrRepo.listAllTeams<import('@/domain/types').Team>(ctx3),
+      loadEffectiveTenantRbacConfig(ctx3),
+    ]);
+    const activeTeamId = teams.find((tm) => tm.active)?.id ?? null;
+    const rcHolderIds = allStaff
+      .filter((p) => {
+        if (!p.isEmployee || p.mergedIntoId) return false;
+        const permSet = resolvePersonPermissionSet(p, {
+          allPeople: allStaff,
+          teams,
+          mfaVerified: true,
+          config: { ...getActiveTenantConfiguration(), rbac: rbacCfg },
+        });
+        return permSet.permissions.has('barrier:manage');
+      })
+      .map((p) => p.id);
+    expect(rcHolderIds.length).toBeGreaterThan(0);
 
     let visPersonId = '';
     let barPersonId = '';
-    let barOrgId = '';
-    const barDocId = 'DOC-R935-LEAVER';
-    let personBarrierId = '';
-    let orgBarrierId = '';
+    const barDocId = 'DOC-R937-LEAVER';
+    const noEligibleDocId = 'DOC-R937-NOELIGIBLE';
+    let clientOwnedMatterId = '';
+    let staffNoBarrierMatterId = '';
+    let clientBarrierId = '';
+    let docBarrierId = '';
     let openPermittedTaskId = '';
-    let clientBarrieredTaskId = '';
-    let orgBarrieredTaskId = '';
+    let clientMatterTaskId = '';
     let docBarrieredTaskId = '';
-    let coAssignedClientTaskId = '';
+    let staffNoBarrierTaskId = '';
 
     await runAsActionActor(
       'P-000003',
       async () => {
-        const vp = await savePersonAction({ firstName: 'R935', surname: 'VisibleClient' }, {});
+        const vp = await savePersonAction({ firstName: 'R937', surname: 'VisibleClient' }, {});
         visPersonId = (vp as { person: Person }).person.id;
-        const bp = await savePersonAction({ firstName: 'R935', surname: 'BarrieredClient' }, {});
+        const bp = await savePersonAction({ firstName: 'R937', surname: 'SecretPersonClient' }, {});
         barPersonId = (bp as { person: Person }).person.id;
-        const bo = await saveOrganisationAction({ legalName: 'R935 Secret Client Org Ltd' }, {});
-        barOrgId = (bo as { organisation: Organisation }).organisation.id;
 
-        // Assign leaver as owner of both barriered client person and organisation
-        const bpLoaded = await partyRepo.getPersonById<Person>(ctx3, barPersonId, {
-          includeRestricted: true,
-        });
-        await partyRepo.putPerson(ctx3, {
-          ...bpLoaded!,
-          relationshipOwnerId: leaverId,
-          recordOwnerId: leaverId,
-        });
-        const boLoaded = await partyRepo.getOrganisationById<Organisation>(ctx3, barOrgId, {
-          includeRestricted: true,
-        });
-        await partyRepo.putOrganisation(ctx3, {
-          ...boLoaded!,
-          relationshipPartnerId: leaverId,
-          recordOwnerId: leaverId,
-        });
+        // Matter linked to barPersonId owned by P-000001 (leaver does NOT own this matter!)
+        const template = cloneSeedMatterTemplate();
+        const seedMatterFieldValues = structuredClone(
+          createSeedStore().matters[0]!.fieldValues,
+        );
+        const clientMatterRes = await saveMatterRecord(
+          {
+            ...template,
+            fieldValues: structuredClone(seedMatterFieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'R937 Partner Owned Client Barriered Matter',
+            clientId: barPersonId,
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000001',
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        expect(clientMatterRes.errors).toBeUndefined();
+        clientOwnedMatterId = clientMatterRes.matter!.id;
+
+        // Staff matter WITHOUT any barrier (leaver owns it directly)
+        const staffMatterRes = await saveMatterRecord(
+          {
+            ...template,
+            fieldValues: structuredClone(seedMatterFieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'R937 Staff Handover Matter Without Barrier',
+            clientId: visPersonId,
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: leaverId,
+          },
+          { byId: 'P-000003', saveMode: 'draft' },
+        );
+        expect(staffMatterRes.errors).toBeUndefined();
+        staffNoBarrierMatterId = staffMatterRes.matter!.id;
+        await matterRepo.putMatter(
+          ctx3,
+          {
+            ...staffMatterRes.matter!,
+            isStaffMatter: true,
+            hasEthicalWall: false,
+            restrictedAccessUserIds: ['P-000001', leaverId],
+          },
+          { expectedRowVersion: staffMatterRes.matter!.rowVersion ?? 1 },
+        );
 
         await docRepo.putDocument(ctx3, {
           id: barDocId,
           tenantId: ctx3.tenantId,
-          templateId: 'TPL-R935',
-          templateVersionId: 'TPLV-R935',
+          templateId: 'TPL-R937',
+          templateVersionId: 'TPLV-R937',
           templateVersionNumber: 1,
-          title: 'R935 Secret Generated Doc',
-          fileName: 'r935-secret.docx',
+          title: 'R937 Top Secret Generated Advice',
+          fileName: 'r937-secret.docx',
           documentType: 'letter',
-          templateName: 'TPL-R935',
+          templateName: 'TPL-R937',
           outputFormat: 'docx',
           mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           fileSizeBytes: 64,
-          fileSha256: 'hash-r935-doc',
+          fileSha256: 'hash-r937-doc',
           storageProvider: 'local-fs',
-          storageKey: 'docs/r935-secret.docx',
+          storageKey: 'docs/r937-secret.docx',
           generatedByUserId: 'P-000003',
-          generatedAt: '2026-11-25T10:00:00.000Z',
+          generatedAt: '2026-12-01T10:00:00.000Z',
           isDeleted: false,
         });
 
-        // Create tasks BEFORE activating barriers so P-000039 and P-000003 can link freely
+        // Create all tasks BEFORE activating barriers
         const tOk = await saveTaskRecord(
           {
-            title: 'R935 Unbarriered Leaver Task',
+            title: 'R937 Unbarriered Leaver Task',
             dueAt: '2026-12-20',
             assignedPersonId: leaverId,
             assignedPersonIds: [leaverId],
+            assignedTeamId: activeTeamId,
             linkedRecords: [{ recordType: 'person', recordId: visPersonId }],
           },
           'P-000003',
         );
         openPermittedTaskId = tOk.task!.id;
 
-        const tPerson = await saveTaskRecord(
+        const tClientMatter = await saveTaskRecord(
           {
-            title: 'R935 Barriered Client Person Task',
+            title: 'R937 Secret Client Task On Partner Matter',
             dueAt: '2026-12-20',
             assignedPersonId: leaverId,
-            assignedPersonIds: [leaverId],
-            linkedRecords: [{ recordType: 'person', recordId: barPersonId }],
+            assignedPersonIds: [leaverId, 'P-000001'],
+            assignedTeamId: activeTeamId,
+            linkedRecords: [{ recordType: 'matter', recordId: clientOwnedMatterId }],
           },
           'P-000003',
         );
-        clientBarrieredTaskId = tPerson.task!.id;
-
-        const tOrg = await saveTaskRecord(
-          {
-            title: 'R935 Barriered Client Org Task',
-            dueAt: '2026-12-20',
-            assignedPersonId: leaverId,
-            assignedPersonIds: [leaverId],
-            linkedRecords: [{ recordType: 'organisation', recordId: barOrgId }],
-          },
-          'P-000003',
-        );
-        orgBarrieredTaskId = tOrg.task!.id;
+        clientMatterTaskId = tClientMatter.task!.id;
 
         const tDoc = await saveTaskRecord(
           {
-            title: 'R935 Barriered Document Task',
+            title: 'R937 Secret Document Task',
             dueAt: '2026-12-20',
             assignedPersonId: leaverId,
             assignedPersonIds: [leaverId],
+            assignedTeamId: activeTeamId,
             linkedRecords: [{ recordType: 'document' as never, recordId: barDocId }],
           },
           'P-000003',
         );
         docBarrieredTaskId = tDoc.task!.id;
 
-        const tCo = await saveTaskRecord(
+        const tStaff = await saveTaskRecord(
           {
-            title: 'R935 Co-assigned Client Task',
+            title: 'R937 Staff No Barrier Task',
             dueAt: '2026-12-20',
             assignedPersonId: leaverId,
-            assignedPersonIds: [leaverId, 'P-000001'],
-            linkedRecords: [{ recordType: 'person', recordId: barPersonId }],
+            assignedPersonIds: [leaverId],
+            assignedTeamId: activeTeamId,
+            linkedRecords: [{ recordType: 'matter', recordId: staffNoBarrierMatterId }],
           },
           'P-000003',
         );
-        coAssignedClientTaskId = tCo.task!.id;
+        staffNoBarrierTaskId = tStaff.task!.id;
 
         const bPerson = await createInformationBarrierAction({
-          name: 'R935 Person Barrier',
+          name: 'R937 Client Person Barrier',
           reason: 'Block recipient from client person',
           approvedByPersonId: 'P-000038',
           targets: [{ targetType: 'person', targetId: barPersonId }],
@@ -6399,26 +6442,20 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           ],
         });
         expect((bPerson as { ok: boolean }).ok).toBe(true);
-        personBarrierId = (bPerson as { barrier: { id: string } }).barrier.id;
-
-        const bOrg = await createInformationBarrierAction({
-          name: 'R935 Org Barrier',
-          reason: 'Block recipient from client org',
-          approvedByPersonId: 'P-000038',
-          targets: [{ targetType: 'organisation', targetId: barOrgId }],
-          principals: [{ personId: 'P-000003', effect: 'allow' }],
-        });
-        expect((bOrg as { ok: boolean }).ok).toBe(true);
-        orgBarrierId = (bOrg as { barrier: { id: string } }).barrier.id;
+        clientBarrierId = (bPerson as { barrier: { id: string } }).barrier.id;
 
         const bDoc = await createInformationBarrierAction({
-          name: 'R935 Doc Barrier',
+          name: 'R937 Generated Doc Barrier',
           reason: 'Block recipient from generated doc',
           approvedByPersonId: 'P-000038',
           targets: [{ targetType: 'document', targetId: barDocId }],
-          principals: [{ personId: 'P-000003', effect: 'allow' }],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+          ],
         });
         expect((bDoc as { ok: boolean }).ok).toBe(true);
+        docBarrierId = (bDoc as { barrier: { id: string } }).barrier.id;
       },
       { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
     );
@@ -6437,55 +6474,194 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       async () => {
         const firstRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
         expect(firstRun.errors).toBeUndefined();
-        expect(firstRun.unassignedBarrierReviewCount).toBe(3);
+        expect(firstRun.unassignedBarrierReviewCount).toBe(0);
 
-        const secondRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
-        expect(secondRun.errors).toBeUndefined();
-        expect(secondRun.unassignedBarrierReviewCount).toBe(0);
+        // Case 1 & 2: client-barriered task (on matter leaver did NOT own) & doc-barriered task MOVE to recipient,
+        // keep team queue unchanged, stay HIDDEN from recipient, and never widen barrier allow-lists.
+        const clientBarAfter = await barrierRepo.getBarrierById(ctx3, clientBarrierId);
+        const docBarAfter = await barrierRepo.getBarrierById(ctx3, docBarrierId);
+        expect(clientBarAfter?.principals.some((p) => p.personId === recipientId)).toBe(false);
+        expect(docBarAfter?.principals.some((p) => p.personId === recipientId)).toBe(false);
 
-        // Positive case: unbarriered task moves to replacement owner
-        const movedOk = await taskRepo.getTaskById<Task>(ctx3, openPermittedTaskId, {
+        const clientTaskRaw = await taskRepo.getTaskById<Task>(ctx3, clientMatterTaskId, {
           includeRestricted: true,
         });
-        expect(movedOk?.assignedPersonId).toBe(recipientId);
-        expect(movedOk?.assignedPersonIds).toEqual([recipientId]);
+        expect(clientTaskRaw?.assignedPersonId).toBe(recipientId);
+        expect(clientTaskRaw?.assignedPersonIds).toEqual([recipientId, 'P-000001']);
+        expect(clientTaskRaw?.assignedTeamId).toBe(activeTeamId);
 
-        // Blocked cases: client person, client org, and generated document tasks remain unassigned
-        for (const blockedTaskId of [clientBarrieredTaskId, orgBarrieredTaskId, docBarrieredTaskId]) {
-          const tRaw = await taskRepo.getTaskById<Task>(ctx3, blockedTaskId, {
-            includeRestricted: true,
-          });
-          expect(tRaw?.assignedPersonId).toBeNull();
-          expect(tRaw?.assignedPersonIds ?? []).toEqual([]);
+        const docTaskRaw = await taskRepo.getTaskById<Task>(ctx3, docBarrieredTaskId, {
+          includeRestricted: true,
+        });
+        expect(docTaskRaw?.assignedPersonId).toBe(recipientId);
+        expect(docTaskRaw?.assignedPersonIds).toEqual([recipientId]);
+        expect(docTaskRaw?.assignedTeamId).toBe(activeTeamId);
+
+        const recipientVisibleTasks = await taskRepo.listVisibleTasks<Task>(ctx3, recipientId);
+        const recipientVisibleIds = new Set(recipientVisibleTasks.map((t) => t.id));
+        expect(recipientVisibleIds.has(clientMatterTaskId)).toBe(false);
+        expect(recipientVisibleIds.has(docBarrieredTaskId)).toBe(false);
+
+        // Case 3: unbarriered task moves and IS visible
+        const okRaw = await taskRepo.getTaskById<Task>(ctx3, openPermittedTaskId, {
+          includeRestricted: true,
+        });
+        expect(okRaw?.assignedPersonId).toBe(recipientId);
+        expect(recipientVisibleIds.has(openPermittedTaskId)).toBe(true);
+
+        // Case 4: staff-matter task without barrier keeps normal handover and IS visible, with no review
+        const staffMatterAfter = await matterRepo.getMatterById<Matter>(ctx3, staffNoBarrierMatterId, {
+          viewerId: recipientId,
+        });
+        expect(staffMatterAfter).not.toBeNull();
+        expect(staffMatterAfter?.restrictedAccessUserIds).toContain(recipientId);
+        expect(staffMatterAfter?.restrictedAccessUserIds).not.toContain(leaverId);
+        const staffTaskRaw = await taskRepo.getTaskById<Task>(ctx3, staffNoBarrierTaskId, {
+          includeRestricted: true,
+        });
+        expect(staffTaskRaw?.assignedPersonId).toBe(recipientId);
+        expect(recipientVisibleIds.has(staffNoBarrierTaskId)).toBe(true);
+
+        // Count-only R&C review tasks raised: 1 for clientBarrierId, 1 for docBarrierId, ZERO for unbarriered / staff
+        const allReviewsAfterFirst = (
+          await taskRepo.listVisibleTasks<Task>(ctx3, 'P-000003', { includeRestricted: true })
+        ).filter((t) => t.autoTrigger === 'barrier_leaver_reassignment');
+        expect(allReviewsAfterFirst).toHaveLength(2);
+
+        const clientReview = allReviewsAfterFirst.find(
+          (t) => t.idempotencyKey === `barrier-leaver-reassignment:${clientBarrierId}:${recipientId}`,
+        );
+        const docReview = allReviewsAfterFirst.find(
+          (t) => t.idempotencyKey === `barrier-leaver-reassignment:${docBarrierId}:${recipientId}`,
+        );
+        expect(clientReview).toBeDefined();
+        expect(docReview).toBeDefined();
+        expect(clientReview!.description).toContain('1 open task');
+        expect(docReview!.description).toContain('1 open task');
+        for (const rt of [clientReview!, docReview!]) {
+          expect(rt.title).not.toContain('SecretPersonClient');
+          expect(rt.title).not.toContain('R937 Partner Owned');
+          expect(rt.title).not.toContain('Top Secret Generated Advice');
+          expect(rt.description).not.toContain('SecretPersonClient');
+          expect(rt.description).not.toContain('R937 Partner Owned');
+          expect(rt.description).not.toContain('Top Secret Generated Advice');
+          expect(rt.description).not.toContain('Staff Handover');
+          expect(rt.description).not.toContain(clientOwnedMatterId);
+          expect(rt.description).not.toContain(barPersonId);
+          expect(rt.description).not.toContain(barDocId);
         }
 
-        // Co-assigned task drops leaver and blocked recipient, preserving allow-listed co-assignee P-000001
-        const coRaw = await taskRepo.getTaskById<Task>(ctx3, coAssignedClientTaskId, {
-          includeRestricted: true,
-        });
-        expect(coRaw?.assignedPersonId).toBe('P-000001');
-        expect(coRaw?.assignedPersonIds).toEqual(['P-000001']);
+        // Case 5: second run creates zero duplicate review tasks
+        const secondRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
+        expect(secondRun.errors).toBeUndefined();
+        const allReviewsAfterSecond = (
+          await taskRepo.listVisibleTasks<Task>(ctx3, 'P-000003', { includeRestricted: true })
+        ).filter((t) => t.autoTrigger === 'barrier_leaver_reassignment');
+        expect(allReviewsAfterSecond).toHaveLength(2);
 
-        // Count-only R&C barrier review tasks created for both leaver-owned client person and client org
-        const allRcTasks = await taskRepo.listVisibleTasks<Task>(ctx3, 'P-000003', {
-          includeRestricted: true,
+        // Case 6: No eligible R&C reviewer -> alert goes to barrier:manage holders first (/barriers)
+        await docRepo.putDocument(ctx3, {
+          id: noEligibleDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-R937',
+          templateVersionId: 'TPLV-R937',
+          templateVersionNumber: 1,
+          title: 'R937 Unassigned Review Secret Doc',
+          fileName: 'r937-unassigned.docx',
+          documentType: 'letter',
+          templateName: 'TPL-R937',
+          outputFormat: 'docx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 64,
+          fileSha256: 'hash-r937-unassigned',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/r937-unassigned.docx',
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-12-01T10:05:00.000Z',
+          isDeleted: false,
         });
-        const personReview = allRcTasks.find(
-          (t) =>
-            t.idempotencyKey ===
-            `barrier-leaver-reassignment:${personBarrierId}:person:${barPersonId}:${recipientId}`,
+        const allDeniedBarrier = await barrierRepo.withTenantTransaction(ctx3, (tx) =>
+          barrierRepo.createBarrierInTx(tx, ctx3, {
+            name: 'R937 All RC Denied Barrier',
+            reason: 'Deny all active barrier managers to exercise alert precedence',
+            sourceKind: 'manual',
+            approvedByPersonId: 'P-000003',
+            createdByPersonId: 'P-000003',
+            targets: [{ targetType: 'document', targetId: noEligibleDocId }],
+            principals: rcHolderIds.map((personId) => ({
+              personId,
+              effect: 'deny' as const,
+            })),
+          }),
         );
-        const orgReview = allRcTasks.find(
-          (t) =>
-            t.idempotencyKey ===
-            `barrier-leaver-reassignment:${orgBarrierId}:organisation:${barOrgId}:${recipientId}`,
+        const deniedTaskId = await taskRepo.allocateNextTaskId(ctx3);
+        await taskRepo.putTask(ctx3, {
+          id: deniedTaskId,
+          reference: deniedTaskId,
+          title: 'R937 All Denied Task Title',
+          description: '',
+          taskTypeId: 'task_type.general',
+          priorityId: 'task_priority.normal',
+          dueAt: '2026-12-20',
+          assignedTeamId: null,
+          assignedPersonId: leaverId,
+          assignedPersonIds: [leaverId],
+          status: 'To do',
+          linkedRecords: [{ recordType: 'document' as never, recordId: noEligibleDocId }],
+          createdById: 'P-000003',
+          createdAt: '2026-12-01T10:06:00.000Z',
+          updatedById: 'P-000003',
+          updatedAt: '2026-12-01T10:06:00.000Z',
+          completedById: null,
+          completedAt: null,
+          comments: [],
+          autoTrigger: null,
+        });
+
+        const thirdRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
+        expect(thirdRun.errors).toBeUndefined();
+        expect(thirdRun.unassignedBarrierReviewCount).toBe(1);
+
+        const rcAlertNotif = (
+          await taskRepo.listNotificationsForUser(ctx3, rcHolderIds[0]!)
+        ).find((n) => n.recordId === 'ADMIN-BARRIER-REVIEW');
+        expect(rcAlertNotif).toBeDefined();
+        expect(rcAlertNotif!.href).toBe('/barriers');
+        expect(rcAlertNotif!.detail).toBe(
+          '1 reassigned record needs an information barrier review, but no eligible Risk & Compliance reviewer was available.',
         );
-        expect(personReview).toBeDefined();
-        expect(orgReview).toBeDefined();
-        expect(personReview!.description).toContain('2 open tasks');
-        expect(personReview!.description).not.toContain('BarrieredClient');
-        expect(orgReview!.description).toContain('1 open task');
-        expect(orgReview!.description).not.toContain('R935 Secret Client Org Ltd');
+        expect(rcAlertNotif!.detail).not.toContain('R937 Unassigned Review Secret Doc');
+        expect(rcAlertNotif!.detail).not.toContain('R937 All Denied Task Title');
+        expect(rcAlertNotif!.detail).not.toContain(allDeniedBarrier.id);
+        expect(rcAlertNotif!.detail).not.toContain(noEligibleDocId);
+
+        const adminAlertBeforeFallback = (
+          await taskRepo.listNotificationsForUser(ctx3, 'P-000001')
+        ).find((n) => n.recordId === 'ADMIN-BARRIER-REVIEW');
+        expect(adminAlertBeforeFallback).toBeUndefined();
+
+        // Fallback check: when ZERO active barrier:manage holders exist, alert falls back to admin:access (/admin)
+        const adminOnlyPeople = allStaff.filter((p) => !rcHolderIds.includes(p.id));
+        expect(adminOnlyPeople.some((p) => p.id === 'P-000001')).toBe(true);
+        await notifyUnassignedLeaverBarrierReviews({
+          ctx: ctx3,
+          people: adminOnlyPeople,
+          teams,
+          rbacConfig: rbacCfg,
+          tenantConfig: getActiveTenantConfiguration(),
+          unassignedCount: 1,
+          affectedRecordCount: 2,
+          byId: 'P-000004',
+          nowIso: '2026-12-01T10:07:00.000Z',
+        });
+        const adminAlertFallback = (
+          await taskRepo.listNotificationsForUser(ctx3, 'P-000001')
+        ).find((n) => n.recordId === 'ADMIN-BARRIER-REVIEW');
+        expect(adminAlertFallback).toBeDefined();
+        expect(adminAlertFallback!.href).toBe('/admin');
+        expect(adminAlertFallback!.detail).toBe(
+          '2 reassigned records need an information barrier review, but no eligible Risk & Compliance reviewer was available.',
+        );
       },
       { roles: ['admin', 'partner'], mfaVerified: true },
     );

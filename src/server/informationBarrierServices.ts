@@ -31,7 +31,9 @@ import {
   toBarrierTargetKey,
   type BarrierTargetLookupInput,
   type CollectBarrierTargetKeysInput,
+  type DocumentBarrierTargetRef,
   type DocumentLinkRecord,
+  type EnquiryBarrierTargetRef,
   type FirmAuditEntryInput,
   type FirmAuditEntryRecord,
   type GeneratedDocumentRecord,
@@ -42,6 +44,8 @@ import {
   type InformationBarrierTargetRef,
   type InformationBarrierTargetType,
   type KeyDate,
+  type KeyDateBarrierTargetRef,
+  type QuoteBarrierTargetRef,
   type RbacConfiguration,
   type RegisterRecord,
   type ResolvedPermissionSet,
@@ -5742,37 +5746,448 @@ export async function loadLeaverOwnedPartiesForHandover(
   return { ownedExternalPeople, organisations };
 }
 
-/**
- * Evaluates all open leaver-assigned tasks against active matter, client, enquiry, quote,
- * document, and key-date barriers (`R935`) before transactional writes execute.
- * Tasks the replacement owner cannot access remain unassigned and are counted.
- */
-export async function resolveLeaverTasksWithBarrierChecksInTx(
-  ctx: TenantContext,
-  tx: TenantSqlClient,
-  params: {
-    readonly fromLeaverId: string;
-    readonly toEmployeeId: string;
-    readonly fromName: string;
-    readonly toName: string;
-    readonly byId: string;
-    readonly nowIso: string;
-    readonly tasks: readonly Task[];
-    readonly matters: readonly Matter[];
-    readonly enquiries: readonly Enquiry[];
-    readonly people: readonly Person[];
-    readonly teams: readonly Team[];
-    readonly rbacConfig: RbacConfiguration;
-    readonly writeAuditFn: (entry: Omit<AuditEntry, 'id'>) => void;
+export interface ResolvedBarrierTargetsBatch {
+  readonly matterById: ReadonlyMap<string, Matter>;
+  readonly mattersBySourceEnquiryId: ReadonlyMap<string, readonly Matter[]>;
+  readonly mattersBySourceQuoteId: ReadonlyMap<string, readonly Matter[]>;
+  readonly enquiryRefById: ReadonlyMap<string, EnquiryBarrierTargetRef>;
+  readonly quoteRefById: ReadonlyMap<string, QuoteBarrierTargetRef>;
+  readonly keyDateRefById: ReadonlyMap<string, KeyDateBarrierTargetRef>;
+  readonly docRefById: ReadonlyMap<string, DocumentBarrierTargetRef>;
+  readonly cleanMatterIds: readonly string[];
+  readonly cleanPersonIds: readonly string[];
+  readonly cleanOrgIds: readonly string[];
+  readonly cleanDocIds: readonly string[];
+  readonly activeBarriers: readonly InformationBarrierRecord[];
+}
+
+function addMatterClientTargetIds(
+  matter: Pick<Matter, 'clientId' | 'additionalClientIds'> & {
+    readonly clientType?: 'person' | 'organisation' | null;
   },
-): Promise<{
+  personIds: Set<string>,
+  organisationIds: Set<string>,
+): void {
+  const clientId = typeof matter.clientId === 'string' ? matter.clientId.trim() : '';
+  if (clientId) {
+    if (matter.clientType === 'person') {
+      personIds.add(clientId);
+    } else if (matter.clientType === 'organisation') {
+      organisationIds.add(clientId);
+    } else {
+      personIds.add(clientId);
+      organisationIds.add(clientId);
+    }
+  }
+  for (const cid of matter.additionalClientIds ?? []) {
+    const cleanCid = typeof cid === 'string' ? cid.trim() : '';
+    if (cleanCid) {
+      personIds.add(cleanCid);
+      organisationIds.add(cleanCid);
+    }
+  }
+}
+
+/**
+ * Resolves the full barrier target closure (matters, client people/organisations,
+ * documents, enquiries, quotes, key dates) and fetches active barriers in a single
+ * batched repository pass (`R937`, `R939`).
+ */
+export async function loadResolvedBarrierTargetsBatch(
+  ctx: TenantContext,
+  params: {
+    readonly tx?: TenantSqlClient;
+    readonly tasks?: ReadonlyArray<Pick<Task, 'linkedRecords' | 'linkedKeyDateId'>>;
+    readonly matters?: readonly Matter[];
+    readonly enquiries?: readonly Enquiry[];
+    readonly people?: ReadonlyArray<Pick<Person, 'id'>>;
+    readonly organisations?: ReadonlyArray<Pick<Organisation, 'id'>>;
+    readonly knownMatters?: readonly Matter[];
+    readonly knownEnquiries?: readonly Enquiry[];
+    readonly knownQuotes?: readonly Quote[];
+    readonly knownKeyDates?: readonly KeyDate[];
+  },
+): Promise<ResolvedBarrierTargetsBatch> {
+  const matterById = new Map<string, Matter>();
+  const mattersBySourceEnquiryId = new Map<string, Matter[]>();
+  const mattersBySourceQuoteId = new Map<string, Matter[]>();
+  const registerMatter = (m: Matter) => {
+    if (!matterById.has(m.id)) {
+      matterById.set(m.id, m);
+    }
+    if (m.sourceEnquiryId) {
+      const list = mattersBySourceEnquiryId.get(m.sourceEnquiryId) ?? [];
+      if (!list.some((x) => x.id === m.id)) list.push(m);
+      mattersBySourceEnquiryId.set(m.sourceEnquiryId, list);
+    }
+    if (m.sourceQuoteId) {
+      const list = mattersBySourceQuoteId.get(m.sourceQuoteId) ?? [];
+      if (!list.some((x) => x.id === m.id)) list.push(m);
+      mattersBySourceQuoteId.set(m.sourceQuoteId, list);
+    }
+  };
+  for (const m of params.knownMatters ?? []) registerMatter(m);
+  for (const m of params.matters ?? []) registerMatter(m);
+
+  const enquiryRefById = new Map<string, EnquiryBarrierTargetRef>();
+  const registerEnquiry = (e: Enquiry) => {
+    if (enquiryRefById.has(e.id)) return;
+    enquiryRefById.set(e.id, {
+      id: e.id,
+      status: e.status,
+      ...(e.createdById ? { createdById: e.createdById } : {}),
+      ...(e.takenById ? { takenById: e.takenById } : {}),
+      ...(e.convertedMatterId ? { convertedMatterId: e.convertedMatterId } : {}),
+      ...(e.linkedPersonId ? { linkedPersonId: e.linkedPersonId } : {}),
+      ...(e.referrerPersonId ? { referrerPersonId: e.referrerPersonId } : {}),
+      ...(e.linkedOrganisationId ? { linkedOrganisationId: e.linkedOrganisationId } : {}),
+    });
+  };
+  for (const e of params.knownEnquiries ?? []) registerEnquiry(e);
+  for (const e of params.enquiries ?? []) registerEnquiry(e);
+
+  const quoteRefById = new Map<string, QuoteBarrierTargetRef>();
+  for (const q of params.knownQuotes ?? []) {
+    if (quoteRefById.has(q.id)) continue;
+    quoteRefById.set(q.id, {
+      id: q.id,
+      ...(q.convertedMatterId ? { convertedMatterId: q.convertedMatterId } : {}),
+      ...(q.linkedEnquiryId ? { linkedEnquiryId: q.linkedEnquiryId } : {}),
+      ...(q.linkedPersonId ? { linkedPersonId: q.linkedPersonId } : {}),
+      ...(q.linkedOrganisationId ? { linkedOrganisationId: q.linkedOrganisationId } : {}),
+    });
+  }
+
+  const keyDateRefById = new Map<string, KeyDateBarrierTargetRef>();
+  for (const kd of params.knownKeyDates ?? []) {
+    if (keyDateRefById.has(kd.id)) continue;
+    keyDateRefById.set(kd.id, {
+      id: kd.id,
+      ...(kd.matterId ? { matterId: kd.matterId } : {}),
+      ...(kd.enquiryId ? { enquiryId: kd.enquiryId } : {}),
+    });
+  }
+
+  const matterIds = new Set<string>();
+  const personIds = new Set<string>();
+  const organisationIds = new Set<string>();
+  const documentIds = new Set<string>();
+  const enquiryIds = new Set<string>();
+  const quoteIds = new Set<string>();
+  const keyDateIds = new Set<string>();
+
+  for (const m of params.matters ?? []) {
+    if (m.id) matterIds.add(m.id);
+    addMatterClientTargetIds(m, personIds, organisationIds);
+  }
+  for (const p of params.people ?? []) {
+    if (p.id) personIds.add(p.id);
+  }
+  for (const o of params.organisations ?? []) {
+    if (o.id) organisationIds.add(o.id);
+  }
+  for (const e of params.enquiries ?? []) {
+    if (e.id) enquiryIds.add(e.id);
+    if (e.convertedMatterId) matterIds.add(e.convertedMatterId);
+    if (e.linkedPersonId) personIds.add(e.linkedPersonId);
+    if (e.referrerPersonId) personIds.add(e.referrerPersonId);
+    if (e.linkedOrganisationId) organisationIds.add(e.linkedOrganisationId);
+  }
+  for (const t of params.tasks ?? []) {
+    for (const lr of t.linkedRecords) {
+      const rt = (lr as { recordType: string }).recordType;
+      const rid = typeof lr.recordId === 'string' ? lr.recordId.trim() : '';
+      if (!rid) continue;
+      if (rt === 'matter') matterIds.add(rid);
+      else if (rt === 'person') personIds.add(rid);
+      else if (rt === 'organisation') organisationIds.add(rid);
+      else if (rt === 'document') documentIds.add(rid);
+      else if (rt === 'enquiry') enquiryIds.add(rid);
+      else if (rt === 'quote') quoteIds.add(rid);
+      else if (rt === 'key_date') keyDateIds.add(rid);
+    }
+    if (typeof t.linkedKeyDateId === 'string' && t.linkedKeyDateId.trim()) {
+      keyDateIds.add(t.linkedKeyDateId.trim());
+    }
+  }
+
+  const docRepo = new TenantDocumentRepository();
+  const keyDateRepo = getKeyDateRepository();
+  const intakeRepo = getIntakeQuoteRepository();
+  const docRefById = new Map<string, DocumentBarrierTargetRef>();
+
+  if (documentIds.size > 0) {
+    const docRefs = await docRepo.listDocumentTargetRefsByIds(
+      ctx,
+      Array.from(documentIds),
+      params.tx,
+    );
+    for (const d of docRefs) {
+      docRefById.set(d.id, d);
+      if (d.primaryMatterId) matterIds.add(d.primaryMatterId);
+      if (d.primaryEnquiryId) enquiryIds.add(d.primaryEnquiryId);
+      if (d.primaryClientId) {
+        personIds.add(d.primaryClientId);
+        organisationIds.add(d.primaryClientId);
+      }
+      if (d.recipientPartyId) {
+        personIds.add(d.recipientPartyId);
+        organisationIds.add(d.recipientPartyId);
+      }
+      for (const link of d.links) {
+        if (link.entityType === 'matter' && link.entityId) matterIds.add(link.entityId);
+        else if (link.entityType === 'enquiry' && link.entityId) enquiryIds.add(link.entityId);
+        else if (link.entityType === 'person' && link.entityId) personIds.add(link.entityId);
+        else if (link.entityType === 'organisation' && link.entityId) {
+          organisationIds.add(link.entityId);
+        }
+      }
+    }
+  }
+
+  const missingKdIds = Array.from(keyDateIds).filter((id) => !keyDateRefById.has(id));
+  if (missingKdIds.length > 0) {
+    const kdRefs = await keyDateRepo.listKeyDateTargetRefsByIds(ctx, missingKdIds, params.tx);
+    for (const kd of kdRefs) keyDateRefById.set(kd.id, kd);
+  }
+  for (const kdId of keyDateIds) {
+    const kd = keyDateRefById.get(kdId);
+    if (kd?.matterId) matterIds.add(kd.matterId);
+    if (kd?.enquiryId) enquiryIds.add(kd.enquiryId);
+  }
+
+  const missingQuoteIds = Array.from(quoteIds).filter((id) => !quoteRefById.has(id));
+  if (missingQuoteIds.length > 0) {
+    const qRefs = await intakeRepo.listQuoteTargetRefsByIds(ctx, missingQuoteIds, params.tx);
+    for (const q of qRefs) quoteRefById.set(q.id, q);
+  }
+  for (const qId of quoteIds) {
+    const q = quoteRefById.get(qId);
+    if (q?.convertedMatterId) matterIds.add(q.convertedMatterId);
+    if (q?.linkedEnquiryId) enquiryIds.add(q.linkedEnquiryId);
+    if (q?.linkedPersonId) personIds.add(q.linkedPersonId);
+    if (q?.linkedOrganisationId) organisationIds.add(q.linkedOrganisationId);
+  }
+
+  const missingEnqIds = Array.from(enquiryIds).filter((id) => !enquiryRefById.has(id));
+  if (missingEnqIds.length > 0) {
+    const enqRefs = await intakeRepo.listEnquiryTargetRefsByIds(ctx, missingEnqIds, params.tx);
+    for (const e of enqRefs) enquiryRefById.set(e.id, e);
+  }
+  for (const eId of enquiryIds) {
+    const e = enquiryRefById.get(eId);
+    if (e?.convertedMatterId) matterIds.add(e.convertedMatterId);
+    if (e?.linkedPersonId) personIds.add(e.linkedPersonId);
+    if (e?.referrerPersonId) personIds.add(e.referrerPersonId);
+    if (e?.linkedOrganisationId) organisationIds.add(e.linkedOrganisationId);
+  }
+
+  const missingMatterIds = Array.from(matterIds).filter((id) => !matterById.has(id));
+  const enqIdList = Array.from(enquiryIds);
+  const quoteIdList = Array.from(quoteIds);
+  if (missingMatterIds.length > 0 || enqIdList.length > 0 || quoteIdList.length > 0) {
+    const loadedMatters =
+      await getMatterRepository().listMattersUnfilteredByIdsOrSources<Matter>(ctx, {
+        ...(missingMatterIds.length > 0 ? { ids: missingMatterIds } : {}),
+        ...(enqIdList.length > 0 ? { sourceEnquiryIds: enqIdList } : {}),
+        ...(quoteIdList.length > 0 ? { sourceQuoteIds: quoteIdList } : {}),
+      });
+    for (const m of loadedMatters) {
+      registerMatter(m);
+      matterIds.add(m.id);
+    }
+  }
+  for (const mId of matterIds) {
+    const m = matterById.get(mId);
+    if (m) addMatterClientTargetIds(m, personIds, organisationIds);
+  }
+
+  const cleanMatterIds = Array.from(matterIds);
+  const cleanPersonIds = Array.from(personIds);
+  const cleanOrgIds = Array.from(organisationIds);
+  const cleanDocIds = Array.from(documentIds);
+  const barrierRepo = getInformationBarrierRepository();
+  const activeBarriers =
+    cleanMatterIds.length > 0 ||
+    cleanPersonIds.length > 0 ||
+    cleanOrgIds.length > 0 ||
+    cleanDocIds.length > 0
+      ? params.tx
+        ? await barrierRepo.listActiveBarriersForTargetsInTx(params.tx, ctx, {
+            matterIds: cleanMatterIds,
+            personIds: cleanPersonIds,
+            organisationIds: cleanOrgIds,
+            documentIds: cleanDocIds,
+          })
+        : await barrierRepo.listActiveBarriersForTargets(ctx, {
+            matterIds: cleanMatterIds,
+            personIds: cleanPersonIds,
+            organisationIds: cleanOrgIds,
+            documentIds: cleanDocIds,
+          })
+      : [];
+
+  return {
+    matterById,
+    mattersBySourceEnquiryId,
+    mattersBySourceQuoteId,
+    enquiryRefById,
+    quoteRefById,
+    keyDateRefById,
+    docRefById,
+    cleanMatterIds,
+    cleanPersonIds,
+    cleanOrgIds,
+    cleanDocIds,
+    activeBarriers,
+  };
+}
+
+function collectEffectiveTargetKeysForRecord(
+  batch: ResolvedBarrierTargetsBatch,
+  seed: {
+    readonly matter?: Matter;
+    readonly enquiry?: Enquiry;
+    readonly personId?: string;
+    readonly organisationId?: string;
+    readonly task?: Pick<Task, 'linkedRecords' | 'linkedKeyDateId'>;
+  },
+): Set<string> {
+  const keys = new Set<string>();
+  const visitedEnquiries = new Set<string>();
+  const addMatter = (mId: string | null | undefined, inlineMatter?: Matter) => {
+    const cleanId = typeof mId === 'string' ? mId.trim() : '';
+    if (!cleanId) return;
+    keys.add(toBarrierTargetKey('matter', cleanId));
+    const m = inlineMatter ?? batch.matterById.get(cleanId);
+    if (!m) return;
+    if (m.clientId) {
+      const mClientType = (m as Matter & { clientType?: 'person' | 'organisation' | null })
+        .clientType;
+      if (mClientType === 'person') keys.add(toBarrierTargetKey('person', m.clientId));
+      else if (mClientType === 'organisation') {
+        keys.add(toBarrierTargetKey('organisation', m.clientId));
+      } else {
+        keys.add(toBarrierTargetKey('person', m.clientId));
+        keys.add(toBarrierTargetKey('organisation', m.clientId));
+      }
+    }
+    for (const cid of m.additionalClientIds ?? []) {
+      if (!cid) continue;
+      keys.add(toBarrierTargetKey('person', cid));
+      keys.add(toBarrierTargetKey('organisation', cid));
+    }
+  };
+  const addEnquiry = (eId: string | null | undefined) => {
+    const cleanId = typeof eId === 'string' ? eId.trim() : '';
+    if (!cleanId || visitedEnquiries.has(cleanId)) return;
+    visitedEnquiries.add(cleanId);
+    const e = batch.enquiryRefById.get(cleanId);
+    if (e) {
+      if (e.linkedPersonId) keys.add(toBarrierTargetKey('person', e.linkedPersonId));
+      if (e.referrerPersonId) keys.add(toBarrierTargetKey('person', e.referrerPersonId));
+      if (e.linkedOrganisationId) {
+        keys.add(toBarrierTargetKey('organisation', e.linkedOrganisationId));
+      }
+      if (e.convertedMatterId) addMatter(e.convertedMatterId);
+    }
+    for (const m of batch.mattersBySourceEnquiryId.get(cleanId) ?? []) {
+      addMatter(m.id, m);
+    }
+  };
+  const addQuote = (qId: string | null | undefined) => {
+    const cleanId = typeof qId === 'string' ? qId.trim() : '';
+    if (!cleanId) return;
+    const q = batch.quoteRefById.get(cleanId);
+    if (q) {
+      if (q.linkedPersonId) keys.add(toBarrierTargetKey('person', q.linkedPersonId));
+      if (q.linkedOrganisationId) {
+        keys.add(toBarrierTargetKey('organisation', q.linkedOrganisationId));
+      }
+      if (q.convertedMatterId) addMatter(q.convertedMatterId);
+      if (q.linkedEnquiryId) addEnquiry(q.linkedEnquiryId);
+    }
+    for (const m of batch.mattersBySourceQuoteId.get(cleanId) ?? []) {
+      addMatter(m.id, m);
+    }
+  };
+  const addKeyDate = (kdId: string | null | undefined) => {
+    const cleanId = typeof kdId === 'string' ? kdId.trim() : '';
+    if (!cleanId) return;
+    const kd = batch.keyDateRefById.get(cleanId);
+    if (!kd) return;
+    if (kd.matterId) addMatter(kd.matterId);
+    if (kd.enquiryId) addEnquiry(kd.enquiryId);
+  };
+  const addDocument = (dId: string | null | undefined) => {
+    const cleanId = typeof dId === 'string' ? dId.trim() : '';
+    if (!cleanId) return;
+    keys.add(toBarrierTargetKey('document', cleanId));
+    const doc = batch.docRefById.get(cleanId);
+    if (!doc) return;
+    if (doc.primaryMatterId) addMatter(doc.primaryMatterId);
+    if (doc.primaryEnquiryId) addEnquiry(doc.primaryEnquiryId);
+    if (doc.primaryClientId) {
+      keys.add(toBarrierTargetKey('person', doc.primaryClientId));
+      keys.add(toBarrierTargetKey('organisation', doc.primaryClientId));
+    }
+    if (doc.recipientPartyId) {
+      keys.add(toBarrierTargetKey('person', doc.recipientPartyId));
+      keys.add(toBarrierTargetKey('organisation', doc.recipientPartyId));
+    }
+    for (const link of doc.links) {
+      if (link.entityType === 'matter' && link.entityId) addMatter(link.entityId);
+      else if (link.entityType === 'enquiry' && link.entityId) addEnquiry(link.entityId);
+      else if (link.entityType === 'person' && link.entityId) {
+        keys.add(toBarrierTargetKey('person', link.entityId));
+      } else if (link.entityType === 'organisation' && link.entityId) {
+        keys.add(toBarrierTargetKey('organisation', link.entityId));
+      }
+    }
+  };
+
+  if (seed.matter) addMatter(seed.matter.id, seed.matter);
+  if (seed.enquiry) addEnquiry(seed.enquiry.id);
+  if (seed.personId) keys.add(toBarrierTargetKey('person', seed.personId));
+  if (seed.organisationId) keys.add(toBarrierTargetKey('organisation', seed.organisationId));
+  if (seed.task) {
+    for (const lr of seed.task.linkedRecords) {
+      const rt = (lr as { recordType: string }).recordType;
+      const rid = typeof lr.recordId === 'string' ? lr.recordId.trim() : '';
+      if (!rid) continue;
+      if (rt === 'matter') addMatter(rid);
+      else if (rt === 'person') keys.add(toBarrierTargetKey('person', rid));
+      else if (rt === 'organisation') keys.add(toBarrierTargetKey('organisation', rid));
+      else if (rt === 'document') addDocument(rid);
+      else if (rt === 'enquiry') addEnquiry(rid);
+      else if (rt === 'quote') addQuote(rid);
+      else if (rt === 'key_date') addKeyDate(rid);
+    }
+    if (seed.task.linkedKeyDateId) addKeyDate(seed.task.linkedKeyDateId);
+  }
+  return keys;
+}
+
+/**
+ * Reassigns every open leaver-owned task to `toEmployeeId` per ADR 0044 Decision 13 (`R937`).
+ * Never leaves blocked tasks unassigned, never widens barrier allow-lists, and preserves team queues;
+ * blocking barriers are surfaced via count-only Risk & Compliance review tasks.
+ */
+export function reassignLeaverOpenTasksForHandover(params: {
+  readonly fromLeaverId: string;
+  readonly toEmployeeId: string;
+  readonly fromName: string;
+  readonly toName: string;
+  readonly byId: string;
+  readonly nowIso: string;
+  readonly tasks: readonly Task[];
+  readonly writeAuditFn: (entry: Omit<AuditEntry, 'id'>) => void;
+}): {
   readonly changedTasks: Array<{ task: Task; prevTask: Task }>;
   readonly reassignedTaskCount: number;
-  readonly unassignedTaskBarrierCount: number;
-}> {
+} {
   const changedTasks: Array<{ task: Task; prevTask: Task }> = [];
   let reassignedTaskCount = 0;
-  let unassignedTaskBarrierCount = 0;
 
   for (const t of params.tasks) {
     if (t.status === 'Done' || t.status === 'Cancelled') continue;
@@ -5783,101 +6198,41 @@ export async function resolveLeaverTasksWithBarrierChecksInTx(
     if (!isSingleMatch && !isMultiMatch) continue;
 
     const prevTask = structuredClone(t);
-    const otherCoAssigneeIds = Array.isArray(t.assignedPersonIds)
-      ? t.assignedPersonIds.filter(
-          (id) => Boolean(id) && id !== params.fromLeaverId && id !== params.toEmployeeId,
-        )
-      : [];
-    const permRes = await resolvePermittedSystemTaskAssignment(ctx, {
-      tx,
-      linkedRecords: t.linkedRecords,
-      linkedKeyDateId: t.linkedKeyDateId,
-      candidatePersonIds: [params.toEmployeeId, ...otherCoAssigneeIds],
-      candidateTeamId: t.assignedTeamId ?? null,
-      people: params.people,
-      teams: params.teams,
-      rbacConfig: params.rbacConfig,
-      knownMatters: params.matters,
-      knownEnquiries: params.enquiries,
-    });
-
-    if (permRes.permittedPersonIds.includes(params.toEmployeeId)) {
-      const permittedSet = new Set(permRes.permittedPersonIds);
-      if (isMultiMatch) {
-        t.assignedPersonIds = Array.from(
-          new Set(
-            t.assignedPersonIds!
-              .map((id) => (id === params.fromLeaverId ? params.toEmployeeId : id))
-              .filter((id) => id === params.toEmployeeId || permittedSet.has(id)),
+    if (isMultiMatch) {
+      t.assignedPersonIds = Array.from(
+        new Set(
+          t.assignedPersonIds!.map((id) =>
+            id === params.fromLeaverId ? params.toEmployeeId : id,
           ),
-        );
-      }
-      if (isSingleMatch) {
-        t.assignedPersonId = params.toEmployeeId;
-      } else if (t.assignedPersonId && !permittedSet.has(t.assignedPersonId)) {
-        t.assignedPersonId = t.assignedPersonIds?.[0] ?? null;
-      }
-      if (t.assignedTeamId && permRes.permittedTeamId !== t.assignedTeamId) {
-        t.assignedTeamId = permRes.permittedTeamId;
-      }
-      t.updatedAt = params.nowIso;
-      t.updatedById = params.byId;
-      changedTasks.push({ task: t, prevTask });
-      reassignedTaskCount += 1;
-      params.writeAuditFn({
-        recordType: 'task',
-        recordId: t.id,
-        action: 'assign',
-        field: 'Leaver reassignment (Assigned to)',
-        oldValue: `${params.fromName} (${params.fromLeaverId})`,
-        newValue: `${params.toName} (${params.toEmployeeId})`,
-        byId: params.byId,
-        at: params.nowIso,
-      });
-    } else {
-      const remainingPermitted = permRes.permittedPersonIds.filter(
-        (id) => id !== params.fromLeaverId && id !== params.toEmployeeId,
+        ),
       );
-      t.assignedPersonIds = remainingPermitted;
-      if (
-        isSingleMatch ||
-        (t.assignedPersonId && !remainingPermitted.includes(t.assignedPersonId))
-      ) {
-        t.assignedPersonId = remainingPermitted[0] ?? null;
-      }
-      if (t.assignedTeamId) {
-        t.assignedTeamId = permRes.permittedTeamId;
-      }
-      t.updatedAt = params.nowIso;
-      t.updatedById = params.byId;
-      changedTasks.push({ task: t, prevTask });
-      const leftUnassigned = !t.assignedPersonId && remainingPermitted.length === 0;
-      if (leftUnassigned) {
-        unassignedTaskBarrierCount += 1;
-      }
-      params.writeAuditFn({
-        recordType: 'task',
-        recordId: t.id,
-        action: 'assign',
-        field: leftUnassigned
-          ? 'Leaver reassignment (left unassigned due to information barrier)'
-          : 'Leaver reassignment (removed leaver; replacement blocked by barrier)',
-        oldValue: `${params.fromName} (${params.fromLeaverId})`,
-        newValue: leftUnassigned
-          ? 'Unassigned (barrier review required)'
-          : remainingPermitted.join(', '),
-        byId: params.byId,
-        at: params.nowIso,
-      });
     }
+    if (isSingleMatch) {
+      t.assignedPersonId = params.toEmployeeId;
+    }
+    t.updatedAt = params.nowIso;
+    t.updatedById = params.byId;
+    changedTasks.push({ task: t, prevTask });
+    reassignedTaskCount += 1;
+    params.writeAuditFn({
+      recordType: 'task',
+      recordId: t.id,
+      action: 'assign',
+      field: 'Leaver reassignment (Assigned to)',
+      oldValue: `${params.fromName} (${params.fromLeaverId})`,
+      newValue: `${params.toName} (${params.toEmployeeId})`,
+      byId: params.byId,
+      at: params.nowIso,
+    });
   }
 
-  return { changedTasks, reassignedTaskCount, unassignedTaskBarrierCount };
+  return { changedTasks, reassignedTaskCount };
 }
 
 /**
- * Creates idempotent Risk & Compliance barrier review tasks for reassigned matters and client
- * records (people and organisations) when the new owner is excluded by an active barrier (`R935`).
+ * Creates one idempotent, count-only Risk & Compliance review task per blocking active barrier
+ * (matter, client person/organisation, or generated document) across all reassigned tasks,
+ * enquiries, matters, and clients (`Decision 13` / `R937`).
  */
 export async function createAllLeaverBarrierReviewTasksInTx(
   ctx: TenantContext,
@@ -5889,7 +6244,8 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     readonly changedOrganisations: ReadonlyArray<{ org: Organisation }>;
     readonly changedTasks: ReadonlyArray<{ task: Task }>;
     readonly changedEnquiries: ReadonlyArray<{ enquiry: Enquiry }>;
-    readonly activeBarriersByMatterId: ReadonlyMap<string, readonly InformationBarrierRecord[]>;
+    readonly knownMatters?: readonly Matter[];
+    readonly knownEnquiries?: readonly Enquiry[];
     readonly people: readonly Person[];
     readonly teams: readonly Team[];
     readonly rbacConfig: RbacConfiguration;
@@ -5900,22 +6256,147 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     readonly byId: string;
     readonly nowIso: string;
   },
-): Promise<number> {
-  let unassignedCount = 0;
+): Promise<{
+  readonly unassignedReviewCount: number;
+  readonly unassignedAffectedRecordCount: number;
+}> {
+  if (
+    params.changedMatters.length === 0 &&
+    params.changedPeople.length === 0 &&
+    params.changedOrganisations.length === 0 &&
+    params.changedTasks.length === 0 &&
+    params.changedEnquiries.length === 0
+  ) {
+    return { unassignedReviewCount: 0, unassignedAffectedRecordCount: 0 };
+  }
 
+  const batch = await loadResolvedBarrierTargetsBatch(ctx, {
+    tx,
+    tasks: params.changedTasks.map((x) => x.task),
+    matters: params.changedMatters.map((x) => x.matter),
+    enquiries: params.changedEnquiries.map((x) => x.enquiry),
+    people: params.changedPeople.map((x) => x.person),
+    organisations: params.changedOrganisations.map((x) => x.org),
+    knownMatters: params.knownMatters,
+    knownEnquiries: params.knownEnquiries,
+  });
+
+  if (batch.activeBarriers.length === 0) {
+    return { unassignedReviewCount: 0, unassignedAffectedRecordCount: 0 };
+  }
+
+  const blockingBarriers = batch.activeBarriers.filter((b) => {
+    const firstTarget = b.targets[0];
+    const probeType = firstTarget?.targetType ?? 'matter';
+    const probeId = firstTarget?.targetId ?? '__probe__';
+    return !evaluateBarriersListForViewer(
+      probeType,
+      probeId,
+      params.toEmployeeId,
+      [b],
+    ).allowed;
+  });
+  if (blockingBarriers.length === 0) {
+    return { unassignedReviewCount: 0, unassignedAffectedRecordCount: 0 };
+  }
+
+  const barrierTargetSets = new Map<string, Set<string>>();
+  for (const b of blockingBarriers) {
+    barrierTargetSets.set(
+      b.id,
+      new Set(b.targets.map((t) => toBarrierTargetKey(t.targetType, t.targetId))),
+    );
+  }
+
+  type BlockedCounts = {
+    barrier: InformationBarrierRecord;
+    taskIds: Set<string>;
+    enquiryIds: Set<string>;
+    matterIds: Set<string>;
+    clientKeys: Set<string>;
+  };
+  const blockedByBarrierId = new Map<string, BlockedCounts>();
+  const ensureEntry = (barrier: InformationBarrierRecord): BlockedCounts => {
+    let existing = blockedByBarrierId.get(barrier.id);
+    if (!existing) {
+      existing = {
+        barrier,
+        taskIds: new Set<string>(),
+        enquiryIds: new Set<string>(),
+        matterIds: new Set<string>(),
+        clientKeys: new Set<string>(),
+      };
+      blockedByBarrierId.set(barrier.id, existing);
+    }
+    return existing;
+  };
+  const recordHitsForTargets = (
+    recordTargetKeys: ReadonlySet<string>,
+    onHit: (entry: BlockedCounts) => void,
+  ) => {
+    if (recordTargetKeys.size === 0) return;
+    for (const b of blockingBarriers) {
+      const bTargets = barrierTargetSets.get(b.id)!;
+      for (const rk of recordTargetKeys) {
+        if (bTargets.has(rk)) {
+          onHit(ensureEntry(b));
+          break;
+        }
+      }
+    }
+  };
+
+  for (const { task: ct } of params.changedTasks) {
+    const keys = collectEffectiveTargetKeysForRecord(batch, { task: ct });
+    recordHitsForTargets(keys, (entry) => entry.taskIds.add(ct.id));
+  }
+  for (const { enquiry: ce } of params.changedEnquiries) {
+    const keys = collectEffectiveTargetKeysForRecord(batch, { enquiry: ce });
+    recordHitsForTargets(keys, (entry) => entry.enquiryIds.add(ce.id));
+  }
   for (const { matter: m } of params.changedMatters) {
+    const keys = collectEffectiveTargetKeysForRecord(batch, { matter: m });
+    recordHitsForTargets(keys, (entry) => entry.matterIds.add(m.id));
+  }
+  for (const { person: p } of params.changedPeople) {
+    const keys = collectEffectiveTargetKeysForRecord(batch, { personId: p.id });
+    recordHitsForTargets(keys, (entry) => entry.clientKeys.add(`person:${p.id}`));
+  }
+  for (const { org: o } of params.changedOrganisations) {
+    const keys = collectEffectiveTargetKeysForRecord(batch, { organisationId: o.id });
+    recordHitsForTargets(keys, (entry) => entry.clientKeys.add(`organisation:${o.id}`));
+  }
+
+  if (blockedByBarrierId.size === 0) {
+    return { unassignedReviewCount: 0, unassignedAffectedRecordCount: 0 };
+  }
+
+  const candidateIdempKeys = Array.from(blockedByBarrierId.keys()).map(
+    (bId) => `barrier-leaver-reassignment:${bId}:${params.toEmployeeId}`,
+  );
+  const existingReviewTasks =
+    await getTaskWorkflowRepository().listTasksByIdsOrIdempotencyKeys<Task>(ctx, {
+      idempotencyKeys: candidateIdempKeys,
+    });
+  const existingIdempotencyKeys = new Set(
+    existingReviewTasks.map((t) => t.idempotencyKey).filter((k): k is string => Boolean(k)),
+  );
+
+  let unassignedReviewCount = 0;
+  const unassignedAffectedRecordKeys = new Set<string>();
+
+  const orderedEntries = Array.from(blockedByBarrierId.values()).sort((a, b) =>
+    a.barrier.id.localeCompare(b.barrier.id),
+  );
+  for (const entry of orderedEntries) {
     const outcome = await createLeaverBarrierReviewTaskInTx(ctx, {
-      targetType: 'matter',
-      targetId: m.id,
-      matterId: m.id,
+      barrier: entry.barrier,
       toEmployeeId: params.toEmployeeId,
-      activeBarriersForMatter: params.activeBarriersByMatterId.get(m.id) ?? [],
-      movedTaskCount: params.changedTasks.filter(({ task: ct }) =>
-        ct.linkedRecords.some((lr) => lr.recordType === 'matter' && lr.recordId === m.id),
-      ).length,
-      movedEnquiryCount: params.changedEnquiries.filter(
-        ({ enquiry: ce }) => ce.convertedMatterId === m.id,
-      ).length,
+      movedTaskCount: entry.taskIds.size,
+      movedEnquiryCount: entry.enquiryIds.size,
+      movedMatterCount: entry.matterIds.size,
+      movedClientCount: entry.clientKeys.size,
+      existingIdempotencyKeys,
       people: params.people,
       teams: params.teams,
       rbacConfig: params.rbacConfig,
@@ -5926,97 +6407,35 @@ export async function createAllLeaverBarrierReviewTasksInTx(
       byId: params.byId,
       nowIso: params.nowIso,
     });
-    if (outcome === 'created_unassigned') unassignedCount += 1;
-  }
-
-  const changedPersonIds = params.changedPeople.map(({ person }) => person.id);
-  const changedOrgIds = params.changedOrganisations.map(({ org }) => org.id);
-  if (changedPersonIds.length > 0 || changedOrgIds.length > 0) {
-    const clientBarriers = await getInformationBarrierRepository().listActiveBarriersForTargetsInTx(
-      tx,
-      ctx,
-      {
-        personIds: changedPersonIds,
-        organisationIds: changedOrgIds,
-      },
-    );
-    for (const pId of changedPersonIds) {
-      const barriersForPerson = clientBarriers.filter((b) =>
-        b.targets.some((t) => t.targetType === 'person' && t.targetId === pId),
-      );
-      if (barriersForPerson.length === 0) continue;
-      const outcome = await createLeaverBarrierReviewTaskInTx(ctx, {
-        targetType: 'person',
-        targetId: pId,
-        toEmployeeId: params.toEmployeeId,
-        activeBarriersForTarget: barriersForPerson,
-        movedTaskCount: params.changedTasks.filter(({ task: ct }) =>
-          ct.linkedRecords.some((lr) => lr.recordType === 'person' && lr.recordId === pId),
-        ).length,
-        movedEnquiryCount: params.changedEnquiries.filter(
-          ({ enquiry: ce }) => ce.linkedPersonId === pId || ce.referrerPersonId === pId,
-        ).length,
-        people: params.people,
-        teams: params.teams,
-        rbacConfig: params.rbacConfig,
-        tenantConfig: params.tenantConfig,
-        reviewTaskTypeId: params.reviewTaskTypeId,
-        normalPriorityId: params.normalPriorityId,
-        dueDateYmd: params.dueDateYmd,
-        byId: params.byId,
-        nowIso: params.nowIso,
-      });
-      if (outcome === 'created_unassigned') unassignedCount += 1;
-    }
-    for (const oId of changedOrgIds) {
-      const barriersForOrg = clientBarriers.filter((b) =>
-        b.targets.some((t) => t.targetType === 'organisation' && t.targetId === oId),
-      );
-      if (barriersForOrg.length === 0) continue;
-      const outcome = await createLeaverBarrierReviewTaskInTx(ctx, {
-        targetType: 'organisation',
-        targetId: oId,
-        toEmployeeId: params.toEmployeeId,
-        activeBarriersForTarget: barriersForOrg,
-        movedTaskCount: params.changedTasks.filter(({ task: ct }) =>
-          ct.linkedRecords.some((lr) => lr.recordType === 'organisation' && lr.recordId === oId),
-        ).length,
-        movedEnquiryCount: params.changedEnquiries.filter(
-          ({ enquiry: ce }) => ce.linkedOrganisationId === oId,
-        ).length,
-        people: params.people,
-        teams: params.teams,
-        rbacConfig: params.rbacConfig,
-        tenantConfig: params.tenantConfig,
-        reviewTaskTypeId: params.reviewTaskTypeId,
-        normalPriorityId: params.normalPriorityId,
-        dueDateYmd: params.dueDateYmd,
-        byId: params.byId,
-        nowIso: params.nowIso,
-      });
-      if (outcome === 'created_unassigned') unassignedCount += 1;
+    if (outcome === 'created_unassigned') {
+      unassignedReviewCount += 1;
+      for (const id of entry.taskIds) unassignedAffectedRecordKeys.add(`task:${id}`);
+      for (const id of entry.enquiryIds) unassignedAffectedRecordKeys.add(`enquiry:${id}`);
+      for (const id of entry.matterIds) unassignedAffectedRecordKeys.add(`matter:${id}`);
+      for (const ck of entry.clientKeys) unassignedAffectedRecordKeys.add(`client:${ck}`);
     }
   }
 
-  return unassignedCount;
+  return {
+    unassignedReviewCount,
+    unassignedAffectedRecordCount: unassignedAffectedRecordKeys.size,
+  };
 }
 
 /**
- * Creates an idempotent Risk & Compliance review task inside a leaver reassignment transaction
- * when a barriered matter or client is reassigned to an excluded colleague, returning whether no
- * eligible `barrier:manage` reviewer could be assigned (`Suggestion 3` / `R935`).
+ * Creates one idempotent, count-only Risk & Compliance review task for a blocking barrier
+ * across reassigned tasks, enquiries, matters, and clients (`Decision 13` / `R937`).
  */
 export async function createLeaverBarrierReviewTaskInTx(
   ctx: TenantContext,
   params: {
-    readonly targetType?: 'matter' | 'person' | 'organisation';
-    readonly targetId?: string;
-    readonly matterId?: string;
+    readonly barrier: InformationBarrierRecord;
     readonly toEmployeeId: string;
-    readonly activeBarriersForMatter?: readonly InformationBarrierRecord[];
-    readonly activeBarriersForTarget?: readonly InformationBarrierRecord[];
     readonly movedTaskCount: number;
     readonly movedEnquiryCount: number;
+    readonly movedMatterCount: number;
+    readonly movedClientCount: number;
+    readonly existingIdempotencyKeys?: ReadonlySet<string>;
     readonly people: readonly Person[];
     readonly teams: readonly Team[];
     readonly rbacConfig: RbacConfiguration;
@@ -6028,38 +6447,27 @@ export async function createLeaverBarrierReviewTaskInTx(
     readonly nowIso: string;
   },
 ): Promise<'skipped' | 'created_assigned' | 'created_unassigned'> {
-  const targetType = params.targetType ?? 'matter';
-  const targetId = params.targetId ?? params.matterId ?? '';
-  const barriersForTarget =
-    params.activeBarriersForTarget ?? params.activeBarriersForMatter ?? [];
-  if (!targetId || barriersForTarget.length === 0) return 'skipped';
+  const totalAffected =
+    params.movedTaskCount +
+    params.movedEnquiryCount +
+    params.movedMatterCount +
+    params.movedClientCount;
+  if (totalAffected === 0) return 'skipped';
 
-  const evalNewOwner = evaluateBarriersListForViewer(
-    targetType,
-    targetId,
-    params.toEmployeeId,
-    barriersForTarget,
-  );
-  if (evalNewOwner.allowed) return 'skipped';
-
-  const primaryActiveBarrier =
-    barriersForTarget.find(
-      (b) =>
-        !evaluateBarriersListForViewer(targetType, targetId, params.toEmployeeId, [b])
-          .allowed,
-    ) ?? barriersForTarget[0]!;
-  const idempotencyKey =
-    targetType === 'matter'
-      ? `barrier-leaver-reassignment:${primaryActiveBarrier.id}:${targetId}:${params.toEmployeeId}`
-      : `barrier-leaver-reassignment:${primaryActiveBarrier.id}:${targetType}:${targetId}:${params.toEmployeeId}`;
+  const barrier = params.barrier;
+  const idempotencyKey = `barrier-leaver-reassignment:${barrier.id}:${params.toEmployeeId}`;
   const taskRepo = getTaskWorkflowRepository();
-  const existingBarrierTasks = await taskRepo.listTasksLinkedToRecord<Task>(
-    ctx,
-    'information_barrier',
-    primaryActiveBarrier.id,
-  );
-  if (existingBarrierTasks.some((bt) => bt.idempotencyKey === idempotencyKey)) {
-    return 'skipped';
+  if (params.existingIdempotencyKeys) {
+    if (params.existingIdempotencyKeys.has(idempotencyKey)) return 'skipped';
+  } else {
+    const existingBarrierTasks = await taskRepo.listTasksLinkedToRecord<Task>(
+      ctx,
+      'information_barrier',
+      barrier.id,
+    );
+    if (existingBarrierTasks.some((bt) => bt.idempotencyKey === idempotencyKey)) {
+      return 'skipped';
+    }
   }
 
   const eligibleRcIds = params.people
@@ -6074,7 +6482,7 @@ export async function createLeaverBarrierReviewTaskInTx(
         config: { ...params.tenantConfig, rbac: params.rbacConfig },
       });
       if (!pPerms.permissions.has('barrier:manage')) return false;
-      return !primaryActiveBarrier.principals.some(
+      return !barrier.principals.some(
         (pr) => pr.personId === p.id && pr.effect === 'deny',
       );
     })
@@ -6084,12 +6492,13 @@ export async function createLeaverBarrierReviewTaskInTx(
   const taskLabel = params.movedTaskCount === 1 ? 'open task' : 'open tasks';
   const enquiryLabel =
     params.movedEnquiryCount === 1 ? 'open enquiry' : 'open enquiries';
-  const subjectNoun = targetType === 'matter' ? 'Matter' : 'Client';
+  const matterLabel = params.movedMatterCount === 1 ? 'matter' : 'matters';
+  const clientLabel = params.movedClientCount === 1 ? 'client' : 'clients';
   const barrierReviewTask: Task = {
     id: reviewTaskId,
     reference: reviewTaskId,
-    title: `Review information barrier (${primaryActiveBarrier.id}) after leaver reassignment`,
-    description: `${subjectNoun} ownership (along with ${params.movedTaskCount} ${taskLabel} and ${params.movedEnquiryCount} ${enquiryLabel}) was reassigned to a colleague who is not currently on the allow-list for information barrier ${primaryActiveBarrier.id}. The new owner cannot view them until Risk & Compliance approves adding them to ${primaryActiveBarrier.id}, adjusts the barrier, or reassigns ownership.`,
+    title: `Review information barrier (${barrier.id}) after leaver reassignment`,
+    description: `${params.movedTaskCount} ${taskLabel}, ${params.movedEnquiryCount} ${enquiryLabel}, ${params.movedMatterCount} ${matterLabel} and ${params.movedClientCount} ${clientLabel} were reassigned to a colleague who is not currently on the allow-list for information barrier ${barrier.id}. They remain hidden from the new owner until Risk & Compliance approves adding them to ${barrier.id}, adjusts the barrier, or reassigns ownership.`,
     taskTypeId: params.reviewTaskTypeId,
     priorityId: params.normalPriorityId,
     dueAt: params.dueDateYmd,
@@ -6100,7 +6509,7 @@ export async function createLeaverBarrierReviewTaskInTx(
     linkedRecords: [
       {
         recordType: 'information_barrier',
-        recordId: primaryActiveBarrier.id,
+        recordId: barrier.id,
       },
     ],
     autoTrigger: 'barrier_leaver_reassignment',
@@ -6118,8 +6527,10 @@ export async function createLeaverBarrierReviewTaskInTx(
 }
 
 /**
- * Emits a zero-PII count-only Administration notification and telemetry alert when leaver
- * reassignment creates barrier review tasks with zero eligible `barrier:manage` reviewers.
+ * Emits a zero-PII count-only alert notification and telemetry event when leaver
+ * reassignment creates barrier review tasks with zero eligible `barrier:manage` reviewers (`R937`).
+ * Notifies active `barrier:manage` holders first and falls back to `admin:access` holders only
+ * if no active `barrier:manage` holder exists.
  */
 export async function notifyUnassignedLeaverBarrierReviews(params: {
   readonly ctx: TenantContext;
@@ -6128,35 +6539,52 @@ export async function notifyUnassignedLeaverBarrierReviews(params: {
   readonly rbacConfig: RbacConfiguration;
   readonly tenantConfig: TenantConfiguration;
   readonly unassignedCount: number;
+  readonly affectedRecordCount?: number;
   readonly byId: string;
   readonly nowIso: string;
 }): Promise<void> {
   if (params.unassignedCount <= 0) return;
 
   const taskRepo = getTaskWorkflowRepository();
-  const adminRecipients = params.people.filter((p) => {
-    if (!p.isEmployee || p.mergedIntoId || !isWorkingAtFirm(p)) {
-      return false;
+  const activeEmployees = params.people.filter(
+    (p) => p.isEmployee && !p.mergedIntoId && isWorkingAtFirm(p),
+  );
+  const permsByPersonId = new Map<string, ReadonlySet<string>>();
+  const getPerms = (p: Person): ReadonlySet<string> => {
+    let cached = permsByPersonId.get(p.id);
+    if (!cached) {
+      cached = resolvePersonPermissionSet(p, {
+        allPeople: params.people,
+        teams: params.teams,
+        mfaVerified: true,
+        config: { ...params.tenantConfig, rbac: params.rbacConfig },
+      }).permissions;
+      permsByPersonId.set(p.id, cached);
     }
-    const pPerms = resolvePersonPermissionSet(p, {
-      allPeople: params.people,
-      teams: params.teams,
-      mfaVerified: true,
-      config: { ...params.tenantConfig, rbac: params.rbacConfig },
-    });
-    return pPerms.permissions.has('admin:access');
-  });
+    return cached;
+  };
+  const barrierManagers = activeEmployees.filter((p) =>
+    getPerms(p).has('barrier:manage'),
+  );
+  const recipients =
+    barrierManagers.length > 0
+      ? barrierManagers
+      : activeEmployees.filter((p) => getPerms(p).has('admin:access'));
+  const alertHref = barrierManagers.length > 0 ? '/barriers' : '/admin';
 
-  const taskNoun = params.unassignedCount === 1 ? 'task' : 'tasks';
-  for (const admin of adminRecipients) {
+  const recordCount = params.affectedRecordCount ?? params.unassignedCount;
+  const recordClause =
+    recordCount === 1 ? '1 reassigned record needs' : `${recordCount} reassigned records need`;
+  const detail = `${recordClause} an information barrier review, but no eligible Risk & Compliance reviewer was available.`;
+  for (const recipient of recipients) {
     const id = await taskRepo.allocateNextNotificationId(params.ctx);
     await taskRepo.putNotification(params.ctx, {
       id,
-      recipientId: admin.id,
+      recipientId: recipient.id,
       kind: 'general',
       title: 'Unassigned information barrier review tasks',
-      detail: `${params.unassignedCount} information barrier review ${taskNoun} created during leaver reassignment could not be assigned (no eligible Risk & Compliance reviewer or blocked replacement owner). Check Administration for pending unassigned reviews.`,
-      href: '/admin',
+      detail,
+      href: alertHref,
       recordId: 'ADMIN-BARRIER-REVIEW',
       createdAt: params.nowIso,
       read: false,

@@ -34,9 +34,9 @@ import {
   mapFirmAuditRecordToAuditEntry,
   notifyUnassignedLeaverBarrierReviews,
   prepareMatterSaveEnquiryReferences,
+  reassignLeaverOpenTasksForHandover,
   resolveAutomaticTaskAssignment,
   resolveConflictReviewTaskRoutingWithBarriers,
-  resolveLeaverTasksWithBarrierChecksInTx,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
   runPostMergeBarrierSideEffects,
   sanitizeEnquiryContactTaskAssignments,
@@ -1688,6 +1688,7 @@ export async function reassignLeaverOwnedRecords(
   const toName = personDisplayName(targetEmp);
   let count = 0;
   let unassignedBarrierReviewCount = 0;
+  let unassignedAffectedRecordCount = 0;
 
   await runWithAuditStagingScope(() =>
     partyRepo.withTenantTransaction(reassignCtx, async (tx) => {
@@ -1842,28 +1843,18 @@ export async function reassignLeaverOwnedRecords(
         }
       }
 
-      const leaverTaskOutcome = await resolveLeaverTasksWithBarrierChecksInTx(
-        reassignCtx,
-        tx,
-        {
-          fromLeaverId,
-          toEmployeeId,
-          fromName,
-          toName,
-          byId,
-          nowIso: now,
-          tasks,
-          matters,
-          enquiries,
-          people,
-          teams,
-          rbacConfig,
-          writeAuditFn: (entry) => writeAudit(store, entry),
-        },
-      );
+      const leaverTaskOutcome = reassignLeaverOpenTasksForHandover({
+        fromLeaverId,
+        toEmployeeId,
+        fromName,
+        toName,
+        byId,
+        nowIso: now,
+        tasks,
+        writeAuditFn: (entry) => writeAudit(store, entry),
+      });
       const changedTasks = leaverTaskOutcome.changedTasks;
       count += leaverTaskOutcome.reassignedTaskCount;
-      unassignedBarrierReviewCount += leaverTaskOutcome.unassignedTaskBarrierCount;
 
       for (const e of enquiries) {
         if (!isEnquiryOpen(e)) continue;
@@ -1945,7 +1936,7 @@ export async function reassignLeaverOwnedRecords(
         tenantCfgForReassign.timeZone || 'Europe/London',
       ).localDate;
 
-      unassignedBarrierReviewCount += await createAllLeaverBarrierReviewTasksInTx(
+      const reviewOutcome = await createAllLeaverBarrierReviewTasksInTx(
         reassignCtx,
         tx,
         {
@@ -1955,7 +1946,8 @@ export async function reassignLeaverOwnedRecords(
           changedOrganisations,
           changedTasks,
           changedEnquiries,
-          activeBarriersByMatterId,
+          knownMatters: matters,
+          knownEnquiries: enquiries,
           people,
           teams,
           rbacConfig,
@@ -1967,6 +1959,8 @@ export async function reassignLeaverOwnedRecords(
           nowIso: now,
         },
       );
+      unassignedBarrierReviewCount += reviewOutcome.unassignedReviewCount;
+      unassignedAffectedRecordCount += reviewOutcome.unassignedAffectedRecordCount;
 
       await flushStagedAuditEntries(reassignCtx);
 
@@ -2013,6 +2007,7 @@ export async function reassignLeaverOwnedRecords(
         rbacConfig,
         tenantConfig: getActiveTenantConfiguration(),
         unassignedCount: unassignedBarrierReviewCount,
+        affectedRecordCount: unassignedAffectedRecordCount,
         byId,
         nowIso: now,
       });

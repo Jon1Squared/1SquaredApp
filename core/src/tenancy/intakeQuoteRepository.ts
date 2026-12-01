@@ -50,6 +50,25 @@ import {
   buildQuoteVisibleSqlPredicate,
   buildTargetBarrierHiddenSql,
 } from './visibilitySql';
+export interface EnquiryBarrierTargetRef {
+  readonly id: string;
+  readonly status: string;
+  readonly createdById?: string;
+  readonly takenById?: string;
+  readonly convertedMatterId?: string;
+  readonly linkedPersonId?: string;
+  readonly referrerPersonId?: string;
+  readonly linkedOrganisationId?: string;
+}
+
+export interface QuoteBarrierTargetRef {
+  readonly id: string;
+  readonly convertedMatterId?: string;
+  readonly linkedEnquiryId?: string;
+  readonly linkedPersonId?: string;
+  readonly linkedOrganisationId?: string;
+}
+
 export interface TenantEnquiryAddressRecord {
   id: string;
   typeId: string | null;
@@ -3098,6 +3117,92 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, row.tenant_id, 'quotes.getQuoteByIdOrReference');
       return mapRowToQuote(row) as unknown as T;
     });
+  }
+
+  public async listEnquiryTargetRefsByIds(
+    ctx: TenantContext,
+    enquiryIds: readonly string[],
+    tx?: TenantSqlClient,
+  ): Promise<EnquiryBarrierTargetRef[]> {
+    const cleanIds = Array.from(
+      new Set(enquiryIds.map((x) => x?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const run = async (sqlTx: TenantSqlClient): Promise<EnquiryBarrierTargetRef[]> => {
+      const res = await sqlTx.query<{
+        id: string;
+        tenant_id: string;
+        status: string;
+        created_by_id: string | null;
+        taken_by_id: string | null;
+        converted_matter_id: string | null;
+        linked_person_id: string | null;
+        referrer_person_id: string | null;
+        linked_organisation_id: string | null;
+      }>(
+        `SELECT id, tenant_id, status, created_by_id, taken_by_id,
+                converted_matter_id, linked_person_id, referrer_person_id, linked_organisation_id
+           FROM public.enquiries
+          WHERE tenant_id = $1
+            AND id = ANY($2::text[])
+          ORDER BY id ASC`,
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'enquiries.listEnquiryTargetRefsByIds');
+        return {
+          id: r.id,
+          status: r.status,
+          ...(r.created_by_id ? { createdById: r.created_by_id } : {}),
+          ...(r.taken_by_id ? { takenById: r.taken_by_id } : {}),
+          ...(r.converted_matter_id ? { convertedMatterId: r.converted_matter_id } : {}),
+          ...(r.linked_person_id ? { linkedPersonId: r.linked_person_id } : {}),
+          ...(r.referrer_person_id ? { referrerPersonId: r.referrer_person_id } : {}),
+          ...(r.linked_organisation_id ? { linkedOrganisationId: r.linked_organisation_id } : {}),
+        };
+      });
+    };
+    return tx ? run(tx) : this.withTenantReadTransaction(ctx, run);
+  }
+
+  public async listQuoteTargetRefsByIds(
+    ctx: TenantContext,
+    quoteIds: readonly string[],
+    tx?: TenantSqlClient,
+  ): Promise<QuoteBarrierTargetRef[]> {
+    const cleanIds = Array.from(
+      new Set(quoteIds.map((x) => x?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const run = async (sqlTx: TenantSqlClient): Promise<QuoteBarrierTargetRef[]> => {
+      const res = await sqlTx.query<{
+        id: string;
+        tenant_id: string;
+        converted_matter_id: string | null;
+        source_enquiry_id: string | null;
+        client_person_id: string | null;
+        client_organisation_id: string | null;
+      }>(
+        `SELECT id, tenant_id, converted_matter_id, source_enquiry_id,
+                client_person_id, client_organisation_id
+           FROM public.quotes
+          WHERE tenant_id = $1
+            AND id = ANY($2::text[])
+          ORDER BY id ASC`,
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'quotes.listQuoteTargetRefsByIds');
+        return {
+          id: r.id,
+          ...(r.converted_matter_id ? { convertedMatterId: r.converted_matter_id } : {}),
+          ...(r.source_enquiry_id ? { linkedEnquiryId: r.source_enquiry_id } : {}),
+          ...(r.client_person_id ? { linkedPersonId: r.client_person_id } : {}),
+          ...(r.client_organisation_id ? { linkedOrganisationId: r.client_organisation_id } : {}),
+        };
+      });
+    };
+    return tx ? run(tx) : this.withTenantReadTransaction(ctx, run);
   }
 
   public async listEnquiriesByIds<T = TenantEnquiryRecord>(

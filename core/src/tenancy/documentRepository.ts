@@ -42,6 +42,15 @@ export interface DocumentBarrierReadOptions {
   readonly hasRestrictedMatterAccess?: boolean;
 }
 
+export interface DocumentBarrierTargetRef {
+  readonly id: string;
+  readonly primaryMatterId?: string;
+  readonly primaryEnquiryId?: string;
+  readonly primaryClientId?: string;
+  readonly recipientPartyId?: string;
+  readonly links: readonly DocumentLinkRecord[];
+}
+
 interface DbTemplateRow {
   id: string;
   tenant_id: string;
@@ -782,6 +791,64 @@ export class TenantDocumentRepository extends TenantScopedRepository {
         return mapDocumentRow(r);
       });
     });
+  }
+
+  public async listDocumentTargetRefsByIds(
+    ctx: TenantContext,
+    documentIds: readonly string[],
+    tx?: TenantSqlClient,
+  ): Promise<DocumentBarrierTargetRef[]> {
+    const cleanIds = Array.from(
+      new Set(documentIds.map((id) => id?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const run = async (sqlTx: TenantSqlClient): Promise<DocumentBarrierTargetRef[]> => {
+      const [docsRes, linksRes] = await Promise.all([
+        sqlTx.query<{
+          id: string;
+          tenant_id: string;
+          primary_matter_id: string | null;
+          primary_enquiry_id: string | null;
+          primary_client_id: string | null;
+          recipient_party_id: string | null;
+        }>(
+          `SELECT id, tenant_id, primary_matter_id, primary_enquiry_id,
+                  primary_client_id, recipient_party_id
+             FROM public.documents
+            WHERE tenant_id = $1
+              AND id = ANY($2::text[])
+            ORDER BY id ASC`,
+          [ctx.tenantId, cleanIds],
+        ),
+        sqlTx.query<DbDocumentLinkRow>(
+          `SELECT * FROM public.document_links
+            WHERE tenant_id = $1
+              AND document_id = ANY($2::text[])
+            ORDER BY created_at ASC`,
+          [ctx.tenantId, cleanIds],
+        ),
+      ]);
+      const linksByDocId = new Map<string, DocumentLinkRecord[]>();
+      for (const lr of linksRes.rows) {
+        this.assertRowTenant(ctx, lr.tenant_id, 'DocumentLinkRecord');
+        const mappedLink = mapDocumentLinkRow(lr);
+        const existing = linksByDocId.get(mappedLink.documentId);
+        if (existing) existing.push(mappedLink);
+        else linksByDocId.set(mappedLink.documentId, [mappedLink]);
+      }
+      return docsRes.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'DocumentBarrierTargetRef');
+        return {
+          id: r.id,
+          ...(r.primary_matter_id ? { primaryMatterId: r.primary_matter_id } : {}),
+          ...(r.primary_enquiry_id ? { primaryEnquiryId: r.primary_enquiry_id } : {}),
+          ...(r.primary_client_id ? { primaryClientId: r.primary_client_id } : {}),
+          ...(r.recipient_party_id ? { recipientPartyId: r.recipient_party_id } : {}),
+          links: linksByDocId.get(r.id) ?? [],
+        };
+      });
+    };
+    return tx ? run(tx) : this.withTenantReadTransaction(ctx, run);
   }
 
   public async listDocumentsByIds(
