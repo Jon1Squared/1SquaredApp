@@ -4796,6 +4796,487 @@ export async function listFirmAuditEntriesPage(
   };
 }
 
+export interface SystemTaskAssignmentBatchItem {
+  readonly linkedRecords: Task['linkedRecords'];
+  readonly linkedKeyDateId?: string | null;
+  readonly candidatePersonIds: readonly (string | null | undefined)[];
+  readonly candidateTeamId?: string | null;
+}
+
+export interface SystemTaskAssignmentResolution {
+  readonly permittedPersonIds: readonly string[];
+  readonly permittedTeamId: string | null;
+  readonly hasActiveBarrier: boolean;
+  readonly activeBarriers: readonly InformationBarrierRecord[];
+}
+
+interface ParsedTaskLinkedTargetIds {
+  readonly matterIds: Set<string>;
+  readonly personIds: Set<string>;
+  readonly organisationIds: Set<string>;
+  readonly enquiryIds: Set<string>;
+  readonly quoteIds: Set<string>;
+  readonly documentIds: Set<string>;
+  readonly keyDateIds: Set<string>;
+}
+
+function parseTaskLinkedTargetIds(
+  linkedRecords: Task['linkedRecords'],
+  linkedKeyDateId?: string | null,
+): ParsedTaskLinkedTargetIds {
+  const matterIds = new Set<string>();
+  const personIds = new Set<string>();
+  const organisationIds = new Set<string>();
+  const enquiryIds = new Set<string>();
+  const quoteIds = new Set<string>();
+  const documentIds = new Set<string>();
+  const keyDateIds = new Set<string>();
+
+  for (const lr of linkedRecords) {
+    const rt = (lr as { recordType: string }).recordType;
+    const rid = typeof lr.recordId === 'string' ? lr.recordId.trim() : '';
+    if (!rid) continue;
+    if (rt === 'matter') matterIds.add(rid);
+    else if (rt === 'enquiry') enquiryIds.add(rid);
+    else if (rt === 'quote') quoteIds.add(rid);
+    else if (rt === 'person') personIds.add(rid);
+    else if (rt === 'organisation') organisationIds.add(rid);
+    else if (rt === 'document') documentIds.add(rid);
+    else if (rt === 'key_date') keyDateIds.add(rid);
+  }
+  if (typeof linkedKeyDateId === 'string' && linkedKeyDateId.trim()) {
+    keyDateIds.add(linkedKeyDateId.trim());
+  }
+
+  return {
+    matterIds,
+    personIds,
+    organisationIds,
+    enquiryIds,
+    quoteIds,
+    documentIds,
+    keyDateIds,
+  };
+}
+
+function isRestrictedOrMissingMatter(m: Matter | undefined): boolean {
+  return (
+    !m ||
+    Boolean(m.isStaffMatter) ||
+    Boolean(m.hasEthicalWall) ||
+    (Array.isArray(m.restrictedAccessUserIds) && m.restrictedAccessUserIds.length > 0)
+  );
+}
+
+function resolveSystemTaskItemHasRestrictedLink(
+  batch: ResolvedBarrierTargetsBatch,
+  directIds: ParsedTaskLinkedTargetIds,
+  itemActiveBarriers: readonly InformationBarrierRecord[],
+): boolean {
+  if (itemActiveBarriers.length > 0 || directIds.documentIds.size > 0) {
+    return true;
+  }
+
+  const matterIds = new Set<string>(directIds.matterIds);
+  const enquiryIds = new Set<string>(directIds.enquiryIds);
+
+  for (const kdId of directIds.keyDateIds) {
+    const kd = batch.keyDateRefById.get(kdId);
+    if (!kd) return true;
+    if (kd.matterId) matterIds.add(kd.matterId);
+    if (kd.enquiryId) enquiryIds.add(kd.enquiryId);
+  }
+
+  for (const qId of directIds.quoteIds) {
+    const q = batch.quoteRefById.get(qId);
+    if (!q) return true;
+    if (q.convertedMatterId) matterIds.add(q.convertedMatterId);
+    for (const m of batch.mattersBySourceQuoteId.get(qId) ?? []) {
+      matterIds.add(m.id);
+    }
+    if (q.linkedEnquiryId) enquiryIds.add(q.linkedEnquiryId);
+  }
+
+  for (const eId of enquiryIds) {
+    const e = batch.enquiryRefById.get(eId);
+    if (!e || e.status === 'Draft') return true;
+    if (e.convertedMatterId) matterIds.add(e.convertedMatterId);
+    for (const m of batch.mattersBySourceEnquiryId.get(eId) ?? []) {
+      matterIds.add(m.id);
+    }
+  }
+
+  for (const mId of matterIds) {
+    if (isRestrictedOrMissingMatter(batch.matterById.get(mId))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function createSystemTaskBatchEvaluator(
+  ctx: TenantContext,
+  batch: ResolvedBarrierTargetsBatch,
+  params: {
+    readonly people: readonly Person[];
+    readonly teams: readonly Team[];
+    readonly rbacConfig: RbacConfiguration;
+  },
+) {
+  const getCandidateBarrierCtx = buildPerPersonBarrierContextLookup(
+    ctx.tenantId,
+    batch.activeBarriers,
+    batch.cleanMatterIds,
+    {
+      personIds: batch.cleanPersonIds,
+      organisationIds: batch.cleanOrgIds,
+      documentIds: batch.cleanDocIds,
+    },
+  );
+  const peopleById = new Map(params.people.map((p) => [p.id, p] as const));
+  const activeTeamById = new Map(
+    params.teams.filter((tm) => tm.active).map((tm) => [tm.id, tm] as const),
+  );
+  const authContext = {
+    allPeople: params.people,
+    teams: params.teams,
+    config: { rbac: params.rbacConfig },
+    tenantId: ctx.tenantId,
+  };
+
+  const matterCheckCache = new Map<string, boolean>();
+  const enquiryCheckCache = new Map<string, boolean>();
+  const quoteCheckCache = new Map<string, boolean>();
+  const keyDateCheckCache = new Map<string, boolean>();
+  const docCheckCache = new Map<string, boolean>();
+
+  const canMatter = (candidateId: string, matterId: string): boolean => {
+    const cacheKey = `${candidateId}\0${matterId}`;
+    const hit = matterCheckCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const m = batch.matterById.get(matterId);
+    const ok = m
+      ? canPersonAccessMatter(
+          m,
+          candidateId,
+          peopleById.get(candidateId) ?? null,
+          authContext,
+          getCandidateBarrierCtx(candidateId),
+        )
+      : false;
+    matterCheckCache.set(cacheKey, ok);
+    return ok;
+  };
+
+  const canEnquiry = (candidateId: string, enquiryId: string): boolean => {
+    const cacheKey = `${candidateId}\0${enquiryId}`;
+    const hit = enquiryCheckCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const e = batch.enquiryRefById.get(enquiryId);
+    let ok = true;
+    if (!e) {
+      ok = false;
+    } else if (
+      e.status === 'Draft' &&
+      e.createdById !== candidateId &&
+      e.takenById !== candidateId
+    ) {
+      ok = false;
+    } else {
+      const bCtx = getCandidateBarrierCtx(candidateId);
+      if (
+        (e.linkedPersonId &&
+          !canPersonAccessBarrierTarget('person', e.linkedPersonId, candidateId, bCtx)) ||
+        (e.referrerPersonId &&
+          !canPersonAccessBarrierTarget('person', e.referrerPersonId, candidateId, bCtx)) ||
+        (e.linkedOrganisationId &&
+          !canPersonAccessBarrierTarget('organisation', e.linkedOrganisationId, candidateId, bCtx)) ||
+        (e.convertedMatterId && !canMatter(candidateId, e.convertedMatterId))
+      ) {
+        ok = false;
+      } else {
+        for (const m of batch.mattersBySourceEnquiryId.get(e.id) ?? []) {
+          if (!canMatter(candidateId, m.id)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    enquiryCheckCache.set(cacheKey, ok);
+    return ok;
+  };
+
+  const canQuote = (candidateId: string, quoteId: string): boolean => {
+    const cacheKey = `${candidateId}\0${quoteId}`;
+    const hit = quoteCheckCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const q = batch.quoteRefById.get(quoteId);
+    let ok = true;
+    if (!q) {
+      ok = false;
+    } else {
+      const bCtx = getCandidateBarrierCtx(candidateId);
+      if (
+        (q.linkedPersonId &&
+          !canPersonAccessBarrierTarget('person', q.linkedPersonId, candidateId, bCtx)) ||
+        (q.linkedOrganisationId &&
+          !canPersonAccessBarrierTarget('organisation', q.linkedOrganisationId, candidateId, bCtx)) ||
+        (q.convertedMatterId && !canMatter(candidateId, q.convertedMatterId)) ||
+        (q.linkedEnquiryId && !canEnquiry(candidateId, q.linkedEnquiryId))
+      ) {
+        ok = false;
+      } else {
+        for (const m of batch.mattersBySourceQuoteId.get(q.id) ?? []) {
+          if (!canMatter(candidateId, m.id)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    quoteCheckCache.set(cacheKey, ok);
+    return ok;
+  };
+
+  const canKeyDate = (candidateId: string, kdId: string): boolean => {
+    const cacheKey = `${candidateId}\0${kdId}`;
+    const hit = keyDateCheckCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const kd = batch.keyDateRefById.get(kdId);
+    const ok = kd
+      ? (!kd.matterId || canMatter(candidateId, kd.matterId)) &&
+        (!kd.enquiryId || canEnquiry(candidateId, kd.enquiryId))
+      : false;
+    keyDateCheckCache.set(cacheKey, ok);
+    return ok;
+  };
+
+  const canDocument = (candidateId: string, docId: string): boolean => {
+    const cacheKey = `${candidateId}\0${docId}`;
+    const hit = docCheckCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const bCtx = getCandidateBarrierCtx(candidateId);
+    const doc = batch.docRefById.get(docId);
+    let ok = true;
+    if (!doc || !canPersonAccessBarrierTarget('document', docId, candidateId, bCtx)) {
+      ok = false;
+    } else if (
+      (doc.primaryMatterId && !canMatter(candidateId, doc.primaryMatterId)) ||
+      (doc.primaryEnquiryId && !canEnquiry(candidateId, doc.primaryEnquiryId)) ||
+      (doc.primaryClientId &&
+        (!canPersonAccessBarrierTarget('person', doc.primaryClientId, candidateId, bCtx) ||
+          !canPersonAccessBarrierTarget('organisation', doc.primaryClientId, candidateId, bCtx))) ||
+      (doc.recipientPartyId &&
+        (!canPersonAccessBarrierTarget('person', doc.recipientPartyId, candidateId, bCtx) ||
+          !canPersonAccessBarrierTarget('organisation', doc.recipientPartyId, candidateId, bCtx)))
+    ) {
+      ok = false;
+    } else {
+      for (const link of doc.links) {
+        if (!link.entityId) continue;
+        if (link.entityType === 'matter' && !canMatter(candidateId, link.entityId)) {
+          ok = false;
+          break;
+        }
+        if (link.entityType === 'enquiry' && !canEnquiry(candidateId, link.entityId)) {
+          ok = false;
+          break;
+        }
+        if (
+          link.entityType === 'person' &&
+          !canPersonAccessBarrierTarget('person', link.entityId, candidateId, bCtx)
+        ) {
+          ok = false;
+          break;
+        }
+        if (
+          link.entityType === 'organisation' &&
+          !canPersonAccessBarrierTarget('organisation', link.entityId, candidateId, bCtx)
+        ) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    docCheckCache.set(cacheKey, ok);
+    return ok;
+  };
+
+  return (
+    directIds: ParsedTaskLinkedTargetIds,
+    itemTargetKeys: ReadonlySet<string>,
+    cleanCandidates: readonly string[],
+    rawCandidateTeamId: string | null,
+  ): SystemTaskAssignmentResolution => {
+    const itemActiveBarriers = batch.activeBarriers.filter((b) =>
+      b.targets.some((tgt) => itemTargetKeys.has(toBarrierTargetKey(tgt.targetType, tgt.targetId))),
+    );
+    const itemHasRestrictedLink = resolveSystemTaskItemHasRestrictedLink(
+      batch,
+      directIds,
+      itemActiveBarriers,
+    );
+
+    if (cleanCandidates.length === 0 && (!rawCandidateTeamId || !itemHasRestrictedLink)) {
+      return {
+        permittedPersonIds: [],
+        permittedTeamId: rawCandidateTeamId,
+        hasActiveBarrier: itemActiveBarriers.length > 0,
+        activeBarriers: itemActiveBarriers,
+      };
+    }
+
+    const canCandidateAccessAll = (candidateId: string): boolean => {
+      const bCtx = getCandidateBarrierCtx(candidateId);
+      for (const mId of directIds.matterIds) {
+        if (!canMatter(candidateId, mId)) return false;
+      }
+      for (const pId of directIds.personIds) {
+        if (!canPersonAccessBarrierTarget('person', pId, candidateId, bCtx)) return false;
+      }
+      for (const oId of directIds.organisationIds) {
+        if (!canPersonAccessBarrierTarget('organisation', oId, candidateId, bCtx)) return false;
+      }
+      for (const eId of directIds.enquiryIds) {
+        if (!canEnquiry(candidateId, eId)) return false;
+      }
+      for (const qId of directIds.quoteIds) {
+        if (!canQuote(candidateId, qId)) return false;
+      }
+      for (const dId of directIds.documentIds) {
+        if (!canDocument(candidateId, dId)) return false;
+      }
+      for (const kdId of directIds.keyDateIds) {
+        if (!canKeyDate(candidateId, kdId)) return false;
+      }
+      return true;
+    };
+
+    const permittedPersonIds: string[] = [];
+    const accessResultByPersonId = new Map<string, boolean>();
+    for (const cId of cleanCandidates) {
+      const ok = canCandidateAccessAll(cId);
+      accessResultByPersonId.set(cId, ok);
+      if (ok) permittedPersonIds.push(cId);
+    }
+
+    let permittedTeamId = rawCandidateTeamId;
+    if (permittedTeamId && itemHasRestrictedLink) {
+      const targetTeam = activeTeamById.get(permittedTeamId);
+      const candidateMembers = targetTeam
+        ? Array.from(new Set([...targetTeam.memberIds, ...targetTeam.leadIds]))
+        : [];
+      let hasPermittedTeamMember = false;
+      for (const mid of candidateMembers) {
+        const member = peopleById.get(mid);
+        if (
+          !member ||
+          !member.isEmployee ||
+          member.mergedIntoId ||
+          member.recordStatusId === 'record_status.archived' ||
+          isLeaverPerson(member)
+        ) {
+          continue;
+        }
+        const cached = accessResultByPersonId.get(mid);
+        const ok = cached !== undefined ? cached : canCandidateAccessAll(mid);
+        accessResultByPersonId.set(mid, ok);
+        if (ok) {
+          hasPermittedTeamMember = true;
+          break;
+        }
+      }
+      if (!hasPermittedTeamMember) {
+        permittedTeamId = null;
+      }
+    }
+
+    return {
+      permittedPersonIds,
+      permittedTeamId,
+      hasActiveBarrier: itemActiveBarriers.length > 0,
+      activeBarriers: itemActiveBarriers,
+    };
+  };
+}
+
+/**
+ * Batched R939 resolver for system task assignments (`sanitizeTasksForSystemWriteInPlace`,
+ * `sanitizeEnquiryContactTaskAssignments`, and `resolvePermittedSystemTaskAssignment`).
+ * Resolves barrier targets and active barriers once for the entire batch and evaluates every
+ * task/candidate/team purely in memory with fail-closed missing-entity and Draft semantics.
+ */
+export async function resolvePermittedSystemTaskAssignmentsBatch(
+  ctx: TenantContext,
+  params: {
+    readonly tx?: TenantSqlClient;
+    readonly items: readonly SystemTaskAssignmentBatchItem[];
+    readonly people: readonly Person[];
+    readonly teams: readonly Team[];
+    readonly rbacConfig: RbacConfiguration;
+    readonly knownMatters?: readonly Matter[];
+    readonly knownEnquiries?: readonly Enquiry[];
+    readonly knownQuotes?: readonly Quote[];
+    readonly knownKeyDates?: readonly KeyDate[];
+  },
+): Promise<SystemTaskAssignmentResolution[]> {
+  if (params.items.length === 0) {
+    return [];
+  }
+
+  const normalized = params.items.map((item) => ({
+    linkedRecords: item.linkedRecords,
+    linkedKeyDateId: item.linkedKeyDateId ?? null,
+    directIds: parseTaskLinkedTargetIds(item.linkedRecords, item.linkedKeyDateId),
+    cleanCandidates: Array.from(
+      new Set(
+        item.candidatePersonIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    ),
+    rawCandidateTeamId:
+      typeof item.candidateTeamId === 'string' && item.candidateTeamId.trim()
+        ? item.candidateTeamId.trim()
+        : null,
+  }));
+
+  const batch = await loadResolvedBarrierTargetsBatch(ctx, {
+    tx: params.tx,
+    tasks: normalized.map((n) => ({
+      linkedRecords: n.linkedRecords,
+      linkedKeyDateId: n.linkedKeyDateId,
+    })),
+    knownMatters: params.knownMatters,
+    knownEnquiries: params.knownEnquiries,
+    knownQuotes: params.knownQuotes,
+    knownKeyDates: params.knownKeyDates,
+  });
+
+  const evaluateItem = createSystemTaskBatchEvaluator(ctx, batch, {
+    people: params.people,
+    teams: params.teams,
+    rbacConfig: params.rbacConfig,
+  });
+
+  return normalized.map((item) => {
+    const itemTargetKeys = collectEffectiveTargetKeysForRecord(batch, {
+      task: {
+        linkedRecords: item.linkedRecords,
+        linkedKeyDateId: item.linkedKeyDateId,
+      },
+    });
+    return evaluateItem(
+      item.directIds,
+      itemTargetKeys,
+      item.cleanCandidates,
+      item.rawCandidateTeamId,
+    );
+  });
+}
+
 /**
  * Resolves which candidate assignees and team queue are permitted to access all records linked
  * to a system-created or system-reassigned task (`R935`). Never uses `includeRestricted: true`
@@ -4818,418 +5299,33 @@ export async function resolvePermittedSystemTaskAssignment(
     readonly knownQuotes?: readonly Quote[];
     readonly knownKeyDates?: readonly KeyDate[];
   },
-): Promise<{
-  readonly permittedPersonIds: readonly string[];
-  readonly permittedTeamId: string | null;
-  readonly hasActiveBarrier: boolean;
-  readonly activeBarriers: readonly InformationBarrierRecord[];
-}> {
-  const cleanCandidates = Array.from(
-    new Set(
-      params.candidatePersonIds
-        .map((id) => (typeof id === 'string' ? id.trim() : ''))
-        .filter(Boolean),
-    ),
-  );
-  const rawCandidateTeamId =
-    typeof params.candidateTeamId === 'string' && params.candidateTeamId.trim()
-      ? params.candidateTeamId.trim()
-      : null;
-
-  const matterById = new Map<string, Matter>(
-    (params.knownMatters ?? []).map((m) => [m.id, m] as const),
-  );
-  const knownEnquiryById = new Map<string, Enquiry>(
-    (params.knownEnquiries ?? []).map((e) => [e.id, e] as const),
-  );
-  const knownQuoteById = new Map<string, Quote>(
-    (params.knownQuotes ?? []).map((q) => [q.id, q] as const),
-  );
-  const knownKeyDateById = new Map<string, KeyDate>(
-    (params.knownKeyDates ?? []).map((kd) => [kd.id, kd] as const),
-  );
-
-  const matterIds = new Set<string>();
-  const enquiryIds = new Set<string>();
-  const quoteIds = new Set<string>();
-  const personIds = new Set<string>();
-  const organisationIds = new Set<string>();
-  const documentIds = new Set<string>();
-  const keyDateIds = new Set<string>();
-
-  for (const lr of params.linkedRecords) {
-    const rt = (lr as { recordType: string }).recordType;
-    const rid = typeof lr.recordId === 'string' ? lr.recordId.trim() : '';
-    if (!rid) continue;
-    if (rt === 'matter') matterIds.add(rid);
-    else if (rt === 'enquiry') enquiryIds.add(rid);
-    else if (rt === 'quote') quoteIds.add(rid);
-    else if (rt === 'person') personIds.add(rid);
-    else if (rt === 'organisation') organisationIds.add(rid);
-    else if (rt === 'document') documentIds.add(rid);
-    else if (rt === 'key_date') keyDateIds.add(rid);
-  }
-  if (typeof params.linkedKeyDateId === 'string' && params.linkedKeyDateId.trim()) {
-    keyDateIds.add(params.linkedKeyDateId.trim());
-  }
-
-  for (const kdId of keyDateIds) {
-    const kd = knownKeyDateById.get(kdId);
-    if (kd?.matterId) matterIds.add(kd.matterId);
-    if (kd?.enquiryId) enquiryIds.add(kd.enquiryId);
-  }
-  for (const qId of quoteIds) {
-    const q = knownQuoteById.get(qId);
-    if (q) {
-      if (q.convertedMatterId) matterIds.add(q.convertedMatterId);
-      if (q.linkedEnquiryId) enquiryIds.add(q.linkedEnquiryId);
-      if (q.linkedPersonId) personIds.add(q.linkedPersonId);
-      if (q.linkedOrganisationId) organisationIds.add(q.linkedOrganisationId);
-    }
-    for (const m of matterById.values()) {
-      if (m.sourceQuoteId === qId) matterIds.add(m.id);
-    }
-  }
-  for (const eId of enquiryIds) {
-    const e = knownEnquiryById.get(eId);
-    if (e) {
-      if (e.convertedMatterId) matterIds.add(e.convertedMatterId);
-      if (e.linkedPersonId) personIds.add(e.linkedPersonId);
-      if (e.referrerPersonId) personIds.add(e.referrerPersonId);
-      if (e.linkedOrganisationId) organisationIds.add(e.linkedOrganisationId);
-    }
-    for (const m of matterById.values()) {
-      if (m.sourceEnquiryId === eId) matterIds.add(m.id);
-    }
-  }
-
-  const missingMatterIds = Array.from(matterIds).filter((id) => !matterById.has(id));
-  const enqIdList = Array.from(enquiryIds);
-  const quoteIdList = Array.from(quoteIds);
-  if (missingMatterIds.length > 0 || enqIdList.length > 0 || quoteIdList.length > 0) {
-    const loadedMatters = await getMatterRepository().listMattersUnfilteredByIdsOrSources<Matter>(
-      ctx,
+): Promise<SystemTaskAssignmentResolution> {
+  const [res] = await resolvePermittedSystemTaskAssignmentsBatch(ctx, {
+    tx: params.tx,
+    items: [
       {
-        ...(missingMatterIds.length > 0 ? { ids: missingMatterIds } : {}),
-        ...(enqIdList.length > 0 ? { sourceEnquiryIds: enqIdList } : {}),
-        ...(quoteIdList.length > 0 ? { sourceQuoteIds: quoteIdList } : {}),
+        linkedRecords: params.linkedRecords,
+        linkedKeyDateId: params.linkedKeyDateId,
+        candidatePersonIds: params.candidatePersonIds,
+        candidateTeamId: params.candidateTeamId,
       },
-    );
-    for (const m of loadedMatters) {
-      if (!matterById.has(m.id)) matterById.set(m.id, m);
-      matterIds.add(m.id);
-    }
-  }
-  for (const mId of matterIds) {
-    const m = matterById.get(mId);
-    if (!m) continue;
-    if (m.clientId) {
-      personIds.add(m.clientId);
-      organisationIds.add(m.clientId);
-    }
-    for (const cid of m.additionalClientIds ?? []) {
-      if (cid) {
-        personIds.add(cid);
-        organisationIds.add(cid);
-      }
-    }
-  }
-
-  const cleanMatterIds = Array.from(matterIds);
-  const cleanPersonIds = Array.from(personIds);
-  const cleanOrgIds = Array.from(organisationIds);
-  const cleanDocIds = Array.from(documentIds);
-  const barrierRepo = getInformationBarrierRepository();
-  const activeBarriers =
-    cleanMatterIds.length > 0 ||
-    cleanPersonIds.length > 0 ||
-    cleanOrgIds.length > 0 ||
-    cleanDocIds.length > 0
-      ? params.tx
-        ? await barrierRepo.listActiveBarriersForTargetsInTx(params.tx, ctx, {
-            matterIds: cleanMatterIds,
-            personIds: cleanPersonIds,
-            organisationIds: cleanOrgIds,
-            documentIds: cleanDocIds,
-          })
-        : await barrierRepo.listActiveBarriersForTargets(ctx, {
-            matterIds: cleanMatterIds,
-            personIds: cleanPersonIds,
-            organisationIds: cleanOrgIds,
-            documentIds: cleanDocIds,
-          })
-      : [];
-
-  const hasRestrictedLink =
-    activeBarriers.length > 0 ||
-    documentIds.size > 0 ||
-    cleanMatterIds.some((mId) => {
-      const m = matterById.get(mId);
-      return (
-        !m ||
-        Boolean(m.isStaffMatter) ||
-        Boolean(m.hasEthicalWall) ||
-        (Array.isArray(m.restrictedAccessUserIds) && m.restrictedAccessUserIds.length > 0)
-      );
-    }) ||
-    enqIdList.some((eId) => {
-      const e = knownEnquiryById.get(eId);
-      return !e || e.status === 'Draft';
-    }) ||
-    quoteIdList.some((qId) => !knownQuoteById.has(qId)) ||
-    Array.from(keyDateIds).some((kdId) => !knownKeyDateById.has(kdId));
-
-  if (cleanCandidates.length === 0 && (!rawCandidateTeamId || !hasRestrictedLink)) {
-    return {
+    ],
+    people: params.people,
+    teams: params.teams,
+    rbacConfig: params.rbacConfig,
+    knownMatters: params.knownMatters,
+    knownEnquiries: params.knownEnquiries,
+    knownQuotes: params.knownQuotes,
+    knownKeyDates: params.knownKeyDates,
+  });
+  return (
+    res ?? {
       permittedPersonIds: [],
-      permittedTeamId: rawCandidateTeamId,
-      hasActiveBarrier: activeBarriers.length > 0,
-      activeBarriers,
-    };
-  }
-
-  const getCandidateBarrierCtx = buildPerPersonBarrierContextLookup(
-    ctx.tenantId,
-    activeBarriers,
-    cleanMatterIds,
-    {
-      personIds: cleanPersonIds,
-      organisationIds: cleanOrgIds,
-      documentIds: cleanDocIds,
-    },
+      permittedTeamId: null,
+      hasActiveBarrier: false,
+      activeBarriers: [],
+    }
   );
-  const peopleById = new Map(params.people.map((p) => [p.id, p] as const));
-  const intakeRepo = getIntakeQuoteRepository();
-  const docRepo = new TenantDocumentRepository();
-  const keyDateRepo = getKeyDateRepository();
-
-  const linkedMatterIds = new Set<string>();
-  const linkedPersonIds = new Set<string>();
-  const linkedOrgIds = new Set<string>();
-  const linkedDocIds = new Set<string>();
-  const linkedKnownEnqs: Enquiry[] = [];
-  const linkedUnknownEnqIds: string[] = [];
-  const linkedKnownQuotes: Quote[] = [];
-  const linkedUnknownQuoteIds: string[] = [];
-  const linkedKnownKds: KeyDate[] = [];
-  const linkedUnknownKdIds: string[] = [];
-
-  for (const lr of params.linkedRecords) {
-    const rt = (lr as { recordType: string }).recordType;
-    const rid = typeof lr.recordId === 'string' ? lr.recordId.trim() : '';
-    if (!rid) continue;
-    if (rt === 'matter') linkedMatterIds.add(rid);
-    else if (rt === 'person') linkedPersonIds.add(rid);
-    else if (rt === 'organisation') linkedOrgIds.add(rid);
-    else if (rt === 'document') linkedDocIds.add(rid);
-    else if (rt === 'enquiry') {
-      const ke = knownEnquiryById.get(rid);
-      if (ke) linkedKnownEnqs.push(ke);
-      else linkedUnknownEnqIds.push(rid);
-    } else if (rt === 'quote') {
-      const kq = knownQuoteById.get(rid);
-      if (kq) linkedKnownQuotes.push(kq);
-      else linkedUnknownQuoteIds.push(rid);
-    } else if (rt === 'key_date') {
-      const kkd = knownKeyDateById.get(rid);
-      if (kkd) linkedKnownKds.push(kkd);
-      else linkedUnknownKdIds.push(rid);
-    }
-  }
-  if (typeof params.linkedKeyDateId === 'string' && params.linkedKeyDateId.trim()) {
-    const kId = params.linkedKeyDateId.trim();
-    const kkd = knownKeyDateById.get(kId);
-    if (kkd) {
-      if (!linkedKnownKds.some((x) => x.id === kId)) linkedKnownKds.push(kkd);
-    } else if (!linkedUnknownKdIds.includes(kId)) {
-      linkedUnknownKdIds.push(kId);
-    }
-  }
-
-  const canCandidateAccessAll = async (candidateId: string): Promise<boolean> => {
-    const candidate = peopleById.get(candidateId) ?? null;
-    const bCtx = getCandidateBarrierCtx(candidateId);
-    const hasRestrictedMatterAccess = candidate
-      ? hasPersonPermission(candidate, 'matter:restricted:access', {
-          allPeople: params.people,
-          teams: params.teams,
-          config: { rbac: params.rbacConfig },
-          tenantId: ctx.tenantId,
-        })
-      : false;
-    const canMatter = (m: Matter): boolean =>
-      canPersonAccessMatter(
-        m,
-        candidateId,
-        candidate,
-        {
-          allPeople: params.people,
-          teams: params.teams,
-          config: { rbac: params.rbacConfig },
-          tenantId: ctx.tenantId,
-        },
-        bCtx,
-      );
-    const canKnownEnquiry = async (e: Enquiry): Promise<boolean> => {
-      if (e.status === 'Draft' && e.createdById !== candidateId && e.takenById !== candidateId) {
-        return false;
-      }
-      if (e.linkedPersonId && !canPersonAccessBarrierTarget('person', e.linkedPersonId, candidateId, bCtx)) {
-        return false;
-      }
-      if (e.referrerPersonId && !canPersonAccessBarrierTarget('person', e.referrerPersonId, candidateId, bCtx)) {
-        return false;
-      }
-      if (e.linkedOrganisationId && !canPersonAccessBarrierTarget('organisation', e.linkedOrganisationId, candidateId, bCtx)) {
-        return false;
-      }
-      if (e.convertedMatterId) {
-        const cm = matterById.get(e.convertedMatterId);
-        if (!cm || !canMatter(cm)) return false;
-      }
-      for (const m of matterById.values()) {
-        if (m.sourceEnquiryId === e.id && !canMatter(m)) return false;
-      }
-      return true;
-    };
-
-    for (const mId of linkedMatterIds) {
-      const m = matterById.get(mId);
-      if (!m || !canMatter(m)) return false;
-    }
-    for (const pId of linkedPersonIds) {
-      if (!canPersonAccessBarrierTarget('person', pId, candidateId, bCtx)) return false;
-    }
-    for (const oId of linkedOrgIds) {
-      if (!canPersonAccessBarrierTarget('organisation', oId, candidateId, bCtx)) return false;
-    }
-    for (const ke of linkedKnownEnqs) {
-      if (!(await canKnownEnquiry(ke))) return false;
-    }
-    if (linkedUnknownEnqIds.length > 0) {
-      const visEnqs = await intakeRepo.listEnquiriesByIds(ctx, linkedUnknownEnqIds, {
-        viewerId: candidateId,
-        hasRestrictedMatterAccess,
-      });
-      if (visEnqs.length !== linkedUnknownEnqIds.length) return false;
-    }
-    for (const kq of linkedKnownQuotes) {
-      if (kq.linkedPersonId && !canPersonAccessBarrierTarget('person', kq.linkedPersonId, candidateId, bCtx)) {
-        return false;
-      }
-      if (kq.linkedOrganisationId && !canPersonAccessBarrierTarget('organisation', kq.linkedOrganisationId, candidateId, bCtx)) {
-        return false;
-      }
-      if (kq.convertedMatterId) {
-        const cm = matterById.get(kq.convertedMatterId);
-        if (!cm || !canMatter(cm)) return false;
-      }
-      for (const m of matterById.values()) {
-        if (m.sourceQuoteId === kq.id && !canMatter(m)) return false;
-      }
-      if (kq.linkedEnquiryId) {
-        const le = knownEnquiryById.get(kq.linkedEnquiryId);
-        if (le) {
-          if (!(await canKnownEnquiry(le))) return false;
-        } else {
-          const visLe = await intakeRepo.listEnquiriesByIds(ctx, [kq.linkedEnquiryId], {
-            viewerId: candidateId,
-            hasRestrictedMatterAccess,
-          });
-          if (visLe.length === 0) return false;
-        }
-      }
-    }
-    if (linkedUnknownQuoteIds.length > 0) {
-      const visQuotes = await intakeRepo.listQuotesByIds(ctx, linkedUnknownQuoteIds, {
-        viewerId: candidateId,
-        hasRestrictedMatterAccess,
-      });
-      if (visQuotes.length !== linkedUnknownQuoteIds.length) return false;
-    }
-    const docList = Array.from(linkedDocIds);
-    if (docList.length > 0) {
-      for (const dId of docList) {
-        if (!canPersonAccessBarrierTarget('document', dId, candidateId, bCtx)) return false;
-      }
-      const visDocs = await docRepo.listDocumentsByIds(ctx, docList, {
-        viewerId: candidateId,
-        hasRestrictedMatterAccess,
-      });
-      if (visDocs.length !== docList.length) return false;
-    }
-    for (const kkd of linkedKnownKds) {
-      if (kkd.matterId) {
-        const km = matterById.get(kkd.matterId);
-        if (!km || !canMatter(km)) return false;
-      }
-      if (kkd.enquiryId) {
-        const ke = knownEnquiryById.get(kkd.enquiryId);
-        if (ke) {
-          if (!(await canKnownEnquiry(ke))) return false;
-        } else {
-          const visKe = await intakeRepo.listEnquiriesByIds(ctx, [kkd.enquiryId], {
-            viewerId: candidateId,
-            hasRestrictedMatterAccess,
-          });
-          if (visKe.length === 0) return false;
-        }
-      }
-    }
-    for (const kdId of linkedUnknownKdIds) {
-      const kd = await keyDateRepo.getKeyDateById(ctx, kdId, candidateId, {
-        hasRestrictedMatterAccess,
-      });
-      if (!kd) return false;
-    }
-    return true;
-  };
-
-  const permittedPersonIds: string[] = [];
-  const accessResultByPersonId = new Map<string, boolean>();
-  for (const cId of cleanCandidates) {
-    const ok = await canCandidateAccessAll(cId);
-    accessResultByPersonId.set(cId, ok);
-    if (ok) permittedPersonIds.push(cId);
-  }
-
-  let permittedTeamId = rawCandidateTeamId;
-  if (permittedTeamId && hasRestrictedLink) {
-    const targetTeam = params.teams.find((tm) => tm.id === permittedTeamId && tm.active);
-    const candidateMembers = targetTeam
-      ? Array.from(new Set([...targetTeam.memberIds, ...targetTeam.leadIds]))
-      : [];
-    let hasPermittedTeamMember = false;
-    for (const mid of candidateMembers) {
-      const member = peopleById.get(mid);
-      if (
-        !member ||
-        !member.isEmployee ||
-        member.mergedIntoId ||
-        member.recordStatusId === 'record_status.archived' ||
-        isLeaverPerson(member)
-      ) {
-        continue;
-      }
-      const cached = accessResultByPersonId.get(mid);
-      const ok = cached !== undefined ? cached : await canCandidateAccessAll(mid);
-      accessResultByPersonId.set(mid, ok);
-      if (ok) {
-        hasPermittedTeamMember = true;
-        break;
-      }
-    }
-    if (!hasPermittedTeamMember) {
-      permittedTeamId = null;
-    }
-  }
-
-  return {
-    permittedPersonIds,
-    permittedTeamId,
-    hasActiveBarrier: activeBarriers.length > 0,
-    activeBarriers,
-  };
 }
 
 /**
@@ -5351,7 +5447,7 @@ export async function sanitizeTasksForSystemWriteInPlace(
       : loadEffectiveTenantRbacConfig(ctx, undefined, opts?.tenantConfig),
   ]);
 
-  for (const t of openTasksNeedingCheck) {
+  const batchItems: SystemTaskAssignmentBatchItem[] = openTasksNeedingCheck.map((t) => {
     const candidateIds: string[] = [];
     if (t.assignedPersonId) candidateIds.push(t.assignedPersonId);
     if (Array.isArray(t.assignedPersonIds)) {
@@ -5359,20 +5455,29 @@ export async function sanitizeTasksForSystemWriteInPlace(
         if (id && !candidateIds.includes(id)) candidateIds.push(id);
       }
     }
-    const res = await resolvePermittedSystemTaskAssignment(ctx, {
-      tx: opts?.tx,
+    return {
       linkedRecords: t.linkedRecords,
       linkedKeyDateId: t.linkedKeyDateId,
       candidatePersonIds: candidateIds,
       candidateTeamId: t.assignedTeamId ?? null,
-      people,
-      teams,
-      rbacConfig,
-      knownMatters: opts?.knownMatters,
-      knownEnquiries: opts?.knownEnquiries,
-      knownQuotes: opts?.knownQuotes,
-      knownKeyDates: opts?.knownKeyDates,
-    });
+    };
+  });
+
+  const resolutions = await resolvePermittedSystemTaskAssignmentsBatch(ctx, {
+    tx: opts?.tx,
+    items: batchItems,
+    people,
+    teams,
+    rbacConfig,
+    knownMatters: opts?.knownMatters,
+    knownEnquiries: opts?.knownEnquiries,
+    knownQuotes: opts?.knownQuotes,
+    knownKeyDates: opts?.knownKeyDates,
+  });
+
+  openTasksNeedingCheck.forEach((t, index) => {
+    const res = resolutions[index];
+    if (!res) return;
     if (t.assignedPersonId) {
       t.assignedPersonId = res.permittedPersonIds.includes(t.assignedPersonId)
         ? t.assignedPersonId
@@ -5384,7 +5489,7 @@ export async function sanitizeTasksForSystemWriteInPlace(
     if (t.assignedTeamId) {
       t.assignedTeamId = res.permittedTeamId;
     }
-  }
+  });
 }
 
 /**
@@ -5671,24 +5776,30 @@ export async function sanitizeEnquiryContactTaskAssignments(
         Boolean(params.callBackTaskTypeId && t.taskTypeId === params.callBackTaskTypeId));
     return isLinked && isContactTask;
   });
-  for (const t of openContactTasks) {
-    const res = await sanitizeSystemTaskAssignment(ctx, {
-      tx: params.tx,
+  if (openContactTasks.length === 0) {
+    return { openContactTasks, sanitizedContactAssignments };
+  }
+  const resolutions = await resolvePermittedSystemTaskAssignmentsBatch(ctx, {
+    tx: params.tx,
+    items: openContactTasks.map((t) => ({
       linkedRecords: t.linkedRecords,
       linkedKeyDateId: t.linkedKeyDateId,
       candidatePersonIds: [params.assignedToId],
       candidateTeamId: params.assignedTeamId ?? t.assignedTeamId ?? null,
-      people: params.people,
-      teams: params.teams,
-      rbacConfig: params.rbacConfig,
-      knownMatters: params.matters,
-      knownEnquiries: [params.enquiry],
-    });
+    })),
+    people: params.people,
+    teams: params.teams,
+    rbacConfig: params.rbacConfig,
+    knownMatters: params.matters,
+    knownEnquiries: [params.enquiry],
+  });
+  openContactTasks.forEach((t, index) => {
+    const res = resolutions[index];
     sanitizedContactAssignments.set(t.id, {
-      assignedPersonId: res.assignedPersonId,
-      assignedTeamId: res.assignedTeamId,
+      assignedPersonId: res?.permittedPersonIds[0] ?? null,
+      assignedTeamId: res?.permittedTeamId ?? null,
     });
-  }
+  });
   return { openContactTasks, sanitizedContactAssignments };
 }
 

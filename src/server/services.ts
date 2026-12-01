@@ -27550,6 +27550,16 @@ export async function executeKeyDateRemindersForTenant(
       );
       const reminderStatesSnapshot =
         await keyDateRepo.listAllReminderStatesUnfilteredForScheduler(ctx);
+      const keyDateEnquiryIds = Array.from(
+        new Set(keyDatesSnapshot.map((kd) => kd.enquiryId).filter((id): id is string => Boolean(id?.trim()))),
+      );
+      const keyDateEnquiries = keyDateEnquiryIds.length > 0
+        ? await intakeRepo.listEnquiriesByIds<Enquiry>(ctx, keyDateEnquiryIds, {
+            // Reason: key-date reminder scheduler preloads referenced enquiries once in a batch for barrier sanitization and calendar-sync alerts.
+            includeRestricted: true,
+          })
+        : [];
+      const keyDateEnquiryById = new Map(keyDateEnquiries.map((e) => [e.id, e] as const));
 
       const [
         people,
@@ -27648,11 +27658,7 @@ export async function executeKeyDateRemindersForTenant(
         if (cs.state !== 'failed') continue;
         const failedKd = snapshotKdById.get(cs.keyDateId);
         if (!failedKd || !isMatterVisibleToRunContext(failedKd.matterId)) continue;
-        const failedEnquiry = failedKd.enquiryId
-          ? ((await intakeRepo.getEnquiryById<Enquiry>(ctx, failedKd.enquiryId, {
-              includeRestricted: true,
-            })) ?? null)
-          : null;
+        const failedEnquiry = failedKd.enquiryId ? (keyDateEnquiryById.get(failedKd.enquiryId) ?? null) : null;
         failedSyncItems.push({
           keyDate: failedKd,
           matter: failedKd.matterId ? (matterById.get(failedKd.matterId) ?? null) : null,
@@ -27915,7 +27921,7 @@ export async function executeKeyDateRemindersForTenant(
               tasksToDeleteIds: deletedTaskIds,
               notificationsToUpsert: createdNotifications,
               auditEntries: stagedAudit,
-              sanitizerContext: { people, teams, rbacConfig, tenantConfig, knownMatters: matters, knownKeyDates: candidateKeyDates },
+              sanitizerContext: { people, teams, rbacConfig, tenantConfig, knownMatters: matters, knownEnquiries: keyDateEnquiries, knownKeyDates: candidateKeyDates },
             });
           }
 

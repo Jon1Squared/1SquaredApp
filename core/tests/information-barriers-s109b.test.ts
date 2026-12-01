@@ -19,6 +19,7 @@ import {
   SharePointDocumentStoreProvider,
   TenantDocumentRepository,
   TenantInformationBarrierRepository,
+  TenantMatterRepository,
   TenantIntakeQuoteRepository,
   TenantOutboxRepository,
   canAccessMatter,
@@ -95,6 +96,7 @@ import {
   liftInformationBarrierRecord,
   listAuditEntriesForRecord,
   notifyUnassignedLeaverBarrierReviews,
+  sanitizeTasksForSystemWriteInPlace,
   updateInformationBarrierRecord,
   type BarrierTargetSearchItem,
   type InformationBarrierView,
@@ -8051,6 +8053,333 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     } finally {
       inTxSpy.mockRestore();
       nonTxSpy.mockRestore();
+    }
+  });
+
+  it('R939: sanitizeTasksForSystemWriteInPlace batches 10 tasks into a single barrier lookup', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const seed = loadCommittedSeedStore();
+    const partyRepo = getPartyRepository();
+    const iqRepo = getIntakeQuoteRepository();
+    const docRepo = new TenantDocumentRepository();
+    const matterRepo = getMatterRepository();
+    const kdRepo = getKeyDateRepository();
+    const hrRepo = getHrAndRbacRepository();
+    const taskRepo = getTaskWorkflowRepository();
+
+    let blockedPersonClientId = '';
+    let blockedOrgClientId = '';
+    let blockedEnqId = '';
+    let draftEnqId = '';
+    const unbarredMatterId = 'M-R939-UNBARRED';
+    const blockedQuoteId = 'QTE-R939-BLOCKED';
+    const blockedDocId = 'DOC-R939-BLOCKED';
+    const barrieredKdId = 'KD-R939-BARRIERED';
+    const blockedOnlyTeamId = 'TM-R939-BLOCKED';
+    const allowedTeamId = 'TM-R939-ALLOWED';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const teamTemplate = structuredClone(seed.teams[0]!);
+        await hrRepo.putTeam(ctx3, {
+          ...teamTemplate,
+          id: blockedOnlyTeamId,
+          name: 'R939 Blocked Only Team',
+          memberIds: ['P-000002'],
+          leadIds: [],
+          active: true,
+        });
+        await hrRepo.putTeam(ctx3, {
+          ...teamTemplate,
+          id: allowedTeamId,
+          name: 'R939 Allowed Team',
+          memberIds: ['P-000001', 'P-000002'],
+          leadIds: [],
+          active: true,
+        });
+
+        const bpRes = await savePersonAction({ firstName: 'R939', surname: 'BlockedPerson' }, {});
+        expect(isActionDenied(bpRes)).toBe(false);
+        blockedPersonClientId = (bpRes as { person: Person }).person.id;
+
+        const boRes = await saveOrganisationAction({ legalName: 'R939 Blocked Org Ltd' }, {});
+        expect(isActionDenied(boRes)).toBe(false);
+        blockedOrgClientId = (boRes as { organisation: Organisation }).organisation.id;
+
+        const cleanOrgRes = await saveOrganisationAction({ legalName: 'R939 Open Client Org Ltd' }, {});
+        expect(isActionDenied(cleanOrgRes)).toBe(false);
+        const cleanOrgId = (cleanOrgRes as { organisation: Organisation }).organisation.id;
+
+        await matterRepo.putMatter(
+          ctx3,
+          makeMinimalMatter({
+            id: unbarredMatterId,
+            matterNumber: 'NLF-R939-OPEN',
+            title: 'R939 Unbarred Matter',
+            clientId: cleanOrgId,
+            responsiblePartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+          }),
+          { expectedRowVersion: null },
+        );
+
+        const blockedEnqRes = await saveEnquiryRecord(
+          {
+            takenById: 'P-000003',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R939',
+            lastName: 'BlockedEnqContact',
+            callingOnBehalfOf: 'R939 Blocked Org Ltd',
+            email: 'r939-blocked-enq@example.invalid',
+            phone: '029 2018 9390',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R939 Barriered Enquiry',
+            notes: 'Protected enquiry for R939 batch check',
+            linkedOrganisationId: blockedOrgClientId,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        );
+        expect(blockedEnqRes.errors).toBeUndefined();
+        blockedEnqId = blockedEnqRes.enquiry!.id;
+
+        const draftEnqRes = await saveEnquiryRecord(
+          {
+            takenById: 'P-000003',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R939',
+            lastName: 'DraftEnqContact',
+            callingOnBehalfOf: 'R939 Open Client Org Ltd',
+            email: 'r939-draft-enq@example.invalid',
+            phone: '029 2018 9391',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R939 Draft Enquiry',
+            notes: 'Draft enquiry for R939 batch check',
+            linkedOrganisationId: cleanOrgId,
+            status: 'Draft',
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        );
+        expect(draftEnqRes.errors).toBeUndefined();
+        draftEnqId = draftEnqRes.enquiry!.id;
+        if (draftEnqRes.enquiry!.status !== 'Draft') {
+          await iqRepo.putEnquiry(ctx3, {
+            ...draftEnqRes.enquiry!,
+            status: 'Draft',
+            createdById: 'P-000003',
+            takenById: 'P-000003',
+          });
+        }
+
+        const quoteTemplate = structuredClone(seed.quotes[0]!);
+        await iqRepo.putQuote(ctx3, {
+          ...quoteTemplate,
+          id: blockedQuoteId,
+          reference: blockedQuoteId,
+          status: 'Sent',
+          linkedPersonId: null,
+          linkedOrganisationId: blockedOrgClientId,
+          linkedEnquiryId: null,
+          convertedMatterId: null,
+        });
+
+        await docRepo.putDocument(ctx3, {
+          id: blockedDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-R939',
+          templateVersionId: 'TPLV-R939',
+          templateVersionNumber: 1,
+          title: 'R939 Client-Cascading Document',
+          fileName: 'r939-doc.docx',
+          documentType: 'letter',
+          templateName: 'TPL-R939',
+          outputFormat: 'docx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 64,
+          fileSha256: 'hash-r939-doc',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/r939-doc.docx',
+          primaryClientId: blockedOrgClientId,
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-11-30T10:00:00.000Z',
+          isDeleted: false,
+        });
+
+        const r939Kd = makeSampleKeyDate({
+          id: barrieredKdId,
+          matterId: 'M-000013',
+          enquiryId: undefined,
+          title: 'R939 Barriered Matter Key Date',
+        });
+        await kdRepo.putKeyDate(ctx3, r939Kd, { expectedVersion: null });
+
+        const bRes = await createInformationBarrierAction({
+          name: 'R939 Batch Sanitizer Barrier',
+          reason: 'Verify 10-task system write batching',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'matter', targetId: 'M-000013' },
+            { targetType: 'person', targetId: blockedPersonClientId },
+            { targetType: 'organisation', targetId: blockedOrgClientId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+          ],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['partner', 'risk_compliance', 'fee_earner', 'managing_partner'], mfaVerified: true },
+    );
+
+    const baseTask = structuredClone(seed.tasks[0]!);
+    const makeBatchTask = (
+      idx: number,
+      patch: Partial<Task> & Pick<Task, 'linkedRecords'>,
+    ): Task => ({
+      ...structuredClone(baseTask),
+      id: `T-R939-${idx}`,
+      title: `R939 Batch Task ${idx}`,
+      status: 'To do',
+      linkedKeyDateId: null,
+      ...patch,
+    });
+
+    const tenTasks: Task[] = [
+      makeBatchTask(1, {
+        linkedRecords: [{ recordType: 'matter', recordId: 'M-000013' }],
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002', 'P-000001'],
+        assignedTeamId: blockedOnlyTeamId,
+      }),
+      makeBatchTask(2, {
+        linkedRecords: [{ recordType: 'matter', recordId: 'M-000013' }],
+        assignedPersonId: 'P-000001',
+        assignedPersonIds: ['P-000001'],
+        assignedTeamId: allowedTeamId,
+      }),
+      makeBatchTask(3, {
+        linkedRecords: [{ recordType: 'person', recordId: blockedPersonClientId }],
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002'],
+        assignedTeamId: null,
+      }),
+      makeBatchTask(4, {
+        linkedRecords: [{ recordType: 'organisation', recordId: blockedOrgClientId }],
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002'],
+        assignedTeamId: null,
+      }),
+      makeBatchTask(5, {
+        linkedRecords: [{ recordType: 'document' as never, recordId: blockedDocId }],
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002', 'P-000001'],
+        assignedTeamId: blockedOnlyTeamId,
+      }),
+      makeBatchTask(6, {
+        linkedRecords: [{ recordType: 'enquiry', recordId: blockedEnqId }],
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002'],
+        assignedTeamId: null,
+      }),
+      makeBatchTask(7, {
+        linkedRecords: [{ recordType: 'enquiry', recordId: draftEnqId }],
+        assignedPersonId: 'P-000001',
+        assignedPersonIds: ['P-000001', 'P-000003'],
+        assignedTeamId: null,
+      }),
+      makeBatchTask(8, {
+        linkedRecords: [{ recordType: 'quote', recordId: blockedQuoteId }],
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002', 'P-000001'],
+        assignedTeamId: allowedTeamId,
+      }),
+      makeBatchTask(9, {
+        linkedRecords: [],
+        linkedKeyDateId: barrieredKdId,
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002'],
+        assignedTeamId: null,
+      }),
+      makeBatchTask(10, {
+        linkedRecords: [{ recordType: 'matter', recordId: unbarredMatterId }],
+        assignedPersonId: 'P-000002',
+        assignedPersonIds: ['P-000002'],
+        assignedTeamId: blockedOnlyTeamId,
+      }),
+    ];
+
+    // Warm party lookup before starting spies
+    await partyRepo.getPersonById<Person>(ctx3, 'P-000001');
+
+    const inTxSpy = vi.spyOn(
+      TenantInformationBarrierRepository.prototype,
+      'listActiveBarriersForTargetsInTx',
+    );
+    const nonTxSpy = vi.spyOn(
+      TenantInformationBarrierRepository.prototype,
+      'listActiveBarriersForTargets',
+    );
+    const mattersSpy = vi.spyOn(
+      TenantMatterRepository.prototype,
+      'listMattersUnfilteredByIdsOrSources',
+    );
+
+    try {
+      await taskRepo.withTenantTransaction(ctx3, async (tx) => {
+        await sanitizeTasksForSystemWriteInPlace(ctx3, tenTasks, { tx });
+      });
+
+      expect(inTxSpy).toHaveBeenCalledTimes(1);
+      expect(nonTxSpy).toHaveBeenCalledTimes(0);
+      expect(mattersSpy.mock.calls.length).toBeLessThanOrEqual(1);
+
+      expect(tenTasks[0]!.assignedPersonId).toBe('P-000001');
+      expect(tenTasks[0]!.assignedPersonIds).toEqual(['P-000001']);
+      expect(tenTasks[0]!.assignedTeamId).toBeNull();
+
+      expect(tenTasks[1]!.assignedPersonId).toBe('P-000001');
+      expect(tenTasks[1]!.assignedPersonIds).toEqual(['P-000001']);
+      expect(tenTasks[1]!.assignedTeamId).toBe(allowedTeamId);
+
+      expect(tenTasks[2]!.assignedPersonId).toBeNull();
+      expect(tenTasks[2]!.assignedPersonIds).toEqual([]);
+
+      expect(tenTasks[3]!.assignedPersonId).toBeNull();
+      expect(tenTasks[3]!.assignedPersonIds).toEqual([]);
+
+      expect(tenTasks[4]!.assignedPersonId).toBe('P-000001');
+      expect(tenTasks[4]!.assignedPersonIds).toEqual(['P-000001']);
+      expect(tenTasks[4]!.assignedTeamId).toBeNull();
+
+      expect(tenTasks[5]!.assignedPersonId).toBeNull();
+      expect(tenTasks[5]!.assignedPersonIds).toEqual([]);
+
+      expect(tenTasks[6]!.assignedPersonId).toBe('P-000003');
+      expect(tenTasks[6]!.assignedPersonIds).toEqual(['P-000003']);
+
+      expect(tenTasks[7]!.assignedPersonId).toBe('P-000001');
+      expect(tenTasks[7]!.assignedPersonIds).toEqual(['P-000001']);
+      expect(tenTasks[7]!.assignedTeamId).toBe(allowedTeamId);
+
+      expect(tenTasks[8]!.assignedPersonId).toBeNull();
+      expect(tenTasks[8]!.assignedPersonIds).toEqual([]);
+
+      expect(tenTasks[9]!.assignedPersonId).toBe('P-000002');
+      expect(tenTasks[9]!.assignedPersonIds).toEqual(['P-000002']);
+      expect(tenTasks[9]!.assignedTeamId).toBe(blockedOnlyTeamId);
+    } finally {
+      inTxSpy.mockRestore();
+      nonTxSpy.mockRestore();
+      mattersSpy.mockRestore();
     }
   });
 });
