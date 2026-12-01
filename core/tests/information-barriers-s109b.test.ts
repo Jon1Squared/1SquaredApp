@@ -61,6 +61,7 @@ import {
   getKeyDateRepository,
   getMatterRepository,
   getPartyRepository,
+  getPmsRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
@@ -4644,6 +4645,116 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       setTestEntraSessionOverride(undefined);
       getSpy.mockRestore();
       batchSpy.mockRestore();
+    }
+  });
+
+  it('pms_rollups_hide_barriered_client_without_client_pms_link', async () => {
+    const { getFirmFinance } = await import('@/server/financeServices');
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const ctx = testTenantCtx('P-000001');
+    const pmsRepo = getPmsRepository();
+    const partyRepo = getPartyRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    try {
+      const baselineFirm = await getFirmFinance('P-000001');
+      expect(isActionDenied(baselineFirm)).toBe(false);
+      if (isActionDenied(baselineFirm)) return;
+
+      const bayBaseline = baselineFirm.allClientFins.find((c) => c.client_code === 'BAY001');
+      const briBaseline = baselineFirm.allClientFins.find((c) => c.client_code === 'BRI001');
+      const priBaseline = baselineFirm.allClientFins.find((c) => c.client_code === 'PRI001');
+      expect(bayBaseline).toBeDefined();
+      expect(briBaseline).toBeDefined();
+      expect(priBaseline).toBeDefined();
+
+      // Remove ALL PMS links for BAY001 (client + matter) so ONLY organisations.legal_name /
+      // company_number connects O-000004 to pms_clients.BAY001.
+      const allLinks = await pmsRepo.listPmsLinks<import('@/domain/types').PmsLink>(ctx);
+      for (const link of allLinks) {
+        if (
+          (link.entityType === 'organisation' && link.onesquaredId === 'O-000004') ||
+          (link.entityType === 'matter' && link.pmsCode.startsWith('BAY001-')) ||
+          (link.entityType === 'organisation' && link.onesquaredId === 'O-000003') ||
+          (link.entityType === 'person' && link.onesquaredId === 'P-000015')
+        ) {
+          await pmsRepo.deletePmsLinkById(testDataResetContext(), link.id);
+        }
+      }
+
+      // Also verify the people name SQL filter (concat_ws(' ', first_name, surname) = client_name)
+      // against an unlinked PMS client row with zero pms_links.
+      const sjoClient = baselineFirm.allClientFins.find((c) => c.client_code === 'SJO001');
+      expect(sjoClient).toBeDefined();
+      for (const link of allLinks) {
+        if (
+          (link.entityType === 'person' && link.onesquaredId === 'P-000037') ||
+          (link.entityType === 'matter' && link.pmsCode.startsWith('SJO001-'))
+        ) {
+          await pmsRepo.deletePmsLinkById(testDataResetContext(), link.id);
+        }
+      }
+      const [sjoFirst, ...sjoRest] = (sjoClient?.client_name ?? 'Sian Jones').trim().split(/\s+/);
+      const syntheticMatchPerson = makeClientPerson({
+        id: 'PER-SUG3-PMS',
+        firstName: sjoFirst ?? 'Sian',
+        surname: sjoRest.join(' ') || 'Jones',
+        email: 'sug3-pms-match@example.invalid',
+      });
+      await partyRepo.putPerson(ctx, syntheticMatchPerson);
+
+      // Barrier O-000004 (no pms_links at all -> org name/company match),
+      // O-000003 (no client pms_link -> linked matter clientBarrierHiddenMatterCodes),
+      // P-000015 (no client pms_link -> linked matter clientBarrierHiddenMatterCodes),
+      // PER-SUG3-PMS (no pms_links at all -> person full-name match),
+      // allowing only P-000001 while denying P-000009 (finance:view).
+      for (const def of [
+        { targetType: 'organisation' as const, targetId: 'O-000004', name: 'Bay Barrier' },
+        { targetType: 'organisation' as const, targetId: 'O-000003', name: 'Brightwater Barrier' },
+        { targetType: 'person' as const, targetId: 'P-000015', name: 'Price Barrier' },
+        { targetType: 'person' as const, targetId: 'PER-SUG3-PMS', name: 'SJO Name Match Barrier' },
+      ]) {
+        await barrierRepo.withTenantTransaction(ctx, (tx) =>
+          barrierRepo.createBarrierInTx(tx, ctx, {
+            name: def.name,
+            reason: 'Suggestion 3 test barrier',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000003',
+            approvedByPersonId: 'P-000003',
+            targets: [{ targetType: def.targetType, targetId: def.targetId }],
+            principals: [{ personId: 'P-000001', effect: 'allow' }],
+          }),
+        );
+      }
+
+      const allowedFirm = await getFirmFinance('P-000001');
+      const blockedFirm = await getFirmFinance('P-000009');
+      expect(isActionDenied(allowedFirm)).toBe(false);
+      expect(isActionDenied(blockedFirm)).toBe(false);
+      if (isActionDenied(allowedFirm) || isActionDenied(blockedFirm)) return;
+
+      // Positive control: allow-listed P-000001 (holds finance:view) still sees all 4 clients.
+      expect(allowedFirm.allClientFins.some((c) => c.client_code === 'BAY001')).toBe(true);
+      expect(allowedFirm.allClientFins.some((c) => c.client_code === 'BRI001')).toBe(true);
+      expect(allowedFirm.allClientFins.some((c) => c.client_code === 'PRI001')).toBe(true);
+      expect(allowedFirm.allClientFins.some((c) => c.client_code === 'SJO001')).toBe(true);
+
+      // Blocked finance:view actor (P-000009) sees none of the 4 barriered clients despite
+      // missing client pms_links (and zero pms_links for BAY001 / SJO001).
+      expect(blockedFirm.allClientFins.some((c) => c.client_code === 'BAY001')).toBe(false);
+      expect(blockedFirm.allClientFins.some((c) => c.client_code === 'BRI001')).toBe(false);
+      expect(blockedFirm.allClientFins.some((c) => c.client_code === 'PRI001')).toBe(false);
+      expect(blockedFirm.allClientFins.some((c) => c.client_code === 'SJO001')).toBe(false);
+
+      // Firm-wide rollups also exclude revenue from those unlinked barriered clients.
+      expect(blockedFirm.pmsDepartmentFinancials.firmTotal.billedThisYear).toBeLessThan(
+        allowedFirm.pmsDepartmentFinancials.firmTotal.billedThisYear,
+      );
+      expect(blockedFirm.pmsMonthlyFeesBilled.yearToDateTotal).toBeLessThan(
+        allowedFirm.pmsMonthlyFeesBilled.yearToDateTotal,
+      );
+    } finally {
+      await resetAllDemoData('P-000001', testDataResetContext());
     }
   });
 });

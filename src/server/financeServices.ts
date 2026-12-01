@@ -162,6 +162,7 @@ export async function verifyFinanceActorAndPermission(
       barrierContext: ViewerBarrierContext;
       hiddenMatterIds: ReadonlySet<string>;
       hiddenPmsMatterCodes: Set<string>;
+      clientBarrierHiddenPmsMatterCodes: Set<string>;
       hiddenPmsClientCodes: Set<string>;
       accessibleLinkedPmsMatterCodes: Set<string>;
       visiblePmsLinks: PmsLink[];
@@ -361,6 +362,26 @@ export async function verifyFinanceActorAndPermission(
       .filter((l) => l.entityType === 'matter' && hiddenMatterIds.has(l.onesquaredId))
       .map((l) => l.pmsCode),
   );
+  const matterById = new Map(matters.map((m) => [m.id, m] as const));
+  const isClientBlockedForMatter = (m: Matter): boolean => {
+    const clientIds = [m.clientId, ...(m.additionalClientIds ?? [])]
+      .map((id) => id?.trim())
+      .filter((id): id is string => Boolean(id));
+    return clientIds.some(
+      (cid) =>
+        !evaluateTargetBarrierAccess(barrierContext, 'person', cid, actor.id).allowed ||
+        !evaluateTargetBarrierAccess(barrierContext, 'organisation', cid, actor.id).allowed,
+    );
+  };
+  const clientBarrierHiddenPmsMatterCodes = new Set(
+    tenantPmsLinks
+      .filter((l) => {
+        if (l.entityType !== 'matter') return false;
+        const m = matterById.get(l.onesquaredId);
+        return Boolean(m && isClientBlockedForMatter(m));
+      })
+      .map((l) => l.pmsCode),
+  );
   const accessibleMatterIds = new Set(
     matters.filter((m) => !hiddenMatterIds.has(m.id)).map((m) => m.id),
   );
@@ -400,6 +421,7 @@ export async function verifyFinanceActorAndPermission(
     barrierContext,
     hiddenMatterIds,
     hiddenPmsMatterCodes,
+    clientBarrierHiddenPmsMatterCodes,
     hiddenPmsClientCodes,
     accessibleLinkedPmsMatterCodes,
     visiblePmsLinks,
@@ -736,8 +758,10 @@ export async function getFirmFinance(
 
   const {
     ctx,
+    actor,
     isCleanDeployment,
     hiddenPmsMatterCodes,
+    clientBarrierHiddenPmsMatterCodes,
     hiddenPmsClientCodes,
     visiblePmsLinks,
     tenantPmsLinks,
@@ -779,6 +803,8 @@ export async function getFirmFinance(
   const sqlRollups = await getPmsRepository().getFirmFinanceRollupsSql(ctx, {
     hiddenMatterCodes: Array.from(hiddenPmsMatterCodes),
     hiddenClientCodes: Array.from(hiddenPmsClientCodes),
+    clientBarrierHiddenMatterCodes: Array.from(clientBarrierHiddenPmsMatterCodes),
+    viewerId: actor.id,
   });
   const extractInfo = sqlRollups.extractInfo;
   if (!isValidPmsAsAtDate(extractInfo.asAtDate)) {

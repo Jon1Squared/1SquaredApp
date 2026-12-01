@@ -25,6 +25,7 @@ import {
   TenantScopedRepository,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+import { buildTargetBarrierHiddenSql } from './visibilitySql';
 
 export const PMS_AS_AT_UNAVAILABLE_SENTINEL = 'PMS as-at date unavailable';
 
@@ -3746,6 +3747,8 @@ export class TenantPmsRepository extends TenantScopedRepository {
     options?: {
       readonly hiddenMatterCodes?: readonly string[];
       readonly hiddenClientCodes?: readonly string[];
+      readonly clientBarrierHiddenMatterCodes?: readonly string[];
+      readonly viewerId?: string;
     },
   ): Promise<{
     readonly extractInfo: TenantPmsExtractInfo;
@@ -3762,12 +3765,77 @@ export class TenantPmsRepository extends TenantScopedRepository {
     const hiddenClients = Array.from(
       new Set((options?.hiddenClientCodes ?? []).filter(Boolean)),
     );
+    const clientBarrierHiddenMatters = Array.from(
+      new Set((options?.clientBarrierHiddenMatterCodes ?? []).filter(Boolean)),
+    );
+    const viewerId = options?.viewerId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const extraMatchConds: string[] = [];
+      const extraArgs: unknown[] = [ctx.tenantId];
+      if (clientBarrierHiddenMatters.length > 0) {
+        extraArgs.push(clientBarrierHiddenMatters);
+        const idx = extraArgs.length;
+        extraMatchConds.push(
+          `EXISTS (
+            SELECT 1
+              FROM public.pms_matters pm_cb
+             WHERE pm_cb.tenant_id = c.tenant_id
+               AND pm_cb.client_code = c.client_code
+               AND pm_cb.matter_code = ANY($${idx}::text[])
+          )`,
+        );
+      }
+      if (viewerId) {
+        extraArgs.push(viewerId);
+        const viewerIdx = extraArgs.length;
+        extraMatchConds.push(
+          `EXISTS (
+            SELECT 1
+              FROM public.organisations o_cb
+             WHERE o_cb.tenant_id = c.tenant_id
+               AND o_cb.merged_into_id IS NULL
+               AND (
+                 (length(trim(COALESCE(o_cb.legal_name, ''))) > 0 AND lower(trim(o_cb.legal_name)) = lower(trim(c.client_name)))
+                 OR (length(trim(COALESCE(c.company_number, ''))) > 0 AND length(trim(COALESCE(o_cb.company_number, ''))) > 0 AND lower(trim(o_cb.company_number)) = lower(trim(c.company_number)))
+               )
+               AND ${buildTargetBarrierHiddenSql('organisation', 'o_cb.id', viewerIdx, 'c.tenant_id')}
+          )`,
+          `EXISTS (
+            SELECT 1
+              FROM public.people p_cb
+             WHERE p_cb.tenant_id = c.tenant_id
+               AND p_cb.merged_into_id IS NULL
+               AND length(trim(concat_ws(' ', p_cb.first_name, p_cb.surname))) > 0
+               AND lower(trim(concat_ws(' ', p_cb.first_name, p_cb.surname))) = lower(trim(c.client_name))
+               AND ${buildTargetBarrierHiddenSql('person', 'p_cb.id', viewerIdx, 'c.tenant_id')}
+          )`,
+        );
+      }
+
+      let effectiveHiddenClients = hiddenClients;
+      if (extraMatchConds.length > 0) {
+        const matchedRes = await tx.query<{ client_code: string }>(
+          `SELECT c.client_code
+             FROM public.pms_clients c
+            WHERE c.tenant_id = $1
+              AND (${extraMatchConds.join(' OR ')})`,
+          extraArgs,
+        );
+        if (matchedRes.rows.length > 0) {
+          effectiveHiddenClients = Array.from(
+            new Set([
+              ...hiddenClients,
+              ...matchedRes.rows.map((r) => r.client_code),
+            ]),
+          );
+        }
+      }
+
       const clientArgs: unknown[] = [ctx.tenantId];
       let clientExcludeClause = '';
-      if (hiddenClients.length > 0) {
-        clientArgs.push(hiddenClients);
-        clientExcludeClause = ' AND NOT (client_code = ANY($2::text[]))';
+      if (effectiveHiddenClients.length > 0) {
+        clientArgs.push(effectiveHiddenClients);
+        clientExcludeClause = ` AND NOT (c.client_code = ANY($${clientArgs.length}::text[]))`;
       }
 
       const childArgs: unknown[] = [ctx.tenantId];
@@ -3779,8 +3847,8 @@ export class TenantPmsRepository extends TenantScopedRepository {
         matterExcludes.push(`NOT (matter_code = ANY($${idx}::text[]))`);
         childExcludes.push(`NOT (matter_code = ANY($${idx}::text[]))`);
       }
-      if (hiddenClients.length > 0) {
-        childArgs.push(hiddenClients);
+      if (effectiveHiddenClients.length > 0) {
+        childArgs.push(effectiveHiddenClients);
         const idx = childArgs.length;
         matterExcludes.push(`NOT (client_code = ANY($${idx}::text[]))`);
         childExcludes.push(
@@ -3810,7 +3878,7 @@ export class TenantPmsRepository extends TenantScopedRepository {
           [ctx.tenantId],
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients WHERE tenant_id = $1${clientExcludeClause} ORDER BY client_code ASC`,
+          `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients c WHERE c.tenant_id = $1${clientExcludeClause} ORDER BY c.client_code ASC`,
           clientArgs,
         ),
         tx.query<DbGenericPayloadRow>(
