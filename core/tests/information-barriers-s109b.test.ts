@@ -5743,4 +5743,202 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       expect(collapsed?.reviewerDecision).toBe('decline');
     }
   });
+
+  it('task_assignment_refused_for_assignee_barriered_from_linked_client', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const iqRepo = getIntakeQuoteRepository();
+    const docRepo = new TenantDocumentRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const seed = loadCommittedSeedStore();
+
+    let barrieredPersonId = '';
+    let barrieredOrgId = '';
+    let barrieredEnqId = '';
+    const barrieredQuoteId = 'QTE-R934-BARRIERED';
+    const barrieredDocId = 'DOC-R934-BARRIERED';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const pRes = await savePersonAction({ firstName: 'R934', surname: 'BarrieredPerson' }, {});
+        expect(isActionDenied(pRes)).toBe(false);
+        barrieredPersonId = (pRes as { person: Person }).person.id;
+
+        const oRes = await saveOrganisationAction({ legalName: 'R934 Barriered Client Org Ltd' }, {});
+        expect(isActionDenied(oRes)).toBe(false);
+        barrieredOrgId = (oRes as { organisation: Organisation }).organisation.id;
+
+        const enqRes = await saveEnquiryRecord(
+          {
+            takenById: 'P-000003',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'R934',
+            lastName: 'BarrieredOrgContact',
+            callingOnBehalfOf: 'R934 Barriered Client Org Ltd',
+            email: 'r934-enq@example.invalid',
+            phone: '029 2018 9340',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R934 Barriered Client Enquiry',
+            notes: 'Protected enquiry for R934 assignee check',
+            linkedOrganisationId: barrieredOrgId,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        );
+        expect(enqRes.errors).toBeUndefined();
+        barrieredEnqId = enqRes.enquiry!.id;
+
+        const quoteTemplate = structuredClone(seed.quotes[0]!);
+        await iqRepo.putQuote(ctx3, {
+          ...quoteTemplate,
+          id: barrieredQuoteId,
+          reference: barrieredQuoteId,
+          status: 'Sent',
+          linkedPersonId: null,
+          linkedOrganisationId: barrieredOrgId,
+          linkedEnquiryId: null,
+          convertedMatterId: null,
+        });
+
+        await docRepo.putDocument(ctx3, {
+          id: barrieredDocId,
+          tenantId: ctx3.tenantId,
+          templateId: 'TPL-R934',
+          templateVersionId: 'TPLV-R934',
+          templateVersionNumber: 1,
+          title: 'R934 Client-Cascading Document',
+          fileName: 'r934-client-doc.docx',
+          documentType: 'letter',
+          templateName: 'TPL-R934',
+          outputFormat: 'docx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          fileSizeBytes: 64,
+          fileSha256: 'hash-r934-doc',
+          storageProvider: 'local-fs',
+          storageKey: 'docs/r934-client-doc.docx',
+          primaryClientId: barrieredOrgId,
+          generatedByUserId: 'P-000003',
+          generatedAt: '2026-11-20T10:00:00.000Z',
+          isDeleted: false,
+        });
+
+        const bRes = await createInformationBarrierAction({
+          name: 'R934 Task Assignee Barrier',
+          reason: 'Block assigning tasks on client-barriered records to excluded users',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: barrieredPersonId },
+            { targetType: 'organisation', targetId: barrieredOrgId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000003', effect: 'allow' },
+          ],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    const taskCountBefore = (await taskRepo.listAllTasksUnfiltered<Task>(ctx3)).length;
+    const linkCases: Array<{ label: string; linkedRecords: Task['linkedRecords'] }> = [
+      { label: 'organisation', linkedRecords: [{ recordType: 'organisation', recordId: barrieredOrgId }] },
+      { label: 'person', linkedRecords: [{ recordType: 'person', recordId: barrieredPersonId }] },
+      { label: 'enquiry', linkedRecords: [{ recordType: 'enquiry', recordId: barrieredEnqId }] },
+      { label: 'quote', linkedRecords: [{ recordType: 'quote', recordId: barrieredQuoteId }] },
+      {
+        label: 'document',
+        linkedRecords: [{ recordType: 'document' as never, recordId: barrieredDocId }],
+      },
+    ];
+
+    const teamWithNoAllowedMembers = seed.teams.find(
+      (tm) =>
+        tm.active &&
+        !tm.memberIds.includes('P-000001') &&
+        !tm.memberIds.includes('P-000003') &&
+        !tm.leadIds.includes('P-000001') &&
+        !tm.leadIds.includes('P-000003'),
+    );
+    expect(teamWithNoAllowedMembers).toBeDefined();
+
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        for (const c of linkCases) {
+          // Blocked assignee P-000002 is refused across every linked record type
+          const blockedAssignRes = await saveTaskRecord(
+            {
+              title: `R934 Blocked Assignee ${c.label}`,
+              dueAt: '2026-12-20',
+              assignedPersonId: 'P-000002',
+              assignedPersonIds: ['P-000002'],
+              linkedRecords: c.linkedRecords,
+            },
+            'P-000001',
+          );
+          expect(isActionDenied(blockedAssignRes)).toBe(true);
+          expect(blockedAssignRes.code).toBe('FORBIDDEN');
+          expect(blockedAssignRes.error).toMatch(/cannot be assigned/i);
+
+          // Team queue with zero allow-listed active members is also refused
+          const blockedTeamRes = await saveTaskRecord(
+            {
+              title: `R934 Blocked Team ${c.label}`,
+              dueAt: '2026-12-20',
+              assignedTeamId: teamWithNoAllowedMembers!.id,
+              assignedPersonId: null,
+              linkedRecords: c.linkedRecords,
+            },
+            'P-000001',
+          );
+          expect(isActionDenied(blockedTeamRes)).toBe(true);
+          expect(blockedTeamRes.code).toBe('FORBIDDEN');
+          expect(blockedTeamRes.error).toMatch(/no permitted members/i);
+        }
+
+        const taskCountAfterBlocked = (await taskRepo.listAllTasksUnfiltered<Task>(ctx3)).length;
+        expect(taskCountAfterBlocked).toBe(taskCountBefore);
+
+        // Positive control: allow-listed P-000003 succeeds with identical linked payloads,
+        // and editing an existing task to reassign to blocked P-000002 is still refused.
+        let createdOrgTaskId = '';
+        for (const c of linkCases) {
+          const allowedAssignRes = await saveTaskRecord(
+            {
+              title: `R934 Allowed Assignee ${c.label}`,
+              dueAt: '2026-12-20',
+              assignedPersonId: 'P-000003',
+              assignedPersonIds: ['P-000003'],
+              linkedRecords: c.linkedRecords,
+            },
+            'P-000001',
+          );
+          expect(isActionDenied(allowedAssignRes)).toBe(false);
+          expect(allowedAssignRes.task?.id).toBeTruthy();
+          if (c.label === 'organisation') {
+            createdOrgTaskId = allowedAssignRes.task!.id;
+          }
+        }
+
+        const reassignDenied = await saveTaskRecord(
+          {
+            id: createdOrgTaskId,
+            title: 'R934 Reassign To Blocked User',
+            dueAt: '2026-12-20',
+            assignedPersonId: 'P-000002',
+            assignedPersonIds: ['P-000002'],
+          },
+          'P-000001',
+        );
+        expect(isActionDenied(reassignDenied)).toBe(true);
+        expect(reassignDenied.code).toBe('FORBIDDEN');
+        expect(reassignDenied.error).toMatch(/cannot be assigned/i);
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+  });
 });

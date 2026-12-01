@@ -30,7 +30,7 @@ export const EXTRACTED_SERVICE_MODULES = [
  * This ceiling may only move down in future slices; any intentional increase requires
  * an explicit ratchet update with a documented reason in the commit message.
  */
-export const MAX_SERVICES_TS_LINE_COUNT = 41085;
+export const MAX_SERVICES_TS_LINE_COUNT = 40985;
 
 interface ServerModuleEdge {
   readonly specifier: string;

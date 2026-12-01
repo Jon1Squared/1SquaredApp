@@ -5535,6 +5535,460 @@ export function findUnavailableMatterSavePartyRefusal(params: {
   return { matter: null, code: 'NOT_FOUND', message, errors: { parties: message } };
 }
 
+/**
+ * Collects every barrier target ID reachable from a task's linked matters, clients,
+ * enquiries, quotes, people, organisations, and generated documents (plus document
+ * cascade links) and hydrates per-candidate `ViewerBarrierContext` lookups (`R934`).
+ */
+export async function loadTaskTargetBarrierLookup(
+  ctx: TenantContext,
+  params: {
+    readonly matters: readonly Matter[];
+    readonly enquiries: readonly Enquiry[];
+    readonly quotes: readonly Quote[];
+    readonly candidateLinks: Task['linkedRecords'];
+    readonly existingLinks?: Task['linkedRecords'];
+    readonly documents: readonly GeneratedDocumentRecord[];
+    readonly documentLinks: readonly DocumentLinkRecord[];
+  },
+): Promise<{
+  readonly activeBarriers: readonly InformationBarrierRecord[];
+  readonly getRecipientBarrierContext: (personId: string) => ViewerBarrierContext;
+}> {
+  const matterIds = new Set<string>(params.matters.map((m) => m.id));
+  const personIds = new Set<string>();
+  const organisationIds = new Set<string>();
+  const documentIds = new Set<string>(params.documents.map((d) => d.id));
+
+  for (const m of params.matters) {
+    if (m.clientId) {
+      personIds.add(m.clientId);
+      organisationIds.add(m.clientId);
+    }
+    for (const cid of m.additionalClientIds ?? []) {
+      if (cid) {
+        personIds.add(cid);
+        organisationIds.add(cid);
+      }
+    }
+  }
+  for (const e of params.enquiries) {
+    if (e.linkedPersonId) personIds.add(e.linkedPersonId);
+    if (e.referrerPersonId) personIds.add(e.referrerPersonId);
+    if (e.linkedOrganisationId) organisationIds.add(e.linkedOrganisationId);
+    if (e.convertedMatterId) matterIds.add(e.convertedMatterId);
+  }
+  for (const q of params.quotes) {
+    if (q.linkedPersonId) personIds.add(q.linkedPersonId);
+    if (q.linkedOrganisationId) organisationIds.add(q.linkedOrganisationId);
+    if (q.convertedMatterId) matterIds.add(q.convertedMatterId);
+  }
+  for (const doc of params.documents) {
+    if (doc.primaryMatterId) matterIds.add(doc.primaryMatterId);
+    if (doc.primaryClientId) {
+      personIds.add(doc.primaryClientId);
+      organisationIds.add(doc.primaryClientId);
+    }
+    if (doc.recipientPartyId) {
+      personIds.add(doc.recipientPartyId);
+      organisationIds.add(doc.recipientPartyId);
+    }
+  }
+  for (const dl of params.documentLinks) {
+    if (dl.entityType === 'matter') matterIds.add(dl.entityId);
+    else if (dl.entityType === 'person') personIds.add(dl.entityId);
+    else if (dl.entityType === 'organisation') organisationIds.add(dl.entityId);
+  }
+  for (const lr of [...params.candidateLinks, ...(params.existingLinks ?? [])]) {
+    const rt = (lr as { recordType: string }).recordType;
+    if (rt === 'matter') matterIds.add(lr.recordId);
+    else if (rt === 'person') personIds.add(lr.recordId);
+    else if (rt === 'organisation') organisationIds.add(lr.recordId);
+    else if (rt === 'document') documentIds.add(lr.recordId);
+  }
+
+  const lookup = await loadActiveBarrierLookupForTargets(ctx, {
+    matterIds: Array.from(matterIds),
+    personIds: Array.from(personIds),
+    organisationIds: Array.from(organisationIds),
+    documentIds: Array.from(documentIds),
+  });
+  return {
+    activeBarriers: lookup.activeBarriers,
+    getRecipientBarrierContext: lookup.getRecipientBarrierContext,
+  };
+}
+
+/**
+ * Validates that every task assignee (and at least one active team member when
+ * assigned to a team on restricted or barrier-protected links) has access to every
+ * linked matter, draft/barriered enquiry, quote, person, organisation, key date,
+ * and document (`R509` / `R934`).
+ */
+export function validateTaskAssigneesAndTeamAccess(params: {
+  readonly tenantId: string;
+  readonly existing: Task | null;
+  readonly candidateLinks: Task['linkedRecords'];
+  readonly effectiveLinkedKeyDateId: string | null;
+  readonly matters: readonly Matter[];
+  readonly linkedMatters: readonly Matter[];
+  readonly enquiries: readonly Enquiry[];
+  readonly linkedEnquiriesList: readonly Enquiry[];
+  readonly quotes: readonly Quote[];
+  readonly loadedKeyDateById: ReadonlyMap<string, KeyDate>;
+  readonly documents: readonly GeneratedDocumentRecord[];
+  readonly documentLinks: readonly DocumentLinkRecord[];
+  readonly people: readonly Person[];
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration;
+  readonly targetAssigneeIds: readonly string[];
+  readonly targetTeamId: string | null;
+  readonly activeBarriers: readonly InformationBarrierRecord[];
+  readonly getCandidateBarrierCtx: (personId: string) => ViewerBarrierContext;
+  readonly existingMatterIds: ReadonlySet<string>;
+  readonly existingEnquiryIds: ReadonlySet<string>;
+  readonly internalSystemStep: boolean;
+}): ({ error: string } & ActionDenied) | null {
+  const {
+    tenantId,
+    existing,
+    candidateLinks,
+    matters,
+    linkedMatters,
+    enquiries,
+    linkedEnquiriesList,
+    quotes,
+    documents,
+    documentLinks,
+    people,
+    teams,
+    rbacConfig,
+    targetAssigneeIds,
+    targetTeamId,
+    activeBarriers,
+    getCandidateBarrierCtx,
+    existingMatterIds,
+    existingEnquiryIds,
+    internalSystemStep,
+  } = params;
+
+  const matterById = new Map(matters.map((m) => [m.id, m] as const));
+  const enquiryById = new Map(enquiries.map((e) => [e.id, e] as const));
+  const quoteById = new Map(quotes.map((q) => [q.id, q] as const));
+  const docById = new Map(documents.map((d) => [d.id, d] as const));
+  const docLinksByDocId = new Map<string, DocumentLinkRecord[]>();
+  for (const dl of documentLinks) {
+    const arr = docLinksByDocId.get(dl.documentId) ?? [];
+    arr.push(dl);
+    docLinksByDocId.set(dl.documentId, arr);
+  }
+
+  const linkedQuoteMap = new Map<string, Quote>();
+  const linkedPersonIdSet = new Set<string>();
+  const linkedOrgIdSet = new Set<string>();
+  const linkedDocIdSet = new Set<string>();
+  for (const lr of candidateLinks) {
+    const rt = (lr as { recordType: string }).recordType;
+    if (rt === 'quote') {
+      const q = quoteById.get(lr.recordId);
+      if (q) linkedQuoteMap.set(q.id, q);
+    } else if (rt === 'person' && lr.recordId) {
+      linkedPersonIdSet.add(lr.recordId);
+    } else if (rt === 'organisation' && lr.recordId) {
+      linkedOrgIdSet.add(lr.recordId);
+    } else if (rt === 'document' && lr.recordId) {
+      linkedDocIdSet.add(lr.recordId);
+    }
+  }
+  const linkedQuotesList = Array.from(linkedQuoteMap.values());
+  const linkedPersonIds = Array.from(linkedPersonIdSet);
+  const linkedOrgIds = Array.from(linkedOrgIdSet);
+  const linkedDocumentIds = Array.from(linkedDocIdSet);
+
+  const existingQuoteIds = new Set<string>();
+  const existingPersonIds = new Set<string>();
+  const existingOrgIds = new Set<string>();
+  const existingDocumentIds = new Set<string>();
+  const existingAssigneeSet = new Set(
+    existing
+      ? existing.assignedPersonIds ?? (existing.assignedPersonId ? [existing.assignedPersonId] : [])
+      : [],
+  );
+  if (existing) {
+    for (const lr of existing.linkedRecords ?? []) {
+      const rt = (lr as { recordType: string }).recordType;
+      if (rt === 'quote') existingQuoteIds.add(lr.recordId);
+      else if (rt === 'person') existingPersonIds.add(lr.recordId);
+      else if (rt === 'organisation') existingOrgIds.add(lr.recordId);
+      else if (rt === 'document') existingDocumentIds.add(lr.recordId);
+    }
+  }
+
+  const canCandidateAccessMatter = (
+    m: Matter,
+    candidateId: string,
+    candidate: Person | null,
+    bCtx: ViewerBarrierContext,
+  ): boolean =>
+    canPersonAccessMatter(
+      m,
+      candidateId,
+      candidate,
+      { allPeople: people, teams, config: { rbac: rbacConfig }, tenantId },
+      bCtx,
+    );
+
+  const canCandidateAccessPartyId = (
+    targetType: 'person' | 'organisation',
+    id: string | null | undefined,
+    candidateId: string,
+    bCtx: ViewerBarrierContext,
+  ): boolean => {
+    const clean = typeof id === 'string' ? id.trim() : '';
+    if (!clean) return true;
+    return canPersonAccessBarrierTarget(targetType, clean, candidateId, bCtx);
+  };
+
+  const canCandidateAccessEnquiry = (
+    le: Enquiry,
+    candidateId: string,
+    candidate: Person | null,
+    bCtx: ViewerBarrierContext,
+  ): 'ok' | 'draft' | 'barrier' => {
+    if (le.status === 'Draft' && le.createdById !== candidateId && le.takenById !== candidateId) {
+      return 'draft';
+    }
+    if (!canCandidateAccessPartyId('person', le.linkedPersonId, candidateId, bCtx)) {
+      return 'barrier';
+    }
+    if (!canCandidateAccessPartyId('person', le.referrerPersonId, candidateId, bCtx)) {
+      return 'barrier';
+    }
+    if (!canCandidateAccessPartyId('organisation', le.linkedOrganisationId, candidateId, bCtx)) {
+      return 'barrier';
+    }
+    if (le.convertedMatterId) {
+      const cm = matterById.get(le.convertedMatterId);
+      if (cm && !canCandidateAccessMatter(cm, candidateId, candidate, bCtx)) return 'barrier';
+    }
+    for (const m of matters) {
+      if (m.sourceEnquiryId === le.id && !canCandidateAccessMatter(m, candidateId, candidate, bCtx)) {
+        return 'barrier';
+      }
+    }
+    return 'ok';
+  };
+
+  const canCandidateAccessQuote = (
+    q: Quote,
+    candidateId: string,
+    candidate: Person | null,
+    bCtx: ViewerBarrierContext,
+  ): boolean => {
+    if (!canCandidateAccessPartyId('person', q.linkedPersonId, candidateId, bCtx)) return false;
+    if (!canCandidateAccessPartyId('organisation', q.linkedOrganisationId, candidateId, bCtx)) {
+      return false;
+    }
+    if (q.linkedEnquiryId) {
+      const le = enquiryById.get(q.linkedEnquiryId);
+      if (le && canCandidateAccessEnquiry(le, candidateId, candidate, bCtx) !== 'ok') return false;
+    }
+    if (q.convertedMatterId) {
+      const cm = matterById.get(q.convertedMatterId);
+      if (cm && !canCandidateAccessMatter(cm, candidateId, candidate, bCtx)) return false;
+    }
+    for (const m of matters) {
+      if (m.sourceQuoteId === q.id && !canCandidateAccessMatter(m, candidateId, candidate, bCtx)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const canCandidateAccessDocument = (
+    docId: string,
+    candidateId: string,
+    candidate: Person | null,
+    bCtx: ViewerBarrierContext,
+  ): boolean => {
+    if (!canPersonAccessBarrierTarget('document', docId, candidateId, bCtx)) return false;
+    const doc = docById.get(docId);
+    if (!doc || doc.isDeleted) return false;
+    if (doc.primaryMatterId) {
+      const pm = matterById.get(doc.primaryMatterId);
+      if (!pm || !canCandidateAccessMatter(pm, candidateId, candidate, bCtx)) return false;
+    }
+    if (doc.primaryEnquiryId) {
+      const pe = enquiryById.get(doc.primaryEnquiryId);
+      if (!pe || canCandidateAccessEnquiry(pe, candidateId, candidate, bCtx) !== 'ok') {
+        return false;
+      }
+    }
+    if (doc.primaryClientId) {
+      if (
+        !canCandidateAccessPartyId('person', doc.primaryClientId, candidateId, bCtx) ||
+        !canCandidateAccessPartyId('organisation', doc.primaryClientId, candidateId, bCtx)
+      ) {
+        return false;
+      }
+    }
+    if (doc.recipientPartyId) {
+      if (
+        !canCandidateAccessPartyId('person', doc.recipientPartyId, candidateId, bCtx) ||
+        !canCandidateAccessPartyId('organisation', doc.recipientPartyId, candidateId, bCtx)
+      ) {
+        return false;
+      }
+    }
+    for (const dl of docLinksByDocId.get(docId) ?? []) {
+      if (dl.entityType === 'matter') {
+        const m = matterById.get(dl.entityId);
+        if (!m || !canCandidateAccessMatter(m, candidateId, candidate, bCtx)) return false;
+      } else if (dl.entityType === 'enquiry') {
+        const e = enquiryById.get(dl.entityId);
+        if (!e || canCandidateAccessEnquiry(e, candidateId, candidate, bCtx) !== 'ok') return false;
+      } else if (dl.entityType === 'person' || dl.entityType === 'organisation') {
+        if (!canCandidateAccessPartyId(dl.entityType, dl.entityId, candidateId, bCtx)) return false;
+      }
+    }
+    return true;
+  };
+
+  const linkedRecordBarrierDenial = () => {
+    const msg =
+      'Selected assignee cannot be assigned to this task because they do not have access to one or more linked records.';
+    return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+  };
+
+  for (const pid of targetAssigneeIds) {
+    const isExistingAssignee = Boolean(existing && existingAssigneeSet.has(pid));
+    const assignee = people.find((p) => p.id === pid) ?? null;
+    const assigneeBarrierCtx = getCandidateBarrierCtx(pid);
+
+    for (const lm of linkedMatters) {
+      if (isExistingAssignee && existingMatterIds.has(lm.id)) continue;
+      if (!canCandidateAccessMatter(lm, pid, assignee, assigneeBarrierCtx)) {
+        const msg = `Selected assignee does not have access to restricted matter "${lm.id}".`;
+        return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+      }
+    }
+    for (const le of linkedEnquiriesList) {
+      if (isExistingAssignee && existingEnquiryIds.has(le.id)) continue;
+      const status = canCandidateAccessEnquiry(le, pid, assignee, assigneeBarrierCtx);
+      if (status === 'draft') {
+        const msg = `Selected assignee does not have access to personal draft enquiry "${le.id}".`;
+        return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+      }
+      if (status === 'barrier') {
+        return linkedRecordBarrierDenial();
+      }
+    }
+    for (const lq of linkedQuotesList) {
+      if (isExistingAssignee && existingQuoteIds.has(lq.id)) continue;
+      if (!canCandidateAccessQuote(lq, pid, assignee, assigneeBarrierCtx)) {
+        return linkedRecordBarrierDenial();
+      }
+    }
+    for (const lpId of linkedPersonIds) {
+      if (isExistingAssignee && existingPersonIds.has(lpId)) continue;
+      if (!canCandidateAccessPartyId('person', lpId, pid, assigneeBarrierCtx)) {
+        return linkedRecordBarrierDenial();
+      }
+    }
+    for (const loId of linkedOrgIds) {
+      if (isExistingAssignee && existingOrgIds.has(loId)) continue;
+      if (!canCandidateAccessPartyId('organisation', loId, pid, assigneeBarrierCtx)) {
+        return linkedRecordBarrierDenial();
+      }
+    }
+    for (const ldId of linkedDocumentIds) {
+      if (isExistingAssignee && existingDocumentIds.has(ldId)) continue;
+      if (!canCandidateAccessDocument(ldId, pid, assignee, assigneeBarrierCtx)) {
+        return linkedRecordBarrierDenial();
+      }
+    }
+  }
+
+  const isMatterRestrictedLink = (m: Matter) =>
+    Boolean(m.isStaffMatter) ||
+    Boolean(m.hasEthicalWall) ||
+    (Array.isArray(m.restrictedAccessUserIds) && m.restrictedAccessUserIds.length > 0);
+  const hasAnyBarrieredLink = activeBarriers.length > 0;
+  const hasRestrictedLink =
+    linkedMatters.some(isMatterRestrictedLink) ||
+    linkedEnquiriesList.some((e) => e.status === 'Draft') ||
+    hasAnyBarrieredLink;
+  const hasNewlyAddedLink =
+    linkedMatters.some((m) => !existingMatterIds.has(m.id)) ||
+    linkedEnquiriesList.some((e) => !existingEnquiryIds.has(e.id)) ||
+    linkedQuotesList.some((q) => !existingQuoteIds.has(q.id)) ||
+    linkedPersonIds.some((id) => !existingPersonIds.has(id)) ||
+    linkedOrgIds.some((id) => !existingOrgIds.has(id)) ||
+    linkedDocumentIds.some((id) => !existingDocumentIds.has(id));
+  const hasNewlyAddedRestrictedLink =
+    linkedMatters.some((m) => !existingMatterIds.has(m.id) && isMatterRestrictedLink(m)) ||
+    linkedEnquiriesList.some((e) => !existingEnquiryIds.has(e.id) && e.status === 'Draft') ||
+    (hasAnyBarrieredLink && hasNewlyAddedLink);
+  const shouldCheckTargetTeam =
+    !existing ||
+    targetTeamId !== (existing.assignedTeamId ?? null) ||
+    hasNewlyAddedRestrictedLink;
+
+  if (!internalSystemStep && targetTeamId && hasRestrictedLink && shouldCheckTargetTeam) {
+    const targetTeam = teams.find((tm) => tm.id === targetTeamId && tm.active);
+    const candidateMembers = targetTeam
+      ? Array.from(new Set([...targetTeam.memberIds, ...targetTeam.leadIds]))
+      : [];
+    const hasPermittedTeamMember = candidateMembers.some((mid) => {
+      const member = people.find(
+        (p) =>
+          p.id === mid &&
+          p.isEmployee &&
+          !p.mergedIntoId &&
+          p.recordStatusId !== 'record_status.archived' &&
+          !isLeaverPerson(p),
+      );
+      if (!member) return false;
+      const memberBarrierCtx = getCandidateBarrierCtx(mid);
+      if (linkedMatters.some((lm) => !canCandidateAccessMatter(lm, mid, member, memberBarrierCtx))) {
+        return false;
+      }
+      if (
+        linkedEnquiriesList.some(
+          (le) => canCandidateAccessEnquiry(le, mid, member, memberBarrierCtx) !== 'ok',
+        )
+      ) {
+        return false;
+      }
+      if (linkedQuotesList.some((lq) => !canCandidateAccessQuote(lq, mid, member, memberBarrierCtx))) {
+        return false;
+      }
+      if (linkedPersonIds.some((id) => !canCandidateAccessPartyId('person', id, mid, memberBarrierCtx))) {
+        return false;
+      }
+      if (linkedOrgIds.some((id) => !canCandidateAccessPartyId('organisation', id, mid, memberBarrierCtx))) {
+        return false;
+      }
+      if (
+        linkedDocumentIds.some(
+          (docId) => !canCandidateAccessDocument(docId, mid, member, memberBarrierCtx),
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (!hasPermittedTeamMember) {
+      const msg = linkedMatters.some(isMatterRestrictedLink)
+        ? 'The selected team has no permitted members who can access the linked restricted matter.'
+        : 'The selected team has no permitted members who can access the linked restricted records.';
+      return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+    }
+  }
+
+  return null;
+}
+
 export {
   extractEffectiveBarrierAllowedUserIds,
   type FirmAuditEntryInput,

@@ -28,6 +28,7 @@ import {
   loadActiveBarrierLookupForMatters,
   loadActiveBarrierLookupForTargets,
   loadTaskLinkedDocumentsWithCascadeTargets,
+  loadTaskTargetBarrierLookup,
   mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
   notifyUnassignedLeaverBarrierReviews,
@@ -36,6 +37,7 @@ import {
   runPostMergeBarrierSideEffects,
   sanitizePartyDuplicateRefsForViewer,
   splitPartiesByBarrierVisibility,
+  validateTaskAssigneesAndTeamAccess,
   syncConflictBarrierMatchesInTx,
 } from './informationBarrierServices';
 export { listAuditEntriesForRecord, listFirmAuditEntriesPage };
@@ -13984,6 +13986,8 @@ async function loadScopedTaskVisibilityContext(
   enquiries: Enquiry[];
   quotes: Quote[];
   loadedKeyDateById: Map<string, KeyDate>;
+  documents: Awaited<ReturnType<typeof loadTaskLinkedDocumentsWithCascadeTargets>>['documents'];
+  documentLinks: Awaited<ReturnType<typeof loadTaskLinkedDocumentsWithCascadeTargets>>['documentLinks'];
 }> {
   const partyRepo = getPartyRepository();
   const matterRepo = getMatterRepository();
@@ -14174,6 +14178,8 @@ async function loadScopedTaskVisibilityContext(
     enquiries,
     quotes: directQuotes,
     loadedKeyDateById,
+    documents: loadedDocBundle.documents,
+    documentLinks: loadedDocBundle.documentLinks,
   };
 }
 
@@ -14243,6 +14249,8 @@ export async function saveTaskRecord(
     enquiries,
     quotes,
     loadedKeyDateById,
+    documents,
+    documentLinks,
   } = await loadScopedTaskVisibilityContext(
     taskCtx,
     store,
@@ -14467,19 +14475,16 @@ export async function saveTaskRecord(
       collectExistingKd(loadedKeyDateById.get(existing.linkedKeyDateId));
     }
   }
-  const existingAssigneeSet = new Set(
-    existing
-      ? existing.assignedPersonIds ?? (existing.assignedPersonId ? [existing.assignedPersonId] : [])
-      : [],
-  );
-
-  const taskBarrierMatterSet = new Set([...linkedMatterIds, ...matters.map((m) => m.id)]);
-  const taskBarrierMatters = matters.filter((m) => taskBarrierMatterSet.has(m.id));
   const { activeBarriers: taskActiveBarriers, getRecipientBarrierContext: getTaskCandidateBarrierCtx } =
-    await loadActiveBarrierLookupForMatters(taskCtx, [
-      ...taskBarrierMatters,
-      ...Array.from(taskBarrierMatterSet).filter((id) => !taskBarrierMatters.some((m) => m.id === id)),
-    ]);
+    await loadTaskTargetBarrierLookup(taskCtx, {
+      matters,
+      enquiries,
+      quotes,
+      candidateLinks,
+      existingLinks: existing?.linkedRecords,
+      documents,
+      documentLinks,
+    });
 
   const hasExplicitAssigneeUpdate =
     input.assignedPersonIds !== undefined || input.assignedPersonId !== undefined;
@@ -14489,104 +14494,33 @@ export async function saveTaskRecord(
       : hasExplicitAssigneeUpdate
         ? []
         : existing?.assignedPersonIds ?? (existing?.assignedPersonId ? [existing.assignedPersonId] : []);
-  for (const pid of targetAssigneeIds) {
-    const isExistingAssignee = Boolean(existing && existingAssigneeSet.has(pid));
-    const assignee = people.find((p) => p.id === pid) ?? null;
-    for (const lm of linkedMatters) {
-      if (isExistingAssignee && existingMatterIds.has(lm.id)) continue;
-      if (
-        !canPersonAccessMatter(
-          lm,
-          pid,
-          assignee,
-          {
-            allPeople: people,
-            teams,
-            config: { rbac: rbacConfig },
-            tenantId: taskCtx.tenantId,
-          },
-          getTaskCandidateBarrierCtx(pid),
-        )
-      ) {
-        const msg = `Selected assignee does not have access to restricted matter "${lm.id}".`;
-        return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
-      }
-    }
-    for (const le of linkedEnquiriesList) {
-      if (isExistingAssignee && existingEnquiryIds.has(le.id)) continue;
-      if (le.status === 'Draft' && le.createdById !== pid && le.takenById !== pid) {
-        const msg = `Selected assignee does not have access to personal draft enquiry "${le.id}".`;
-        return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
-      }
-    }
-  }
-
-  const isMatterRestrictedLink = (m: Matter) =>
-    Boolean(m.isStaffMatter) ||
-    Boolean(m.hasEthicalWall) ||
-    (Array.isArray(m.restrictedAccessUserIds) && m.restrictedAccessUserIds.length > 0);
   const targetTeamId =
     input.assignedTeamId !== undefined ? input.assignedTeamId : existing?.assignedTeamId ?? null;
-  const hasRestrictedLink =
-    linkedMatters.some(isMatterRestrictedLink) ||
-    linkedEnquiriesList.some((e) => e.status === 'Draft');
-  const hasNewlyAddedRestrictedLink =
-    linkedMatters.some((m) => !existingMatterIds.has(m.id) && isMatterRestrictedLink(m)) ||
-    linkedEnquiriesList.some((e) => !existingEnquiryIds.has(e.id) && e.status === 'Draft');
-  const shouldCheckTargetTeam =
-    !existing ||
-    targetTeamId !== (existing.assignedTeamId ?? null) ||
-    hasNewlyAddedRestrictedLink;
-  if (!opts?.internalSystemStep && targetTeamId && hasRestrictedLink && shouldCheckTargetTeam) {
-    const targetTeam = teams.find((tm) => tm.id === targetTeamId && tm.active);
-    const candidateMembers = targetTeam
-      ? Array.from(new Set([...targetTeam.memberIds, ...targetTeam.leadIds]))
-      : [];
-    const hasPermittedTeamMember = candidateMembers.some((mid) => {
-      const member = people.find(
-        (p) =>
-          p.id === mid &&
-          p.isEmployee &&
-          !p.mergedIntoId &&
-          p.recordStatusId !== 'record_status.archived' &&
-          !isLeaverPerson(p),
-      );
-      if (!member) return false;
-      const memberBarrierCtx = getTaskCandidateBarrierCtx(mid);
-      if (
-        linkedMatters.some(
-          (lm) =>
-            !canPersonAccessMatter(
-              lm,
-              mid,
-              member,
-              {
-                allPeople: people,
-                teams,
-                config: { rbac: rbacConfig },
-                tenantId: taskCtx.tenantId,
-              },
-              memberBarrierCtx,
-            ),
-        )
-      ) {
-        return false;
-      }
-      if (
-        linkedEnquiriesList.some(
-          (le) => le.status === 'Draft' && le.createdById !== mid && le.takenById !== mid,
-        )
-      ) {
-        return false;
-      }
-      return true;
-    });
-    if (!hasPermittedTeamMember) {
-      const msg =
-        'The selected team has no permitted members who can access the linked restricted matter.';
-      return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
-    }
-  }
+  const assigneeOrTeamDenial = validateTaskAssigneesAndTeamAccess({
+    tenantId: taskCtx.tenantId,
+    existing,
+    candidateLinks,
+    effectiveLinkedKeyDateId,
+    matters,
+    linkedMatters,
+    enquiries,
+    linkedEnquiriesList,
+    quotes,
+    loadedKeyDateById,
+    documents,
+    documentLinks,
+    people,
+    teams,
+    rbacConfig,
+    targetAssigneeIds,
+    targetTeamId,
+    activeBarriers: taskActiveBarriers,
+    getCandidateBarrierCtx: getTaskCandidateBarrierCtx,
+    existingMatterIds,
+    existingEnquiryIds,
+    internalSystemStep: Boolean(opts?.internalSystemStep),
+  });
+  if (assigneeOrTeamDenial) return assigneeOrTeamDenial;
 
   if (existing && !opts?.viaTakeTask && !opts?.internalSystemStep) {
     const nextTeamId =
