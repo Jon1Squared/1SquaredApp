@@ -257,8 +257,12 @@ export async function setup(): Promise<() => Promise<void>> {
     process.env.PLATFORM_DIAG_STALLS === '1';
   const diagOutDir = getDiagnosticsOutputDir();
   if (diagEnabled) {
-    fs.rmSync(diagOutDir, { recursive: true, force: true });
-    fs.mkdirSync(path.join(diagOutDir, 'files'), { recursive: true });
+    const filesDir = path.join(diagOutDir, 'files');
+    fs.rmSync(filesDir, { recursive: true, force: true });
+    for (const rel of ['stalls.ndjson', 'runner-info.json', 'summary.json', 'summary.md']) {
+      fs.rmSync(path.join(diagOutDir, rel), { force: true });
+    }
+    fs.mkdirSync(filesDir, { recursive: true });
     const cpus = os.cpus();
     fs.writeFileSync(
       path.join(diagOutDir, 'runner-info.json'),
