@@ -715,6 +715,28 @@ export function invalidateGlobalTenantSchemaReadiness(
 }
 
 /**
+ * Replaces or clears the global shared `TenantPostgresPoolManager` during tests
+ * (for example, to install a single-connection regression guard pool), returning
+ * the previous instance so callers can restore it in `afterAll`.
+ */
+export function setGlobalTenantPostgresPoolManagerForTesting(
+  poolManager: TenantPostgresPoolManager | null | undefined,
+): TenantPostgresPoolManager | undefined {
+  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+    throw new Error(
+      'SECURITY_ERROR: setGlobalTenantPostgresPoolManagerForTesting is only permitted in test mode.',
+    );
+  }
+  const previous = globalPoolState.__oneSquaredTenantPgPoolManager;
+  if (poolManager) {
+    globalPoolState.__oneSquaredTenantPgPoolManager = poolManager;
+  } else {
+    delete globalPoolState.__oneSquaredTenantPgPoolManager;
+  }
+  return previous;
+}
+
+/**
  * Opens a direct (non-PgBouncer) PostgreSQL connection on `PLATFORM_POSTGRES_MIGRATE_PORT` (`5432`)
  * as `migrateIdentity` / `migrate_login`, strictly for `TenantMigrationRunner` (`R401`, `R402`).
  */

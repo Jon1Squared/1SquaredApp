@@ -170,17 +170,20 @@ export function toNullableIsoString(val: unknown): string | null {
 }
 
 export abstract class TenantScopedRepository {
-  protected readonly poolManager: TenantPostgresPoolManager;
+  private readonly explicitPoolManager?: TenantPostgresPoolManager;
   protected readonly requiredSchemaVersion: string;
   protected readonly statementTimeoutMs: number;
+
+  protected get poolManager(): TenantPostgresPoolManager {
+    return this.explicitPoolManager ?? getGlobalTenantPostgresPoolManager();
+  }
 
   public constructor(options?: {
     poolManager?: TenantPostgresPoolManager;
     requiredSchemaVersion?: string;
     statementTimeoutMs?: number;
   }) {
-    this.poolManager =
-      options?.poolManager ?? getGlobalTenantPostgresPoolManager();
+    this.explicitPoolManager = options?.poolManager;
     this.requiredSchemaVersion =
       options?.requiredSchemaVersion ?? CORE_REQUIRED_SCHEMA_VERSION;
     this.statementTimeoutMs = options?.statementTimeoutMs ?? 15_000;

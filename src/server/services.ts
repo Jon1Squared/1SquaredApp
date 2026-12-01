@@ -331,6 +331,7 @@ import {
   instantiateWorkTypeAutoTasksInTx,
   syncOrgDepartmentsForPracticeAreaValue,
   syncPracticeAreasFromOrgStructure,
+  validateMatterClosurePreconditions,
 } from './workTypeServiceHelpers';
 import { buildDefaultMatterPartyTaxonomy } from '@/domain/matterParties';
 import {
@@ -8153,6 +8154,50 @@ export async function saveMatterRecord(
     };
   }
 
+  // S1-05 / B37 (R744, Owner Answer 7): Validate closure preconditions and allocate the permanent
+  // matter number BEFORE opening the main write transaction so allocation never needs a second connection.
+  const needsPermanentMatterNumber =
+    !isDraftSave &&
+    (!matter.matterNumber ||
+      matter.matterNumber === 'DRAFT' ||
+      matter.matterNumber.startsWith('DRAFT'));
+  if (needsPermanentMatterNumber) {
+    const preClosureCheck = await validateMatterClosurePreconditions({
+      prevMatter: existing,
+      nextStatusId: matter.matterStatusId,
+      nextOpenedAt: matter.openedAt,
+      rawClosedAt: input.closedAt,
+      matterTypeId: matter.matterTypeId || matter.practiceAreaId,
+      isDraftSave,
+      values: store.values,
+      tenantTodayIso: preTxTodayIso,
+      timeZone: tenantCfg.timeZone || 'Europe/London',
+      loadKeyDatesConfig: () => getKeyDatesConfig({ ctx: extensionCtx }),
+      loadKeyDatesForMatter: (mId) =>
+        getKeyDateRepository().listKeyDatesForMatter(extensionCtx, mId, extensionCtx.actorId),
+    });
+    if (!preClosureCheck.ok) return preClosureCheck.failure;
+    const allocated = await generateMatterNumberWithConfig(
+      store,
+      matter.clientId,
+      extensionCtx,
+      {
+        owningDepartmentId: matter.owningDepartmentId,
+        clientOrg:
+          allOrganisationsWithPending.find((o) => o.id === matter.clientId) ??
+          null,
+        clientPerson:
+          allPeopleWithPending.find((p) => p.id === matter.clientId) ?? null,
+        departments: store.orgStructure.departments,
+        tenantConfig: tenantCfg,
+        nowDate: new Date(),
+      },
+    );
+    matter.matterNumber = allocated.matterNumber;
+    matter.numberSequenceKey = allocated.sequenceKey;
+    matter.numberSequenceValue = allocated.sequenceValue;
+  }
+
   let previousMatterSnapshot: Matter | undefined = existing ?? undefined;
   const expectedRowVersionForPut = existing
     ? (opts.expectedRowVersion ?? input.rowVersion ?? existingRowVersion)
@@ -8223,94 +8268,23 @@ export async function saveMatterRecord(
         tenantCfg.timeZone || 'Europe/London',
       ).localDate;
 
-      const wasClosedOrArchived = inTxExisting
-        ? isClosedOrArchivedMatterStatus(inTxExisting.matterStatusId, inTxDbValues)
-        : false;
-      const isClosedOrArchivedNow = isClosedOrArchivedMatterStatus(
-        matter.matterStatusId,
-        inTxDbValues,
-      );
-      const isClosingTransition = !wasClosedOrArchived && isClosedOrArchivedNow;
-
-      // R497: Enforce Key Dates closure gate inside the active transaction
-      if (inTxExisting && !isDraftSave && isClosedOrArchivedNow) {
-        const inTxKdConfig = await getKeyDatesConfig({ ctx: extensionCtx });
-        if (inTxKdConfig.enabled) {
-          const targetMatterTypeId =
-            matter.matterTypeId || matter.practiceAreaId;
-          const inTxMatterKds =
-            await getKeyDateRepository().listKeyDatesForMatter(
-              extensionCtx,
-              inTxExisting.id,
-              extensionCtx.actorId,
-            );
-          const closeGate = evaluateMatterKeyDateClosureGate(
-            inTxKdConfig,
-            targetMatterTypeId,
-            inTxMatterKds,
-          );
-          if (!closeGate.canClose) {
-            const msg = `Cannot close matter while ${closeGate.openKeyDates.length} key date(s) remain open (${closeGate.openKeyDates.map((d) => `${d.title} [${d.status}]`).join(', ')}). Resolve them as met, missed, or waived first.`;
-            return {
-              matter: null,
-              code: 'OPEN_KEY_DATES_BLOCK_CLOSURE',
-              message: `OPEN_KEY_DATES_BLOCK_CLOSURE: ${msg}`,
-              errors: { keyDates: msg },
-            };
-          }
-        }
-      }
-
-      // R495: Validate closedAt bounds and reject non-closing closedAt; ignore client retentionPeriod / destructionDueAt
-      const rawInputClosedAt = input.closedAt;
-      const trimmedInputClosedAt =
-        typeof rawInputClosedAt === 'string' ? rawInputClosedAt.trim() : '';
-      let validatedClosedAtInput: string | undefined;
-      if (isClosingTransition) {
-        const dateCheck = validateMatterClosureDate({
-          rawClosedAt: rawInputClosedAt,
-          openedAt: inTxExisting?.openedAt || matter.openedAt,
-          tenantTodayIso: inTxTenantTodayIso,
-          timeZone: tenantCfg.timeZone || 'Europe/London',
-        });
-        if (!dateCheck.ok) {
-          return {
-            matter: null,
-            code: dateCheck.code,
-            message: dateCheck.message,
-            errors: { closedAt: dateCheck.message },
-          };
-        }
-        validatedClosedAtInput = dateCheck.closedAt;
-      } else if (!isClosedOrArchivedNow) {
-        if (trimmedInputClosedAt) {
-          const msg =
-            'INVALID_CLOSURE_DATE: Closure date may only be supplied when closing a matter.';
-          return {
-            matter: null,
-            code: 'INVALID_CLOSURE_DATE',
-            message: msg,
-            errors: { closedAt: msg },
-          };
-        }
-      } else {
-        const existingClosedIso = (inTxExisting?.closedAt ?? '')
-          .trim()
-          .slice(0, 10);
-        if (
-          trimmedInputClosedAt &&
-          trimmedInputClosedAt.slice(0, 10) !== existingClosedIso
-        ) {
-          const msg =
-            'INVALID_CLOSURE_DATE: Cannot change the closure date of an already-closed matter; reopen it first.';
-          return {
-            matter: null,
-            code: 'INVALID_CLOSURE_DATE',
-            message: msg,
-            errors: { closedAt: msg },
-          };
-        }
-      }
+      // R495 & R497: Enforce Key Dates closure gate and closedAt bounds inside TX
+      const inTxClosureCheck = await validateMatterClosurePreconditions({
+        prevMatter: inTxExisting,
+        nextStatusId: matter.matterStatusId,
+        nextOpenedAt: matter.openedAt,
+        rawClosedAt: input.closedAt,
+        matterTypeId: matter.matterTypeId || matter.practiceAreaId,
+        isDraftSave,
+        values: inTxDbValues,
+        tenantTodayIso: inTxTenantTodayIso,
+        timeZone: tenantCfg.timeZone || 'Europe/London',
+        loadKeyDatesConfig: () => getKeyDatesConfig({ ctx: extensionCtx }),
+        loadKeyDatesForMatter: (mId) =>
+          getKeyDateRepository().listKeyDatesForMatter(extensionCtx, mId, extensionCtx.actorId),
+      });
+      if (!inTxClosureCheck.ok) return inTxClosureCheck.failure;
+      const validatedClosedAtInput = inTxClosureCheck.validatedClosedAtInput;
 
       const inTxWorkTypesOverride =
         await catRepo.getWorkTypeConfigs<WorkTypesConfiguration>(extensionCtx);
@@ -8436,35 +8410,6 @@ export async function saveMatterRecord(
         matter.fieldValues['matterCosts'] = canonicalCosts;
         validatedInTxFeeSummary =
           formatFeeArrangementAuditSummary(canonicalCosts);
-      }
-
-      // S1-05 (R744, Owner Answer 7): Allocate permanent matter number after validation passes.
-      // Drafts remain DRAFT; validation failures consume zero sequences; Referred and High-risk matters receive their number.
-      if (
-        !isDraftSave &&
-        (!matter.matterNumber ||
-          matter.matterNumber === 'DRAFT' ||
-          matter.matterNumber.startsWith('DRAFT'))
-      ) {
-        const allocated = await generateMatterNumberWithConfig(
-          store,
-          matter.clientId,
-          extensionCtx,
-          {
-            owningDepartmentId: matter.owningDepartmentId,
-            clientOrg:
-              allOrganisationsWithPending.find((o) => o.id === matter.clientId) ??
-              null,
-            clientPerson:
-              allPeopleWithPending.find((p) => p.id === matter.clientId) ?? null,
-            departments: store.orgStructure.departments,
-            tenantConfig: tenantCfg,
-            nowDate: new Date(),
-          },
-        );
-        matter.matterNumber = allocated.matterNumber;
-        matter.numberSequenceKey = allocated.sequenceKey;
-        matter.numberSequenceValue = allocated.sequenceValue;
       }
 
       // S1-05 (ADR 0039, R752): Sync pending High-risk opening sign-off before gate evaluation.
@@ -12315,10 +12260,8 @@ export async function resetAllDemoData(
     await getCatalogueRepository().withTenantTransaction(
       ctx,
       async () => {
-        const [prevProfile, prevPeople] = await Promise.all([
-          getCatalogueRepository().getFirmProfile(ctx),
-          getPartyRepository().listAllPeople<Person>(ctx),
-        ]);
+        const prevProfile = await getCatalogueRepository().getFirmProfile(ctx);
+        const prevPeople = await getPartyRepository().listAllPeople<Person>(ctx);
         const actor = prevPeople.find((p) => p.id === byId) ?? null;
         const actorName = actor ? personDisplayName(actor) : byId;
         const prevSeededEntraByIdAndEmail = new Map<string, string | null | undefined>();
@@ -15092,27 +15035,18 @@ async function raiseAutomaticTask(
       const autoLinkedQuoteIds = opts.linkedRecords
         .filter((lr) => lr.recordType === 'quote' && lr.recordId)
         .map((lr) => lr.recordId);
-      const [loadedTeam, autoPeople, autoTeams, autoRbac, autoQuotes, directEnqs] =
-        await Promise.all([
-          getHrAndRbacRepository().getTeamById<Team>(ctx, task.assignedTeamId),
-          loadStaffPeople(ctx),
-          getHrAndRbacRepository().listAllTeams<Team>(ctx),
-          loadEffectiveTenantRbacConfig(ctx),
-          Promise.all(
-            autoLinkedQuoteIds.map((qId) =>
-              getIntakeQuoteRepository().getQuoteById<Quote>(ctx, qId, {
-                includeRestricted: true,
-              }),
-            ),
-          ),
-          Promise.all(
-            autoLinkedEnquiryIds.map((eId) =>
-              getIntakeQuoteRepository().getEnquiryById<Enquiry>(ctx, eId, {
-                includeRestricted: true,
-              }),
-            ),
-          ),
-        ]);
+      const loadedTeam = await getHrAndRbacRepository().getTeamById<Team>(ctx, task.assignedTeamId);
+      const autoPeople = await loadStaffPeople(ctx);
+      const autoTeams = await getHrAndRbacRepository().listAllTeams<Team>(ctx);
+      const autoRbac = await loadEffectiveTenantRbacConfig(ctx);
+      const autoQuotes: Array<Quote | null> = [];
+      for (const qId of autoLinkedQuoteIds) {
+        autoQuotes.push(await getIntakeQuoteRepository().getQuoteById<Quote>(ctx, qId, { includeRestricted: true }));
+      }
+      const directEnqs: Array<Enquiry | null> = [];
+      for (const eId of autoLinkedEnquiryIds) {
+        directEnqs.push(await getIntakeQuoteRepository().getEnquiryById<Enquiry>(ctx, eId, { includeRestricted: true }));
+      }
       const loadedQuotes = autoQuotes.filter((q): q is Quote => Boolean(q));
       const allAutoEnqIds = new Set<string>(autoLinkedEnquiryIds);
       const extraMatterIds = new Set<string>(autoLinkedMatterIds);
@@ -15128,19 +15062,11 @@ async function raiseAutomaticTask(
         }
       }
       const missingEnqs = [...allAutoEnqIds].filter((id) => !enqMap.has(id));
-      if (missingEnqs.length > 0) {
-        const extraEnqs = await Promise.all(
-          missingEnqs.map((eId) =>
-            getIntakeQuoteRepository().getEnquiryById<Enquiry>(ctx, eId, {
-              includeRestricted: true,
-            }),
-          ),
-        );
-        for (const e of extraEnqs) {
-          if (e) {
-            enqMap.set(e.id, e);
-            if (e.convertedMatterId) extraMatterIds.add(e.convertedMatterId);
-          }
+      for (const eId of missingEnqs) {
+        const e = await getIntakeQuoteRepository().getEnquiryById<Enquiry>(ctx, eId, { includeRestricted: true });
+        if (e) {
+          enqMap.set(e.id, e);
+          if (e.convertedMatterId) extraMatterIds.add(e.convertedMatterId);
         }
       }
       const autoMatters = await getMatterRepository().listMattersUnfilteredByIdsOrSources<Matter>(
