@@ -3641,22 +3641,37 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       matterDocTaskId = t3.task!.id;
     });
 
+    const buildTaskEditPayload = (taskId: string) => ({
+      id: taskId,
+      title: 'R931 Barrier-Checked Task Update',
+      dueAt: '2026-12-20',
+      assignedTeamId: 'TM-000009',
+    });
+    const newClientLinkPayload = {
+      title: 'New task linking barriered client',
+      dueAt: '2026-12-15',
+      assignedTeamId: 'TM-000009',
+      assignedPersonId: null,
+      linkedRecords: [{ recordType: 'person' as const, recordId: secretPersonId }],
+    };
+    const newDocLinkPayload = {
+      title: 'New task linking cascading doc',
+      dueAt: '2026-12-15',
+      assignedTeamId: 'TM-000009',
+      assignedPersonId: null,
+      linkedRecords: [{ recordType: 'document' as never, recordId: clientCascadeDocId }],
+    };
+
     // Blocked team member P-000001 cannot create-linked, edit, take, or comment on ANY of the 3 tasks
     await runAsTestActor('P-000001', async () => {
       for (const existingTaskId of [clientTaskId, clientDocTaskId, matterDocTaskId]) {
-        const editRes = await saveTaskRecord(
-          {
-            id: existingTaskId,
-            title: 'Unauthorised task update',
-            dueAt: '2026-12-20',
-            assignedTeamId: 'TM-000009',
-          },
-          'P-000001',
-        );
+        const editRes = await saveTaskRecord(buildTaskEditPayload(existingTaskId), 'P-000001');
         expect(isActionDenied(editRes)).toBe(true);
+        expect(editRes.code).toBe('FORBIDDEN');
 
         const takeRes = await takeTaskRecord(existingTaskId, 'P-000001');
         expect(isActionDenied(takeRes)).toBe(true);
+        expect(takeRes.code).toBe('FORBIDDEN');
 
         const commentRes = await addTaskCommentRecord(
           existingTaskId,
@@ -3664,32 +3679,33 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           'P-000001',
         );
         expect(isActionDenied(commentRes)).toBe(true);
+        expect(commentRes.code).toBe('FORBIDDEN');
       }
 
-      const newClientLinkTask = await saveTaskRecord(
-        {
-          title: 'New task linking barriered client',
-          dueAt: '2026-12-15',
-          linkedRecords: [{ recordType: 'person', recordId: secretPersonId }],
-        },
-        'P-000001',
-      );
+      const newClientLinkTask = await saveTaskRecord(newClientLinkPayload, 'P-000001');
       expect(isActionDenied(newClientLinkTask)).toBe(true);
+      expect(newClientLinkTask.code).toBe('FORBIDDEN');
 
-      const newDocLinkTask = await saveTaskRecord(
-        {
-          title: 'New task linking cascading doc',
-          dueAt: '2026-12-15',
-          linkedRecords: [{ recordType: 'document' as never, recordId: clientCascadeDocId }],
-        },
-        'P-000001',
-      );
+      const newDocLinkTask = await saveTaskRecord(newDocLinkPayload, 'P-000001');
       expect(isActionDenied(newDocLinkTask)).toBe(true);
+      expect(newDocLinkTask.code).toBe('FORBIDDEN');
     });
 
-    // Allow-listed P-000003 can edit, take, and comment on both client-linked and document-linked tasks
+    // Allow-listed P-000003 succeeds with the IDENTICAL edit and new-task payloads (as well as take and comment)
     await runAsTestActor('P-000003', async () => {
+      const allowedNewClientTask = await saveTaskRecord(newClientLinkPayload, 'P-000003');
+      expect(isActionDenied(allowedNewClientTask)).toBe(false);
+      expect(allowedNewClientTask.task?.id).toBeTruthy();
+
+      const allowedNewDocTask = await saveTaskRecord(newDocLinkPayload, 'P-000003');
+      expect(isActionDenied(allowedNewDocTask)).toBe(false);
+      expect(allowedNewDocTask.task?.id).toBeTruthy();
+
       for (const existingTaskId of [clientTaskId, clientDocTaskId, matterDocTaskId]) {
+        const editOk = await saveTaskRecord(buildTaskEditPayload(existingTaskId), 'P-000003');
+        expect(isActionDenied(editOk)).toBe(false);
+        expect(editOk.task?.title).toBe('R931 Barrier-Checked Task Update');
+
         const takeOk = await takeTaskRecord(existingTaskId, 'P-000003');
         expect(isActionDenied(takeOk)).toBe(false);
 
@@ -4435,51 +4451,74 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         expect(newlyCreatedOrg?.legalName).toBe(barrieredOrgName);
 
         // 2. Explicitly tampering linkedRecordId or clientId to a barriered ID is refused
+        const tamperedPartyPayload: Parameters<typeof saveMatterRecord>[0] = {
+          ...seedTemplate,
+          fieldValues: structuredClone(seedMatterFieldValues),
+          engagementLetterStatus: 'Not started',
+          title: 'Tampered Party Link Matter R919',
+          clientId: unbarrieredClientId,
+          responsiblePartnerId: 'P-000002',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000002',
+          teamMemberIds: ['P-000002'],
+          parties: [
+            {
+              id: 'mp-r919-tampered',
+              name: 'Arbitrary Display Label',
+              role: 'Opponent',
+              entityType: 'organisation',
+              linkedRecordId: barrieredOrgId,
+            },
+          ],
+        };
         const tamperedPartyRes = await saveMatterRecord(
-          {
-            ...seedTemplate,
-            fieldValues: structuredClone(seedMatterFieldValues),
-            engagementLetterStatus: 'Not started',
-            title: 'Tampered Party Link Matter R919',
-            clientId: unbarrieredClientId,
-            responsiblePartnerId: 'P-000002',
-            supervisingPartnerId: 'P-000002',
-            leadFeeEarnerId: 'P-000002',
-            teamMemberIds: ['P-000002'],
-            parties: [
-              {
-                id: 'mp-r919-tampered',
-                name: 'Arbitrary Display Label',
-                role: 'Opponent',
-                entityType: 'organisation',
-                linkedRecordId: barrieredOrgId,
-              },
-            ],
-          },
+          tamperedPartyPayload,
           { byId: 'P-000002', saveMode: 'draft' },
         );
         expect(tamperedPartyRes.matter).toBeNull();
         expect(tamperedPartyRes.code).toBe('NOT_FOUND');
         expect(tamperedPartyRes.message?.toLowerCase()).not.toContain('barrier');
 
+        const tamperedClientPayload: Parameters<typeof saveMatterRecord>[0] = {
+          ...seedTemplate,
+          fieldValues: structuredClone(seedMatterFieldValues),
+          engagementLetterStatus: 'Not started',
+          title: 'Tampered Client ID Matter R919',
+          clientId: barrieredPersonId,
+          responsiblePartnerId: 'P-000002',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000002',
+          teamMemberIds: ['P-000002'],
+          parties: [],
+        };
         const tamperedClientRes = await saveMatterRecord(
-          {
-            ...seedTemplate,
-            fieldValues: structuredClone(seedMatterFieldValues),
-            engagementLetterStatus: 'Not started',
-            title: 'Tampered Client ID Matter R919',
-            clientId: barrieredPersonId,
-            responsiblePartnerId: 'P-000002',
-            supervisingPartnerId: 'P-000002',
-            leadFeeEarnerId: 'P-000002',
-            teamMemberIds: ['P-000002'],
-            parties: [],
-          },
+          tamperedClientPayload,
           { byId: 'P-000002', saveMode: 'draft' },
         );
         expect(tamperedClientRes.matter).toBeNull();
         expect(tamperedClientRes.code).toBe('NOT_FOUND');
         expect(tamperedClientRes.message?.toLowerCase()).not.toContain('barrier');
+
+        // R931: Allow-listed P-000003 succeeds with the IDENTICAL tampered payloads
+        await runAsActionActor(
+          'P-000003',
+          async () => {
+            const allowedPartyRes = await saveMatterRecord(tamperedPartyPayload, {
+              byId: 'P-000003',
+              saveMode: 'draft',
+            });
+            expect(allowedPartyRes.errors).toBeUndefined();
+            expect(allowedPartyRes.matter?.parties[0]?.linkedRecordId).toBe(barrieredOrgId);
+
+            const allowedClientRes = await saveMatterRecord(tamperedClientPayload, {
+              byId: 'P-000003',
+              saveMode: 'draft',
+            });
+            expect(allowedClientRes.errors).toBeUndefined();
+            expect(allowedClientRes.matter?.clientId).toBe(barrieredPersonId);
+          },
+          { roles: ['risk_compliance', 'partner'] },
+        );
       },
       { roles: ['partner', 'fee_earner'] },
     );
