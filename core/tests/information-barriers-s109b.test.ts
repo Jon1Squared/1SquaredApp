@@ -4241,6 +4241,81 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     expect(allowedMatches.some((m) => m.matchedRecordId === barrieredOrgId)).toBe(true);
     expect(allowedMatches.some((m) => m.matterId === indirectVisibleMatterId)).toBe(true);
     expect(allowedMatches.some((m) => m.matchedRecordId === visibleLinkedAffiliateId)).toBe(true);
+
+    // R928: Exercise the production runMatterConflictSearchRecord path (loadFullConflictSearchGraph)
+    // for both blocked (P-000002) and allow-listed (P-000003) viewers on identical inputs.
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const prodBlockedByName = await runMatterConflictSearchRecord(
+          { parties: searchParties },
+          'P-000002',
+        );
+        expect(prodBlockedByName.errors).toBeUndefined();
+        expect(prodBlockedByName.matches).toHaveLength(1);
+        expect(prodBlockedByName.matches[0]?.restricted).toBe(true);
+        expect(prodBlockedByName.matches[0]?.matchedRecordName).toBe(
+          'Match on a restricted client',
+        );
+        const serializedNameRes = JSON.stringify(prodBlockedByName.matches);
+        expect(serializedNameRes).not.toContain(privateAliasName);
+        expect(serializedNameRes).not.toContain(privateSharedEmail);
+        expect(serializedNameRes).not.toContain(privateCompanyNo);
+        expect(serializedNameRes).not.toContain(visiblePrivateHolderId);
+        expect(serializedNameRes).not.toContain(visibleLinkedAffiliateId);
+        expect(serializedNameRes).not.toContain(indirectVisibleMatterId);
+        expect(serializedNameRes).not.toContain(indirectLinkMatterId);
+
+        const prodBlockedById = await runMatterConflictSearchRecord(
+          { parties: linkedQueryParties },
+          'P-000002',
+        );
+        expect(prodBlockedById.errors).toBeUndefined();
+        expect(prodBlockedById.matches).toHaveLength(1);
+        expect(prodBlockedById.matches[0]?.restricted).toBe(true);
+        expect(
+          prodBlockedById.matches.some(
+            (m) =>
+              m.matterId === indirectVisibleMatterId ||
+              m.matterId === indirectLinkMatterId ||
+              m.matchedRecordId === visiblePrivateHolderId ||
+              m.matchedRecordId === visibleLinkedAffiliateId,
+          ),
+        ).toBe(false);
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const prodAllowedByName = await runMatterConflictSearchRecord(
+          { parties: searchParties },
+          'P-000003',
+        );
+        expect(prodAllowedByName.errors).toBeUndefined();
+        expect(prodAllowedByName.matches.some((m) => m.matchedRecordId === barrieredOrgId)).toBe(
+          true,
+        );
+        expect(prodAllowedByName.matches.every((m) => !m.restricted)).toBe(true);
+
+        const prodAllowedById = await runMatterConflictSearchRecord(
+          { parties: linkedQueryParties },
+          'P-000003',
+        );
+        expect(prodAllowedById.errors).toBeUndefined();
+        expect(prodAllowedById.matches.some((m) => m.matchedRecordId === barrieredOrgId)).toBe(
+          true,
+        );
+        expect(prodAllowedById.matches.some((m) => m.matterId === indirectVisibleMatterId)).toBe(
+          true,
+        );
+        expect(
+          prodAllowedById.matches.some((m) => m.matchedRecordId === visibleLinkedAffiliateId),
+        ).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
   });
 
   it('matter_save_never_links_party_to_barriered_record', async () => {
