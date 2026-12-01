@@ -5616,4 +5616,92 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       { roles: ['partner', 'fee_earner'] },
     );
   });
+
+  it('legacy_restricted_hits_collapse_keeps_most_restrictive_decision', () => {
+    const serverHit: import('@/domain/types').ConflictCheckMatch = {
+      id: 'rm-collapsed-server',
+      partyId: 'cp-r930-1',
+      partyName: 'Collapsing Restricted Party',
+      matchedRecordId: '',
+      matchedRecordType: 'matter',
+      matchedRecordName: 'Match on a restricted matter',
+      matchedOn: 'Restricted matter: refer to Risk',
+      whereFound: 'Restricted matter: refer to Risk',
+      matterId: null,
+      matterNumber: null,
+      responsiblePartnerId: null,
+      responsiblePartnerName: '',
+      dateLabel: '',
+      strength: 'Exact',
+      note: '',
+      restricted: true,
+      disposition: 'potential_conflict',
+    };
+    const makeLegacyHit = (
+      id: string,
+      reviewerDecision?: 'approve' | 'approve_with_conditions' | 'decline',
+    ): import('@/domain/types').ConflictCheckMatch => ({
+      ...serverHit,
+      id,
+      ...(reviewerDecision ? { reviewerDecision } : {}),
+    });
+
+    // Regardless of stored array order (and even when serverHit.id matches the less-restrictive legacy ID),
+    // collapsing keeps: decline > unreviewed > approve_with_conditions > approve.
+    const collapse = (
+      serverMatches: import('@/domain/types').ConflictCheckMatch[],
+      existingStoredMatches: import('@/domain/types').ConflictCheckMatch[],
+    ) =>
+      reconcileServerConflictMatches({
+        serverMatches,
+        existingStoredMatches,
+        canReviewConditions: false,
+      });
+
+    // 1. approve vs decline (both orders, plus ID collision on the approve record)
+    for (const stored of [
+      [makeLegacyHit('legacy-a', 'approve'), makeLegacyHit('legacy-b', 'decline')],
+      [makeLegacyHit('legacy-b', 'decline'), makeLegacyHit('legacy-a', 'approve')],
+      [makeLegacyHit('rm-collapsed-server', 'approve'), makeLegacyHit('legacy-b', 'decline')],
+    ]) {
+      const [collapsed] = collapse([serverHit], stored);
+      expect(collapsed?.reviewerDecision).toBe('decline');
+    }
+
+    // 2. approve vs unreviewed -> stays unreviewed so Risk must review again
+    for (const stored of [
+      [makeLegacyHit('legacy-a', 'approve'), makeLegacyHit('legacy-b', undefined)],
+      [makeLegacyHit('legacy-b', undefined), makeLegacyHit('legacy-a', 'approve')],
+    ]) {
+      const [collapsed] = collapse([serverHit], stored);
+      expect(collapsed?.reviewerDecision).toBeUndefined();
+    }
+
+    // 3. approve_with_conditions vs unreviewed -> stays unreviewed
+    for (const stored of [
+      [makeLegacyHit('legacy-a', 'approve_with_conditions'), makeLegacyHit('legacy-b', undefined)],
+      [makeLegacyHit('legacy-b', undefined), makeLegacyHit('legacy-a', 'approve_with_conditions')],
+    ]) {
+      const [collapsed] = collapse([serverHit], stored);
+      expect(collapsed?.reviewerDecision).toBeUndefined();
+    }
+
+    // 4. approve vs approve_with_conditions -> keeps approve_with_conditions
+    for (const stored of [
+      [makeLegacyHit('legacy-a', 'approve'), makeLegacyHit('legacy-b', 'approve_with_conditions')],
+      [makeLegacyHit('legacy-b', 'approve_with_conditions'), makeLegacyHit('legacy-a', 'approve')],
+    ]) {
+      const [collapsed] = collapse([serverHit], stored);
+      expect(collapsed?.reviewerDecision).toBe('approve_with_conditions');
+    }
+
+    // 5. decline vs unreviewed -> keeps decline
+    for (const stored of [
+      [makeLegacyHit('legacy-a', undefined), makeLegacyHit('legacy-b', 'decline')],
+      [makeLegacyHit('legacy-b', 'decline'), makeLegacyHit('legacy-a', undefined)],
+    ]) {
+      const [collapsed] = collapse([serverHit], stored);
+      expect(collapsed?.reviewerDecision).toBe('decline');
+    }
+  });
 });

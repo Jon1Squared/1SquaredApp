@@ -1616,6 +1616,27 @@ function extractBarrierConditionFields(
   };
 }
 
+function restrictedDecisionRestrictivenessRank(
+  decision: ConflictCheckMatch['reviewerDecision'],
+): number {
+  if (decision === 'decline') return 3;
+  if (!decision) return 2;
+  if (decision === 'approve_with_conditions') return 1;
+  return 0;
+}
+
+function pickMoreRestrictiveMatch(
+  existing: ConflictCheckMatch | undefined,
+  candidate: ConflictCheckMatch | undefined,
+): ConflictCheckMatch | undefined {
+  if (!existing) return candidate;
+  if (!candidate) return existing;
+  return restrictedDecisionRestrictivenessRank(candidate.reviewerDecision) >
+    restrictedDecisionRestrictivenessRank(existing.reviewerDecision)
+    ? candidate
+    : existing;
+}
+
 /**
  * Reconciles server-computed conflict matches with client-submitted and previously stored matches:
  * - Server-computed matches are authoritative and cannot be omitted by the client.
@@ -1644,8 +1665,16 @@ export function reconcileServerConflictMatches(params: {
   for (const sm of params.existingStoredMatches ?? []) {
     storedById.set(sm.id, sm);
     if (sm.restricted) {
-      storedRestrictedByStrictKey.set(restrictedStrictKey(sm), sm);
-      storedRestrictedByLooseKey.set(restrictedLooseKey(sm), sm);
+      const strictK = restrictedStrictKey(sm);
+      const looseK = restrictedLooseKey(sm);
+      storedRestrictedByStrictKey.set(
+        strictK,
+        pickMoreRestrictiveMatch(storedRestrictedByStrictKey.get(strictK), sm)!,
+      );
+      storedRestrictedByLooseKey.set(
+        looseK,
+        pickMoreRestrictiveMatch(storedRestrictedByLooseKey.get(looseK), sm)!,
+      );
     }
   }
   const submittedById = new Map<string, ConflictCheckMatch>();
@@ -1654,8 +1683,16 @@ export function reconcileServerConflictMatches(params: {
   for (const sub of params.submittedMatches ?? []) {
     submittedById.set(sub.id, sub);
     if (sub.restricted) {
-      submittedRestrictedByStrictKey.set(restrictedStrictKey(sub), sub);
-      submittedRestrictedByLooseKey.set(restrictedLooseKey(sub), sub);
+      const strictK = restrictedStrictKey(sub);
+      const looseK = restrictedLooseKey(sub);
+      submittedRestrictedByStrictKey.set(
+        strictK,
+        pickMoreRestrictiveMatch(submittedRestrictedByStrictKey.get(strictK), sub)!,
+      );
+      submittedRestrictedByLooseKey.set(
+        looseK,
+        pickMoreRestrictiveMatch(submittedRestrictedByLooseKey.get(looseK), sub)!,
+      );
     }
   }
 
@@ -1669,16 +1706,25 @@ export function reconcileServerConflictMatches(params: {
 
   const seenRestrictedKeys = new Set<string>();
   const reconciled: ConflictCheckMatch[] = params.serverMatches.map((m) => {
-    const prior =
-      storedById.get(m.id) ??
-      (m.restricted
-        ? storedRestrictedByStrictKey.get(restrictedStrictKey(m)) ??
-          storedRestrictedByLooseKey.get(restrictedLooseKey(m))
-        : undefined);
+    const priorById = storedById.get(m.id);
+    const prior = m.restricted
+      ? pickMoreRestrictiveMatch(
+          pickMoreRestrictiveMatch(
+            priorById,
+            storedRestrictedByStrictKey.get(restrictedStrictKey(m)),
+          ),
+          storedRestrictedByLooseKey.get(restrictedLooseKey(m)),
+        )
+      : priorById;
+    const submittedByMatchId = submittedById.get(m.id);
     const submitted = m.restricted
-      ? submittedById.get(m.id) ??
-        submittedRestrictedByStrictKey.get(restrictedStrictKey(m)) ??
-        submittedRestrictedByLooseKey.get(restrictedLooseKey(m))
+      ? pickMoreRestrictiveMatch(
+          pickMoreRestrictiveMatch(
+            submittedByMatchId,
+            submittedRestrictedByStrictKey.get(restrictedStrictKey(m)),
+          ),
+          submittedRestrictedByLooseKey.get(restrictedLooseKey(m)),
+        )
       : undefined;
     const stableRestrictedId = prior?.id ?? (params.canReviewConditions ? submitted?.id : undefined) ?? m.id;
     const fixed: ConflictCheckMatch = m.restricted
