@@ -2096,6 +2096,7 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
   ): Promise<KeyDateCalendarSync | null> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const kd = await this.getKeyDateById(ctx, keyDateId, viewerId, {
+        // Reason: Reminder scheduler reads key date calendar sync state under system scheduler context; interactive callers remain viewer-filtered.
         includeRestricted: this.isSystemReminderSchedulerContext(ctx),
         hasRestrictedMatterAccess: options?.hasRestrictedMatterAccess,
       });
