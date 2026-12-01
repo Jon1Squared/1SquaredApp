@@ -2350,7 +2350,7 @@ describe('S0-26: Email & Notifications (ADR 0027 Outbox, Graph Cert Auth, Allow-
 
       const externalAllowed = await outboxRepo.enqueueEmail(ctx, {
         idempotencyKey: 's026-barrier-external',
-        templateKey: 'enquiry.update',
+        templateKey: 'enquiry.email',
         recipients: { to: ['client@external-client.example'] },
         subject: 'External Client Update',
         htmlBody: '<p>External update</p>',

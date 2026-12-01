@@ -32,17 +32,31 @@ import {
   testTenantCtx,
 } from '@/server/testSupport/auditTestSupport';
 import { getMatterRepository } from '@/platform/tenantRuntime';
-import { createViewerBarrierContextInternal, toBarrierTargetKey } from '@platform/core';
+import {
+  collectBarrierTargetKeysForRecords,
+  createViewerBarrierContextInternal,
+  toBarrierTargetKey,
+} from '@platform/core';
 
 const unbarrieredCtxFor = (
   viewerId: string,
-  mattersList: readonly Pick<Matter, 'id'>[],
-) =>
-  createViewerBarrierContextInternal({
+  mattersList: readonly (Pick<Matter, 'id' | 'clientId'> & {
+    readonly additionalClientIds?: readonly string[] | null;
+  })[],
+) => {
+  const keys = collectBarrierTargetKeysForRecords({
+    matters: mattersList,
+  });
+  return createViewerBarrierContextInternal({
     tenantId: 'tenant-nalf-test',
     viewerId,
-    coveredTargetKeys: mattersList.map((m) => toBarrierTargetKey('matter', m.id)),
+    coveredTargetKeys: [
+      ...keys.matterIds.map((id) => toBarrierTargetKey('matter', id)),
+      ...keys.personIds.map((id) => toBarrierTargetKey('person', id)),
+      ...keys.organisationIds.map((id) => toBarrierTargetKey('organisation', id)),
+    ],
   });
+};
 
 const config = exampleConfig as unknown as KeyDatesConfig;
 
