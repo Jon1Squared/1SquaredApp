@@ -48,7 +48,27 @@ import {
   buildMatterHiddenFromViewerSql,
   buildQuoteDraftOnlySqlPredicate,
   buildQuoteVisibleSqlPredicate,
+  buildTargetBarrierHiddenSql,
 } from './visibilitySql';
+export interface EnquiryBarrierTargetRef {
+  readonly id: string;
+  readonly status: string;
+  readonly createdById?: string;
+  readonly takenById?: string;
+  readonly convertedMatterId?: string;
+  readonly linkedPersonId?: string;
+  readonly referrerPersonId?: string;
+  readonly linkedOrganisationId?: string;
+}
+
+export interface QuoteBarrierTargetRef {
+  readonly id: string;
+  readonly convertedMatterId?: string;
+  readonly linkedEnquiryId?: string;
+  readonly linkedPersonId?: string;
+  readonly linkedOrganisationId?: string;
+}
+
 export interface TenantEnquiryAddressRecord {
   id: string;
   typeId: string | null;
@@ -937,19 +957,82 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     return ids;
   }
 
+  private async listHiddenRestrictedClientIdsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    viewerId: string,
+  ): Promise<{
+    readonly hiddenPersonIds: Set<string>;
+    readonly hiddenOrganisationIds: Set<string>;
+  }> {
+    const res = await tx.query<{
+      tenant_id: string;
+      target_type: string;
+      target_id: string;
+    }>(
+      `SELECT DISTINCT ibt.tenant_id, ibt.target_type, ibt.target_id
+         FROM public.information_barrier_targets ibt
+         JOIN public.information_barriers ib
+           ON ib.tenant_id = ibt.tenant_id
+          AND ib.id = ibt.barrier_id
+        WHERE ibt.tenant_id = $1
+          AND ib.status = 'active'
+          AND (
+            (ibt.target_type = 'person' AND ${buildTargetBarrierHiddenSql('person', 'ibt.target_id', 2, 'ibt.tenant_id')})
+            OR (ibt.target_type = 'organisation' AND ${buildTargetBarrierHiddenSql('organisation', 'ibt.target_id', 2, 'ibt.tenant_id')})
+          )`,
+      [ctx.tenantId, viewerId],
+    );
+    const hiddenPersonIds = new Set<string>();
+    const hiddenOrganisationIds = new Set<string>();
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'InformationBarrierTarget');
+      if (row.target_type === 'person') {
+        hiddenPersonIds.add(row.target_id);
+      } else if (row.target_type === 'organisation') {
+        hiddenOrganisationIds.add(row.target_id);
+      }
+    }
+    return { hiddenPersonIds, hiddenOrganisationIds };
+  }
+
   private sanitizeEnquiryConflictSnapshotForViewer(
     enquiry: TenantEnquiryRecord,
     hiddenMatterIds: ReadonlySet<string>,
+    hiddenClientIds?: {
+      readonly hiddenPersonIds: ReadonlySet<string>;
+      readonly hiddenOrganisationIds: ReadonlySet<string>;
+    },
   ): TenantEnquiryRecord {
+    const hiddenPersonIds = hiddenClientIds?.hiddenPersonIds;
+    const hiddenOrgIds = hiddenClientIds?.hiddenOrganisationIds;
     if (
       !enquiry.conflictSnapshot?.conflicts?.length ||
-      hiddenMatterIds.size === 0
+      (hiddenMatterIds.size === 0 &&
+        (!hiddenPersonIds || hiddenPersonIds.size === 0) &&
+        (!hiddenOrgIds || hiddenOrgIds.size === 0))
     ) {
       return enquiry;
     }
     const filteredConflicts = enquiry.conflictSnapshot.conflicts.filter(
-      (c: { recordType?: string; recordId: string }) =>
-        !(c.recordType === 'matter' && hiddenMatterIds.has(c.recordId)),
+      (c: { recordType?: string; recordId: string }) => {
+        if (c.recordType === 'matter' && hiddenMatterIds.has(c.recordId)) {
+          return false;
+        }
+        if (
+          c.recordType === 'person' &&
+          hiddenPersonIds?.has(c.recordId)
+        ) {
+          return false;
+        }
+        if (
+          c.recordType === 'organisation' &&
+          hiddenOrgIds?.has(c.recordId)
+        ) {
+          return false;
+        }
+        return true;
+      },
     );
     if (filteredConflicts.length === enquiry.conflictSnapshot.conflicts.length) {
       return enquiry;
@@ -1372,9 +1455,15 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         viewerId,
         hasRestrictedMatterAccess,
       );
+      const hiddenClientIds = await this.listHiddenRestrictedClientIdsInTx(
+        tx,
+        ctx,
+        viewerId,
+      );
       return this.sanitizeEnquiryConflictSnapshotForViewer(
         mapped,
         hiddenMatterIds,
+        hiddenClientIds,
       ) as unknown as T;
     });
   }
@@ -1638,6 +1727,12 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
             viewerId,
             hasRestrictedMatterAccess,
           );
+      const hiddenClientIds = includeRestricted
+        ? {
+            hiddenPersonIds: new Set<string>(),
+            hiddenOrganisationIds: new Set<string>(),
+          }
+        : await this.listHiddenRestrictedClientIdsInTx(tx, ctx, viewerId);
 
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'enquiries.listVisibleEnquiries');
@@ -1645,7 +1740,11 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         return (
           includeRestricted
             ? mapped
-            : this.sanitizeEnquiryConflictSnapshotForViewer(mapped, hiddenMatterIds)
+            : this.sanitizeEnquiryConflictSnapshotForViewer(
+                mapped,
+                hiddenMatterIds,
+                hiddenClientIds,
+              )
         ) as unknown as T;
       });
     });
@@ -1727,6 +1826,11 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         viewerId,
         hasRestrictedMatterAccess,
       );
+      const hiddenClientIds = await this.listHiddenRestrictedClientIdsInTx(
+        tx,
+        ctx,
+        viewerId,
+      );
 
       const items = res.rows.map((row) => {
         this.assertRowTenant(
@@ -1738,6 +1842,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         return this.sanitizeEnquiryConflictSnapshotForViewer(
           mapped,
           hiddenMatterIds,
+          hiddenClientIds,
         ) as unknown as T;
       });
       return { items, totalCount, effectivePage };
@@ -3014,6 +3119,92 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     });
   }
 
+  public async listEnquiryTargetRefsByIds(
+    ctx: TenantContext,
+    enquiryIds: readonly string[],
+    tx?: TenantSqlClient,
+  ): Promise<EnquiryBarrierTargetRef[]> {
+    const cleanIds = Array.from(
+      new Set(enquiryIds.map((x) => x?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const run = async (sqlTx: TenantSqlClient): Promise<EnquiryBarrierTargetRef[]> => {
+      const res = await sqlTx.query<{
+        id: string;
+        tenant_id: string;
+        status: string;
+        created_by_id: string | null;
+        taken_by_id: string | null;
+        converted_matter_id: string | null;
+        linked_person_id: string | null;
+        referrer_person_id: string | null;
+        linked_organisation_id: string | null;
+      }>(
+        `SELECT id, tenant_id, status, created_by_id, taken_by_id,
+                converted_matter_id, linked_person_id, referrer_person_id, linked_organisation_id
+           FROM public.enquiries
+          WHERE tenant_id = $1
+            AND id = ANY($2::text[])
+          ORDER BY id ASC`,
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'enquiries.listEnquiryTargetRefsByIds');
+        return {
+          id: r.id,
+          status: r.status,
+          ...(r.created_by_id ? { createdById: r.created_by_id } : {}),
+          ...(r.taken_by_id ? { takenById: r.taken_by_id } : {}),
+          ...(r.converted_matter_id ? { convertedMatterId: r.converted_matter_id } : {}),
+          ...(r.linked_person_id ? { linkedPersonId: r.linked_person_id } : {}),
+          ...(r.referrer_person_id ? { referrerPersonId: r.referrer_person_id } : {}),
+          ...(r.linked_organisation_id ? { linkedOrganisationId: r.linked_organisation_id } : {}),
+        };
+      });
+    };
+    return tx ? run(tx) : this.withTenantReadTransaction(ctx, run);
+  }
+
+  public async listQuoteTargetRefsByIds(
+    ctx: TenantContext,
+    quoteIds: readonly string[],
+    tx?: TenantSqlClient,
+  ): Promise<QuoteBarrierTargetRef[]> {
+    const cleanIds = Array.from(
+      new Set(quoteIds.map((x) => x?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const run = async (sqlTx: TenantSqlClient): Promise<QuoteBarrierTargetRef[]> => {
+      const res = await sqlTx.query<{
+        id: string;
+        tenant_id: string;
+        converted_matter_id: string | null;
+        source_enquiry_id: string | null;
+        client_person_id: string | null;
+        client_organisation_id: string | null;
+      }>(
+        `SELECT id, tenant_id, converted_matter_id, source_enquiry_id,
+                client_person_id, client_organisation_id
+           FROM public.quotes
+          WHERE tenant_id = $1
+            AND id = ANY($2::text[])
+          ORDER BY id ASC`,
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'quotes.listQuoteTargetRefsByIds');
+        return {
+          id: r.id,
+          ...(r.converted_matter_id ? { convertedMatterId: r.converted_matter_id } : {}),
+          ...(r.source_enquiry_id ? { linkedEnquiryId: r.source_enquiry_id } : {}),
+          ...(r.client_person_id ? { linkedPersonId: r.client_person_id } : {}),
+          ...(r.client_organisation_id ? { linkedOrganisationId: r.client_organisation_id } : {}),
+        };
+      });
+    };
+    return tx ? run(tx) : this.withTenantReadTransaction(ctx, run);
+  }
+
   public async listEnquiriesByIds<T = TenantEnquiryRecord>(
     ctx: TenantContext,
     enquiryIds: readonly string[],
@@ -3316,20 +3507,25 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       const hasRestricted = Boolean(options?.hasRestrictedMatterAccess);
       const pred = buildEnquiryVisibleSqlPredicate(2, 3);
       const res = filterIds
-        ? await tx.query<{ tenant_id: string; id: string }>(
-            `SELECT e.tenant_id, e.id FROM enquiries e
-             WHERE e.tenant_id = $1 AND e.id = ANY($4::text[]) AND NOT ${pred}
-             ORDER BY e.id ASC`,
+        ? await tx.query<{ tenant_id: string | null; id: string }>(
+            `SELECT e.tenant_id, u.id
+               FROM unnest($4::text[]) AS u(id)
+               LEFT JOIN enquiries e
+                 ON e.tenant_id = $1 AND e.id = u.id
+              WHERE e.id IS NULL OR NOT ${pred}
+              ORDER BY u.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted, filterIds],
           )
-        : await tx.query<{ tenant_id: string; id: string }>(
+        : await tx.query<{ tenant_id: string | null; id: string }>(
             `SELECT e.tenant_id, e.id FROM enquiries e
              WHERE e.tenant_id = $1 AND NOT ${pred}
              ORDER BY e.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted],
           );
       return res.rows.map((r) => {
-        this.assertRowTenant(ctx, r.tenant_id, 'enquiries.listHiddenEnquiryIds');
+        if (r.tenant_id !== null) {
+          this.assertRowTenant(ctx, r.tenant_id, 'enquiries.listHiddenEnquiryIds');
+        }
         return r.id;
       });
     });

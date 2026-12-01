@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { canActorAccessGeneratedDocument } from '@platform/core';
+import {
+  canActorAccessGeneratedDocument,
+  type DocumentLinkRecord,
+} from '@platform/core';
 import {
   buildDocumentActorFromPerson,
   toMatterAccessSubject,
@@ -8,11 +11,13 @@ import {
 import { AuthorisationError } from '@/domain/rbac';
 import type { Matter } from '@/domain/types';
 import {
-  getInformationBarrierRepository,
+  getIntakeQuoteRepository,
   getMatterRepository,
 } from '@/platform/tenantRuntime';
 import { guardedRoute } from '@/server/authorize';
 import { getInitializedDocGenContext } from '@/server/documentGenerationServices';
+import { hydrateViewerBarrierContextForRecords } from '@/server/informationBarrierServices';
+import { hasPersonPermission } from '@/server/rbacRuntime';
 import { withAuthenticatedActor } from '@/server/services';
 
 export const GET = guardedRoute(
@@ -69,6 +74,72 @@ export const GET = guardedRoute(
               .map((link) => link.entityId),
           ]),
         );
+        const untypedDocClientIds = Array.from(
+          new Set(
+            [doc.primaryClientId, doc.recipientPartyId]
+              .map((x) => x?.trim())
+              .filter(Boolean) as string[],
+          ),
+        );
+        const linkedClients = links
+          .filter(
+            (
+              link,
+            ): link is DocumentLinkRecord & {
+              entityType: 'person' | 'organisation';
+            } =>
+              link.entityType === 'person' ||
+              link.entityType === 'organisation',
+          )
+          .map((link) => ({
+            entityType: link.entityType,
+            entityId: link.entityId,
+          }));
+        const personIdsForBarrier = Array.from(
+          new Set([
+            ...untypedDocClientIds,
+            ...linkedClients
+              .filter((c) => c.entityType === 'person')
+              .map((c) => c.entityId),
+          ]),
+        );
+        const organisationIdsForBarrier = Array.from(
+          new Set([
+            ...untypedDocClientIds,
+            ...linkedClients
+              .filter((c) => c.entityType === 'organisation')
+              .map((c) => c.entityId),
+          ]),
+        );
+        const referencedEnquiryIds = Array.from(
+          new Set([
+            ...(doc.primaryEnquiryId ? [doc.primaryEnquiryId] : []),
+            ...links
+              .filter((link) => link.entityType === 'enquiry')
+              .map((link) => link.entityId),
+          ]),
+        );
+        if (referencedEnquiryIds.length > 0) {
+          const hasRestrictedMatterAccess = await hasPersonPermission(
+            user,
+            'matter:restricted:access',
+          );
+          const intakeQuoteRepo = getIntakeQuoteRepository();
+          const hiddenEnquiryIds = await intakeQuoteRepo.listHiddenEnquiryIds(
+            ctx,
+            user.id,
+            {
+              ids: referencedEnquiryIds,
+              hasRestrictedMatterAccess,
+            },
+          );
+          if (hiddenEnquiryIds.length > 0) {
+            return NextResponse.json(
+              { error: 'Document not found.' },
+              { status: 404 },
+            );
+          }
+        }
         const referencedMatters =
           linkedMatterIds.length > 0
             ? await getMatterRepository().listMattersByIds<Matter>(
@@ -90,12 +161,19 @@ export const GET = guardedRoute(
         const linkedMatters = linkedMatterIds
           .map((id) => toMatterAccessSubject(referencedMattersById.get(id)!))
           .filter((s): s is NonNullable<typeof s> => Boolean(s));
-        const barrierContext =
-          await getInformationBarrierRepository().listBarrierContextForTargets(
-            ctx,
-            user.id,
-            { matterIds: linkedMatterIds },
-          );
+        const barrierContext = await hydrateViewerBarrierContextForRecords(
+          ctx,
+          user.id,
+          {
+            matters: referencedMatters,
+            documents: [doc],
+            documentLinks: links,
+            matterIds: linkedMatterIds,
+            documentIds: [doc.id],
+            personIds: personIdsForBarrier,
+            organisationIds: organisationIdsForBarrier,
+          },
+        );
         const docActor = buildDocumentActorFromPerson(user, ctx);
         if (
           !canActorAccessGeneratedDocument(
@@ -104,6 +182,7 @@ export const GET = guardedRoute(
             linkedMatters,
             config,
             barrierContext,
+            { linkedClients },
           )
         ) {
           return NextResponse.json(

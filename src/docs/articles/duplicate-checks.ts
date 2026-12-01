@@ -6,7 +6,7 @@ export const duplicateChecks: DocArticle = {
   section: 'people-organisations',
   summary:
     'How the People and Organisation forms warn you about records that may already exist, and how merging duplicate records repoints every reference.',
-  updated: '2026-11-24',
+  updated: '2026-11-30',
   body: `
 When you add or edit a person or organisation, 1Squared checks for existing records in the per-tenant directory (\`TenantPartyRepository\`, \`S0-16\`) that might be the same. Matches appear in a warning above the form, so you can open the existing record instead of creating a duplicate.
 
@@ -40,13 +40,14 @@ Names are compared in the same way as the quick conflict check. See [How the qui
 ## What to do with a match
 
 - **It's the same record**: open the existing record and update it, or merge the duplicate into the surviving record.
-- **It's a different record**: continue saving. Users with \`record:merge\` can mark records as "Not a duplicate" so they aren't suggested again.
+- **It's a different record**: continue saving. Users with record-merge permissions can mark matching open records as "Not a duplicate" so they aren't suggested again.
+- **Protected records behind an information barrier**: If the server detects a match with a person or organisation you cannot access because of an active information barrier, the form warns only that a **restricted record** matched and asks you to **refer the check to Risk & Compliance**. No protected name, address, email address, phone number, or record link is disclosed, and excluded staff cannot dismiss the warning or merge the restricted record.
 
 > A shared address on its own isn't shown as a possible duplicate, because family members and colleagues often share one. It's listed as extra evidence when something else also matches, such as a similar name.
 
 ## Merging duplicate records
 
-Users holding \`record:merge\` (Admin, Managing Partner, and Risk & Compliance) can merge a duplicate contact or organisation into a surviving record of the same type.
+Users holding merge permissions (Admin, Managing Partner, and Risk & Compliance) can merge a duplicate contact or organisation into a surviving record of the same type. Merging a record that is subject to an active information barrier (whether as the duplicate being merged or as the surviving record) additionally requires barrier-management authority and verified multi-factor authentication, and transfers active barrier targets cleanly to the surviving record.
 
 ### Employee and leaver records cannot be merged
 

@@ -45,6 +45,19 @@ import {
   normaliseRegNumberKey,
 } from './candidateKeys';
 
+import {
+  buildMatterBarrierHiddenSql,
+  buildOrganisationVisibleSql,
+  buildPersonHasStaffOrLeaverMarkerSqlPredicate,
+  buildPersonVisibleSql,
+  buildTargetBarrierHiddenSql,
+} from './visibilitySql';
+
+export interface PartyBarrierReadOptions {
+  readonly viewerId?: string;
+  readonly includeRestricted?: boolean;
+}
+
 function escapeSqlLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
@@ -1485,13 +1498,22 @@ export class TenantPartyRepository extends TenantScopedRepository {
   public async getPersonById<TPerson extends TenantPersonRecord = TenantPersonRecord>(
     ctx: TenantContext,
     id: string,
+    options?: PartyBarrierReadOptions,
   ): Promise<TPerson | null> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const barrierClause = includeRestricted
+        ? ''
+        : ` AND ${buildPersonVisibleSql('p', 3)}`;
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId, id]
+        : [ctx.tenantId, id, viewerId];
       const res = await tx.query<DbPersonRow>(
         `SELECT ${PEOPLE_JOINED_SELECT_COLUMNS}
          ${PEOPLE_LEFT_JOIN_HR}
-         WHERE p.tenant_id = $1 AND p.id = $2`,
-        [ctx.tenantId, id],
+         WHERE p.tenant_id = $1 AND p.id = $2${barrierClause}`,
+        params,
       );
       const row = res.rows[0];
       if (!row) return null;
@@ -1595,13 +1617,16 @@ export class TenantPartyRepository extends TenantScopedRepository {
       includeMerged?: boolean;
       employeesOnly?: boolean;
       employeesAndLeaversOnly?: boolean;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TPerson[]> {
     const includeMerged = options?.includeMerged ?? true;
     const employeesOnly = options?.employeesOnly ?? false;
     const employeesAndLeaversOnly = options?.employeesAndLeaversOnly ?? false;
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const clauses = ['p.tenant_id = $1'];
+      const params: unknown[] = [ctx.tenantId];
       if (!includeMerged) {
         clauses.push('p.merged_into_id IS NULL');
       }
@@ -1612,12 +1637,16 @@ export class TenantPartyRepository extends TenantScopedRepository {
           `(p.is_employee = TRUE OR EXISTS (SELECT 1 FROM public.employee_employment_records eer_chk WHERE eer_chk.tenant_id = p.tenant_id AND eer_chk.person_id = p.id))`,
         );
       }
+      if (!includeRestricted) {
+        params.push(viewerId);
+        clauses.push(buildPersonVisibleSql('p', params.length));
+      }
       const res = await tx.query<DbPersonRow>(
         `SELECT ${PEOPLE_JOINED_SELECT_COLUMNS}
          ${PEOPLE_LEFT_JOIN_HR}
          WHERE ${clauses.join(' AND ')}
          ORDER BY p.id ASC`,
-        [ctx.tenantId],
+        params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'Person');
@@ -1961,11 +1990,20 @@ export class TenantPartyRepository extends TenantScopedRepository {
   public async getOrganisationById<TOrg extends TenantOrganisationRecord = TenantOrganisationRecord>(
     ctx: TenantContext,
     id: string,
+    options?: PartyBarrierReadOptions,
   ): Promise<TOrg | null> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const barrierClause = includeRestricted
+        ? ''
+        : ` AND ${buildOrganisationVisibleSql('o', 3)}`;
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId, id]
+        : [ctx.tenantId, id, viewerId];
       const res = await tx.query<DbOrganisationRow>(
-        'SELECT * FROM public.organisations WHERE tenant_id = $1 AND id = $2',
-        [ctx.tenantId, id],
+        `SELECT o.* FROM public.organisations o WHERE o.tenant_id = $1 AND o.id = $2${barrierClause}`,
+        params,
       );
       const row = res.rows[0];
       if (!row) return null;
@@ -1976,15 +2014,24 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
   public async listAllOrganisations<TOrg extends TenantOrganisationRecord = TenantOrganisationRecord>(
     ctx: TenantContext,
-    options?: { includeMerged?: boolean },
+    options?: { includeMerged?: boolean } & PartyBarrierReadOptions,
   ): Promise<TOrg[]> {
     const includeMerged = options?.includeMerged ?? true;
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const clauses = ['o.tenant_id = $1'];
+      const params: unknown[] = [ctx.tenantId];
+      if (!includeMerged) {
+        clauses.push('o.merged_into_id IS NULL');
+      }
+      if (!includeRestricted) {
+        params.push(viewerId);
+        clauses.push(buildOrganisationVisibleSql('o', params.length));
+      }
       const res = await tx.query<DbOrganisationRow>(
-        includeMerged
-          ? 'SELECT * FROM public.organisations WHERE tenant_id = $1 ORDER BY id ASC'
-          : 'SELECT * FROM public.organisations WHERE tenant_id = $1 AND merged_into_id IS NULL ORDER BY id ASC',
-        [ctx.tenantId],
+        `SELECT o.* FROM public.organisations o WHERE ${clauses.join(' AND ')} ORDER BY o.id ASC`,
+        params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'Organisation');
@@ -2136,24 +2183,36 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
   public async listAllLinks<TLink extends TenantPersonOrganisationLinkRecord = TenantPersonOrganisationLinkRecord>(
     ctx: TenantContext,
-    filter?: { personId?: string; organisationId?: string },
+    filter?: { personId?: string; organisationId?: string } & PartyBarrierReadOptions,
   ): Promise<TLink[]> {
+    const includeRestricted = filter?.includeRestricted === true;
+    const viewerId = filter?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const clauses = ['tenant_id = $1'];
+      const clauses = ['pol.tenant_id = $1'];
       const values: unknown[] = [ctx.tenantId];
       if (filter?.personId) {
         values.push(filter.personId);
-        clauses.push(`person_id = $${values.length}`);
+        clauses.push(`pol.person_id = $${values.length}`);
       }
       if (filter?.organisationId) {
         values.push(filter.organisationId);
-        clauses.push(`organisation_id = $${values.length}`);
+        clauses.push(`pol.organisation_id = $${values.length}`);
+      }
+      if (!includeRestricted) {
+        values.push(viewerId);
+        const vIdx = values.length;
+        clauses.push(
+          `(NOT ${buildTargetBarrierHiddenSql('person', 'pol.person_id', vIdx, 'pol.tenant_id')})`,
+        );
+        clauses.push(
+          `(NOT ${buildTargetBarrierHiddenSql('organisation', 'pol.organisation_id', vIdx, 'pol.tenant_id')})`,
+        );
       }
       const res = await tx.query<DbLinkRow>(
-        `SELECT *
-         FROM public.person_organisation_links
+        `SELECT pol.*
+         FROM public.person_organisation_links pol
          WHERE ${clauses.join(' AND ')}
-         ORDER BY id ASC`,
+         ORDER BY pol.id ASC`,
         values,
       );
       return res.rows.map((row) => {
@@ -2186,8 +2245,9 @@ export class TenantPartyRepository extends TenantScopedRepository {
   public async listLinksForPerson<TLink extends TenantPersonOrganisationLinkRecord = TenantPersonOrganisationLinkRecord>(
     ctx: TenantContext,
     personId: string,
+    options?: PartyBarrierReadOptions,
   ): Promise<TLink[]> {
-    return this.listAllLinks<TLink>(ctx, { personId });
+    return this.listAllLinks<TLink>(ctx, { personId, ...options });
   }
 
   // ============================================================================
@@ -2294,24 +2354,47 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
   public async listAllNotes<TNote extends TenantNoteRecord = TenantNoteRecord>(
     ctx: TenantContext,
-    filter?: { recordType?: string; recordId?: string },
+    filter?: { recordType?: string; recordId?: string } & PartyBarrierReadOptions,
   ): Promise<TNote[]> {
+    const includeRestricted = filter?.includeRestricted === true;
+    const viewerId = filter?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const clauses = ['tenant_id = $1'];
+      const clauses = ['n.tenant_id = $1'];
       const values: unknown[] = [ctx.tenantId];
       if (filter?.recordType) {
         values.push(filter.recordType);
-        clauses.push(`record_type = $${values.length}`);
+        clauses.push(`n.record_type = $${values.length}`);
       }
       if (filter?.recordId) {
         values.push(filter.recordId);
-        clauses.push(`record_id = $${values.length}`);
+        clauses.push(`n.record_id = $${values.length}`);
+      }
+      if (!includeRestricted) {
+        values.push(viewerId);
+        const vIdx = values.length;
+        clauses.push(
+          `NOT (
+            (n.record_type = 'person' AND ${buildTargetBarrierHiddenSql('person', 'n.record_id', vIdx, 'n.tenant_id')})
+            OR (n.record_type = 'organisation' AND ${buildTargetBarrierHiddenSql('organisation', 'n.record_id', vIdx, 'n.tenant_id')})
+            OR (n.record_type = 'document' AND ${buildTargetBarrierHiddenSql('document', 'n.record_id', vIdx, 'n.tenant_id')})
+            OR (n.record_type = 'matter' AND (
+              ${buildTargetBarrierHiddenSql('matter', 'n.record_id', vIdx, 'n.tenant_id')}
+              OR EXISTS (
+                SELECT 1
+                  FROM public.matters nm
+                 WHERE nm.tenant_id = n.tenant_id
+                   AND nm.id = n.record_id
+                   AND ${buildMatterBarrierHiddenSql('nm', vIdx)}
+              )
+            ))
+          )`,
+        );
       }
       const res = await tx.query<DbNoteRow>(
-        `SELECT *
-         FROM public.notes
+        `SELECT n.*
+         FROM public.notes n
          WHERE ${clauses.join(' AND ')}
-         ORDER BY created_at DESC, id DESC`,
+         ORDER BY n.created_at DESC, n.id DESC`,
         values,
       );
       return res.rows.map((row) => {
@@ -2325,8 +2408,9 @@ export class TenantPartyRepository extends TenantScopedRepository {
     ctx: TenantContext,
     recordType: string,
     recordId: string,
+    options?: PartyBarrierReadOptions,
   ): Promise<TNote[]> {
-    return this.listAllNotes<TNote>(ctx, { recordType, recordId });
+    return this.listAllNotes<TNote>(ctx, { recordType, recordId, ...options });
   }
 
   public async deleteNoteById(
@@ -2500,8 +2584,14 @@ export class TenantPartyRepository extends TenantScopedRepository {
       notesToRepoint?: readonly TenantNoteRecord[];
       mergeHistory?: TenantMergeHistoryRecord;
       auditEntries?: readonly AppendTenantAuditEntryInput[];
+      repointDocumentsInTx?: (tx: TenantSqlClient) => Promise<number>;
+      barrierMergeAuth?: {
+        readonly actorId: string;
+        readonly canManageBarriersWithMfa: boolean;
+        readonly bypassBarrierCheck?: boolean;
+      };
     },
-  ): Promise<void> {
+  ): Promise<{ readonly repointedDocumentsCount: number }> {
     const { recordType } = params;
     const survivorPerson =
       params.survivorPerson ??
@@ -2541,7 +2631,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       );
     }
 
-    await this.withTenantTransaction(ctx, async (tx) => {
+    return this.withTenantTransaction(ctx, async (tx) => {
       const targetTable =
         recordType === 'person' ? 'public.people' : 'public.organisations';
       const lockIds = [survivorId, mergedId].sort();
@@ -2577,6 +2667,84 @@ export class TenantPartyRepository extends TenantScopedRepository {
           throw new Error(
             `PARTY_MERGE_VALIDATION_ERROR: Record "${mergedId}" is already merged into "${row.merged_into_id}".`,
           );
+        }
+      }
+
+      if (params.barrierMergeAuth?.bypassBarrierCheck !== true) {
+        const mergeActorId =
+          params.barrierMergeAuth?.actorId?.trim() ??
+          ctx.actorId?.trim() ??
+          '';
+        const barrierRes = await tx.query<{
+          tenant_id: string;
+          barrier_id: string;
+          target_id: string;
+          person_id: string | null;
+          effect: string | null;
+        }>(
+          `SELECT ibt.tenant_id,
+                  ib.id AS barrier_id,
+                  ibt.target_id,
+                  ibp.person_id,
+                  ibp.effect
+             FROM public.information_barrier_targets ibt
+             JOIN public.information_barriers ib
+               ON ib.tenant_id = ibt.tenant_id
+              AND ib.id = ibt.barrier_id
+             LEFT JOIN public.information_barrier_principals ibp
+               ON ibp.tenant_id = ib.tenant_id
+              AND ibp.barrier_id = ib.id
+            WHERE ibt.tenant_id = $1
+              AND ib.status = 'active'
+              AND ibt.target_type = $2
+              AND ibt.target_id = ANY($3::text[])
+            FOR SHARE OF ib, ibt`,
+          [ctx.tenantId, recordType, lockIds],
+        );
+        if (barrierRes.rows.length > 0) {
+          const barrierIdsByTarget = new Map<string, Set<string>>();
+          const evalByBarrierId = new Map<
+            string,
+            { denied: boolean; allowed: boolean }
+          >();
+          for (const bRow of barrierRes.rows) {
+            this.assertRowTenant(
+              ctx,
+              bRow.tenant_id,
+              'InformationBarrierTarget.executeMergeInTransaction',
+            );
+            const set = barrierIdsByTarget.get(bRow.target_id) ?? new Set();
+            set.add(bRow.barrier_id);
+            barrierIdsByTarget.set(bRow.target_id, set);
+            const acc = evalByBarrierId.get(bRow.barrier_id) ?? {
+              denied: false,
+              allowed: false,
+            };
+            if (mergeActorId && bRow.person_id === mergeActorId) {
+              if (bRow.effect === 'deny') acc.denied = true;
+              if (bRow.effect === 'allow') acc.allowed = true;
+            }
+            evalByBarrierId.set(bRow.barrier_id, acc);
+          }
+          for (const bIds of barrierIdsByTarget.values()) {
+            for (const bId of bIds) {
+              const ev = evalByBarrierId.get(bId);
+              if (!mergeActorId || !ev || ev.denied || !ev.allowed) {
+                const err = new Error(
+                  'NOT_FOUND: One or more merge targets do not exist in this tenant.',
+                ) as Error & { code: string };
+                err.code = 'NOT_FOUND';
+                throw err;
+              }
+            }
+          }
+          if (!params.barrierMergeAuth?.canManageBarriersWithMfa) {
+            const err = new Error(
+              'NOT_FOUND: One or more merge targets do not exist in this tenant.',
+            ) as Error & { code: string };
+            err.code = 'NOT_FOUND';
+            throw err;
+          }
         }
       }
       if (!survivorPerson && !survivorOrganisation && !lockedById.has(survivorId)) {
@@ -3066,32 +3234,39 @@ export class TenantPartyRepository extends TenantScopedRepository {
       }
 
       // 6. Repoint documents & document_links (preserve distinct link_role entries per document)
-      await tx.query(
-        `UPDATE public.documents
-         SET primary_client_id = CASE WHEN primary_client_id = $3 THEN $2 ELSE primary_client_id END,
-             recipient_party_id = CASE WHEN recipient_party_id = $3 THEN $2 ELSE recipient_party_id END
-         WHERE tenant_id = $1 AND (primary_client_id = $3 OR recipient_party_id = $3)`,
-        [ctx.tenantId, survivorId, mergedId],
-      );
-      await tx.query(
-        `DELETE FROM public.document_links dl_merged
-         USING public.document_links dl_surv
-         WHERE dl_merged.tenant_id = $1
-           AND dl_surv.tenant_id = $1
-           AND dl_merged.document_id = dl_surv.document_id
-           AND dl_merged.entity_type = $2
-           AND dl_surv.entity_type = $2
-           AND dl_merged.entity_id = $3
-           AND dl_surv.entity_id = $4
-           AND dl_merged.link_role = dl_surv.link_role`,
-        [ctx.tenantId, recordType, mergedId, survivorId],
-      );
-      await tx.query(
-        `UPDATE public.document_links
-         SET entity_id = $2
-         WHERE tenant_id = $1 AND entity_type = $3 AND entity_id = $4`,
-        [ctx.tenantId, survivorId, recordType, mergedId],
-      );
+      let repointedDocumentsCount = 0;
+      if (params.repointDocumentsInTx) {
+        repointedDocumentsCount = await params.repointDocumentsInTx(tx);
+      } else {
+        const docUpd = await tx.query(
+          `UPDATE public.documents
+           SET primary_client_id = CASE WHEN primary_client_id = $3 THEN $2 ELSE primary_client_id END,
+               recipient_party_id = CASE WHEN recipient_party_id = $3 THEN $2 ELSE recipient_party_id END
+           WHERE tenant_id = $1 AND (primary_client_id = $3 OR recipient_party_id = $3)`,
+          [ctx.tenantId, survivorId, mergedId],
+        );
+        const linkDel = await tx.query(
+          `DELETE FROM public.document_links dl_merged
+           USING public.document_links dl_surv
+           WHERE dl_merged.tenant_id = $1
+             AND dl_surv.tenant_id = $1
+             AND dl_merged.document_id = dl_surv.document_id
+             AND dl_merged.entity_type = $2
+             AND dl_surv.entity_type = $2
+             AND dl_merged.entity_id = $3
+             AND dl_surv.entity_id = $4
+             AND dl_merged.link_role = dl_surv.link_role`,
+          [ctx.tenantId, recordType, mergedId, survivorId],
+        );
+        const linkUpd = await tx.query(
+          `UPDATE public.document_links
+           SET entity_id = $2
+           WHERE tenant_id = $1 AND entity_type = $3 AND entity_id = $4`,
+          [ctx.tenantId, survivorId, recordType, mergedId],
+        );
+        repointedDocumentsCount =
+          (docUpd.rowCount ?? 0) + (linkDel.rowCount ?? 0) + (linkUpd.rowCount ?? 0);
+      }
 
       // 7. Repoint enquiries (`S0-17a` + `S0-21` profile_json & snapshot sync)
       if (recordType === 'person') {
@@ -3776,10 +3951,88 @@ export class TenantPartyRepository extends TenantScopedRepository {
         [ctx.tenantId, recordType, survivorId, mergedId],
       );
 
+      // 12e. Deduplicate and repoint information_barrier_targets & outbox target columns (`S1-09b Decision 7`)
+      const deletedDuplicateBarrierTargets = await tx.query<{
+        tenant_id: string;
+        barrier_id: string;
+      }>(
+        `DELETE FROM public.information_barrier_targets ibt_m
+          WHERE ibt_m.tenant_id = $1
+            AND ibt_m.target_type = $2
+            AND ibt_m.target_id = $4
+            AND EXISTS (
+              SELECT 1
+                FROM public.information_barrier_targets ibt_s
+               WHERE ibt_s.tenant_id = ibt_m.tenant_id
+                 AND ibt_s.barrier_id = ibt_m.barrier_id
+                 AND ibt_s.target_type = ibt_m.target_type
+                 AND ibt_s.target_id = $3
+            )
+         RETURNING ibt_m.tenant_id, ibt_m.barrier_id`,
+        [ctx.tenantId, recordType, survivorId, mergedId],
+      );
+      const repointedBarrierTargets = await tx.query<{
+        tenant_id: string;
+        barrier_id: string;
+      }>(
+        `UPDATE public.information_barrier_targets
+            SET target_id = $3
+          WHERE tenant_id = $1
+            AND target_type = $2
+            AND target_id = $4
+         RETURNING tenant_id, barrier_id`,
+        [ctx.tenantId, recordType, survivorId, mergedId],
+      );
+      const outboxTargetCol =
+        recordType === 'person'
+          ? 'target_person_id'
+          : 'target_organisation_id';
+      await tx.query(
+        `UPDATE public.email_outbox
+            SET ${outboxTargetCol} = $2,
+                updated_at = NOW()
+          WHERE tenant_id = $1
+            AND ${outboxTargetCol} = $3`,
+        [ctx.tenantId, survivorId, mergedId],
+      );
+      await tx.query(
+        `UPDATE public.teams_activity_outbox
+            SET ${outboxTargetCol} = $2,
+                updated_at = NOW()
+          WHERE tenant_id = $1
+            AND ${outboxTargetCol} = $3`,
+        [ctx.tenantId, survivorId, mergedId],
+      );
+
       // 13. Record merge_history & audit_entries in the same transaction
       if (params.mergeHistory) {
-        await this.upsertMergeHistoryInTx(tx, ctx, params.mergeHistory);
+        const persistedMergeHistory: TenantMergeHistoryRecord =
+          repointedDocumentsCount > 0 &&
+          !params.mergeHistory.fieldsTaken.includes('Generated documents')
+            ? {
+                ...params.mergeHistory,
+                fieldsTaken: [...params.mergeHistory.fieldsTaken, 'Generated documents'],
+              }
+            : params.mergeHistory;
+        await this.upsertMergeHistoryInTx(tx, ctx, persistedMergeHistory);
       }
+      const barrierRepointAudit: AppendTenantAuditEntryInput[] =
+        deletedDuplicateBarrierTargets.rows.length > 0 ||
+        repointedBarrierTargets.rows.length > 0
+          ? [
+              {
+                recordType,
+                recordId: survivorId,
+                action: 'merge',
+                field: 'informationBarrierTargets',
+                oldValue: mergedId,
+                newValue: survivorId,
+                reason: `Transferred information barrier targets on merge of ${mergedId} into ${survivorId} (repointed=${repointedBarrierTargets.rows.length}, deduplicated=${deletedDuplicateBarrierTargets.rows.length}).`,
+                byId: params.mergeHistory?.byId ?? ctx.actorId ?? 'system',
+                at: params.mergeHistory?.at ?? new Date().toISOString(),
+              },
+            ]
+          : [];
       const extraOverrideMergeAudit: AppendTenantAuditEntryInput[] =
         repointedOverrideIds.length > 0 || droppedOverrideIds.length > 0
           ? [
@@ -3798,12 +4051,14 @@ export class TenantPartyRepository extends TenantScopedRepository {
           : [];
       const combinedAuditEntries = [
         ...(params.auditEntries ?? []),
+        ...barrierRepointAudit,
         ...extraOverrideMergeAudit,
       ];
       if (combinedAuditEntries.length > 0) {
         const auditRepo = new TenantAuditRepository();
         await auditRepo.appendAuditEntries(ctx, combinedAuditEntries);
       }
+      return { repointedDocumentsCount };
     });
   }
 
@@ -3814,19 +4069,28 @@ export class TenantPartyRepository extends TenantScopedRepository {
   public async listPeopleByIds<TPerson extends TenantPersonRecord = TenantPersonRecord>(
     ctx: TenantContext,
     personIds: readonly string[],
+    options?: PartyBarrierReadOptions,
   ): Promise<TPerson[]> {
     const cleanIds = Array.from(
       new Set(personIds.map((id) => id?.trim()).filter(Boolean) as string[]),
     );
     if (cleanIds.length === 0) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const barrierClause = includeRestricted
+        ? ''
+        : ` AND ${buildPersonVisibleSql('p', 3)}`;
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId, cleanIds]
+        : [ctx.tenantId, cleanIds, viewerId];
       const res = await tx.query<DbPersonRow>(
         `SELECT ${PEOPLE_JOINED_SELECT_COLUMNS}
          ${PEOPLE_LEFT_JOIN_HR}
          WHERE p.tenant_id = $1
-           AND p.id = ANY($2::text[])
+           AND p.id = ANY($2::text[])${barrierClause}
          ORDER BY p.id ASC`,
-        [ctx.tenantId, cleanIds],
+        params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'Person');
@@ -3838,17 +4102,26 @@ export class TenantPartyRepository extends TenantScopedRepository {
   public async listOrganisationsByIds<TOrg extends TenantOrganisationRecord = TenantOrganisationRecord>(
     ctx: TenantContext,
     organisationIds: readonly string[],
+    options?: PartyBarrierReadOptions,
   ): Promise<TOrg[]> {
     const cleanIds = Array.from(
       new Set(organisationIds.map((id) => id?.trim()).filter(Boolean) as string[]),
     );
     if (cleanIds.length === 0) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const barrierClause = includeRestricted
+        ? ''
+        : ` AND ${buildOrganisationVisibleSql('o', 3)}`;
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId, cleanIds]
+        : [ctx.tenantId, cleanIds, viewerId];
       const res = await tx.query<DbOrganisationRow>(
-        `SELECT * FROM public.organisations
-         WHERE tenant_id = $1 AND id = ANY($2::text[])
-         ORDER BY id ASC`,
-        [ctx.tenantId, cleanIds],
+        `SELECT o.* FROM public.organisations o
+         WHERE o.tenant_id = $1 AND o.id = ANY($2::text[])${barrierClause}
+         ORDER BY o.id ASC`,
+        params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'Organisation');
@@ -3862,7 +4135,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
     filter: {
       readonly personIds?: readonly string[];
       readonly organisationIds?: readonly string[];
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TLink[]> {
     const pIds = Array.from(
       new Set((filter.personIds ?? []).map((x) => x?.trim()).filter(Boolean) as string[]),
@@ -3871,21 +4144,29 @@ export class TenantPartyRepository extends TenantScopedRepository {
       new Set((filter.organisationIds ?? []).map((x) => x?.trim()).filter(Boolean) as string[]),
     );
     if (pIds.length === 0 && oIds.length === 0) return [];
+    const includeRestricted = filter.includeRestricted === true;
+    const viewerId = filter.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const clauses: string[] = [];
       const params: unknown[] = [ctx.tenantId];
       if (pIds.length > 0) {
         params.push(pIds);
-        clauses.push(`person_id = ANY($${params.length}::text[])`);
+        clauses.push(`pol.person_id = ANY($${params.length}::text[])`);
       }
       if (oIds.length > 0) {
         params.push(oIds);
-        clauses.push(`organisation_id = ANY($${params.length}::text[])`);
+        clauses.push(`pol.organisation_id = ANY($${params.length}::text[])`);
+      }
+      let barrierSql = '';
+      if (!includeRestricted) {
+        params.push(viewerId);
+        const vIdx = params.length;
+        barrierSql = ` AND (NOT ${buildTargetBarrierHiddenSql('person', 'pol.person_id', vIdx, 'pol.tenant_id')}) AND (NOT ${buildTargetBarrierHiddenSql('organisation', 'pol.organisation_id', vIdx, 'pol.tenant_id')})`;
       }
       const res = await tx.query<DbLinkRow>(
-        `SELECT * FROM public.person_organisation_links
-         WHERE tenant_id = $1 AND (${clauses.join(' OR ')})
-         ORDER BY id ASC`,
+        `SELECT pol.* FROM public.person_organisation_links pol
+         WHERE pol.tenant_id = $1 AND (${clauses.join(' OR ')})${barrierSql}
+         ORDER BY pol.id ASC`,
         params,
       );
       return res.rows.map((row) => {
@@ -3898,19 +4179,43 @@ export class TenantPartyRepository extends TenantScopedRepository {
   public async listNotesForRecords<TNote extends TenantNoteRecord = TenantNoteRecord>(
     ctx: TenantContext,
     records: readonly { readonly recordType: string; readonly recordId: string }[],
+    options?: PartyBarrierReadOptions,
   ): Promise<TNote[]> {
     const clean = records.filter((r) => r.recordType?.trim() && r.recordId?.trim());
     if (clean.length === 0) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const recordIds = Array.from(new Set(clean.map((r) => r.recordId)));
       const recordTypes = Array.from(new Set(clean.map((r) => r.recordType)));
+      const params: unknown[] = [ctx.tenantId, recordTypes, recordIds];
+      let barrierSql = '';
+      if (!includeRestricted) {
+        params.push(viewerId);
+        const vIdx = params.length;
+        barrierSql = ` AND NOT (
+          (n.record_type = 'person' AND ${buildTargetBarrierHiddenSql('person', 'n.record_id', vIdx, 'n.tenant_id')})
+          OR (n.record_type = 'organisation' AND ${buildTargetBarrierHiddenSql('organisation', 'n.record_id', vIdx, 'n.tenant_id')})
+          OR (n.record_type = 'document' AND ${buildTargetBarrierHiddenSql('document', 'n.record_id', vIdx, 'n.tenant_id')})
+          OR (n.record_type = 'matter' AND (
+            ${buildTargetBarrierHiddenSql('matter', 'n.record_id', vIdx, 'n.tenant_id')}
+            OR EXISTS (
+              SELECT 1
+                FROM public.matters nm
+               WHERE nm.tenant_id = n.tenant_id
+                 AND nm.id = n.record_id
+                 AND ${buildMatterBarrierHiddenSql('nm', vIdx)}
+            )
+          ))
+        )`;
+      }
       const res = await tx.query<DbNoteRow>(
-        `SELECT * FROM public.notes
-         WHERE tenant_id = $1
-           AND record_type = ANY($2::text[])
-           AND record_id = ANY($3::text[])
-         ORDER BY created_at DESC, id DESC`,
-        [ctx.tenantId, recordTypes, recordIds],
+        `SELECT n.* FROM public.notes n
+         WHERE n.tenant_id = $1
+           AND n.record_type = ANY($2::text[])
+           AND n.record_id = ANY($3::text[])${barrierSql}
+         ORDER BY n.created_at DESC, n.id DESC`,
+        params,
       );
       const wanted = new Set(clean.map((r) => `${r.recordType}::${r.recordId}`));
       return res.rows
@@ -3926,20 +4231,38 @@ export class TenantPartyRepository extends TenantScopedRepository {
     ctx: TenantContext,
     entityId: string,
     recordType?: string,
+    options?: PartyBarrierReadOptions,
   ): Promise<TMerge[]> {
     if (!entityId?.trim()) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = [ctx.tenantId, entityId.trim()];
       let typeClause = '';
       if (recordType) {
         params.push(recordType);
-        typeClause = ` AND record_type = $${params.length}`;
+        typeClause = ` AND mh.record_type = $${params.length}`;
+      }
+      let barrierClause = '';
+      if (!includeRestricted) {
+        params.push(viewerId);
+        const vIdx = params.length;
+        barrierClause = ` AND NOT (
+          (mh.record_type = 'person' AND (
+            ${buildTargetBarrierHiddenSql('person', 'mh.survivor_id', vIdx, 'mh.tenant_id')}
+            OR ${buildTargetBarrierHiddenSql('person', 'mh.merged_id', vIdx, 'mh.tenant_id')}
+          ))
+          OR (mh.record_type = 'organisation' AND (
+            ${buildTargetBarrierHiddenSql('organisation', 'mh.survivor_id', vIdx, 'mh.tenant_id')}
+            OR ${buildTargetBarrierHiddenSql('organisation', 'mh.merged_id', vIdx, 'mh.tenant_id')}
+          ))
+        )`;
       }
       const res = await tx.query<DbMergeHistoryRow>(
-        `SELECT * FROM public.merge_history
-         WHERE tenant_id = $1
-           AND (survivor_id = $2 OR merged_id = $2)${typeClause}
-         ORDER BY merged_at DESC, id DESC`,
+        `SELECT mh.* FROM public.merge_history mh
+         WHERE mh.tenant_id = $1
+           AND (mh.survivor_id = $2 OR mh.merged_id = $2)${typeClause}${barrierClause}
+         ORDER BY mh.merged_at DESC, mh.id DESC`,
         params,
       );
       return res.rows.map((row) => {
@@ -3952,18 +4275,36 @@ export class TenantPartyRepository extends TenantScopedRepository {
   public async expandCorporateGroupOrganisationIds<TOrg extends TenantOrganisationRecord = TenantOrganisationRecord>(
     ctx: TenantContext,
     seedOrganisationIds: readonly string[],
+    options?: PartyBarrierReadOptions,
   ): Promise<TOrg[]> {
     const cleanSeeds = Array.from(
       new Set(seedOrganisationIds.map((x) => x?.trim()).filter(Boolean) as string[]),
     );
     if (cleanSeeds.length === 0) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const seedVisible = includeRestricted
+        ? ''
+        : ` AND ${buildOrganisationVisibleSql('seed_org', 3)}`;
+      const parentVisible = includeRestricted
+        ? ''
+        : ` AND ${buildOrganisationVisibleSql('parent', 3)}`;
+      const childVisible = includeRestricted
+        ? ''
+        : ` AND ${buildOrganisationVisibleSql('child', 3)}`;
+      const outVisible = includeRestricted
+        ? ''
+        : ` AND ${buildOrganisationVisibleSql('o', 3)}`;
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId, cleanSeeds]
+        : [ctx.tenantId, cleanSeeds, viewerId];
       const res = await tx.query<DbOrganisationRow>(
         `WITH RECURSIVE
          ancestors(id, depth) AS (
-           SELECT id, 0
-           FROM public.organisations
-           WHERE tenant_id = $1 AND id = ANY($2::text[]) AND merged_into_id IS NULL
+           SELECT seed_org.id, 0
+           FROM public.organisations seed_org
+           WHERE seed_org.tenant_id = $1 AND seed_org.id = ANY($2::text[]) AND seed_org.merged_into_id IS NULL${seedVisible}
            UNION ALL
            SELECT parent.id, a.depth + 1
            FROM ancestors a
@@ -3971,7 +4312,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
              ON child.tenant_id = $1 AND child.id = a.id
            JOIN public.organisations parent
              ON parent.tenant_id = $1 AND parent.id = child.parent_organisation_id
-           WHERE parent.merged_into_id IS NULL AND a.depth < 10
+           WHERE parent.merged_into_id IS NULL AND a.depth < 10${parentVisible}
          ),
          descendants(id, depth) AS (
            SELECT DISTINCT id, 0 FROM ancestors
@@ -3980,7 +4321,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
            FROM descendants d
            JOIN public.organisations child
              ON child.tenant_id = $1 AND child.parent_organisation_id = d.id
-           WHERE child.merged_into_id IS NULL AND d.depth < 10
+           WHERE child.merged_into_id IS NULL AND d.depth < 10${childVisible}
          ),
          all_group_ids AS (
            SELECT id FROM ancestors
@@ -3990,9 +4331,9 @@ export class TenantPartyRepository extends TenantScopedRepository {
          SELECT o.*
          FROM public.organisations o
          JOIN all_group_ids g ON o.id = g.id
-         WHERE o.tenant_id = $1
+         WHERE o.tenant_id = $1${outVisible}
          ORDER BY o.id ASC`,
-        [ctx.tenantId, cleanSeeds],
+        params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'Organisation');
@@ -4518,8 +4859,12 @@ export class TenantPartyRepository extends TenantScopedRepository {
     if (seedPersonIds.size > 0 || seedOrgIds.size > 0) {
       await expandMergeHistoryIds(seedPersonIds, seedOrgIds);
       const [directPeople, directOrgs] = await Promise.all([
-        this.listPeopleByIds<TPerson>(ctx, Array.from(seedPersonIds)),
-        this.listOrganisationsByIds<TOrg>(ctx, Array.from(seedOrgIds)),
+        this.listPeopleByIds<TPerson>(ctx, Array.from(seedPersonIds), {
+          includeRestricted: true, // Reason: conflict candidate loader must detect restricted matches before domain redaction.
+        }),
+        this.listOrganisationsByIds<TOrg>(ctx, Array.from(seedOrgIds), {
+          includeRestricted: true, // Reason: conflict candidate loader must detect restricted matches before domain redaction.
+        }),
       ]);
       for (const p of directPeople) personMap.set(p.id, p);
       for (const o of directOrgs) orgMap.set(o.id, o);
@@ -4633,8 +4978,12 @@ export class TenantPartyRepository extends TenantScopedRepository {
       );
       if (missingChainPersonIds.length > 0 || missingChainOrgIds.length > 0) {
         const [chainPeople, chainOrgs] = await Promise.all([
-          this.listPeopleByIds<TPerson>(ctx, missingChainPersonIds),
-          this.listOrganisationsByIds<TOrg>(ctx, missingChainOrgIds),
+          this.listPeopleByIds<TPerson>(ctx, missingChainPersonIds, {
+            includeRestricted: true, // Reason: resolve merge-chain survivors so conflict redaction still catches merged restricted parties.
+          }),
+          this.listOrganisationsByIds<TOrg>(ctx, missingChainOrgIds, {
+            includeRestricted: true, // Reason: resolve merge-chain survivors so conflict redaction still catches merged restricted parties.
+          }),
         ]);
         for (const p of chainPeople) personMap.set(p.id, p);
         for (const o of chainOrgs) orgMap.set(o.id, o);
@@ -4649,6 +4998,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       const groupOrgs = await this.expandCorporateGroupOrganisationIds<TOrg>(
         ctx,
         Array.from(orgMap.keys()),
+        { includeRestricted: true }, // Reason: corporate-group conflict detection includes restricted parents/subsidiaries for redacted hits.
       );
       for (const o of groupOrgs) orgMap.set(o.id, o);
     }
@@ -4656,6 +5006,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
     const linksHop1 = await this.listLinksForEntities<TLink>(ctx, {
       personIds: Array.from(personMap.keys()),
       organisationIds: Array.from(orgMap.keys()),
+      includeRestricted: true, // Reason: link-based conflict detection must see barriered links for redacted hits before caller scoping (`R918`).
     });
 
     const missingPersonIds = new Set<string>();
@@ -4669,12 +5020,17 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
     if (missingPersonIds.size > 0 || missingOrgIds.size > 0) {
       const [extraPeople, extraOrgs, groupOrgsHop2] = await Promise.all([
-        this.listPeopleByIds<TPerson>(ctx, Array.from(missingPersonIds)),
-        this.listOrganisationsByIds<TOrg>(ctx, Array.from(missingOrgIds)),
+        this.listPeopleByIds<TPerson>(ctx, Array.from(missingPersonIds), {
+          includeRestricted: true, // Reason: hydrate linked conflict candidates prior to barrier redaction.
+        }),
+        this.listOrganisationsByIds<TOrg>(ctx, Array.from(missingOrgIds), {
+          includeRestricted: true, // Reason: hydrate linked conflict candidates prior to barrier redaction.
+        }),
         missingOrgIds.size > 0
           ? this.expandCorporateGroupOrganisationIds<TOrg>(
               ctx,
               Array.from(missingOrgIds),
+              { includeRestricted: true }, // Reason: expand corporate-group conflict closure before barrier redaction.
             )
           : Promise.resolve([]),
       ]);
@@ -4687,6 +5043,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
     const allLinks = await this.listLinksForEntities<TLink>(ctx, {
       personIds: Array.from(personMap.keys()),
       organisationIds: Array.from(orgMap.keys()),
+      includeRestricted: true, // Reason: supply full candidate links to redacted conflict search (`R918`).
     });
 
     const peopleOut = Array.from(personMap.values());
@@ -4757,10 +5114,22 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
   public async listPeopleOwnedByPerson<
     TPerson extends TenantPersonRecord = TenantPersonRecord,
-  >(ctx: TenantContext, ownerPersonId: string): Promise<TPerson[]> {
+  >(
+    ctx: TenantContext,
+    ownerPersonId: string,
+    options?: PartyBarrierReadOptions,
+  ): Promise<TPerson[]> {
     const cleanId = ownerPersonId?.trim();
     if (!cleanId) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const barrierClause = includeRestricted
+        ? ''
+        : ` AND ${buildPersonVisibleSql('p', 3)}`;
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId, cleanId]
+        : [ctx.tenantId, cleanId, viewerId];
       const res = await tx.query<DbPersonRow>(
         `SELECT ${PEOPLE_JOINED_SELECT_COLUMNS}
          ${PEOPLE_LEFT_JOIN_HR}
@@ -4770,9 +5139,9 @@ export class TenantPartyRepository extends TenantScopedRepository {
              p.profile_json->>'recordOwnerId' = $2
              OR p.profile_json->>'relationshipOwnerId' = $2
              OR p.profile_json->>'verificationReviewerId' = $2
-           )
+           )${barrierClause}
          ORDER BY p.id ASC`,
-        [ctx.tenantId, cleanId],
+        params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'Person');
@@ -4783,21 +5152,33 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
   public async listOrganisationsOwnedByPerson<
     TOrg extends TenantOrganisationRecord = TenantOrganisationRecord,
-  >(ctx: TenantContext, ownerPersonId: string): Promise<TOrg[]> {
+  >(
+    ctx: TenantContext,
+    ownerPersonId: string,
+    options?: PartyBarrierReadOptions,
+  ): Promise<TOrg[]> {
     const cleanId = ownerPersonId?.trim();
     if (!cleanId) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const barrierClause = includeRestricted
+        ? ''
+        : ` AND ${buildOrganisationVisibleSql('o', 3)}`;
+      const params: unknown[] = includeRestricted
+        ? [ctx.tenantId, cleanId]
+        : [ctx.tenantId, cleanId, viewerId];
       const res = await tx.query<DbOrganisationRow>(
-        `SELECT * FROM public.organisations
-         WHERE tenant_id = $1
-           AND merged_into_id IS NULL
+        `SELECT o.* FROM public.organisations o
+         WHERE o.tenant_id = $1
+           AND o.merged_into_id IS NULL
            AND (
-             relationship_partner_id = $2
-             OR profile_json->>'recordOwnerId' = $2
-             OR profile_json->>'reviewerId' = $2
-           )
-         ORDER BY id ASC`,
-        [ctx.tenantId, cleanId],
+             o.relationship_partner_id = $2
+             OR o.profile_json->>'recordOwnerId' = $2
+             OR o.profile_json->>'reviewerId' = $2
+           )${barrierClause}
+         ORDER BY o.id ASC`,
+        params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'Organisation');
@@ -4813,6 +5194,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly employeesOnly?: boolean;
       readonly nonEmployeesOnly?: boolean;
       readonly employeesAndLeaversOnly?: boolean;
+      readonly excludeEmployeesAndLeavers?: boolean;
       readonly excludeInactiveStatusIds?: readonly string[];
       readonly archivedOnly?: boolean;
       readonly inactiveStatusIds?: readonly string[];
@@ -4821,12 +5203,16 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly relationshipOwnerId?: string;
       readonly excludeIds?: readonly string[];
       readonly query?: string;
-    },
+    } & PartyBarrierReadOptions,
   ): { readonly whereSql: string; readonly params: unknown[] } {
     const includeMerged = options?.includeMerged ?? true;
     const employeesOnly = options?.employeesOnly ?? false;
     const nonEmployeesOnly = options?.nonEmployeesOnly ?? false;
     const employeesAndLeaversOnly = options?.employeesAndLeaversOnly ?? false;
+    const excludeEmployeesAndLeavers =
+      options?.excludeEmployeesAndLeavers ?? false;
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     const excludeInactiveStatusIds = Array.from(
       new Set(
         (options?.excludeInactiveStatusIds ?? [])
@@ -4856,6 +5242,12 @@ export class TenantPartyRepository extends TenantScopedRepository {
 
     const clauses = ['p.tenant_id = $1'];
     const params: unknown[] = [ctx.tenantId];
+    let viewerParamIdx: number | null = null;
+    if (!includeRestricted) {
+      params.push(viewerId);
+      viewerParamIdx = params.length;
+      clauses.push(buildPersonVisibleSql('p', viewerParamIdx));
+    }
     if (!includeMerged) {
       clauses.push('p.merged_into_id IS NULL');
     }
@@ -4867,6 +5259,9 @@ export class TenantPartyRepository extends TenantScopedRepository {
       clauses.push(
         `(p.is_employee = TRUE OR EXISTS (SELECT 1 FROM public.employee_employment_records eer_chk WHERE eer_chk.tenant_id = p.tenant_id AND eer_chk.person_id = p.id))`,
       );
+    }
+    if (excludeEmployeesAndLeavers) {
+      clauses.push(`NOT (${buildPersonHasStaffOrLeaverMarkerSqlPredicate('p')})`);
     }
     if (archivedOnly) {
       if (inactiveStatusIds.length > 0) {
@@ -4938,6 +5333,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
                ON o.tenant_id = pol.tenant_id AND o.id = pol.organisation_id
              WHERE pol.tenant_id = p.tenant_id
                AND pol.person_id = p.id
+               ${viewerParamIdx ? `AND ${buildOrganisationVisibleSql('o', viewerParamIdx)}` : ''}
                AND (
                  lower(COALESCE(o.legal_name, '')) LIKE ${pat} ESCAPE '\\'
                  OR lower(COALESCE(o.trading_name, '')) LIKE ${pat} ESCAPE '\\'
@@ -4961,6 +5357,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly employeesOnly?: boolean;
       readonly nonEmployeesOnly?: boolean;
       readonly employeesAndLeaversOnly?: boolean;
+      readonly excludeEmployeesAndLeavers?: boolean;
       readonly excludeInactiveStatusIds?: readonly string[];
       readonly archivedOnly?: boolean;
       readonly inactiveStatusIds?: readonly string[];
@@ -4974,7 +5371,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly statusSortIds?: readonly string[];
       readonly limit?: number;
       readonly offset?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<{
     readonly items: TPerson[];
     readonly totalCount: number;
@@ -5048,12 +5445,13 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly employeesOnly?: boolean;
       readonly nonEmployeesOnly?: boolean;
       readonly employeesAndLeaversOnly?: boolean;
+      readonly excludeEmployeesAndLeavers?: boolean;
       readonly excludeInactiveStatusIds?: readonly string[];
       readonly excludeIds?: readonly string[];
       readonly query?: string;
       readonly limit?: number;
       readonly offset?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TPerson[]> {
     const limit =
       typeof options?.limit === 'number' && Number.isFinite(options.limit)
@@ -5097,16 +5495,20 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly includeMerged?: boolean;
       readonly employeesOnly?: boolean;
       readonly employeesAndLeaversOnly?: boolean;
+      readonly excludeEmployeesAndLeavers?: boolean;
       readonly excludeIds?: readonly string[];
       readonly limit?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TPerson[]> {
     const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 25)));
     return this.listPeoplePage<TPerson>(ctx, {
       includeMerged: options?.includeMerged ?? false,
       employeesOnly: options?.employeesOnly,
       employeesAndLeaversOnly: options?.employeesAndLeaversOnly,
+      excludeEmployeesAndLeavers: options?.excludeEmployeesAndLeavers,
       excludeIds: options?.excludeIds,
+      viewerId: options?.viewerId,
+      includeRestricted: options?.includeRestricted,
       query,
       limit,
     });
@@ -5133,9 +5535,11 @@ export class TenantPartyRepository extends TenantScopedRepository {
       };
       readonly excludeIds?: readonly string[];
       readonly query?: string;
-    },
+    } & PartyBarrierReadOptions,
   ): { readonly whereSql: string; readonly params: unknown[] } {
     const includeMerged = options?.includeMerged ?? true;
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     const excludeInactiveStatusIds = Array.from(
       new Set(
         (options?.excludeInactiveStatusIds ?? [])
@@ -5165,8 +5569,14 @@ export class TenantPartyRepository extends TenantScopedRepository {
     );
     const cleanQuery = options?.query?.trim().toLowerCase() ?? '';
 
-    const clauses = ['tenant_id = $1'];
+    const clauses = ['organisations.tenant_id = $1'];
     const params: unknown[] = [ctx.tenantId];
+    let viewerParamIdx: number | null = null;
+    if (!includeRestricted) {
+      params.push(viewerId);
+      viewerParamIdx = params.length;
+      clauses.push(buildOrganisationVisibleSql('organisations', viewerParamIdx));
+    }
     if (!includeMerged) {
       clauses.push('merged_into_id IS NULL');
     }
@@ -5283,6 +5693,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
                ON p.tenant_id = pol.tenant_id AND p.id = pol.person_id
              WHERE pol.tenant_id = organisations.tenant_id
                AND pol.organisation_id = organisations.id
+               ${viewerParamIdx ? `AND ${buildPersonVisibleSql('p', viewerParamIdx)}` : ''}
                AND (
                  lower(COALESCE(p.first_name, '')) LIKE ${pat} ESCAPE '\\'
                  OR lower(COALESCE(p.preferred_name, '')) LIKE ${pat} ESCAPE '\\'
@@ -5327,7 +5738,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly statusSortIds?: readonly string[];
       readonly limit?: number;
       readonly offset?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<{
     readonly items: TOrg[];
     readonly totalCount: number;
@@ -5402,7 +5813,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly query?: string;
       readonly limit?: number;
       readonly offset?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TOrg[]> {
     const limit =
       typeof options?.limit === 'number' && Number.isFinite(options.limit)
@@ -5445,12 +5856,14 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly includeMerged?: boolean;
       readonly excludeIds?: readonly string[];
       readonly limit?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TOrg[]> {
     const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 25)));
     return this.listOrganisationsPage<TOrg>(ctx, {
       includeMerged: options?.includeMerged ?? false,
       excludeIds: options?.excludeIds,
+      viewerId: options?.viewerId,
+      includeRestricted: options?.includeRestricted,
       query,
       limit,
     });
@@ -5469,13 +5882,15 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly staleBeforeIso?: string;
       readonly ownerPersonId?: string;
       readonly limit?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TPerson[]> {
     const inactiveIds = Array.from(new Set((criteria.inactiveRecordStatusIds ?? []).filter(Boolean)));
     const duplicateIds = Array.from(new Set((criteria.possibleDuplicateStatusIds ?? []).filter(Boolean)));
     const expiredIds = Array.from(new Set((criteria.expiredVerificationStatusIds ?? []).filter(Boolean)));
     const staleDate = criteria.staleBeforeIso?.trim().slice(0, 10) || '';
     const ownerPersonId = criteria.ownerPersonId?.trim() || '';
+    const includeRestricted = criteria.includeRestricted === true;
+    const viewerId = criteria.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     const limit =
       typeof criteria.limit === 'number' && Number.isFinite(criteria.limit)
         ? Math.max(1, Math.min(500, Math.floor(criteria.limit)))
@@ -5484,6 +5899,10 @@ export class TenantPartyRepository extends TenantScopedRepository {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const clauses = ['p.tenant_id = $1', 'p.merged_into_id IS NULL'];
       const params: unknown[] = [ctx.tenantId];
+      if (!includeRestricted) {
+        params.push(viewerId);
+        clauses.push(buildPersonVisibleSql('p', params.length));
+      }
       if (inactiveIds.length > 0) {
         params.push(inactiveIds);
         clauses.push(
@@ -5554,7 +5973,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       readonly staleBeforeIso?: string;
       readonly ownerPersonId?: string;
       readonly limit?: number;
-    },
+    } & PartyBarrierReadOptions,
   ): Promise<TOrg[]> {
     const inactiveIds = Array.from(new Set((criteria.inactiveRecordStatusIds ?? []).filter(Boolean)));
     const duplicateIds = Array.from(new Set((criteria.possibleDuplicateStatusIds ?? []).filter(Boolean)));
@@ -5563,14 +5982,20 @@ export class TenantPartyRepository extends TenantScopedRepository {
     const reviewDate = criteria.reviewBeforeIso?.trim().slice(0, 10) || '';
     const staleDate = criteria.staleBeforeIso?.trim().slice(0, 10) || '';
     const ownerPersonId = criteria.ownerPersonId?.trim() || '';
+    const includeRestricted = criteria.includeRestricted === true;
+    const viewerId = criteria.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     const limit =
       typeof criteria.limit === 'number' && Number.isFinite(criteria.limit)
         ? Math.max(1, Math.min(500, Math.floor(criteria.limit)))
         : null;
 
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const clauses = ['tenant_id = $1', 'merged_into_id IS NULL'];
+      const clauses = ['organisations.tenant_id = $1', 'organisations.merged_into_id IS NULL'];
       const params: unknown[] = [ctx.tenantId];
+      if (!includeRestricted) {
+        params.push(viewerId);
+        clauses.push(buildOrganisationVisibleSql('organisations', params.length));
+      }
       if (inactiveIds.length > 0) {
         params.push(inactiveIds);
         clauses.push(

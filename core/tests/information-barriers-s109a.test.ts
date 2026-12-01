@@ -81,9 +81,8 @@ import {
   buildMatterRoutingSubject,
 } from '@/server/documentStoreServices';
 import {
+  BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
   BARRIER_MASKED_TARGET_LABEL,
-  BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
-  BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE,
   MIGRATED_NO_APPROVER_LABEL,
   SELF_DENIAL_OVERRIDE_FORBIDDEN_CODE,
   authorizeAndValidateConflictBarrierWrites,
@@ -620,10 +619,11 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
     await expect(barrierRepo.listBarriers(forgedCtx)).rejects.toThrow();
   });
 
-  it('2. S1-09a non-matter targets (person, organisation, document) refuse cleanly with BARRIER_TARGET_TYPE_NOT_ENABLED_YET and write zero rows', async () => {
+  it('2. S1-09b multi-target rules allow valid matter/person/organisation/document targets while refusing unknown targetType, empty targetId, employee person targets (BARRIER_EMPLOYEE_TARGET_FORBIDDEN), and non-matter conflict decision targets', async () => {
     await resetAllDemoData('P-000004', testDataResetContext());
     const ctx = testTenantCtx('P-000003');
     const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = new TenantPartyRepository();
 
     await runAsActionActor(
       'P-000003',
@@ -641,72 +641,98 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         expect(savedMatter.errors).toBeUndefined();
         const matterId = savedMatter.matter!.id;
 
-        const baseBarriersBefore = await barrierRepo.listBarriers(ctx);
-        for (const nonMatterType of ['person', 'organisation', 'document'] as const) {
-          const serviceRes = await createInformationBarrierRecord(
-            {
-              name: `Unsupported ${nonMatterType}`,
-              reason: 'Should be refused in S1-09a',
-              approvedByPersonId: 'P-000038',
-              targets: [{ targetType: nonMatterType, targetId: `${nonMatterType}-1` }],
-              principals: [{ personId: 'P-000003', effect: 'allow' }],
-            },
-            'P-000003',
-            { tenantCtx: ctx, mfaVerified: true },
-          );
-          expect(serviceRes).toMatchObject({
-            ok: false,
-            code: BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
-            message: expect.stringContaining(BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE),
-          });
-
-          const actionCreate = await createInformationBarrierAction({
-            name: `Action unsupported ${nonMatterType}`,
-            reason: 'Should be refused',
+        // Invalid targetType and blank targetId must fail closed with BARRIER_TARGET_INVALID
+        const invalidTypeRes = await createInformationBarrierRecord(
+          {
+            name: 'Invalid Target Type',
+            reason: 'Unknown targetType should be rejected',
             approvedByPersonId: 'P-000038',
-            targets: [{ targetType: nonMatterType, targetId: `${nonMatterType}-1` }],
+            targets: [
+              {
+                targetType: 'enquiry' as unknown as 'matter',
+                targetId: 'ENQ-000001',
+              },
+            ],
             principals: [{ personId: 'P-000003', effect: 'allow' }],
-          });
-          expect(actionCreate).toMatchObject({
-            ok: false,
-            code: BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
-            message: expect.stringContaining(BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE),
-          });
-        }
+          },
+          'P-000003',
+          { tenantCtx: ctx, mfaVerified: true },
+        );
+        expect(invalidTypeRes).toMatchObject({
+          ok: false,
+          code: BARRIER_TARGET_INVALID_CODE,
+        });
 
-        // Valid matter barrier creation so we can also test updateInformationBarrierAction & conflict approval
-        const created = await createInformationBarrierAction({
-          name: 'Valid Matter Barrier',
-          reason: 'Control barrier for update refusal check',
+        const blankTargetRes = await createInformationBarrierAction({
+          name: 'Blank Target ID',
+          reason: 'Empty targetId should be rejected',
           approvedByPersonId: 'P-000038',
-          targets: [{ targetType: 'matter', targetId: matterId }],
+          targets: [{ targetType: 'person', targetId: '   ' }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect(blankTargetRes).toMatchObject({
+          ok: false,
+          code: BARRIER_TARGET_INVALID_CODE,
+        });
+
+        // Decision 6: active employee cannot be targeted as a person barrier
+        const baseBarriersBefore = await barrierRepo.listBarriers(ctx);
+        const empPersonRes = await createInformationBarrierRecord(
+          {
+            name: 'Employee Target Refused',
+            reason: 'Employees must use staff matters',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'person', targetId: 'P-000002' }],
+            principals: [{ personId: 'P-000003', effect: 'allow' }],
+          },
+          'P-000003',
+          { tenantCtx: ctx, mfaVerified: true },
+        );
+        expect(empPersonRes).toMatchObject({
+          ok: false,
+          code: BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+        });
+
+        // Non-employee client person + organisation targets now succeed via create & update actions
+        const allPeople = await partyRepo.listAllPeople<Person>(ctx, {
+          includeRestricted: true,
+        });
+        const externalClientPerson = allPeople.find(
+          (p) => !p.isEmployee && !p.employment && !p.mergedIntoId && !p.demo,
+        );
+        expect(externalClientPerson).toBeDefined();
+
+        const created = await createInformationBarrierAction({
+          name: 'Valid Client Person Barrier',
+          reason: 'S1-09b multi-target support check',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: externalClientPerson!.id },
+          ],
           principals: [{ personId: 'P-000003', effect: 'allow' }],
         });
         if (!('ok' in created) || !created.ok) {
           throw new Error(`Expected barrier create success, got ${JSON.stringify(created)}`);
         }
 
-        for (const nonMatterType of ['person', 'organisation', 'document'] as const) {
-          const actionUpdate = await updateInformationBarrierAction({
-            barrierId: created.barrier.id,
-            expectedRowVersion: created.barrier.rowVersion,
-            name: 'Valid Matter Barrier',
-            reason: 'Trying non-matter target on update',
-            approvedByPersonId: 'P-000038',
-            targets: [
-              { targetType: 'matter', targetId: matterId },
-              { targetType: nonMatterType, targetId: `${nonMatterType}-1` },
-            ],
-            principals: [{ personId: 'P-000003', effect: 'allow' }],
-          });
-          expect(actionUpdate).toMatchObject({
-            ok: false,
-            code: BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE,
-            message: expect.stringContaining(BARRIER_TARGET_TYPE_NOT_ENABLED_YET_MESSAGE),
-          });
-        }
+        const updatedToEmployee = await updateInformationBarrierAction({
+          barrierId: created.barrier.id,
+          expectedRowVersion: created.barrier.rowVersion,
+          name: 'Valid Client Person Barrier',
+          reason: 'Trying employee target on update',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'matter', targetId: matterId },
+            { targetType: 'person', targetId: 'P-000002' },
+          ],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        expect(updatedToEmployee).toMatchObject({
+          ok: false,
+          code: BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+        });
 
-        // Conflict decision path must also refuse non-matter targets atomically
+        // Conflict decision path must still restrict targets strictly to the source matter
         const conflictNonMatter = await updateMatterConflictRecord(
           matterId,
           {
@@ -757,7 +783,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
           },
           'P-000003',
         );
-        expect(conflictNonMatter.code).toBe(BARRIER_TARGET_TYPE_NOT_ENABLED_YET_CODE);
+        expect(conflictNonMatter.code).toBe('VALIDATION_ERROR');
 
         const afterBarriers = await barrierRepo.listBarriers(ctx);
         expect(afterBarriers.map((b) => b.id)).toEqual([
@@ -1035,27 +1061,37 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         const b1View = listRes.barriers.find((b) => b.id === sharedBarrierId);
         expect(b1View).toBeDefined();
         const t1 = b1View!.targets.find((t) => t.targetId === matter1Id);
-        const t2 = b1View!.targets.find((t) => t.targetId === matter2Id);
-        expect(t1).toMatchObject({ isAccessible: true });
+        const t2 = b1View!.targets.find((t) => !t.isAccessible && t.targetType === 'matter');
+        expect(t1).toMatchObject({ isAccessible: true, maskedToken: null });
         expect(t2).toMatchObject({
           isAccessible: false,
+          targetId: null,
           displayLabel: BARRIER_MASKED_TARGET_LABEL,
           matterNumber: null,
         });
+        expect(typeof t2!.maskedToken).toBe('string');
+        expect(t2!.maskedToken!.length).toBeGreaterThan(10);
         expect(t2!.displayLabel).not.toContain('Masking Hidden Secret Acquisition');
+        expect(JSON.stringify(listRes)).not.toContain(matter2Id);
 
         const pageRes = await loadBarriersPageData('P-000003', { mfaVerified: true });
         expect(pageRes.status).toBe(200);
         expect(JSON.stringify(pageRes.data)).not.toContain('Masking Hidden Secret Acquisition');
+        expect(JSON.stringify(pageRes.data)).not.toContain(matter2Id);
 
         const detailB1 = await getInformationBarrierDetailAction(sharedBarrierId);
         expect(detailB1).toMatchObject({ ok: true });
+        expect(JSON.stringify(detailB1)).not.toContain(matter2Id);
+        let preservedToken: string | null = null;
         if ('ok' in detailB1 && detailB1.ok) {
-          const masked = detailB1.barrier.targets.find((t) => t.targetId === matter2Id);
+          const masked = detailB1.barrier.targets.find((t) => !t.isAccessible);
+          expect(masked?.targetId).toBeNull();
           expect(masked?.displayLabel).toBe(BARRIER_MASKED_TARGET_LABEL);
+          preservedToken = masked?.maskedToken ?? null;
         }
+        expect(preservedToken).toBeTruthy();
 
-        // Updating B1 while preserving masked target M2 keeps M2 attached in PG16
+        // Updating B1 while preserving masked target M2 via maskedToken keeps M2 attached in PG16
         const updB1 = await updateInformationBarrierAction({
           barrierId: sharedBarrierId,
           expectedRowVersion: sharedBarrierVersion,
@@ -1064,7 +1100,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
           approvedByPersonId: 'P-000038',
           targets: [
             { targetType: 'matter', targetId: matter1Id },
-            { targetType: 'matter', targetId: matter2Id },
+            { targetType: 'matter', maskedToken: preservedToken! },
           ],
           principals: [
             { personId: 'P-000049', effect: 'allow' },
@@ -1566,20 +1602,24 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         const firstRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
         expect(firstRun.errors).toBeUndefined();
         expect(firstRun.reassignedCount).toBeGreaterThan(0);
+        // R937 / Decision 13: eligible R&C reviewers exist for barrierId, so the single review task is assigned.
+        expect(firstRun.unassignedBarrierReviewCount).toBe(0);
 
         // Idempotent second run
         const secondRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
         expect(secondRun.errors).toBeUndefined();
+        expect(secondRun.unassignedBarrierReviewCount).toBe(0);
 
         // 1. Barrier allow-list was NOT widened (recipientId not added)
         const barrierAfter = await barrierRepo.getBarrierById(ctx, barrierId);
         expect(barrierAfter?.principals.some((p) => p.personId === recipientId)).toBe(false);
 
-        // 2. Ownership moved in DB, yet moved open task & open enquiry remain HIDDEN from recipient
+        // 2. Decision 13 (R937): barriered task moved to recipient in DB, while open enquiry moved too, and both remain HIDDEN from recipient
         const movedTaskRaw = await taskRepo.getTaskById<Task>(ctx, movedTaskId, {
           includeRestricted: true,
         });
         expect(movedTaskRaw?.assignedPersonId).toBe(recipientId);
+        expect(movedTaskRaw?.assignedPersonIds).toEqual([recipientId]);
 
         const visibleTasksRecipient = await taskRepo.listVisibleTasks<Task>(ctx, recipientId);
         expect(visibleTasksRecipient.some((t) => t.id === movedTaskId)).toBe(false);
@@ -1677,10 +1717,14 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         expect(rt.title).toContain(barrierId);
         expect(rt.title).not.toContain(barrieredMatterId);
         expect(rt.title).not.toContain(barrieredMatterTitle);
-        expect(rt.description).toContain('1 open task');
+        expect(rt.description).toContain('2 open tasks');
         expect(rt.description).toContain('1 open enquiry');
+        expect(rt.description).toContain('1 matter');
         expect(rt.description).not.toContain(barrieredMatterId);
         expect(rt.description).not.toContain(barrieredMatterTitle);
+        expect(rt.idempotencyKey).toBe(
+          `barrier-leaver-reassignment:${barrierId}:P-000039:${recipientId}`,
+        );
         expect(rt.linkedRecords).toEqual([
           { recordType: 'information_barrier', recordId: barrierId },
         ]);
@@ -4865,17 +4909,22 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         expect(barrierTasks[0]!.assignedPersonId).toBeNull();
         expect(barrierTasks[0]!.assignedPersonIds).toEqual([]);
 
-        const adminNotifs = await taskRepo.listNotificationsForUser(ctx, 'P-000004');
-        const alertNotif = adminNotifs.find(
+        const rcNotifs = await taskRepo.listNotificationsForUser(ctx, rcHolders[0]!);
+        const alertNotif = rcNotifs.find(
           (n) => n.recordId === 'ADMIN-BARRIER-REVIEW',
         );
         expect(alertNotif).toBeDefined();
-        expect(alertNotif!.href).toBe('/admin');
-        expect(alertNotif!.detail).toContain('1 information barrier review task');
+        expect(alertNotif!.href).toBe('/barriers');
+        expect(alertNotif!.detail).toBe(
+          '1 reassigned record needs an information barrier review, but no eligible Risk & Compliance reviewer was available.',
+        );
         expect(alertNotif!.detail).not.toContain(matterId);
         expect(alertNotif!.detail).not.toContain(secretMatterTitle);
         expect(alertNotif!.detail).not.toContain(barrierId);
         expect(alertNotif!.detail).not.toContain('Confidential Suggestion 3 Barrier');
+
+        const adminOnlyNotifs = await taskRepo.listNotificationsForUser(ctx, 'P-000001');
+        expect(adminOnlyNotifs.some((n) => n.recordId === 'ADMIN-BARRIER-REVIEW')).toBe(false);
 
         const events = getPlatformTelemetryRecorder()
           .getRecentEntries({ tenantId: ctx.tenantId })

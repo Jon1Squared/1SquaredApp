@@ -40,6 +40,10 @@ import {
   toIsoString,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+import {
+  buildOrganisationVisibleSql,
+  buildTargetBarrierHiddenSql,
+} from './visibilitySql';
 
 export const ORGANISATION_PARENT_CYCLE_CODE = 'ORGANISATION_PARENT_CYCLE' as const;
 export const INVALID_PARENT_ORGANISATION_CODE = 'INVALID_PARENT_ORGANISATION' as const;
@@ -847,17 +851,26 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     ctx: TenantContext,
     organisationId: string,
+    options?: { readonly viewerId?: string; readonly includeRestricted?: boolean },
   ): Promise<ParentChainNodeSummary[]> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
+    const visClause = includeRestricted
+      ? ''
+      : ` AND ${buildOrganisationVisibleSql('o', 3)}`;
+    const startParams: unknown[] = includeRestricted
+      ? [ctx.tenantId, organisationId]
+      : [ctx.tenantId, organisationId, viewerId];
     const startRes = await tx.query<{
       tenant_id: string;
       id: string;
       legal_name: string;
       parent_organisation_id: string | null;
     }>(
-      `SELECT tenant_id, id, legal_name, parent_organisation_id
-       FROM public.organisations
-       WHERE tenant_id = $1 AND id = $2 AND merged_into_id IS NULL`,
-      [ctx.tenantId, organisationId],
+      `SELECT o.tenant_id, o.id, o.legal_name, o.parent_organisation_id
+       FROM public.organisations o
+       WHERE o.tenant_id = $1 AND o.id = $2 AND o.merged_into_id IS NULL${visClause}`,
+      startParams,
     );
     const startRow = startRes.rows[0];
     if (!startRow) {
@@ -873,20 +886,23 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
     while (nextParentId && !visited.has(nextParentId) && hops < 20) {
       visited.add(nextParentId);
       hops += 1;
+      const parentParams: unknown[] = includeRestricted
+        ? [ctx.tenantId, nextParentId]
+        : [ctx.tenantId, nextParentId, viewerId];
       const parentRes = await tx.query<{
         tenant_id: string;
         id: string;
         legal_name: string;
         parent_organisation_id: string | null;
       }>(
-        `SELECT tenant_id, id, legal_name, parent_organisation_id
-         FROM public.organisations
-         WHERE tenant_id = $1 AND id = $2 AND merged_into_id IS NULL`,
-        [ctx.tenantId, nextParentId],
+        `SELECT o.tenant_id, o.id, o.legal_name, o.parent_organisation_id
+         FROM public.organisations o
+         WHERE o.tenant_id = $1 AND o.id = $2 AND o.merged_into_id IS NULL${visClause}`,
+        parentParams,
       );
       const parentRow = parentRes.rows[0];
       if (!parentRow) {
-        // Parent missing, soft-deleted, or merged (`merged_into_id IS NOT NULL`) -> stop cleanly
+        // Parent missing, soft-deleted, merged (`merged_into_id IS NOT NULL`), or barrier-hidden -> stop cleanly
         break;
       }
       this.assertRowTenant(ctx, parentRow.tenant_id, 'organisations.parentChainHop');
@@ -904,10 +920,11 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
   public async listActiveParentOrganisationChain(
     ctx: TenantContext,
     organisationId: string,
+    options?: { readonly viewerId?: string; readonly includeRestricted?: boolean },
   ): Promise<ParentChainNodeSummary[]> {
     if (!organisationId?.trim()) return [];
     return this.withTenantReadTransaction(ctx, (tx) =>
-      this.listActiveParentChainInTx(tx, ctx, organisationId.trim()),
+      this.listActiveParentChainInTx(tx, ctx, organisationId.trim(), options),
     );
   }
 
@@ -1019,7 +1036,11 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
    */
   public async resolveApplicableRates(
     ctx: TenantContext,
-    params: ResolveApplicableRatesParams & { timeZone?: string } = {},
+    params: ResolveApplicableRatesParams & {
+      timeZone?: string;
+      viewerId?: string;
+      includeRestricted?: boolean;
+    } = {},
   ): Promise<ResolvedApplicableRatesResult> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const asAtDate =
@@ -1082,20 +1103,30 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
       const parentChainOverrides: ParentOrganisationOverridesNode[] = [];
 
       if (clientId) {
+        const viewerId = params.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
+        const clientVisSql = params.includeRestricted
+          ? ''
+          : ` AND (
+              (cro.client_type = 'person' AND NOT ${buildTargetBarrierHiddenSql('person', 'cro.client_id', 5, 'cro.tenant_id')})
+              OR (cro.client_type = 'organisation' AND NOT ${buildTargetBarrierHiddenSql('organisation', 'cro.client_id', 5, 'cro.tenant_id')})
+            )`;
+        const directParams: unknown[] = params.includeRestricted
+          ? [ctx.tenantId, clientId, asAtDate, params.clientType ?? null]
+          : [ctx.tenantId, clientId, asAtDate, params.clientType ?? null, viewerId];
         const directRes = await tx.query<DbClientRateOverrideRow>(
-          `SELECT tenant_id, id, client_type, client_id, practice_area_id, grade_key,
-                  rate_minor_units, currency,
-                  TO_CHAR(effective_from, 'YYYY-MM-DD') AS effective_from_ymd,
-                  TO_CHAR(effective_to, 'YYYY-MM-DD') AS effective_to_ymd,
-                  notes, created_by_id, created_at, updated_by_id, updated_at
-           FROM public.client_rate_overrides
-           WHERE tenant_id = $1
-             AND client_id = $2
-             AND ($4::text IS NULL OR client_type = $4)
-             AND effective_from <= $3::date
-             AND (effective_to IS NULL OR effective_to >= $3::date)
-           ORDER BY effective_from DESC, id ASC`,
-          [ctx.tenantId, clientId, asAtDate, params.clientType ?? null],
+          `SELECT cro.tenant_id, cro.id, cro.client_type, cro.client_id, cro.practice_area_id, cro.grade_key,
+                  cro.rate_minor_units, cro.currency,
+                  TO_CHAR(cro.effective_from, 'YYYY-MM-DD') AS effective_from_ymd,
+                  TO_CHAR(cro.effective_to, 'YYYY-MM-DD') AS effective_to_ymd,
+                  cro.notes, cro.created_by_id, cro.created_at, cro.updated_by_id, cro.updated_at
+           FROM public.client_rate_overrides AS cro
+           WHERE cro.tenant_id = $1
+             AND cro.client_id = $2
+             AND ($4::text IS NULL OR cro.client_type = $4)
+             AND cro.effective_from <= $3::date
+             AND (cro.effective_to IS NULL OR cro.effective_to >= $3::date)${clientVisSql}
+           ORDER BY cro.effective_from DESC, cro.id ASC`,
+          directParams,
         );
         directClientOverrides = directRes.rows.map((r) => {
           this.assertRowTenant(ctx, r.tenant_id, 'client_rate_overrides.resolveDirect');
@@ -1105,7 +1136,10 @@ export class TenantRateOverrideRepository extends TenantScopedRepository {
         const parentChain =
           params.clientType === 'person'
             ? []
-            : await this.listActiveParentChainInTx(tx, ctx, clientId);
+            : await this.listActiveParentChainInTx(tx, ctx, clientId, {
+                viewerId: params.viewerId,
+                includeRestricted: params.includeRestricted,
+              });
         if (parentChain.length > 0) {
           const parentIds = parentChain.map((p) => p.id);
           const parentOverridesRes = await tx.query<DbClientRateOverrideRow>(

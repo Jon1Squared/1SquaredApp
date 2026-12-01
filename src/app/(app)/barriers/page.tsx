@@ -40,7 +40,6 @@ export default async function BarriersPage() {
         initialBarriers={data.barriers}
         activeEmployees={data.activeEmployees}
         eligibleApprovers={data.eligibleApprovers}
-        accessibleMatters={data.accessibleMatters}
         canManage={data.canManage}
         mfaVerified={data.mfaVerified}
         currentUserId={shell.currentUserId}

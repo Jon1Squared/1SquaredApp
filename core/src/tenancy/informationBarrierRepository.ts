@@ -28,6 +28,7 @@ import {
   createViewerBarrierContextInternal,
   evaluateBarriersListForViewer,
   evaluateMatterBarrierAccess,
+  evaluateTargetBarrierAccess,
   extractEffectiveBarrierAllowedUserIds,
   toBarrierTargetKey,
   type ViewerBarrierContext,
@@ -42,7 +43,10 @@ import {
   toNullableIsoString,
   type TenantSqlClient,
 } from './tenantScopedRepository';
-import { buildMatterExplicitAllowJsonSql } from './visibilitySql';
+import {
+  buildMatterExplicitAllowJsonSql,
+  buildPersonHasStaffOrLeaverMarkerSqlPredicate,
+} from './visibilitySql';
 
 export const BARRIER_CONCURRENCY_CONFLICT_CODE =
   'BARRIER_CONCURRENCY_CONFLICT' as const;
@@ -53,6 +57,10 @@ export const BARRIER_PRINCIPAL_INVALID_CODE =
   'BARRIER_PRINCIPAL_INVALID' as const;
 export const BARRIER_APPROVER_INVALID_CODE =
   'BARRIER_APPROVER_INVALID' as const;
+export const BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE =
+  'BARRIER_EMPLOYEE_TARGET_FORBIDDEN' as const;
+export const BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE =
+  "Firm employees (current or former) cannot be set as person barrier targets. Restrict the employee's staff matter instead." as const;
 
 interface DbBarrierRow {
   tenant_id: string;
@@ -147,6 +155,8 @@ export interface LiftInformationBarrierTxInput {
 export interface LiftInformationBarrierTxResult {
   readonly barrier: InformationBarrierRecord;
   readonly affectedMatterIds: readonly string[];
+  readonly affectedPersonIds: readonly string[];
+  readonly affectedOrganisationIds: readonly string[];
   readonly clearedLegacyAllowListMatters: ReadonlyArray<{
     readonly matterId: string;
     readonly previousRestrictedAccessUserIds: readonly string[];
@@ -308,6 +318,50 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
    * Hydrates a strict `ViewerBarrierContext` scoped ONLY to the provided target IDs (`R889`).
    * Never loads the whole tenant's barriers.
    */
+  public async listMatterClientIdsForBarrierTargets(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<string[]> {
+    const cleanIds = normalizeDistinctIds(matterIds);
+    if (cleanIds.length === 0) return [];
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.loadMatterClientIdsInTx(tx, ctx, cleanIds),
+    );
+  }
+
+  private async loadMatterClientIdsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<string[]> {
+    if (matterIds.length === 0) return [];
+    const matterClientRes = await tx.query<{
+      tenant_id: string;
+      client_id: string | null;
+      additional_client_ids_json: unknown;
+    }>(
+      `SELECT tenant_id, client_id, additional_client_ids_json
+         FROM public.matters
+        WHERE tenant_id = $1
+          AND id = ANY($2::text[])`,
+      [ctx.tenantId, matterIds],
+    );
+    const out = new Set<string>();
+    for (const mcRow of matterClientRes.rows) {
+      this.assertRowTenant(ctx, mcRow.tenant_id, 'Matter');
+      const cleanClientId = mcRow.client_id?.trim() ?? '';
+      if (cleanClientId) out.add(cleanClientId);
+      if (Array.isArray(mcRow.additional_client_ids_json)) {
+        for (const rawAddId of mcRow.additional_client_ids_json) {
+          const cleanAddId =
+            typeof rawAddId === 'string' ? rawAddId.trim() : '';
+          if (cleanAddId) out.add(cleanAddId);
+        }
+      }
+    }
+    return Array.from(out);
+  }
+
   public async listBarrierContextForTargets(
     ctx: TenantContext,
     viewerId: string,
@@ -326,9 +380,25 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
   ): Promise<ViewerBarrierContext> {
     const cleanViewerId = viewerId.trim();
     const matterIds = normalizeDistinctIds(targets.matterIds);
-    const personIds = normalizeDistinctIds(targets.personIds);
-    const organisationIds = normalizeDistinctIds(targets.organisationIds);
+    const expandedPersonIds = new Set<string>(
+      normalizeDistinctIds(targets.personIds),
+    );
+    const expandedOrganisationIds = new Set<string>(
+      normalizeDistinctIds(targets.organisationIds),
+    );
     const documentIds = normalizeDistinctIds(targets.documentIds);
+
+    for (const cleanClientId of await this.loadMatterClientIdsInTx(
+      tx,
+      ctx,
+      matterIds,
+    )) {
+      expandedPersonIds.add(cleanClientId);
+      expandedOrganisationIds.add(cleanClientId);
+    }
+
+    const personIds = Array.from(expandedPersonIds);
+    const organisationIds = Array.from(expandedOrganisationIds);
 
     const coveredTargetKeys = new Set<string>();
     for (const id of matterIds) {
@@ -402,46 +472,139 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       {
         targetType: InformationBarrierTargetType;
         targetId: string;
-        explicitlyDenied: boolean;
-        blockingBarrierIds: string[];
-        sourceKinds: Set<InformationBarrierSourceKind>;
+        barrierResults: Map<
+          string,
+          {
+            barrierId: string;
+            sourceKind: InformationBarrierSourceKind;
+            denied: boolean;
+            allowed: boolean;
+          }
+        >;
       }
     >();
 
-    for (const row of res.rows) {
-      this.assertRowTenant(ctx, row.tenant_id, 'InformationBarrier');
-      const targetType = row.target_type as InformationBarrierTargetType;
-      const key = toBarrierTargetKey(targetType, row.target_id);
+    const recordBarrierEvalRow = (
+      targetType: InformationBarrierTargetType,
+      targetId: string,
+      row: {
+        barrier_id: string;
+        source_kind: string;
+        viewer_denied: boolean;
+        viewer_allowed: boolean;
+      },
+    ) => {
+      const key = toBarrierTargetKey(targetType, targetId);
       let acc = grouped.get(key);
       if (!acc) {
         acc = {
           targetType,
-          targetId: row.target_id,
-          explicitlyDenied: false,
-          blockingBarrierIds: [],
-          sourceKinds: new Set<InformationBarrierSourceKind>(),
+          targetId,
+          barrierResults: new Map(),
         };
         grouped.set(key, acc);
       }
-      acc.sourceKinds.add(row.source_kind as InformationBarrierSourceKind);
-      if (Boolean(row.viewer_denied)) {
-        acc.explicitlyDenied = true;
-        acc.blockingBarrierIds.push(row.barrier_id);
-      } else if (!cleanViewerId || !Boolean(row.viewer_allowed)) {
-        acc.blockingBarrierIds.push(row.barrier_id);
+      const prev = acc.barrierResults.get(row.barrier_id);
+      if (!prev) {
+        acc.barrierResults.set(row.barrier_id, {
+          barrierId: row.barrier_id,
+          sourceKind: row.source_kind as InformationBarrierSourceKind,
+          denied: Boolean(row.viewer_denied),
+          allowed: Boolean(row.viewer_allowed),
+        });
+      } else {
+        acc.barrierResults.set(row.barrier_id, {
+          barrierId: row.barrier_id,
+          sourceKind: prev.sourceKind,
+          denied: prev.denied || Boolean(row.viewer_denied),
+          allowed: prev.allowed && Boolean(row.viewer_allowed),
+        });
+      }
+    };
+
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'InformationBarrier');
+      recordBarrierEvalRow(
+        row.target_type as InformationBarrierTargetType,
+        row.target_id,
+        row,
+      );
+    }
+
+    if (matterIds.length > 0) {
+      const cascadeRes = await tx.query<{
+        tenant_id: string;
+        barrier_id: string;
+        source_kind: string;
+        matter_id: string;
+        viewer_denied: boolean;
+        viewer_allowed: boolean;
+      }>(
+        `SELECT m.tenant_id,
+                ib.id AS barrier_id,
+                ib.source_kind,
+                m.id AS matter_id,
+                COALESCE(BOOL_OR(ibp.effect = 'deny'), FALSE) AS viewer_denied,
+                COALESCE(BOOL_OR(ibp.effect = 'allow'), FALSE) AS viewer_allowed
+           FROM public.matters m
+           JOIN public.information_barrier_targets ibt
+             ON ibt.tenant_id = m.tenant_id
+            AND (
+              (
+                ibt.target_type = CASE WHEN m.client_type = 'organisation' THEN 'organisation' ELSE 'person' END
+                AND ibt.target_id = m.client_id
+              )
+              OR (
+                ibt.target_type IN ('person', 'organisation')
+                AND jsonb_typeof(m.additional_client_ids_json) = 'array'
+                AND m.additional_client_ids_json ? ibt.target_id
+              )
+            )
+           JOIN public.information_barriers ib
+             ON ib.tenant_id = ibt.tenant_id
+            AND ib.id = ibt.barrier_id
+           LEFT JOIN public.information_barrier_principals ibp
+             ON ibp.tenant_id = ib.tenant_id
+            AND ibp.barrier_id = ib.id
+            AND ibp.person_id = $2::text
+          WHERE m.tenant_id = $1
+            AND m.id = ANY($3::text[])
+            AND ib.status = 'active'
+          GROUP BY m.tenant_id, ib.id, ib.source_kind, m.id
+          ORDER BY ib.id ASC`,
+        [ctx.tenantId, cleanViewerId, matterIds],
+      );
+      for (const row of cascadeRes.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+        recordBarrierEvalRow('matter', row.matter_id, row);
       }
     }
 
     const evaluations: ViewerTargetBarrierEvaluation[] = [];
     for (const acc of grouped.values()) {
+      let explicitlyDenied = false;
+      const blockingBarrierIds: string[] = [];
+      const sourceKinds = new Set<InformationBarrierSourceKind>();
+      const sortedEntries = Array.from(acc.barrierResults.values()).sort((a, b) =>
+        a.barrierId.localeCompare(b.barrierId),
+      );
+      for (const entry of sortedEntries) {
+        sourceKinds.add(entry.sourceKind);
+        if (entry.denied) {
+          explicitlyDenied = true;
+          blockingBarrierIds.push(entry.barrierId);
+        } else if (!cleanViewerId || !entry.allowed) {
+          blockingBarrierIds.push(entry.barrierId);
+        }
+      }
       evaluations.push({
         targetType: acc.targetType,
         targetId: acc.targetId,
         hasActiveBarrier: true,
-        allowed: !acc.explicitlyDenied && acc.blockingBarrierIds.length === 0,
-        explicitlyDenied: acc.explicitlyDenied,
-        blockingBarrierIds: Object.freeze(acc.blockingBarrierIds),
-        sourceKinds: Object.freeze(Array.from(acc.sourceKinds)),
+        allowed: !explicitlyDenied && blockingBarrierIds.length === 0,
+        explicitlyDenied,
+        blockingBarrierIds: Object.freeze(blockingBarrierIds),
+        sourceKinds: Object.freeze(Array.from(sourceKinds)),
       });
     }
 
@@ -510,7 +673,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     if (cleanIds.length === 0) return out;
     const cleanSet = new Set(cleanIds);
 
-    const res = await tx.query<DbBarrierRow>(
+    const directRes = await tx.query<DbBarrierRow>(
       `SELECT DISTINCT ib.*
          FROM public.information_barriers ib
          JOIN public.information_barrier_targets ibt
@@ -523,17 +686,418 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
         ORDER BY ib.created_at ASC, ib.id ASC`,
       [ctx.tenantId, cleanIds],
     );
-    const barriers = await this.hydrateBarrierChildrenInTx(tx, ctx, res.rows);
+    const cascadeLinksRes = await tx.query<{
+      tenant_id: string;
+      matter_id: string;
+      barrier_id: string;
+    }>(
+      `SELECT DISTINCT m.tenant_id, m.id AS matter_id, ib.id AS barrier_id
+         FROM public.matters m
+         JOIN public.information_barrier_targets ibt
+           ON ibt.tenant_id = m.tenant_id
+          AND (
+            (
+              ibt.target_type = CASE WHEN m.client_type = 'organisation' THEN 'organisation' ELSE 'person' END
+              AND ibt.target_id = m.client_id
+            )
+            OR (
+              ibt.target_type IN ('person', 'organisation')
+              AND jsonb_typeof(m.additional_client_ids_json) = 'array'
+              AND m.additional_client_ids_json ? ibt.target_id
+            )
+          )
+         JOIN public.information_barriers ib
+           ON ib.tenant_id = ibt.tenant_id
+          AND ib.id = ibt.barrier_id
+        WHERE m.tenant_id = $1
+          AND m.id = ANY($2::text[])
+          AND ib.status = 'active'`,
+      [ctx.tenantId, cleanIds],
+    );
+
+    const cascadedBarrierIds = Array.from(
+      new Set(
+        cascadeLinksRes.rows.map((r) => {
+          this.assertRowTenant(ctx, r.tenant_id, 'Matter');
+          return r.barrier_id;
+        }),
+      ),
+    );
+    const directIdSet = new Set(directRes.rows.map((r) => r.id));
+    const missingCascadeBarrierIds = cascadedBarrierIds.filter(
+      (id) => !directIdSet.has(id),
+    );
+    const extraBarrierRows =
+      missingCascadeBarrierIds.length > 0
+        ? (
+            await tx.query<DbBarrierRow>(
+              `SELECT *
+                 FROM public.information_barriers
+                WHERE tenant_id = $1
+                  AND status = 'active'
+                  AND id = ANY($2::text[])
+                ORDER BY created_at ASC, id ASC`,
+              [ctx.tenantId, missingCascadeBarrierIds],
+            )
+          ).rows
+        : [];
+
+    const barriers = await this.hydrateBarrierChildrenInTx(tx, ctx, [
+      ...directRes.rows,
+      ...extraBarrierRows,
+    ]);
+    const barrierById = new Map(barriers.map((b) => [b.id, b]));
+    const pushForMatter = (matterId: string, barrier: InformationBarrierRecord) => {
+      if (!cleanSet.has(matterId)) return;
+      const list = out.get(matterId) ?? [];
+      if (!list.some((existing) => existing.id === barrier.id)) {
+        list.push(barrier);
+        out.set(matterId, list);
+      }
+    };
+
     for (const barrier of barriers) {
       for (const target of barrier.targets) {
         if (target.targetType === 'matter' && cleanSet.has(target.targetId)) {
-          const list = out.get(target.targetId) ?? [];
-          list.push(barrier);
-          out.set(target.targetId, list);
+          pushForMatter(target.targetId, barrier);
         }
       }
     }
+    for (const link of cascadeLinksRes.rows) {
+      const barrier = barrierById.get(link.barrier_id);
+      if (barrier) {
+        pushForMatter(link.matter_id, barrier);
+      }
+    }
     return out;
+  }
+
+  public async listActiveBarriersForTargets(
+    ctx: TenantContext,
+    targets: BarrierTargetLookupInput,
+  ): Promise<InformationBarrierRecord[]> {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listActiveBarriersForTargetsInTx(tx, ctx, targets),
+    );
+  }
+
+  public async listActiveBarriersForTargetsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    targets: BarrierTargetLookupInput,
+  ): Promise<InformationBarrierRecord[]> {
+    const matterIds = normalizeDistinctIds(targets.matterIds);
+    const personIds = normalizeDistinctIds(targets.personIds);
+    const organisationIds = normalizeDistinctIds(targets.organisationIds);
+    const documentIds = normalizeDistinctIds(targets.documentIds);
+    if (
+      matterIds.length === 0 &&
+      personIds.length === 0 &&
+      organisationIds.length === 0 &&
+      documentIds.length === 0
+    ) {
+      return [];
+    }
+
+    const res = await tx.query<DbBarrierRow>(
+      `SELECT DISTINCT ib.*
+         FROM public.information_barriers ib
+         JOIN public.information_barrier_targets ibt
+           ON ibt.tenant_id = ib.tenant_id
+          AND ibt.barrier_id = ib.id
+        WHERE ib.tenant_id = $1
+          AND ib.status = 'active'
+          AND (
+            (ibt.target_type = 'matter' AND ibt.target_id = ANY($2::text[]))
+            OR (ibt.target_type = 'person' AND ibt.target_id = ANY($3::text[]))
+            OR (ibt.target_type = 'organisation' AND ibt.target_id = ANY($4::text[]))
+            OR (ibt.target_type = 'document' AND ibt.target_id = ANY($5::text[]))
+          )
+        ORDER BY ib.created_at ASC, ib.id ASC`,
+      [ctx.tenantId, matterIds, personIds, organisationIds, documentIds],
+    );
+
+    const byId = new Map<string, InformationBarrierRecord>();
+    for (const b of await this.hydrateBarrierChildrenInTx(tx, ctx, res.rows)) {
+      byId.set(b.id, b);
+    }
+    if (matterIds.length > 0) {
+      const matterCascades = await this.listActiveBarriersForMatterIdsInTx(
+        tx,
+        ctx,
+        matterIds,
+      );
+      for (const list of matterCascades.values()) {
+        for (const b of list) {
+          if (!byId.has(b.id)) {
+            byId.set(b.id, b);
+          }
+        }
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  public async resolveCascadedMatterIdsForClientsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    targets: readonly InformationBarrierTargetRef[],
+  ): Promise<string[]> {
+    const personIds = normalizeDistinctIds(
+      targets.filter((t) => t.targetType === 'person').map((t) => t.targetId),
+    );
+    const orgIds = normalizeDistinctIds(
+      targets
+        .filter((t) => t.targetType === 'organisation')
+        .map((t) => t.targetId),
+    );
+    const allClientIds = normalizeDistinctIds([...personIds, ...orgIds]);
+    if (allClientIds.length === 0) return [];
+
+    const res = await tx.query<{ tenant_id: string; id: string }>(
+      `SELECT m.tenant_id, m.id
+         FROM public.matters m
+        WHERE m.tenant_id = $1
+          AND m.client_id <> 'O-KEYDATE-STUB'
+          AND (
+            (m.client_type = 'organisation' AND m.client_id = ANY($3::text[]))
+            OR (m.client_type <> 'organisation' AND m.client_id = ANY($2::text[]))
+            OR (
+              jsonb_typeof(m.additional_client_ids_json) = 'array'
+              AND m.additional_client_ids_json ?| $4::text[]
+            )
+          )
+        ORDER BY m.id ASC`,
+      [ctx.tenantId, personIds, orgIds, allClientIds],
+    );
+    return normalizeDistinctIds(
+      res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'Matter');
+        return r.id;
+      }),
+    );
+  }
+
+  public async resolveCascadedEnquiryIdsForClientsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    targets: readonly InformationBarrierTargetRef[],
+    additionalMatterIds: readonly string[] = [],
+  ): Promise<string[]> {
+    const personIds = normalizeDistinctIds(
+      targets.filter((t) => t.targetType === 'person').map((t) => t.targetId),
+    );
+    const orgIds = normalizeDistinctIds(
+      targets
+        .filter((t) => t.targetType === 'organisation')
+        .map((t) => t.targetId),
+    );
+    const matterIds = normalizeDistinctIds([
+      ...targets.filter((t) => t.targetType === 'matter').map((t) => t.targetId),
+      ...additionalMatterIds,
+    ]);
+    if (
+      personIds.length === 0 &&
+      orgIds.length === 0 &&
+      matterIds.length === 0
+    ) {
+      return [];
+    }
+
+    const res = await tx.query<{ tenant_id: string; id: string }>(
+      `SELECT DISTINCT e.tenant_id, e.id
+         FROM public.enquiries e
+         LEFT JOIN public.matters m
+           ON m.tenant_id = e.tenant_id
+          AND m.source_enquiry_id = e.id
+        WHERE e.tenant_id = $1
+          AND (
+            (COALESCE(e.linked_person_id, '') <> '' AND e.linked_person_id = ANY($2::text[]))
+            OR (COALESCE(e.linked_organisation_id, '') <> '' AND e.linked_organisation_id = ANY($3::text[]))
+            OR (COALESCE(e.converted_matter_id, '') <> '' AND e.converted_matter_id = ANY($4::text[]))
+            OR (m.id IS NOT NULL AND m.id = ANY($4::text[]))
+          )
+        ORDER BY e.id ASC`,
+      [ctx.tenantId, personIds, orgIds, matterIds],
+    );
+    return normalizeDistinctIds(
+      res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'Enquiry');
+        return r.id;
+      }),
+    );
+  }
+
+  public async resolveCascadedMatterIdsForTargets(
+    ctx: TenantContext,
+    targets: readonly InformationBarrierTargetRef[],
+  ): Promise<{
+    readonly directMatterIds: readonly string[];
+    readonly cascadedMatterIds: readonly string[];
+    readonly allAffectedMatterIds: readonly string[];
+    readonly affectedEnquiryIds: readonly string[];
+  }> {
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const directMatterIds = normalizeDistinctIds(
+        targets
+          .filter((t) => t.targetType === 'matter')
+          .map((t) => t.targetId),
+      );
+      const cascadedMatterIds =
+        await this.resolveCascadedMatterIdsForClientsInTx(tx, ctx, targets);
+      const allAffectedMatterIds = normalizeDistinctIds([
+        ...directMatterIds,
+        ...cascadedMatterIds,
+      ]);
+      const affectedEnquiryIds =
+        await this.resolveCascadedEnquiryIdsForClientsInTx(
+          tx,
+          ctx,
+          targets,
+          allAffectedMatterIds,
+        );
+      return {
+        directMatterIds,
+        cascadedMatterIds,
+        allAffectedMatterIds,
+        affectedEnquiryIds,
+      };
+    });
+  }
+
+  public async previewClientCascadeImpactInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly targetType: 'person' | 'organisation';
+      readonly targetIds: readonly string[];
+    },
+  ): Promise<{
+    readonly matterCount: number;
+    readonly enquiryCount: number;
+    readonly quoteCount: number;
+    readonly matterTeamRows: ReadonlyArray<{
+      readonly matterId: string;
+      readonly isStaffMatter: boolean;
+      readonly restrictedAccessUserIds: readonly string[];
+      readonly responsiblePartnerId: string | null;
+      readonly supervisingPartnerId: string | null;
+      readonly leadFeeEarnerId: string | null;
+      readonly teamMemberIds: readonly string[];
+      readonly isOpen: boolean;
+    }>;
+  }> {
+    const cleanIds = normalizeDistinctIds(params.targetIds);
+    if (cleanIds.length === 0) {
+      return {
+        matterCount: 0,
+        enquiryCount: 0,
+        quoteCount: 0,
+        matterTeamRows: [],
+      };
+    }
+
+    const refs: InformationBarrierTargetRef[] = cleanIds.map((targetId) => ({
+      targetType: params.targetType,
+      targetId,
+    }));
+    const affectedMatterIds = await this.resolveCascadedMatterIdsForClientsInTx(
+      tx,
+      ctx,
+      refs,
+    );
+    const personIds = params.targetType === 'person' ? cleanIds : [];
+    const orgIds = params.targetType === 'organisation' ? cleanIds : [];
+
+    const matterRowsRes =
+      affectedMatterIds.length > 0
+        ? await tx.query<{
+            tenant_id: string;
+            id: string;
+            is_staff_matter: boolean;
+            restricted_access_user_ids_json: unknown;
+            responsible_partner_id: string | null;
+            supervisor_id: string | null;
+            responsible_fee_earner_id: string | null;
+            opening_record_json: Record<string, unknown> | null;
+            status_id: string;
+            closed_on: string | null;
+          }>(
+            `SELECT m.tenant_id,
+                    m.id,
+                    m.is_staff_matter,
+                    ${buildMatterExplicitAllowJsonSql('m')} AS restricted_access_user_ids_json,
+                    m.responsible_partner_id,
+                    m.supervisor_id,
+                    m.responsible_fee_earner_id,
+                    m.opening_record_json,
+                    m.status_id,
+                    m.closed_on
+               FROM public.matters m
+              WHERE m.tenant_id = $1
+                AND m.id = ANY($2::text[])`,
+            [ctx.tenantId, affectedMatterIds],
+          )
+        : { rows: [] };
+
+    const matterTeamRows = matterRowsRes.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+      const allowArr = Array.isArray(row.restricted_access_user_ids_json)
+        ? (row.restricted_access_user_ids_json as unknown[]).filter(
+            (x): x is string => typeof x === 'string',
+          )
+        : [];
+      const openingTeam = Array.isArray(row.opening_record_json?.teamMemberIds)
+        ? (row.opening_record_json!.teamMemberIds as unknown[]).filter(
+            (x): x is string => typeof x === 'string',
+          )
+        : [];
+      const lowerStatus = (row.status_id || '').trim().toLowerCase();
+      const isClosedOrArchived =
+        lowerStatus === 'closed' ||
+        lowerStatus === 'archived' ||
+        lowerStatus.endsWith('.closed') ||
+        lowerStatus.endsWith('.archived') ||
+        Boolean(row.closed_on);
+      return {
+        matterId: row.id,
+        isStaffMatter: Boolean(row.is_staff_matter),
+        restrictedAccessUserIds: allowArr,
+        responsiblePartnerId: row.responsible_partner_id,
+        supervisingPartnerId: row.supervisor_id,
+        leadFeeEarnerId: row.responsible_fee_earner_id,
+        teamMemberIds: openingTeam,
+        isOpen: !isClosedOrArchived,
+      };
+    });
+
+    const enqIds = await this.resolveCascadedEnquiryIdsForClientsInTx(
+      tx,
+      ctx,
+      refs,
+      affectedMatterIds,
+    );
+
+    const quoteRes = await tx.query<{ tenant_id: string; cnt: number }>(
+      `SELECT $1::text AS tenant_id,
+              COUNT(DISTINCT q.id)::int AS cnt
+         FROM public.quotes q
+        WHERE q.tenant_id = $1
+          AND (
+            (COALESCE(q.client_person_id, '') <> '' AND q.client_person_id = ANY($2::text[]))
+            OR (COALESCE(q.client_organisation_id, '') <> '' AND q.client_organisation_id = ANY($3::text[]))
+            OR (COALESCE(q.converted_matter_id, '') <> '' AND q.converted_matter_id = ANY($4::text[]))
+            OR (COALESCE(q.source_enquiry_id, '') <> '' AND q.source_enquiry_id = ANY($5::text[]))
+          )`,
+      [ctx.tenantId, personIds, orgIds, affectedMatterIds, enqIds],
+    );
+
+    return {
+      matterCount: matterTeamRows.length,
+      enquiryCount: enqIds.length,
+      quoteCount: Number(quoteRes.rows[0]?.cnt ?? 0),
+      matterTeamRows,
+    };
   }
 
   public async listDeniedBarrierIdsForViewer(
@@ -763,9 +1327,14 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     ctx: TenantContext,
     matterId: string,
   ): Promise<InformationBarrierRecord[]> {
-    return this.withTenantReadTransaction(ctx, (tx) =>
-      this.listActiveBarriersForTargetInTx(tx, ctx, 'matter', matterId),
-    );
+    const cleanId = matterId.trim();
+    if (!cleanId) return [];
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const map = await this.listActiveBarriersForMatterIdsInTx(tx, ctx, [
+        cleanId,
+      ]);
+      return map.get(cleanId) ?? [];
+    });
   }
 
   public async listActiveBarriersForConflictMatchInTx(
@@ -788,7 +1357,8 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
   }
 
   /**
-   * Resolves effective SharePoint permission state for a matter under ADR 0019 §5 / Decision 10.
+   * Resolves effective SharePoint permission state for a matter under ADR 0019 §5 / Decision 10,
+   * including active client (`person`/`organisation`) barriers cascading onto the matter (`Decision 5`).
    */
   public async getEffectiveMatterBarrierSharePointStateInTx(
     tx: TenantSqlClient,
@@ -799,12 +1369,18 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     readonly barrierEffectiveAllowedUserIds: readonly string[];
     readonly activeBarrierIds: readonly string[];
   }> {
-    const active = await this.listActiveBarriersForTargetInTx(
-      tx,
-      ctx,
-      'matter',
-      matterId,
-    );
+    const cleanId = matterId.trim();
+    if (!cleanId) {
+      return {
+        hasActiveInformationBarrier: false,
+        barrierEffectiveAllowedUserIds: [],
+        activeBarrierIds: [],
+      };
+    }
+    const byMatter = await this.listActiveBarriersForMatterIdsInTx(tx, ctx, [
+      cleanId,
+    ]);
+    const active = byMatter.get(cleanId) ?? [];
     if (active.length === 0) {
       return {
         hasActiveInformationBarrier: false,
@@ -831,6 +1407,32 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     return this.withTenantReadTransaction(ctx, (tx) =>
       this.getEffectiveMatterBarrierSharePointStateInTx(tx, ctx, matterId),
     );
+  }
+
+  /**
+   * Returns any person IDs from `personIds` carrying active or former staff markers (`R923`).
+   */
+  public async listPersonIdsWithStaffOrLeaverMarker(
+    ctx: TenantContext,
+    personIds: readonly string[],
+  ): Promise<readonly string[]> {
+    const cleanIds = normalizeDistinctIds(personIds);
+    if (cleanIds.length === 0) return [];
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ tenant_id: string; id: string }>(
+        `SELECT p.tenant_id, p.id
+           FROM public.people p
+          WHERE p.tenant_id = $1
+            AND p.id = ANY($2::text[])
+            AND p.merged_into_id IS NULL
+            AND ${buildPersonHasStaffOrLeaverMarkerSqlPredicate('p')}`,
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'Person');
+        return r.id;
+      });
+    });
   }
 
   /**
@@ -891,12 +1493,18 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     }
 
     if (targetPersonIds.length > 0) {
-      const pRes = await tx.query<{ tenant_id: string; id: string }>(
-        `SELECT tenant_id, id
-           FROM public.people
-          WHERE tenant_id = $1
-            AND id = ANY($2::text[])
-            AND merged_into_id IS NULL
+      const pRes = await tx.query<{
+        tenant_id: string;
+        id: string;
+        has_staff_marker: boolean;
+      }>(
+        `SELECT p.tenant_id,
+                p.id,
+                (${buildPersonHasStaffOrLeaverMarkerSqlPredicate('p')}) AS has_staff_marker
+           FROM public.people p
+          WHERE p.tenant_id = $1
+            AND p.id = ANY($2::text[])
+            AND p.merged_into_id IS NULL
           FOR SHARE`,
         [ctx.tenantId, targetPersonIds],
       );
@@ -905,6 +1513,13 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
         throw makeCodedError(
           BARRIER_TARGET_INVALID_CODE,
           'One or more target people do not exist or were merged in this tenant.',
+        );
+      }
+      const forbiddenEmployee = pRes.rows.find((r) => r.has_staff_marker === true);
+      if (forbiddenEmployee) {
+        throw makeCodedError(
+          BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+          BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
         );
       }
     }
@@ -936,6 +1551,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
            FROM public.documents
           WHERE tenant_id = $1
             AND id = ANY($2::text[])
+            AND is_deleted = FALSE
             AND deleted_at IS NULL
           FOR SHARE`,
         [ctx.tenantId, docIds],
@@ -1176,6 +1792,8 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
   ): Promise<{
     readonly barrier: InformationBarrierRecord;
     readonly affectedMatterIds: readonly string[];
+    readonly affectedPersonIds: readonly string[];
+    readonly affectedOrganisationIds: readonly string[];
   }> {
     const cleanId = input.barrierId.trim();
     const lockRes = await tx.query<DbBarrierRow>(
@@ -1214,9 +1832,15 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
           AND barrier_id = $2`,
       [ctx.tenantId, cleanId],
     );
-    const prevMatterIds = existingTargetsRes.rows
-      .filter((t) => t.target_type === 'matter')
-      .map((t) => t.target_id);
+    const prevTargets: InformationBarrierTargetRef[] = existingTargetsRes.rows.map(
+      (t) => ({
+        targetType: t.target_type as InformationBarrierTargetType,
+        targetId: t.target_id,
+      }),
+    );
+    const prevMatterIds = prevTargets
+      .filter((t) => t.targetType === 'matter')
+      .map((t) => t.targetId);
 
     const cleanName = input.name.trim();
     const cleanReason = input.reason.trim();
@@ -1288,63 +1912,168 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       );
     }
 
-    await tx.query(
-      `DELETE FROM public.information_barrier_targets
-        WHERE tenant_id = $1 AND barrier_id = $2`,
-      [ctx.tenantId, cleanId],
-    );
-    for (const target of targets) {
-      await tx.query(
-        `INSERT INTO public.information_barrier_targets (
-           tenant_id, barrier_id, target_type, target_id, added_by_person_id, added_at
-         ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
-        [
-          ctx.tenantId,
-          cleanId,
-          target.targetType,
-          target.targetId,
-          input.updatedByPersonId,
-          nowIso,
-        ],
+    const existingTargetsByKey = new Map<string, DbBarrierTargetRow>();
+    for (const existingTarget of existingTargetsRes.rows) {
+      this.assertRowTenant(ctx, existingTarget.tenant_id, 'InformationBarrierTarget');
+      existingTargetsByKey.set(
+        `${existingTarget.target_type}:${existingTarget.target_id}`,
+        existingTarget,
       );
     }
+    const nextTargetsByKey = new Map<string, (typeof targets)[number]>();
+    for (const target of targets) {
+      nextTargetsByKey.set(`${target.targetType}:${target.targetId}`, target);
+    }
+    for (const existingTarget of existingTargetsRes.rows) {
+      const key = `${existingTarget.target_type}:${existingTarget.target_id}`;
+      if (!nextTargetsByKey.has(key)) {
+        await tx.query(
+          `DELETE FROM public.information_barrier_targets
+            WHERE tenant_id = $1
+              AND barrier_id = $2
+              AND target_type = $3
+              AND target_id = $4`,
+          [
+            ctx.tenantId,
+            cleanId,
+            existingTarget.target_type,
+            existingTarget.target_id,
+          ],
+        );
+      }
+    }
+    for (const target of targets) {
+      const key = `${target.targetType}:${target.targetId}`;
+      if (!existingTargetsByKey.has(key)) {
+        await tx.query(
+          `INSERT INTO public.information_barrier_targets (
+             tenant_id, barrier_id, target_type, target_id, added_by_person_id, added_at
+           ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
+          [
+            ctx.tenantId,
+            cleanId,
+            target.targetType,
+            target.targetId,
+            input.updatedByPersonId,
+            nowIso,
+          ],
+        );
+      }
+    }
 
-    await tx.query(
-      `DELETE FROM public.information_barrier_principals
-        WHERE tenant_id = $1 AND barrier_id = $2`,
+    const existingPrincipalsRes = await tx.query<DbBarrierPrincipalRow>(
+      `SELECT tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
+         FROM public.information_barrier_principals
+        WHERE tenant_id = $1
+          AND barrier_id = $2`,
       [ctx.tenantId, cleanId],
     );
-    for (const principal of principals) {
-      await tx.query(
-        `INSERT INTO public.information_barrier_principals (
-           tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
-         ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7)`,
-        [
-          ctx.tenantId,
-          cleanId,
-          principal.personId,
-          principal.effect,
-          input.updatedByPersonId,
-          nowIso,
-          principal.note,
-        ],
+    const existingPrincipalsByKey = new Map<string, DbBarrierPrincipalRow>();
+    for (const existingPrincipal of existingPrincipalsRes.rows) {
+      this.assertRowTenant(
+        ctx,
+        existingPrincipal.tenant_id,
+        'InformationBarrierPrincipal',
       );
+      existingPrincipalsByKey.set(
+        `${existingPrincipal.person_id}:${existingPrincipal.effect}`,
+        existingPrincipal,
+      );
+    }
+    const nextPrincipalsByKey = new Map<string, (typeof principals)[number]>();
+    for (const principal of principals) {
+      nextPrincipalsByKey.set(`${principal.personId}:${principal.effect}`, principal);
+    }
+    for (const existingPrincipal of existingPrincipalsRes.rows) {
+      const key = `${existingPrincipal.person_id}:${existingPrincipal.effect}`;
+      if (!nextPrincipalsByKey.has(key)) {
+        await tx.query(
+          `DELETE FROM public.information_barrier_principals
+            WHERE tenant_id = $1
+              AND barrier_id = $2
+              AND person_id = $3
+              AND effect = $4`,
+          [
+            ctx.tenantId,
+            cleanId,
+            existingPrincipal.person_id,
+            existingPrincipal.effect,
+          ],
+        );
+      }
+    }
+    for (const principal of principals) {
+      const key = `${principal.personId}:${principal.effect}`;
+      const existingPrincipal = existingPrincipalsByKey.get(key);
+      if (!existingPrincipal) {
+        await tx.query(
+          `INSERT INTO public.information_barrier_principals (
+             tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at, note
+           ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7)`,
+          [
+            ctx.tenantId,
+            cleanId,
+            principal.personId,
+            principal.effect,
+            input.updatedByPersonId,
+            nowIso,
+            principal.note,
+          ],
+        );
+      } else if ((existingPrincipal.note ?? null) !== (principal.note ?? null)) {
+        await tx.query(
+          `UPDATE public.information_barrier_principals
+              SET note = $5
+            WHERE tenant_id = $1
+              AND barrier_id = $2
+              AND person_id = $3
+              AND effect = $4`,
+          [
+            ctx.tenantId,
+            cleanId,
+            principal.personId,
+            principal.effect,
+            principal.note,
+          ],
+        );
+      }
     }
 
     const nextMatterIds = targets
       .filter((t) => t.targetType === 'matter')
       .map((t) => t.targetId);
-    const affectedMatterIds = normalizeDistinctIds([
+    const directMatterIds = normalizeDistinctIds([
       ...prevMatterIds,
       ...nextMatterIds,
     ]);
-    await this.syncMatterDerivedEthicalWallFlagInTx(tx, ctx, affectedMatterIds);
+    await this.syncMatterDerivedEthicalWallFlagInTx(tx, ctx, directMatterIds);
     const clearedLegacyAllowListMatters =
       await this.clearMigratedLegacyAllowListsIfNoActiveBarrierInTx(
         tx,
         ctx,
-        affectedMatterIds,
+        directMatterIds,
       );
+    const combinedTargets = [...prevTargets, ...targets];
+    const cascadedMatterIds =
+      await this.resolveCascadedMatterIdsForClientsInTx(
+        tx,
+        ctx,
+        combinedTargets,
+      );
+    const affectedMatterIds = normalizeDistinctIds([
+      ...directMatterIds,
+      ...cascadedMatterIds,
+    ]);
+    const affectedPersonIds = normalizeDistinctIds(
+      combinedTargets
+        .filter((t) => t.targetType === 'person')
+        .map((t) => t.targetId),
+    );
+    const affectedOrganisationIds = normalizeDistinctIds(
+      combinedTargets
+        .filter((t) => t.targetType === 'organisation')
+        .map((t) => t.targetId),
+    );
 
     const auditEntries: readonly FirmAuditEntryInput[] =
       input.auditEntries ?? [
@@ -1378,7 +2107,12 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
         `Barrier ${cleanId} was updated but could not be reloaded.`,
       );
     }
-    return { barrier: updated, affectedMatterIds };
+    return {
+      barrier: updated,
+      affectedMatterIds,
+      affectedPersonIds,
+      affectedOrganisationIds,
+    };
   }
 
   /**
@@ -1545,10 +2279,26 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
           AND barrier_id = $2`,
       [ctx.tenantId, cleanId],
     );
-    const affectedMatterIds = normalizeDistinctIds(
-      targetsRes.rows
-        .filter((t) => t.target_type === 'matter')
-        .map((t) => t.target_id),
+    const targetRefs: InformationBarrierTargetRef[] = targetsRes.rows.map(
+      (t) => ({
+        targetType: t.target_type as InformationBarrierTargetType,
+        targetId: t.target_id,
+      }),
+    );
+    const directMatterIds = normalizeDistinctIds(
+      targetRefs
+        .filter((t) => t.targetType === 'matter')
+        .map((t) => t.targetId),
+    );
+    const affectedPersonIds = normalizeDistinctIds(
+      targetRefs
+        .filter((t) => t.targetType === 'person')
+        .map((t) => t.targetId),
+    );
+    const affectedOrganisationIds = normalizeDistinctIds(
+      targetRefs
+        .filter((t) => t.targetType === 'organisation')
+        .map((t) => t.targetId),
     );
 
     const nowIso = input.liftedAtIso ?? new Date().toISOString();
@@ -1582,14 +2332,21 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       );
     }
 
-    await this.syncMatterDerivedEthicalWallFlagInTx(tx, ctx, affectedMatterIds);
+    await this.syncMatterDerivedEthicalWallFlagInTx(tx, ctx, directMatterIds);
 
     const clearedLegacyAllowListMatters =
       await this.clearMigratedLegacyAllowListsIfNoActiveBarrierInTx(
         tx,
         ctx,
-        affectedMatterIds,
+        directMatterIds,
       );
+
+    const cascadedMatterIds =
+      await this.resolveCascadedMatterIdsForClientsInTx(tx, ctx, targetRefs);
+    const affectedMatterIds = normalizeDistinctIds([
+      ...directMatterIds,
+      ...cascadedMatterIds,
+    ]);
 
     await this.auditRepo.appendAuditEntriesInTx(tx, ctx, [
       {
@@ -1623,46 +2380,99 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     return {
       barrier: lifted,
       affectedMatterIds,
+      affectedPersonIds,
+      affectedOrganisationIds,
       clearedLegacyAllowListMatters,
     };
   }
 
   /**
    * Cancels pending internal `email_outbox` and `teams_activity_outbox` items linked to
-   * `affectedMatterIds` whose recipients fail live barrier checks (`#24`).
+   * affected matters or client targets whose recipients fail live barrier checks (`#24`).
    */
   public async dropPendingBlockedInternalOutboxItemsInTx(
     tx: TenantSqlClient,
     ctx: TenantContext,
-    affectedMatterIds: readonly string[],
+    affectedTargets: readonly string[] | BarrierTargetLookupInput,
     actorId: string,
   ): Promise<{ readonly droppedEmailCount: number; readonly droppedTeamsCount: number }> {
-    const cleanMatterIds = normalizeDistinctIds(affectedMatterIds);
-    if (cleanMatterIds.length === 0) {
+    const rawMatterIds = Array.isArray(affectedTargets)
+      ? affectedTargets
+      : (affectedTargets as BarrierTargetLookupInput).matterIds ?? [];
+    const rawPersonIds = Array.isArray(affectedTargets)
+      ? []
+      : (affectedTargets as BarrierTargetLookupInput).personIds ?? [];
+    const rawOrgIds = Array.isArray(affectedTargets)
+      ? []
+      : (affectedTargets as BarrierTargetLookupInput).organisationIds ?? [];
+    const cleanPersonIds = normalizeDistinctIds(rawPersonIds);
+    const cleanOrgIds = normalizeDistinctIds(rawOrgIds);
+    const cascadedMatterIds =
+      cleanPersonIds.length > 0 || cleanOrgIds.length > 0
+        ? await this.resolveCascadedMatterIdsForClientsInTx(tx, ctx, [
+            ...cleanPersonIds.map((targetId) => ({
+              targetType: 'person' as const,
+              targetId,
+            })),
+            ...cleanOrgIds.map((targetId) => ({
+              targetType: 'organisation' as const,
+              targetId,
+            })),
+          ])
+        : [];
+    const cleanMatterIds = normalizeDistinctIds([
+      ...rawMatterIds,
+      ...cascadedMatterIds,
+    ]);
+    if (
+      cleanMatterIds.length === 0 &&
+      cleanPersonIds.length === 0 &&
+      cleanOrgIds.length === 0
+    ) {
       return { droppedEmailCount: 0, droppedTeamsCount: 0 };
     }
 
-    const emailRows = await tx.query<{
+    interface OutboxCandidateRow {
       tenant_id: string;
       id: string;
       recipient_person_id: string | null;
       matter_id: string | null;
+      target_person_id: string | null;
+      target_organisation_id: string | null;
       quote_converted_matter_id: string | null;
+      quote_client_person_id: string | null;
+      quote_client_organisation_id: string | null;
       enq_converted_matter_id: string | null;
+      enq_linked_person_id: string | null;
+      enq_linked_organisation_id: string | null;
+      quote_enq_linked_person_id: string | null;
+      quote_enq_linked_organisation_id: string | null;
       related_matter_ids_json: unknown;
-    }>(
+    }
+
+    const emailRows = await tx.query<OutboxCandidateRow>(
       `SELECT eo.tenant_id,
               eo.id,
               eo.recipient_person_id,
               eo.matter_id,
+              eo.target_person_id,
+              eo.target_organisation_id,
               q.converted_matter_id AS quote_converted_matter_id,
+              q.client_person_id AS quote_client_person_id,
+              q.client_organisation_id AS quote_client_organisation_id,
               e.converted_matter_id AS enq_converted_matter_id,
+              e.linked_person_id AS enq_linked_person_id,
+              e.linked_organisation_id AS enq_linked_organisation_id,
+              qe.linked_person_id AS quote_enq_linked_person_id,
+              qe.linked_organisation_id AS quote_enq_linked_organisation_id,
               eo.related_matter_ids_json
          FROM public.email_outbox eo
          LEFT JOIN public.quotes q
            ON q.tenant_id = eo.tenant_id AND q.id = eo.quote_id
          LEFT JOIN public.enquiries e
            ON e.tenant_id = eo.tenant_id AND e.id = eo.enquiry_id
+         LEFT JOIN public.enquiries qe
+           ON qe.tenant_id = q.tenant_id AND qe.id = q.source_enquiry_id
         WHERE eo.tenant_id = $1
           AND eo.status = 'pending'
           AND eo.recipient_person_id IS NOT NULL
@@ -1674,32 +2484,42 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
               jsonb_typeof(eo.related_matter_ids_json) = 'array'
               AND eo.related_matter_ids_json ?| $2::text[]
             )
+            OR eo.target_person_id = ANY($3::text[])
+            OR q.client_person_id = ANY($3::text[])
+            OR e.linked_person_id = ANY($3::text[])
+            OR qe.linked_person_id = ANY($3::text[])
+            OR eo.target_organisation_id = ANY($4::text[])
+            OR q.client_organisation_id = ANY($4::text[])
+            OR e.linked_organisation_id = ANY($4::text[])
+            OR qe.linked_organisation_id = ANY($4::text[])
           )
         FOR UPDATE OF eo`,
-      [ctx.tenantId, cleanMatterIds],
+      [ctx.tenantId, cleanMatterIds, cleanPersonIds, cleanOrgIds],
     );
 
-    const teamsRows = await tx.query<{
-      tenant_id: string;
-      id: string;
-      recipient_person_id: string;
-      matter_id: string | null;
-      quote_converted_matter_id: string | null;
-      enq_converted_matter_id: string | null;
-      related_matter_ids_json: unknown;
-    }>(
+    const teamsRows = await tx.query<OutboxCandidateRow>(
       `SELECT tobox.tenant_id,
               tobox.id,
               tobox.recipient_person_id,
               tobox.matter_id,
+              tobox.target_person_id,
+              tobox.target_organisation_id,
               q.converted_matter_id AS quote_converted_matter_id,
+              q.client_person_id AS quote_client_person_id,
+              q.client_organisation_id AS quote_client_organisation_id,
               e.converted_matter_id AS enq_converted_matter_id,
+              e.linked_person_id AS enq_linked_person_id,
+              e.linked_organisation_id AS enq_linked_organisation_id,
+              qe.linked_person_id AS quote_enq_linked_person_id,
+              qe.linked_organisation_id AS quote_enq_linked_organisation_id,
               tobox.related_matter_ids_json
          FROM public.teams_activity_outbox tobox
          LEFT JOIN public.quotes q
            ON q.tenant_id = tobox.tenant_id AND q.id = tobox.quote_id
          LEFT JOIN public.enquiries e
            ON e.tenant_id = tobox.tenant_id AND e.id = tobox.enquiry_id
+         LEFT JOIN public.enquiries qe
+           ON qe.tenant_id = q.tenant_id AND qe.id = q.source_enquiry_id
         WHERE tobox.tenant_id = $1
           AND tobox.status = 'pending'
           AND (
@@ -1710,22 +2530,89 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
               jsonb_typeof(tobox.related_matter_ids_json) = 'array'
               AND tobox.related_matter_ids_json ?| $2::text[]
             )
+            OR tobox.target_person_id = ANY($3::text[])
+            OR q.client_person_id = ANY($3::text[])
+            OR e.linked_person_id = ANY($3::text[])
+            OR qe.linked_person_id = ANY($3::text[])
+            OR tobox.target_organisation_id = ANY($4::text[])
+            OR q.client_organisation_id = ANY($4::text[])
+            OR e.linked_organisation_id = ANY($4::text[])
+            OR qe.linked_organisation_id = ANY($4::text[])
           )
         FOR UPDATE OF tobox`,
-      [ctx.tenantId, cleanMatterIds],
+      [ctx.tenantId, cleanMatterIds, cleanPersonIds, cleanOrgIds],
     );
 
-    const affectedSet = new Set(cleanMatterIds);
+    const affectedMatterSet = new Set(cleanMatterIds);
+    const affectedPersonSet = new Set(cleanPersonIds);
+    const affectedOrgSet = new Set(cleanOrgIds);
     const contextCache = new Map<string, ViewerBarrierContext>();
     const loadContextForRecipient = async (recipientId: string) => {
       let cached = contextCache.get(recipientId);
       if (!cached) {
         cached = await this.listBarrierContextForTargetsInTx(tx, ctx, recipientId, {
           matterIds: cleanMatterIds,
+          personIds: cleanPersonIds,
+          organisationIds: cleanOrgIds,
         });
         contextCache.set(recipientId, cached);
       }
       return cached;
+    };
+
+    const collectAffectedRowTargets = (row: OutboxCandidateRow) => {
+      const related = Array.isArray(row.related_matter_ids_json)
+        ? (row.related_matter_ids_json as unknown[]).filter(
+            (x): x is string => typeof x === 'string',
+          )
+        : [];
+      const rowMatters = normalizeDistinctIds([
+        ...(row.matter_id ? [row.matter_id] : []),
+        ...(row.quote_converted_matter_id ? [row.quote_converted_matter_id] : []),
+        ...(row.enq_converted_matter_id ? [row.enq_converted_matter_id] : []),
+        ...related,
+      ]).filter((id) => affectedMatterSet.has(id));
+      const rowPeople = normalizeDistinctIds([
+        ...(row.target_person_id ? [row.target_person_id] : []),
+        ...(row.quote_client_person_id ? [row.quote_client_person_id] : []),
+        ...(row.enq_linked_person_id ? [row.enq_linked_person_id] : []),
+        ...(row.quote_enq_linked_person_id ? [row.quote_enq_linked_person_id] : []),
+      ]).filter((id) => affectedPersonSet.has(id));
+      const rowOrgs = normalizeDistinctIds([
+        ...(row.target_organisation_id ? [row.target_organisation_id] : []),
+        ...(row.quote_client_organisation_id
+          ? [row.quote_client_organisation_id]
+          : []),
+        ...(row.enq_linked_organisation_id
+          ? [row.enq_linked_organisation_id]
+          : []),
+        ...(row.quote_enq_linked_organisation_id
+          ? [row.quote_enq_linked_organisation_id]
+          : []),
+      ]).filter((id) => affectedOrgSet.has(id));
+      return { rowMatters, rowPeople, rowOrgs };
+    };
+
+    const isRecipientBlockedForRow = (
+      bCtx: ViewerBarrierContext,
+      recipientId: string,
+      targets: ReturnType<typeof collectAffectedRowTargets>,
+    ): boolean => {
+      return (
+        targets.rowMatters.some(
+          (mId) => !evaluateMatterBarrierAccess(bCtx, mId, recipientId).allowed,
+        ) ||
+        targets.rowPeople.some(
+          (pId) =>
+            !evaluateTargetBarrierAccess(bCtx, 'person', pId, recipientId)
+              .allowed,
+        ) ||
+        targets.rowOrgs.some(
+          (oId) =>
+            !evaluateTargetBarrierAccess(bCtx, 'organisation', oId, recipientId)
+              .allowed,
+        )
+      );
     };
 
     const auditEntries: FirmAuditEntryInput[] = [];
@@ -1737,24 +2624,17 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, row.tenant_id, 'EmailOutbox');
       const recipientId = row.recipient_person_id?.trim() ?? '';
       if (!recipientId) continue;
-      const related = Array.isArray(row.related_matter_ids_json)
-        ? (row.related_matter_ids_json as unknown[]).filter(
-            (x): x is string => typeof x === 'string',
-          )
-        : [];
-      const rowAffected = normalizeDistinctIds([
-        ...(row.matter_id ? [row.matter_id] : []),
-        ...(row.quote_converted_matter_id ? [row.quote_converted_matter_id] : []),
-        ...(row.enq_converted_matter_id ? [row.enq_converted_matter_id] : []),
-        ...related,
-      ]).filter((id) => affectedSet.has(id));
-      if (rowAffected.length === 0) continue;
+      const targets = collectAffectedRowTargets(row);
+      if (
+        targets.rowMatters.length === 0 &&
+        targets.rowPeople.length === 0 &&
+        targets.rowOrgs.length === 0
+      ) {
+        continue;
+      }
 
       const bCtx = await loadContextForRecipient(recipientId);
-      const isBlocked = rowAffected.some(
-        (mId) => !evaluateMatterBarrierAccess(bCtx, mId, recipientId).allowed,
-      );
-      if (!isBlocked) continue;
+      if (!isRecipientBlockedForRow(bCtx, recipientId, targets)) continue;
 
       const upd = await tx.query(
         `UPDATE public.email_outbox
@@ -1784,25 +2664,19 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
 
     for (const row of teamsRows.rows) {
       this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
-      const recipientId = row.recipient_person_id.trim();
-      const related = Array.isArray(row.related_matter_ids_json)
-        ? (row.related_matter_ids_json as unknown[]).filter(
-            (x): x is string => typeof x === 'string',
-          )
-        : [];
-      const rowAffected = normalizeDistinctIds([
-        ...(row.matter_id ? [row.matter_id] : []),
-        ...(row.quote_converted_matter_id ? [row.quote_converted_matter_id] : []),
-        ...(row.enq_converted_matter_id ? [row.enq_converted_matter_id] : []),
-        ...related,
-      ]).filter((id) => affectedSet.has(id));
-      if (rowAffected.length === 0) continue;
+      const recipientId = row.recipient_person_id?.trim() ?? '';
+      if (!recipientId) continue;
+      const targets = collectAffectedRowTargets(row);
+      if (
+        targets.rowMatters.length === 0 &&
+        targets.rowPeople.length === 0 &&
+        targets.rowOrgs.length === 0
+      ) {
+        continue;
+      }
 
       const bCtx = await loadContextForRecipient(recipientId);
-      const isBlocked = rowAffected.some(
-        (mId) => !evaluateMatterBarrierAccess(bCtx, mId, recipientId).allowed,
-      );
-      if (!isBlocked) continue;
+      if (!isRecipientBlockedForRow(bCtx, recipientId, targets)) continue;
 
       const upd = await tx.query(
         `UPDATE public.teams_activity_outbox

@@ -6,6 +6,7 @@ import {
   getActiveTenantTransactionState,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantDocumentRepository,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
@@ -3415,6 +3416,302 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
       expect(p1SPost.allVisible).toBe(true);
     } finally {
       setTestEntraSessionOverride(null);
+      await barrierRepo.clearTenantData(adminCtx).catch(() => undefined);
+      await resetAllDemoData('P-000001', testDataResetContext());
+    }
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D (#45): Client-cascaded enquiries, quotes, and task_linked_records (person, organisation, document) enforce barriers and preserve Case D staff matter', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const adminCtx = makeTenantCtx('not-a-law-firm', 'P-000001');
+    const matterRepo = getMatterRepository();
+    const partyRepo = getPartyRepository();
+    const iqRepo = getIntakeQuoteRepository();
+    const twRepo = getTaskWorkflowRepository();
+    const docRepo = new TenantDocumentRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    try {
+      const store = loadCommittedSeedStore();
+      const baseMatter = structuredClone(store.matters.find((m) => !m.isStaffMatter)!);
+      const baseOrg = structuredClone(store.organisations[0]!);
+      const baseExtPerson = structuredClone(store.people.find((p) => !p.isEmployee)!);
+
+      const openMatterId = 'M-S109B-IQT-OPEN';
+      const staffMatterId = 'M-S109B-IQT-STF';
+      const walledOrgId = 'O-S109B-IQT-WALLED';
+      const walledPersonId = 'P-S109B-IQT-WALLED';
+      const docId = 'DOC-S109B-IQT-1';
+
+      await partyRepo.putOrganisation(adminCtx, {
+        ...baseOrg,
+        id: walledOrgId,
+        legalName: 'S1-09b IQT Shielded Client Ltd',
+        mergedIntoId: null,
+      });
+      await partyRepo.putPerson(adminCtx, {
+        ...baseExtPerson,
+        id: walledPersonId,
+        firstName: 'Nerys',
+        surname: 'ShieldedIqtPerson',
+        isEmployee: false,
+        mergedIntoId: null,
+      });
+      await matterRepo.putMatter(
+        adminCtx,
+        {
+          ...baseMatter,
+          id: openMatterId,
+          matterNumber: 'NLF-S109B-IQT-OPN',
+          title: 'S1-09b IQT Open Matter',
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000006',
+          teamMemberIds: ['P-000001', 'P-000002', 'P-000006'],
+          restrictedAccessUserIds: [],
+        },
+        { expectedRowVersion: null },
+      );
+      await matterRepo.putMatter(
+        adminCtx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109B-IQT-STF',
+          title: 'S1-09b IQT Pure Staff Matter',
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await docRepo.putDocument(adminCtx, {
+        tenantId: 'not-a-law-firm',
+        id: docId,
+        title: 'S1-09b Confidential Generated Advice Note',
+        fileName: 's109b-walled-advice.docx',
+        documentType: 'letter',
+        outputFormat: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 128,
+        fileSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        templateId: 'TPL-LEGACY',
+        templateName: 'Template',
+        templateVersionId: 'TPLV-LEGACY',
+        templateVersionNumber: 1,
+        storageProvider: 'local-fs',
+        storageKey: 'not-a-law-firm/docs/s109b-iqt-doc.docx',
+        externalId: null,
+        externalVersion: null,
+        generatedByUserId: 'P-000001',
+        generatedByName: 'Rhian Morgan',
+        generatedAt: '2026-11-15T10:00:00.000Z',
+        primaryMatterId: openMatterId,
+        primaryClientId: null,
+        primaryEnquiryId: null,
+        recipientPartyId: null,
+        isDeleted: false,
+        deletedByUserId: null,
+        deletedAt: null,
+      });
+
+      const enqTemplate = structuredClone(store.enquiries[0]!);
+      const clientOrgEnqId = 'ENQ-S109B-IQT-ORG';
+      const clientPerEnqId = 'ENQ-S109B-IQT-PER';
+      await iqRepo.putEnquiry(adminCtx, {
+        ...enqTemplate,
+        id: clientOrgEnqId,
+        linkedOrganisationId: walledOrgId,
+        linkedPersonId: null,
+        convertedMatterId: null,
+        createdById: 'P-000002',
+        takenById: 'P-000002',
+        assignedToId: 'P-000002',
+        status: 'New',
+      });
+      await iqRepo.putEnquiry(adminCtx, {
+        ...enqTemplate,
+        id: clientPerEnqId,
+        linkedOrganisationId: null,
+        linkedPersonId: walledPersonId,
+        convertedMatterId: null,
+        createdById: 'P-000002',
+        takenById: 'P-000002',
+        assignedToId: 'P-000002',
+        status: 'New',
+      });
+
+      const quoteTemplate = structuredClone(store.quotes[0]!);
+      const clientQuoteId = 'QTE-S109B-IQT-ORG';
+      await iqRepo.putQuote(adminCtx, {
+        ...quoteTemplate,
+        id: clientQuoteId,
+        clientType: 'existing',
+        linkedOrganisationId: walledOrgId,
+        linkedPersonId: null,
+        linkedEnquiryId: clientOrgEnqId,
+        convertedMatterId: null,
+        feeEarnerId: 'P-000002',
+        createdById: 'P-000002',
+        status: 'Sent',
+      });
+
+      const taskTemplate = structuredClone(store.tasks[0]!);
+      const perTaskId = 'TSK-S109B-IQT-PER';
+      const orgTaskId = 'TSK-S109B-IQT-ORG';
+      const docTaskId = 'TSK-S109B-IQT-DOC';
+      const staffTaskId = 'TSK-S109B-IQT-STF';
+      const makeTask = (
+        id: string,
+        ref: string,
+        title: string,
+        linkedRecords: TenantTaskRecord['linkedRecords'],
+      ): TenantTaskRecord => ({
+        ...taskTemplate,
+        id,
+        reference: ref,
+        title,
+        taskTypeId: 'task_type.general',
+        priorityId: 'task_priority.normal',
+        status: 'To do',
+        dueAt: '2026-12-20',
+        assignedPersonId: 'P-000002',
+        assignedTeamId: 'TM-000001',
+        linkedRecords,
+        createdById: 'P-000002',
+        updatedById: 'P-000002',
+        createdAt: '2026-11-15T10:00:00.000Z',
+        updatedAt: '2026-11-15T10:00:00.000Z',
+      });
+      await twRepo.putTask(adminCtx, makeTask(perTaskId, 'TSK-S109B-P', 'Person Linked Task', [{ recordType: 'person', recordId: walledPersonId }]));
+      await twRepo.putTask(adminCtx, makeTask(orgTaskId, 'TSK-S109B-O', 'Org Linked Task', [{ recordType: 'organisation', recordId: walledOrgId }]));
+      await twRepo.putTask(adminCtx, makeTask(docTaskId, 'TSK-S109B-D', 'Doc Linked Task', [{ recordType: 'document', recordId: docId } as never]));
+      await twRepo.putTask(adminCtx, {
+        ...makeTask(staffTaskId, 'TSK-S109B-S', 'Case D Staff Task', [{ recordType: 'matter', recordId: staffMatterId }]),
+        assignedPersonId: 'P-000001',
+        createdById: 'P-000001',
+        updatedById: 'P-000001',
+      });
+
+      await barrierRepo.withTenantTransaction(adminCtx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09b IQT Multi Wall B1',
+          reason: 'Cases A-C allow P1 and P2',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledPersonId },
+            { targetType: 'organisation', targetId: walledOrgId },
+            { targetType: 'document', targetId: docId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09b IQT Multi Deny B2',
+          reason: 'Case C deny P2 while allowing P1',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledPersonId },
+            { targetType: 'organisation', targetId: walledOrgId },
+            { targetType: 'document', targetId: docId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const inspectFor = async (
+        viewerId: string,
+        roles: string[],
+        hasRestrictedMatterAccess: boolean,
+      ) => {
+        const vCtx = makeTenantCtx('not-a-law-firm', viewerId, roles);
+        const session = makeActorSession(viewerId, roles);
+        setTestEntraSessionOverride(session.verifiedSession);
+        const [enqs, enqOrg, enqPer, quotes, quoteById, tasks, tPer, tOrg, tDoc, tStf, hiddenTaskIds, snap] =
+          await Promise.all([
+            iqRepo.listVisibleEnquiries(vCtx, viewerId, { hasRestrictedMatterAccess }),
+            iqRepo.getEnquiryById(vCtx, clientOrgEnqId, { viewerId, hasRestrictedMatterAccess }),
+            iqRepo.getEnquiryById(vCtx, clientPerEnqId, { viewerId, hasRestrictedMatterAccess }),
+            iqRepo.listVisibleQuotes(vCtx, viewerId, { hasRestrictedMatterAccess }),
+            iqRepo.getQuoteById(vCtx, clientQuoteId, { viewerId, hasRestrictedMatterAccess }),
+            twRepo.listVisibleTasks(vCtx, viewerId, { hasRestrictedMatterAccess }),
+            twRepo.getTaskById(vCtx, perTaskId, { viewerId, hasRestrictedMatterAccess }),
+            twRepo.getTaskById(vCtx, orgTaskId, { viewerId, hasRestrictedMatterAccess }),
+            twRepo.getTaskById(vCtx, docTaskId, { viewerId, hasRestrictedMatterAccess }),
+            twRepo.getTaskById(vCtx, staffTaskId, { viewerId, hasRestrictedMatterAccess }),
+            twRepo.listHiddenTaskIds(vCtx, viewerId, { hasRestrictedMatterAccess }),
+            runWithActiveActorSession(session, () => getAppSnapshot(viewerId)),
+          ]);
+        return { enqs, enqOrg, enqPer, quotes, quoteById, tasks, tPer, tOrg, tDoc, tStf, hiddenTaskIds, snap };
+      };
+
+      // Positive control: P-000001 sees client-linked enquiries, quote, and person/org/doc tasks + staff task
+      const p1 = await inspectFor('P-000001', ['partner'], true);
+      expect(p1.enqs.some((e) => e.id === clientOrgEnqId)).toBe(true);
+      expect(p1.enqs.some((e) => e.id === clientPerEnqId)).toBe(true);
+      expect(p1.enqOrg?.id).toBe(clientOrgEnqId);
+      expect(p1.enqPer?.id).toBe(clientPerEnqId);
+      expect(p1.quotes.some((q) => q.id === clientQuoteId)).toBe(true);
+      expect(p1.quoteById?.id).toBe(clientQuoteId);
+      expect(p1.tPer?.id).toBe(perTaskId);
+      expect(p1.tOrg?.id).toBe(orgTaskId);
+      expect(p1.tDoc?.id).toBe(docTaskId);
+      expect(p1.tStf?.id).toBe(staffTaskId);
+
+      // Cases A (P-000006), B (P-000003 oversight), C (P-000002 deny): hide client enquiries/quote & person/org/doc tasks; preserve Case D for P-000003
+      for (const [uid, roles, hasRest] of [
+        ['P-000006', ['fee_earner'], false],
+        ['P-000003', ['risk_compliance'], true],
+        ['P-000002', ['partner', 'fee_earner'], false],
+      ] as Array<[string, string[], boolean]>) {
+        const res = await inspectFor(uid, roles, hasRest);
+        expect(res.enqs.some((e) => e.id === clientOrgEnqId || e.id === clientPerEnqId)).toBe(false);
+        expect(res.enqOrg).toBeNull();
+        expect(res.enqPer).toBeNull();
+        expect(res.quotes.some((q) => q.id === clientQuoteId)).toBe(false);
+        expect(res.quoteById).toBeNull();
+        expect(res.tasks.some((t) => [perTaskId, orgTaskId, docTaskId].includes(t.id))).toBe(false);
+        expect(res.tPer).toBeNull();
+        expect(res.tOrg).toBeNull();
+        expect(res.tDoc).toBeNull();
+        expect(res.hiddenTaskIds.includes(perTaskId)).toBe(true);
+        expect(res.hiddenTaskIds.includes(orgTaskId)).toBe(true);
+        expect(res.hiddenTaskIds.includes(docTaskId)).toBe(true);
+        expect(res.snap.enquiries.some((e) => e.id === clientOrgEnqId || e.id === clientPerEnqId)).toBe(false);
+        expect(res.snap.quotes.some((q) => q.id === clientQuoteId)).toBe(false);
+        expect(res.snap.tasks.some((t) => [perTaskId, orgTaskId, docTaskId].includes(t.id))).toBe(false);
+        if (uid === 'P-000003') {
+          expect(res.tStf?.id).toBe(staffTaskId);
+        } else if (uid === 'P-000006') {
+          expect(res.tStf).toBeNull();
+        }
+      }
+    } finally {
+      setTestEntraSessionOverride(null);
+      await docRepo
+        .withTenantTransaction(adminCtx, (tx) =>
+          tx.query('DELETE FROM public.documents WHERE tenant_id = $1 AND id = $2', [
+            'not-a-law-firm',
+            'DOC-S109B-IQT-1',
+          ]),
+        )
+        .catch(() => undefined);
       await barrierRepo.clearTenantData(adminCtx).catch(() => undefined);
       await resetAllDemoData('P-000001', testDataResetContext());
     }

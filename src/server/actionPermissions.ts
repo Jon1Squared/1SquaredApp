@@ -184,6 +184,16 @@ export const ACTION_PERMISSIONS = {
     key: 'barrier:manage',
     enforcedBy: 'service',
   },
+  previewClientBarrierImpactAction: {
+    kind: 'permission',
+    key: 'barrier:manage',
+    enforcedBy: 'action',
+  },
+  searchBarrierTargetsAction: {
+    kind: 'permission',
+    key: 'barrier:view',
+    enforcedBy: 'action',
+  },
   runMatterConflictSearchAction: {
     kind: 'permission',
     key: { anyOf: ['matter:create', 'matter:edit'] },

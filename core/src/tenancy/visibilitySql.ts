@@ -192,6 +192,34 @@ export function buildMatterHiddenFromViewerSql(
   )`;
 }
 
+export function buildPersonVisibleSql(
+  alias = 'p',
+  viewerParamIndex = 2,
+): string {
+  return `(NOT ${buildTargetBarrierHiddenSql('person', `${alias}.id`, viewerParamIndex, `${alias}.tenant_id`)})`;
+}
+
+export function buildOrganisationVisibleSql(
+  alias = 'o',
+  viewerParamIndex = 2,
+): string {
+  return `(NOT ${buildTargetBarrierHiddenSql('organisation', `${alias}.id`, viewerParamIndex, `${alias}.tenant_id`)})`;
+}
+
+function buildUntypedClientBarrierHiddenSql(
+  idExpr: string,
+  viewerParamIndex: number,
+  tenantIdExpr: string,
+): string {
+  return `(
+    COALESCE(${idExpr}, '') <> ''
+    AND (
+      ${buildTargetBarrierHiddenSql('person', idExpr, viewerParamIndex, tenantIdExpr)}
+      OR ${buildTargetBarrierHiddenSql('organisation', idExpr, viewerParamIndex, tenantIdExpr)}
+    )
+  )`;
+}
+
 export function buildEnquiryDraftOnlySqlPredicate(
   viewerParamIndex = 2,
   alias = 'e',
@@ -230,6 +258,14 @@ export function buildEnquiryVisibleSqlPredicate(
 ): string {
   return `(
     ${buildEnquiryDraftOnlySqlPredicate(viewerParamIndex, alias)}
+    AND (
+      COALESCE(${alias}.linked_person_id, '') = ''
+      OR NOT ${buildTargetBarrierHiddenSql('person', `${alias}.linked_person_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND (
+      COALESCE(${alias}.linked_organisation_id, '') = ''
+      OR NOT ${buildTargetBarrierHiddenSql('organisation', `${alias}.linked_organisation_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    )
     AND NOT EXISTS (
       SELECT 1 FROM public.matters m_enq
       WHERE m_enq.tenant_id = ${alias}.tenant_id
@@ -245,7 +281,15 @@ export function buildQuoteVisibleSqlPredicate(
   alias = 'q',
 ): string {
   return `(
-    NOT EXISTS (
+    (
+      COALESCE(${alias}.client_person_id, '') = ''
+      OR NOT ${buildTargetBarrierHiddenSql('person', `${alias}.client_person_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND (
+      COALESCE(${alias}.client_organisation_id, '') = ''
+      OR NOT ${buildTargetBarrierHiddenSql('organisation', `${alias}.client_organisation_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND NOT EXISTS (
       SELECT 1 FROM public.matters m_q
       WHERE m_q.tenant_id = ${alias}.tenant_id
         AND (m_q.id = ${alias}.converted_matter_id OR m_q.source_quote_id = ${alias}.id)
@@ -258,6 +302,102 @@ export function buildQuoteVisibleSqlPredicate(
         AND NOT ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'e_q')}
     )
   )`;
+}
+
+function buildDocumentVisibleSqlInternal(
+  alias: string,
+  viewerParamIndex: number,
+  hasRestrictedAccessExpr: SqlBooleanExpr,
+  includeStaffMatterCheck: boolean,
+): string {
+  const matterHiddenExpr = (mAlias: string) =>
+    includeStaffMatterCheck
+      ? buildMatterHiddenFromViewerSql(mAlias, viewerParamIndex, hasRestrictedAccessExpr)
+      : buildMatterBarrierHiddenSql(mAlias, viewerParamIndex);
+  const enqHiddenExpr = (eAlias: string) =>
+    includeStaffMatterCheck
+      ? `(NOT ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, eAlias)})`
+      : `(
+          (COALESCE(${eAlias}.linked_person_id, '') <> '' AND ${buildTargetBarrierHiddenSql('person', `${eAlias}.linked_person_id`, viewerParamIndex, `${eAlias}.tenant_id`)})
+          OR (COALESCE(${eAlias}.linked_organisation_id, '') <> '' AND ${buildTargetBarrierHiddenSql('organisation', `${eAlias}.linked_organisation_id`, viewerParamIndex, `${eAlias}.tenant_id`)})
+          OR EXISTS (
+            SELECT 1 FROM public.matters m_enq_b
+            WHERE m_enq_b.tenant_id = ${eAlias}.tenant_id
+              AND (m_enq_b.id = ${eAlias}.converted_matter_id OR m_enq_b.source_enquiry_id = ${eAlias}.id)
+              AND ${buildMatterBarrierHiddenSql('m_enq_b', viewerParamIndex)}
+          )
+        )`;
+
+  return `(
+    NOT ${buildTargetBarrierHiddenSql('document', `${alias}.id`, viewerParamIndex, `${alias}.tenant_id`)}
+    AND (
+      COALESCE(${alias}.primary_matter_id, '') = ''
+      OR NOT EXISTS (
+        SELECT 1 FROM public.matters dm_p
+        WHERE dm_p.tenant_id = ${alias}.tenant_id
+          AND dm_p.id = ${alias}.primary_matter_id
+          AND ${matterHiddenExpr('dm_p')}
+      )
+    )
+    AND (
+      COALESCE(${alias}.primary_enquiry_id, '') = ''
+      OR NOT EXISTS (
+        SELECT 1 FROM public.enquiries de_p
+        WHERE de_p.tenant_id = ${alias}.tenant_id
+          AND de_p.id = ${alias}.primary_enquiry_id
+          AND ${enqHiddenExpr('de_p')}
+      )
+    )
+    AND NOT ${buildUntypedClientBarrierHiddenSql(`${alias}.primary_client_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    AND NOT ${buildUntypedClientBarrierHiddenSql(`${alias}.recipient_party_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    AND NOT EXISTS (
+      SELECT 1 FROM public.document_links dl_m
+      JOIN public.matters dm_l
+        ON dm_l.tenant_id = dl_m.tenant_id AND dm_l.id = dl_m.entity_id
+      WHERE dl_m.tenant_id = ${alias}.tenant_id
+        AND dl_m.document_id = ${alias}.id
+        AND dl_m.entity_type = 'matter'
+        AND ${matterHiddenExpr('dm_l')}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.document_links dl_e
+      JOIN public.enquiries de_l
+        ON de_l.tenant_id = dl_e.tenant_id AND de_l.id = dl_e.entity_id
+      WHERE dl_e.tenant_id = ${alias}.tenant_id
+        AND dl_e.document_id = ${alias}.id
+        AND dl_e.entity_type = 'enquiry'
+        AND ${enqHiddenExpr('de_l')}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.document_links dl_c
+      WHERE dl_c.tenant_id = ${alias}.tenant_id
+        AND dl_c.document_id = ${alias}.id
+        AND (
+          (dl_c.entity_type = 'person' AND ${buildTargetBarrierHiddenSql('person', 'dl_c.entity_id', viewerParamIndex, `${alias}.tenant_id`)})
+          OR (dl_c.entity_type = 'organisation' AND ${buildTargetBarrierHiddenSql('organisation', 'dl_c.entity_id', viewerParamIndex, `${alias}.tenant_id`)})
+        )
+    )
+  )`;
+}
+
+export function buildDocumentBarrierVisibleSql(
+  alias = 'd',
+  viewerParamIndex = 2,
+): string {
+  return buildDocumentVisibleSqlInternal(alias, viewerParamIndex, 'FALSE', false);
+}
+
+export function buildDocumentVisibleSql(
+  alias = 'd',
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+): string {
+  return buildDocumentVisibleSqlInternal(
+    alias,
+    viewerParamIndex,
+    hasRestrictedAccessExpr,
+    true,
+  );
 }
 
 export function buildLinkedKeyDateInaccessibleSql(
@@ -339,6 +479,30 @@ export function buildTaskVisibleSqlPredicate(
         AND tlr.record_type = 'quote'
         AND NOT ${buildQuoteVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'q_tl')}
     )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.task_linked_records tlr
+      WHERE tlr.tenant_id = ${alias}.tenant_id
+        AND tlr.task_id = ${alias}.id
+        AND tlr.record_type = 'person'
+        AND ${buildTargetBarrierHiddenSql('person', 'tlr.record_id', viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.task_linked_records tlr
+      WHERE tlr.tenant_id = ${alias}.tenant_id
+        AND tlr.task_id = ${alias}.id
+        AND tlr.record_type = 'organisation'
+        AND ${buildTargetBarrierHiddenSql('organisation', 'tlr.record_id', viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.task_linked_records tlr
+      JOIN public.documents d_tl
+        ON d_tl.tenant_id = tlr.tenant_id
+       AND d_tl.id = tlr.record_id
+      WHERE tlr.tenant_id = ${alias}.tenant_id
+        AND tlr.task_id = ${alias}.id
+        AND tlr.record_type = 'document'
+        AND NOT ${buildDocumentVisibleSql('d_tl', viewerParamIndex, hasRestrictedAccessExpr)}
+    )
   )`;
 }
 
@@ -364,12 +528,88 @@ export function buildRegisterRecordVisibleSqlPredicate(
   alias = 'r',
 ): string {
   return `(
-    ${alias}.matter_id IS NULL
-    OR NOT EXISTS (
-      SELECT 1 FROM public.matters m_rr
-      WHERE m_rr.tenant_id = ${alias}.tenant_id
-        AND m_rr.id = ${alias}.matter_id
-        AND ${buildMatterHiddenFromViewerSql('m_rr', viewerParamIndex, hasRestrictedAccessExpr)}
+    (
+      ${alias}.matter_id IS NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM public.matters m_rr
+        WHERE m_rr.tenant_id = ${alias}.tenant_id
+          AND m_rr.id = ${alias}.matter_id
+          AND ${buildMatterHiddenFromViewerSql('m_rr', viewerParamIndex, hasRestrictedAccessExpr)}
+      )
+    )
+    AND (
+      COALESCE(${alias}.person_id, '') = ''
+      OR NOT ${buildTargetBarrierHiddenSql('person', `${alias}.person_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND (
+      COALESCE(${alias}.organisation_id, '') = ''
+      OR NOT ${buildTargetBarrierHiddenSql('organisation', `${alias}.organisation_id`, viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND (
+      COALESCE(${alias}.enquiry_id, '') = ''
+      OR NOT EXISTS (
+        SELECT 1 FROM public.enquiries e_rr
+        WHERE e_rr.tenant_id = ${alias}.tenant_id
+          AND e_rr.id = ${alias}.enquiry_id
+          AND NOT ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'e_rr')}
+      )
+    )
+  )`;
+}
+
+/**
+ * Shared SQL predicate evaluating to `TRUE` when a `public.people` row carries ANY active or
+ * former staff marker across schema `0031` (`R923`), even when `is_employee = FALSE` and HR rows
+ * have been purged.
+ */
+export function buildPersonHasStaffOrLeaverMarkerSqlPredicate(alias = 'p'): string {
+  return `(
+    ${alias}.is_employee = TRUE
+    OR EXISTS (
+      SELECT 1 FROM public.employee_employment_records eer_chk
+       WHERE eer_chk.tenant_id = ${alias}.tenant_id AND eer_chk.person_id = ${alias}.id
+    )
+    OR EXISTS (
+      SELECT 1 FROM public.employee_sensitive_records esr_chk
+       WHERE esr_chk.tenant_id = ${alias}.tenant_id AND esr_chk.person_id = ${alias}.id
+    )
+    OR NULLIF(trim(COALESCE(${alias}.entra_object_id, '')), '') IS NOT NULL
+    OR EXISTS (
+      SELECT 1 FROM public.person_entra_identities pei_chk
+       WHERE pei_chk.tenant_id = ${alias}.tenant_id AND pei_chk.person_id = ${alias}.id
+    )
+    OR NULLIF(trim(COALESCE(${alias}.employee_role_id, '')), '') IS NOT NULL
+    OR NULLIF(trim(COALESCE(${alias}.app_role, '')), '') IS NOT NULL
+    OR (
+      ${alias}.roles_json IS NOT NULL
+      AND jsonb_typeof(${alias}.roles_json) = 'array'
+      AND jsonb_array_length(${alias}.roles_json) > 0
+    )
+    OR (
+      ${alias}.permission_overrides_json IS NOT NULL
+      AND (
+        (jsonb_typeof(${alias}.permission_overrides_json) = 'object' AND (
+          (jsonb_typeof(${alias}.permission_overrides_json -> 'grant') = 'array' AND jsonb_array_length(${alias}.permission_overrides_json -> 'grant') > 0)
+          OR (jsonb_typeof(${alias}.permission_overrides_json -> 'revoke') = 'array' AND jsonb_array_length(${alias}.permission_overrides_json -> 'revoke') > 0)
+          OR ((${alias}.permission_overrides_json - 'grant' - 'revoke') <> '{}'::jsonb)
+        ))
+        OR (jsonb_typeof(${alias}.permission_overrides_json) = 'array' AND jsonb_array_length(${alias}.permission_overrides_json) > 0)
+      )
+    )
+    OR ${alias}.is_fee_earner = TRUE
+    OR NULLIF(trim(COALESCE(${alias}.department_id, '')), '') IS NOT NULL
+    OR NULLIF(trim(COALESCE(${alias}.office_id, '')), '') IS NOT NULL
+    OR NULLIF(trim(COALESCE(${alias}.supervisor_id, '')), '') IS NOT NULL
+    OR EXISTS (
+      SELECT 1 FROM public.person_emails pe_chk
+       WHERE pe_chk.tenant_id = ${alias}.tenant_id
+         AND pe_chk.person_id = ${alias}.id
+         AND pe_chk.source = 'firm_work_email'
+    )
+    OR EXISTS (
+      SELECT 1 FROM public.teams t_chk
+       WHERE t_chk.tenant_id = ${alias}.tenant_id
+         AND (t_chk.member_ids_json ? ${alias}.id OR t_chk.lead_ids_json ? ${alias}.id)
     )
   )`;
 }

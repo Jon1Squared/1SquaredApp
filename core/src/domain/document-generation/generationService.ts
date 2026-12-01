@@ -32,7 +32,10 @@ import type {
   TenantContext,
 } from '../../api/index';
 import type { TenantDocumentRepository } from '../../tenancy/documentRepository';
-import type { ViewerBarrierContext } from '../rbac/index';
+import {
+  evaluateTargetBarrierAccess,
+  type ViewerBarrierContext,
+} from '../rbac/index';
 import { resolveCatalogueValues } from './fieldCatalogue';
 import { selectDocumentPdfConverter } from './pdfConverter';
 import {
@@ -191,6 +194,10 @@ export async function previewTemplateVersion(params: {
   resolutionContext: FieldResolutionContext;
   barrierContext: ViewerBarrierContext;
   matterAccessSubject?: MatterAccessSubject | null;
+  clientTarget?: {
+    readonly targetType: 'person' | 'organisation';
+    readonly targetId: string;
+  } | null;
   outputFormat?: DocumentOutputFormat;
 }): Promise<{
   outputBytes: Uint8Array;
@@ -233,6 +240,36 @@ export async function previewTemplateVersion(params: {
     throw new Error(
       'DOCUMENT_RECORD_ACCESS_DENIED: Actor is not authorised to access the selected matter record.',
     );
+  }
+  if (!barrierContext.isSystemNoBarriers) {
+    if (params.clientTarget?.targetId) {
+      const ev = evaluateTargetBarrierAccess(
+        barrierContext,
+        params.clientTarget.targetType,
+        params.clientTarget.targetId,
+        actor.id,
+      );
+      if (ev.hasActiveBarrier && !ev.allowed) {
+        throw new Error(
+          'DOCUMENT_RECORD_ACCESS_DENIED: Actor is not authorised to access the selected client record.',
+        );
+      }
+    } else if (typeof resolutionContext.client?.id === 'string' && resolutionContext.client.id.trim()) {
+      const clientId = resolutionContext.client.id.trim();
+      for (const targetType of ['person', 'organisation'] as const) {
+        const ev = evaluateTargetBarrierAccess(
+          barrierContext,
+          targetType,
+          clientId,
+          actor.id,
+        );
+        if (ev.hasActiveBarrier && !ev.allowed) {
+          throw new Error(
+            'DOCUMENT_RECORD_ACCESS_DENIED: Actor is not authorised to access the selected client record.',
+          );
+        }
+      }
+    }
   }
 
   const version = await repo.getTemplateVersionById(ctx, versionId);
@@ -394,6 +431,39 @@ export async function generateDocumentFromTemplate(params: {
   ) {
     throw new Error(
       'DOCUMENT_RECORD_ACCESS_DENIED: Actor is not authorised to access or generate documents from this restricted matter.',
+    );
+  }
+  if (!barrierContext.isSystemNoBarriers) {
+    const checkClientAccess = (
+      id: string | null | undefined,
+      entityType: 'organisation' | 'person' | null | undefined,
+    ) => {
+      const cleanId = typeof id === 'string' ? id.trim() : '';
+      if (!cleanId) return;
+      const types: Array<'person' | 'organisation'> = entityType
+        ? [entityType]
+        : ['person', 'organisation'];
+      for (const t of types) {
+        const ev = evaluateTargetBarrierAccess(
+          barrierContext,
+          t,
+          cleanId,
+          actor.id,
+        );
+        if (ev.hasActiveBarrier && !ev.allowed) {
+          throw new Error(
+            'DOCUMENT_RECORD_ACCESS_DENIED: Actor is not authorised to access or generate documents for this restricted client.',
+          );
+        }
+      }
+    };
+    checkClientAccess(
+      params.primaryClientId,
+      params.primaryClientEntityType,
+    );
+    checkClientAccess(
+      params.recipientPartyId,
+      params.recipientPartyEntityType,
     );
   }
 
@@ -696,12 +766,37 @@ export async function listAccessibleDocumentsForEntity(params: {
     ) {
       return [];
     }
+  } else if (!barrierContext.isSystemNoBarriers) {
+    const entityEval = evaluateTargetBarrierAccess(
+      barrierContext,
+      entityType,
+      entityId,
+      actor.id,
+    );
+    if (entityEval.hasActiveBarrier && !entityEval.allowed) {
+      return [];
+    }
   }
 
-  const rawDocs = await repo.listDocumentsForEntity(ctx, entityType, entityId);
+  const rawDocs = await repo.listDocumentsForEntity(ctx, entityType, entityId, {
+    viewerId: actor.id,
+  });
+  const docIds = rawDocs.map((d) => d.id);
+  const allDocLinks = await repo.listLinksForDocumentIds(ctx, docIds);
+  const linksByDocId = new Map<string, DocumentLinkRecord[]>();
+  for (const link of allDocLinks) {
+    const arr = linksByDocId.get(link.documentId) ?? [];
+    arr.push(link);
+    linksByDocId.set(link.documentId, arr);
+  }
+
   const out: GeneratedDocumentRecord[] = [];
   for (const doc of rawDocs) {
     const linkedMatters: MatterAccessSubject[] = [];
+    const linkedClients: Array<{
+      entityType: 'person' | 'organisation';
+      entityId: string;
+    }> = [];
     let missingReferencedMatter = false;
     if (doc.primaryMatterId) {
       const m = resolveMatterSubject(doc.primaryMatterId);
@@ -711,7 +806,7 @@ export async function listAccessibleDocumentsForEntity(params: {
         linkedMatters.push(m);
       }
     }
-    for (const link of await repo.listLinksForDocument(ctx, doc.id)) {
+    for (const link of linksByDocId.get(doc.id) ?? []) {
       if (link.entityType === 'matter') {
         const m = resolveMatterSubject(link.entityId);
         if (!m) {
@@ -719,6 +814,14 @@ export async function listAccessibleDocumentsForEntity(params: {
         } else if (!linkedMatters.some((x) => x.id === m.id)) {
           linkedMatters.push(m);
         }
+      } else if (
+        link.entityType === 'person' ||
+        link.entityType === 'organisation'
+      ) {
+        linkedClients.push({
+          entityType: link.entityType,
+          entityId: link.entityId,
+        });
       }
     }
     if (
@@ -729,6 +832,7 @@ export async function listAccessibleDocumentsForEntity(params: {
         linkedMatters,
         config,
         barrierContext,
+        { linkedClients },
       )
     ) {
       out.push(doc);
@@ -768,7 +872,9 @@ export async function deleteGeneratedDocument(params: {
     );
   }
 
-  const doc = await repo.getDocumentById(ctx, documentId);
+  const doc = await repo.getDocumentById(ctx, documentId, {
+    viewerId: actor.id,
+  });
   if (!doc || doc.isDeleted) {
     throw new Error('DOCUMENT_NOT_FOUND: Document not found.');
   }
@@ -782,6 +888,7 @@ export async function deleteGeneratedDocument(params: {
         .map((l) => l.entityId),
     ]),
   );
+  const linkedMatters: MatterAccessSubject[] = [];
   for (const mId of referencedMatterIds) {
     const m = resolveMatterSubject(mId);
     if (
@@ -791,6 +898,52 @@ export async function deleteGeneratedDocument(params: {
       throw new Error(
         'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a restricted matter they cannot access.',
       );
+    }
+    linkedMatters.push(m);
+  }
+  if (!barrierContext.isSystemNoBarriers) {
+    const docEval = evaluateTargetBarrierAccess(
+      barrierContext,
+      'document',
+      doc.id,
+      actor.id,
+    );
+    if (docEval.hasActiveBarrier && !docEval.allowed) {
+      throw new Error(
+        'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document restricted by an active information barrier.',
+      );
+    }
+    for (const link of docLinks) {
+      if (link.entityType === 'person' || link.entityType === 'organisation') {
+        const clientEval = evaluateTargetBarrierAccess(
+          barrierContext,
+          link.entityType,
+          link.entityId,
+          actor.id,
+        );
+        if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+          throw new Error(
+            'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a barriered client.',
+          );
+        }
+      }
+    }
+    for (const untypedId of [doc.primaryClientId, doc.recipientPartyId]) {
+      const cleanId = untypedId?.trim();
+      if (!cleanId) continue;
+      for (const t of ['person', 'organisation'] as const) {
+        const clientEval = evaluateTargetBarrierAccess(
+          barrierContext,
+          t,
+          cleanId,
+          actor.id,
+        );
+        if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+          throw new Error(
+            'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a barriered client.',
+          );
+        }
+      }
     }
   }
 

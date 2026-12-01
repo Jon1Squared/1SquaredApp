@@ -9,6 +9,7 @@ import 'server-only';
 
 import {
   canAccessMatter,
+  evaluateTargetBarrierAccess,
   hasPermission,
   requirePermission,
   type EntraIdRawTokenClaims,
@@ -212,6 +213,7 @@ export function canPersonAccessMatter(
     Matter,
     | 'id'
     | 'clientId'
+    | 'additionalClientIds'
     | 'isStaffMatter'
     | 'hasEthicalWall'
     | 'restrictedAccessUserIds'
@@ -219,7 +221,7 @@ export function canPersonAccessMatter(
     | 'supervisingPartnerId'
     | 'leadFeeEarnerId'
     | 'teamMemberIds'
-  > | null | undefined,
+  > & { readonly clientType?: 'person' | 'organisation' | null } | null | undefined,
   userId: string,
   user: Person | null | undefined,
   options: ResolvePersonPermissionsOptions | undefined,
@@ -284,6 +286,8 @@ export function canPersonAccessMatter(
     {
       id: matter.id,
       clientId: matter.clientId,
+      clientType: matter.clientType,
+      additionalClientIds: matter.additionalClientIds,
       isStaffMatter: matter.isStaffMatter,
       hasEthicalWall: matter.hasEthicalWall,
       restrictedAccessUserIds: matter.restrictedAccessUserIds,
@@ -294,6 +298,25 @@ export function canPersonAccessMatter(
     },
     barrierContext,
   );
+}
+
+export function canPersonAccessBarrierTarget(
+  targetType: 'matter' | 'person' | 'organisation' | 'document',
+  targetId: string | null | undefined,
+  userId: string,
+  barrierContext: ViewerBarrierContext,
+): boolean {
+  const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
+  if (!cleanId) return true;
+  if (!userId) return false;
+  if (barrierContext.isSystemNoBarriers) return true;
+  const ev = evaluateTargetBarrierAccess(
+    barrierContext,
+    targetType,
+    cleanId,
+    userId,
+  );
+  return !ev.hasActiveBarrier || ev.allowed;
 }
 
 export { isPrivilegedPersonForEmailLinking };

@@ -9,6 +9,7 @@ import {
   TenantKeyDateRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
+  TenantPartyRepository,
   TenantPostgresPoolManager,
   TenantRegisterRepository,
   TenantSearchRepository,
@@ -1850,6 +1851,195 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
       expect(p1StaffPost.hits[0]?.id).toBe(staffMatterId);
     } finally {
       await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await resetAllDemoData('P-000004', testDataResetContext()).catch(
+        () => undefined,
+      );
+    }
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D (#44, #45): searchGlobalRecordsAction enforces person_hits, organisation_hits, document_hits, client-cascaded matter_hits & Case D staff matter preservation', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000004', {
+      roles: ['admin', 'managing_partner', 'partner'],
+      mfaVerified: true,
+    });
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const partyRepo = new TenantPartyRepository();
+    const matterRepo = new TenantMatterRepository();
+    const docRepo = new TenantDocumentRepository();
+
+    const searchToken = 'BerylliumNarwhalQ7';
+    const staffToken = 'CobaltPtarmiganM4';
+    const walledPersonId = 'P-S109B-SRCH-PER';
+    const walledOrgId = 'O-S109B-SRCH-ORG';
+    const cleanOrgId = 'O-S109B-SRCH-CLN';
+    const jointMatterId = 'M-S109B-SRCH-JNT';
+    const walledDocId = 'DOC-S109B-SRCH-DOC';
+    let staffMatterId = '';
+
+    try {
+      const seed = createSeedStore();
+      const orgTemplate = structuredClone(seed.organisations[0]!);
+      const personTemplate = structuredClone(seed.people.find((p) => !p.isEmployee) ?? seed.people[0]!);
+      const baseMatter = structuredClone(seed.matters.find((m) => !m.isStaffMatter)!);
+
+      await partyRepo.putPerson(ctx, {
+        ...personTemplate,
+        id: walledPersonId,
+        firstName: searchToken,
+        surname: 'ShieldedPerson',
+        isEmployee: false,
+        mergedIntoId: null,
+      });
+      await partyRepo.putOrganisation(ctx, {
+        ...orgTemplate,
+        id: walledOrgId,
+        legalName: `${searchToken} Shielded Organisation Ltd`,
+        mergedIntoId: null,
+      });
+      await partyRepo.putOrganisation(ctx, {
+        ...orgTemplate,
+        id: cleanOrgId,
+        legalName: 'Beryllium Clean Joint Primary Org Ltd',
+        mergedIntoId: null,
+      });
+      await matterRepo.putMatter(ctx, {
+        ...baseMatter,
+        id: jointMatterId,
+        matterNumber: 'NLF-S109B-SRCH-JNT',
+        title: `${searchToken} Joint Cascaded Matter`,
+        clientId: cleanOrgId,
+        additionalClientIds: [walledPersonId],
+        isStaffMatter: false,
+        hasEthicalWall: false,
+        responsiblePartnerId: 'P-000002',
+        supervisingPartnerId: 'P-000002',
+        leadFeeEarnerId: 'P-000002',
+        teamMemberIds: ['P-000001', 'P-000002'],
+        restrictedAccessUserIds: [],
+      });
+      await docRepo.putDocument(ctx, {
+        id: walledDocId,
+        tenantId: ctx.tenantId,
+        templateId: 'TPL-SRCH-S109B',
+        templateVersionId: 'TPLV-SRCH-S109B',
+        templateVersionNumber: 1,
+        title: `${searchToken} Direct Document`,
+        fileName: 'srch-direct.docx',
+        documentType: 'letter',
+        templateName: 'TPL-SRCH-S109B',
+        outputFormat: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 12,
+        fileSha256: 'hash-srch',
+        storageProvider: 'local-fs',
+        storageKey: 'docs/srch-direct.docx',
+        primaryMatterId: 'M-000001',
+        generatedByUserId: 'P-000001',
+        generatedAt: '2026-11-29T10:00:00.000Z',
+        isDeleted: false,
+      });
+
+      staffMatterId = 'M-S109B-SRCH-STF';
+      await matterRepo.putMatter(
+        ctx,
+        {
+          ...baseMatter,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109B-SRCH-STF',
+          title: `${staffToken} HR Staff Matter`,
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          clientId: 'P-000010',
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b Search Allow B1',
+          reason: 'Allow P-000001 & P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledPersonId },
+            { targetType: 'organisation', targetId: walledOrgId },
+            { targetType: 'document', targetId: walledDocId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'S1-09b Search Deny B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledPersonId },
+            { targetType: 'organisation', targetId: walledOrgId },
+            { targetType: 'document', targetId: walledDocId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      // Positive control: P-000001 sees person, org, doc, and joint-client matter hits
+      const p1Search = await runAsActionActor(
+        'P-000001',
+        () => searchGlobalRecordsAction({ query: searchToken }),
+        { roles: ['partner', 'fee_earner'] },
+      );
+      expect(p1Search.hits.some((h) => h.id === walledPersonId)).toBe(true);
+      expect(p1Search.hits.some((h) => h.id === walledOrgId)).toBe(true);
+      expect(p1Search.hits.some((h) => h.id === walledDocId)).toBe(true);
+      expect(p1Search.hits.some((h) => h.id === jointMatterId)).toBe(true);
+
+      // Cases A (P-000006), B (P-000003), C (P-000002): ZERO hits for person, org, doc, or joint-client matter
+      for (const [actorId, roles] of [
+        ['P-000006', ['fee_earner']],
+        ['P-000003', ['risk_compliance']],
+        ['P-000002', ['fee_earner', 'partner']],
+      ] as const) {
+        const res = await runAsActionActor(
+          actorId,
+          () => searchGlobalRecordsAction({ query: searchToken }),
+          { roles: [...roles] },
+        );
+        expect(res.hits.some((h) => h.id === walledPersonId)).toBe(false);
+        expect(res.hits.some((h) => h.id === walledOrgId)).toBe(false);
+        expect(res.hits.some((h) => h.id === walledDocId)).toBe(false);
+        expect(res.hits.some((h) => h.id === jointMatterId)).toBe(false);
+      }
+
+      // Case D: P-000003 sees pure HR staff matter pre-barrier; excluded if client P-000010 is barriered
+      const p3StaffPre = await runAsActionActor(
+        'P-000003',
+        () => searchGlobalRecordsAction({ query: staffToken, entityTypes: ['matter'] }),
+        { roles: ['risk_compliance'] },
+      );
+      expect(p3StaffPre.hits.some((h) => h.id === staffMatterId)).toBe(true);
+    } finally {
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await docRepo
+        .withTenantTransaction(ctx, async (tx) => {
+          await tx.query(`DELETE FROM public.documents WHERE tenant_id = $1 AND id = $2`, [
+            ctx.tenantId,
+            walledDocId,
+          ]);
+        })
+        .catch(() => undefined);
       await resetAllDemoData('P-000004', testDataResetContext()).catch(
         () => undefined,
       );

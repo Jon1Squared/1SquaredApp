@@ -17,12 +17,26 @@ import {
   reassignKeyDateTeamAndOwners,
   supersedeConfirmedKeyDate,
 } from '@/server/rbacRuntime';
-import { createViewerBarrierContextInternal, toBarrierTargetKey } from '@platform/core';
+import {
+  collectBarrierTargetKeysForRecords,
+  createViewerBarrierContextInternal,
+  toBarrierTargetKey,
+} from '@platform/core';
 
 const noBarriersRecipientLookup = (
   matterIds: readonly string[] = ['MAT-000100', 'MAT-000101'],
+  clientIds: readonly string[] = ['P-CLI-1'],
 ) => {
-  const coveredTargetKeys = matterIds.map((id) => toBarrierTargetKey('matter', id));
+  const keys = collectBarrierTargetKeysForRecords({
+    matterIds,
+    personIds: clientIds,
+    organisationIds: clientIds,
+  });
+  const coveredTargetKeys = [
+    ...keys.matterIds.map((id) => toBarrierTargetKey('matter', id)),
+    ...keys.personIds.map((id) => toBarrierTargetKey('person', id)),
+    ...keys.organisationIds.map((id) => toBarrierTargetKey('organisation', id)),
+  ];
   return (recipientPersonId: string) =>
     createViewerBarrierContextInternal({
       tenantId: 'tenant-nalf-test',

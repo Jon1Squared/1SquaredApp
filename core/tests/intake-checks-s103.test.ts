@@ -816,7 +816,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
     await expect(
       outboxRepo.enqueueEmail(ctxAlpha, {
         idempotencyKey: 's103-oversize-1',
-        templateKey: 'quote_send',
+        templateKey: 'quote.send',
         recipients: { to: ['client@invented.example'] },
         subject: 'Your quote',
         htmlBody: '<p>Attached quote</p>',
@@ -856,7 +856,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
 
     const enqFirst = await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 's103-quote-1',
-      templateKey: 'quote_send',
+      templateKey: 'quote.send',
       recipients: { to: ['client@invented.example'] },
       subject: 'Your Fee Quote',
       htmlBody: '<p>Please find your fee quote attached.</p>',
@@ -877,7 +877,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
 
     const enqDup = await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 's103-quote-1',
-      templateKey: 'quote_send',
+      templateKey: 'quote.send',
       recipients: { to: ['client@invented.example'] },
       subject: 'Your Fee Quote',
       htmlBody: '<p>Please find your fee quote attached.</p>',
@@ -929,7 +929,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
     await expect(
       outboxRepo.enqueueEmail(outboxForgedDb, {
         idempotencyKey: 's103-forged-db-1',
-        templateKey: 'quote_send',
+        templateKey: 'quote.send',
         recipients: { to: ['client@invented.example'] },
         subject: 'Forged DB',
         htmlBody: '<p>Forged</p>',
@@ -1006,7 +1006,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
 
     await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 's103-eng-graph-1',
-      templateKey: 'engagement_send',
+      templateKey: 'engagement.client_care',
       recipients: { to: ['client2@invented.example'] },
       subject: 'Engagement Letter',
       htmlBody: '<p>Engagement attached</p>',
@@ -1161,7 +1161,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
 
     const enqMixed = await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 's103-r666-mixed-1',
-      templateKey: 'quote_send',
+      templateKey: 'quote.send',
       recipients: { to: ['client-mixed@invented.example'] },
       subject: 'Mixed Attachments Order Check',
       htmlBody: '<p>Three attachments in order.</p>',
@@ -1250,7 +1250,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
     mixedGraphPayloads.length = 0;
     const enqOrdinalMismatch = await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 's103-r674-ordinal-mismatch',
-      templateKey: 'quote_send',
+      templateKey: 'quote.send',
       recipients: { to: ['client-mixed@invented.example'] },
       subject: 'Ordinal Mismatch Should Fail Closed',
       htmlBody: '<p>Ordinal mismatch.</p>',
@@ -1287,7 +1287,7 @@ describe('S1-03: Intake check interfaces, manual adapters, evidence storage & ou
 
     const enqShaMismatch = await outboxRepo.enqueueEmail(ctxAlpha, {
       idempotencyKey: 's103-r674-sha-mismatch',
-      templateKey: 'quote_send',
+      templateKey: 'quote.send',
       recipients: { to: ['client-mixed@invented.example'] },
       subject: 'SHA256 Mismatch Should Fail Closed',
       htmlBody: '<p>SHA mismatch.</p>',

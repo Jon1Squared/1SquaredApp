@@ -12,6 +12,7 @@ import {
   canAccessMatter,
   canActorAccessGeneratedDocument,
   clearPermissionRequestCache,
+  collectBarrierTargetKeysForRecords,
   collectConfigDeprecationWarnings,
   CORE_FIELD_CATALOGUE,
   createDefaultRbacConfig,
@@ -1149,11 +1150,18 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         isStaffMatter: status.isStaffMatter,
         restrictedAccessUserIds: status.restrictedAccessUserIds,
       };
+      const staffBarrierKeys = collectBarrierTargetKeysForRecords({
+        matters: [restrictedMatter],
+      });
       const staffBarrierCtx = (viewerId: string) =>
         createViewerBarrierContextInternal({
           tenantId: 'not-a-law-firm',
           viewerId,
-          coveredTargetKeys: [toBarrierTargetKey('matter', restrictedMatter.id)],
+          coveredTargetKeys: [
+            ...staffBarrierKeys.matterIds.map((id) => toBarrierTargetKey('matter', id)),
+            ...staffBarrierKeys.personIds.map((id) => toBarrierTargetKey('person', id)),
+            ...staffBarrierKeys.organisationIds.map((id) => toBarrierTargetKey('organisation', id)),
+          ],
         });
 
       // Named participant (responsible partner) has access
@@ -1251,6 +1259,13 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         responsiblePartnerId: restrictedMatter.responsiblePartnerId,
       };
 
+      const docCoveredKeys = [
+        toBarrierTargetKey('document', doc.id),
+        ...staffBarrierKeys.matterIds.map((id) => toBarrierTargetKey('matter', id)),
+        ...staffBarrierKeys.personIds.map((id) => toBarrierTargetKey('person', id)),
+        ...staffBarrierKeys.organisationIds.map((id) => toBarrierTargetKey('organisation', id)),
+      ];
+
       expect(
         canActorAccessGeneratedDocument(
           { id: 'P-OTHER-PARTNER', tenantId: config.tenantId, roles: ['partner'] },
@@ -1260,7 +1275,7 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           createViewerBarrierContextInternal({
             tenantId: config.tenantId,
             viewerId: 'P-OTHER-PARTNER',
-            coveredTargetKeys: [toBarrierTargetKey('matter', restrictedMatter.id)],
+            coveredTargetKeys: docCoveredKeys,
           }),
         ),
       ).toBe(false);
@@ -1274,7 +1289,7 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           createViewerBarrierContextInternal({
             tenantId: config.tenantId,
             viewerId: 'P-RISK-OFFICER',
-            coveredTargetKeys: [toBarrierTargetKey('matter', restrictedMatter.id)],
+            coveredTargetKeys: docCoveredKeys,
           }),
         ),
       ).toBe(true);
@@ -3183,11 +3198,20 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         updatedAt: '2026-11-01T00:00:00Z',
         rowVersion: 1,
       };
+      const emptyWallTargetKeys = collectBarrierTargetKeysForRecords({
+        matters: [emptyWallMatter],
+      });
       const wallBarrierCtxFor = (viewerId: string) =>
         createViewerBarrierContextInternal({
           tenantId: 'not-a-law-firm',
           viewerId,
-          coveredTargetKeys: [toBarrierTargetKey('matter', emptyWallMatter.id)],
+          coveredTargetKeys: [
+            ...emptyWallTargetKeys.matterIds.map((id) => toBarrierTargetKey('matter', id)),
+            ...emptyWallTargetKeys.personIds.map((id) => toBarrierTargetKey('person', id)),
+            ...emptyWallTargetKeys.organisationIds.map((id) =>
+              toBarrierTargetKey('organisation', id),
+            ),
+          ],
           evaluations: [
             evaluateBarriersListForViewer('matter', emptyWallMatter.id, viewerId, [
               emptyWallBarrier,

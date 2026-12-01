@@ -4919,4 +4919,202 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
     },
     60_000,
   );
+
+  it(
+    'S1-09b (ADR 0044) Cases A-D (#29, #30b, #42): Entity picker client hits, countVisibleActiveMattersByOrgIds client cascades, listClientPriorMattersRecord & Case D staff matter',
+    async () => {
+      const env = await provisionAndSeedTwoTenants();
+      setActiveTenantConfigForTesting(env.rawConfigAlpha, {});
+      const barrierRepo = new TenantInformationBarrierRepository();
+      const matterRepo = new TenantMatterRepository();
+      const partyRepo = new TenantPartyRepository();
+      await barrierRepo.clearTenantData(env.ctxAlpha);
+
+      try {
+        const seed = createSeedStore(new Date('2026-11-01T10:00:00Z'));
+        const orgTemplate = structuredClone(seed.organisations[0]!);
+        const matterTemplate = structuredClone(seed.matters.find((m) => !m.isStaffMatter)!);
+        const personTemplate = structuredClone(seed.people.find((p) => !p.isEmployee) ?? seed.people[0]!);
+
+        const walledOrgId = 'O-S109B-LDR-WALLED';
+        const childOrgId = 'O-S109B-LDR-CHILD';
+        const walledClientPersonId = 'P-S109B-LDR-CLIENT';
+        const priorMatterId = 'M-S109B-LDR-PRIOR';
+        const staffMatterId = 'M-S109B-LDR-STAFF';
+
+        await partyRepo.putOrganisation(env.ctxAlpha, {
+          ...orgTemplate,
+          id: walledOrgId,
+          legalName: 'Zirconia Walled Client Holdings Ltd',
+          parentOrganisationId: null,
+          mergedIntoId: null,
+        });
+        await partyRepo.putOrganisation(env.ctxAlpha, {
+          ...orgTemplate,
+          id: childOrgId,
+          legalName: 'Zirconia Child Trading Ltd',
+          parentOrganisationId: walledOrgId,
+          mergedIntoId: null,
+        });
+        await partyRepo.putPerson(env.ctxAlpha, {
+          ...personTemplate,
+          id: walledClientPersonId,
+          firstName: 'Zirconia',
+          surname: 'Secret-Principal',
+          isEmployee: false,
+          mergedIntoId: null,
+        });
+        await matterRepo.putMatter(env.ctxAlpha, {
+          ...matterTemplate,
+          id: priorMatterId,
+          matterNumber: 'ALPH-S109B-P1',
+          title: 'Zirconia Prior Cascaded Matter',
+          clientId: walledOrgId,
+          isStaffMatter: false,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000002',
+          leadFeeEarnerId: 'P-000002',
+          teamMemberIds: ['P-000001', 'P-000002'],
+          restrictedAccessUserIds: [],
+        });
+        await matterRepo.putMatter(
+          env.ctxAlpha,
+          {
+            ...matterTemplate,
+            id: staffMatterId,
+            matterNumber: 'ALPH-S109B-STF',
+            title: 'S1-09b Pure HR Staff Matter',
+            isStaffMatter: true,
+            hasEthicalWall: false,
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000001',
+            teamMemberIds: ['P-000001'],
+            restrictedAccessUserIds: ['P-000001'],
+          },
+          { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+        );
+
+        await barrierRepo.withTenantTransaction(env.ctxAlpha, async (tx) => {
+          await barrierRepo.createBarrierInTx(tx, env.ctxAlpha, {
+            name: 'S1-09b Loader Client Wall B1',
+            reason: 'Allow P-000001 & P-000002',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000001',
+            approvedByPersonId: 'P-000001',
+            targets: [
+              { targetType: 'organisation', targetId: walledOrgId },
+              { targetType: 'person', targetId: walledClientPersonId },
+            ],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'allow' },
+            ],
+          });
+          await barrierRepo.createBarrierInTx(tx, env.ctxAlpha, {
+            name: 'S1-09b Loader Client Wall B2',
+            reason: 'Case C deny P-000002',
+            sourceKind: 'manual',
+            createdByPersonId: 'P-000001',
+            approvedByPersonId: 'P-000001',
+            targets: [
+              { targetType: 'organisation', targetId: walledOrgId },
+              { targetType: 'person', targetId: walledClientPersonId },
+            ],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+          });
+        });
+
+        const checkClientSurfaces = async (actorId: string, roles: string[]) => {
+          const session = makeActorSession(actorId, roles, env.tenantAlpha);
+          setTestEntraSessionOverride(session.verifiedSession);
+          return runWithActiveActorSession(session, async () => {
+            const hasRestricted =
+              roles.includes('risk_compliance') || roles.includes('managing_partner');
+            const [pickerOrg, pickerPerson, pickerGroup, activeCounts, prior, staffM] =
+              await Promise.all([
+                searchEntityPickerRecord(
+                  { entityTypes: ['organisation'], query: 'Zirconia Walled', limit: 25 },
+                  actorId,
+                ),
+                searchEntityPickerRecord(
+                  { entityTypes: ['person'], query: 'Secret-Principal', limit: 25 },
+                  actorId,
+                ),
+                searchEntityPickerRecord(
+                  {
+                    entityTypes: ['organisation'],
+                    query: 'Zirconia',
+                    corporateGroupOfOrgId: childOrgId,
+                    limit: 25,
+                  },
+                  actorId,
+                ),
+                matterRepo.countVisibleActiveMattersByOrgIds(env.ctxAlpha, [walledOrgId], {
+                  viewerId: actorId,
+                  hasRestrictedMatterAccess: hasRestricted,
+                  closedStatusIds: ['matter_status.closed', 'matter_status.archived'],
+                }),
+                listClientPriorMattersRecord([walledOrgId], actorId),
+                loadMatterDetailPageData(actorId, staffMatterId),
+              ]);
+            return {
+              seesOrgPicker:
+                !isActionDenied(pickerOrg) &&
+                pickerOrg.items.some((o) => o.id === walledOrgId),
+              seesPersonPicker:
+                !isActionDenied(pickerPerson) &&
+                pickerPerson.items.some((o) => o.id === walledClientPersonId),
+              seesGroupParent:
+                !isActionDenied(pickerGroup) &&
+                pickerGroup.items.some((o) => o.id === walledOrgId),
+              activeCount: activeCounts[walledOrgId] ?? 0,
+              seesPriorMatter:
+                !isActionDenied(prior) &&
+                prior.matters.some((m) => m.id === priorMatterId) &&
+                Boolean(prior.cddSummaries?.[walledOrgId]),
+              seesStaffMatter:
+                Boolean(staffM) && 'kind' in staffM! && staffM.kind === 'profile',
+            };
+          });
+        };
+
+        const p1 = await checkClientSurfaces('P-000001', ['partner', 'fee_earner']);
+        expect(p1.seesOrgPicker).toBe(true);
+        expect(p1.seesPersonPicker).toBe(true);
+        expect(p1.seesGroupParent).toBe(true);
+        expect(p1.activeCount).toBe(1);
+        expect(p1.seesPriorMatter).toBe(true);
+
+        // Cases A, B, C hide client hits, group parent, cascaded count, and prior matters
+        for (const [uid, roles] of [
+          ['P-000006', ['fee_earner']],
+          ['P-000003', ['risk_compliance']],
+          ['P-000002', ['partner', 'fee_earner']],
+        ] as Array<[string, string[]]>) {
+          const r = await checkClientSurfaces(uid, roles);
+          expect(r.seesOrgPicker).toBe(false);
+          expect(r.seesPersonPicker).toBe(false);
+          expect(r.seesGroupParent).toBe(false);
+          expect(r.activeCount).toBe(0);
+          expect(r.seesPriorMatter).toBe(false);
+          // Case D: P-000003 oversight still sees unbarriered pure HR staff matter
+          if (uid === 'P-000003') {
+            expect(r.seesStaffMatter).toBe(true);
+          } else {
+            expect(r.seesStaffMatter).toBe(false);
+          }
+        }
+      } finally {
+        setTestEntraSessionOverride(null);
+        setActiveTenantConfigForTesting(null);
+        await barrierRepo.clearTenantData(env.ctxAlpha).catch(() => undefined);
+      }
+    },
+    60_000,
+  );
 });

@@ -51,10 +51,12 @@ export function PossibleDuplicateBanner({
   record,
   candidates,
   allSameType,
+  restrictedDuplicateWarning,
 }: {
   record: AnyRecord;
   candidates: AnyRecord[];
   allSameType: AnyRecord[];
+  restrictedDuplicateWarning?: string | null;
 }) {
   const router = useRouter();
   const { showToast } = useToast();
@@ -230,8 +232,10 @@ export function PossibleDuplicateBanner({
                   </Link>
                 </React.Fragment>
               ))}
-              .
+              .{restrictedDuplicateWarning ? ` ${restrictedDuplicateWarning}.` : ''}
             </>
+          ) : restrictedDuplicateWarning ? (
+            `${restrictedDuplicateWarning}.`
           ) : (
             'Flagged for duplicate review.'
           )}

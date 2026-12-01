@@ -15,7 +15,16 @@ import type { TenantContext } from '../api/index';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import { buildRegisterEmployeeClientVisibleSqlPredicate } from './registerRepository';
 import { TenantScopedRepository } from './tenantScopedRepository';
-import { buildMatterHiddenFromViewerSql } from './visibilitySql';
+import {
+  buildDocumentVisibleSql,
+  buildEnquiryVisibleSqlPredicate,
+  buildMatterHiddenFromViewerSql,
+  buildOrganisationVisibleSql,
+  buildPersonVisibleSql,
+  buildQuoteVisibleSqlPredicate,
+  buildRegisterRecordVisibleSqlPredicate,
+  buildTaskVisibleSqlPredicate,
+} from './visibilitySql';
 
 export type GlobalSearchEntityType =
   | 'person'
@@ -142,151 +151,22 @@ function buildMatterAccessibleSql(alias: string): string {
 }
 
 function buildEnquiryAccessibleSql(alias: string): string {
-  return `(
-    (
-      ${alias}.status <> 'Draft'
-      OR COALESCE(${alias}.created_by_id, '') = $2
-      OR COALESCE(${alias}.taken_by_id, '') = $2
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.matters m_enq
-      WHERE m_enq.tenant_id = ${alias}.tenant_id
-        AND (m_enq.id = ${alias}.converted_matter_id OR m_enq.source_enquiry_id = ${alias}.id)
-        AND NOT ${buildMatterAccessibleSql('m_enq')}
-    )
-  )`;
+  return buildEnquiryVisibleSqlPredicate(2, 3, alias);
 }
 
 function buildQuoteAccessibleSql(alias: string): string {
-  return `(
-    $9::boolean = TRUE
-    AND NOT EXISTS (
-      SELECT 1 FROM public.matters m_q
-      WHERE m_q.tenant_id = ${alias}.tenant_id
-        AND (m_q.id = ${alias}.converted_matter_id OR m_q.source_quote_id = ${alias}.id)
-        AND NOT ${buildMatterAccessibleSql('m_q')}
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.enquiries e_q
-      WHERE e_q.tenant_id = ${alias}.tenant_id
-        AND e_q.id = ${alias}.source_enquiry_id
-        AND NOT ${buildEnquiryAccessibleSql('e_q')}
-    )
-  )`;
-}
-
-function buildLinkedKeyDateInaccessibleSql(
-  matterAlias: string,
-  enqAlias: string,
-): string {
-  return `(
-    (${matterAlias}.id IS NOT NULL AND NOT ${buildMatterAccessibleSql(matterAlias)})
-    OR (${enqAlias}.id IS NOT NULL AND NOT ${buildEnquiryAccessibleSql(enqAlias)})
-  )`;
+  return `($9::boolean = TRUE AND ${buildQuoteVisibleSqlPredicate(2, 3, alias)})`;
 }
 
 function buildTaskAccessibleSql(alias: string): string {
-  return `(
-    (
-      ${alias}.linked_key_date_id IS NULL
-      OR NOT EXISTS (
-        SELECT 1 FROM public.key_dates kd_t
-        LEFT JOIN public.matters km_t
-          ON km_t.tenant_id = kd_t.tenant_id AND km_t.id = kd_t.matter_id
-        LEFT JOIN public.enquiries ke_t
-          ON ke_t.tenant_id = kd_t.tenant_id AND ke_t.id = kd_t.enquiry_id
-        WHERE kd_t.tenant_id = ${alias}.tenant_id
-          AND kd_t.id = ${alias}.linked_key_date_id
-          AND ${buildLinkedKeyDateInaccessibleSql('km_t', 'ke_t')}
-      )
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.task_linked_records tlr_kd
-      JOIN public.key_dates kd_tlr
-        ON kd_tlr.tenant_id = tlr_kd.tenant_id AND kd_tlr.id = tlr_kd.record_id
-      LEFT JOIN public.matters km_tlr
-        ON km_tlr.tenant_id = kd_tlr.tenant_id AND km_tlr.id = kd_tlr.matter_id
-      LEFT JOIN public.enquiries ke_tlr
-        ON ke_tlr.tenant_id = kd_tlr.tenant_id AND ke_tlr.id = kd_tlr.enquiry_id
-      WHERE tlr_kd.tenant_id = ${alias}.tenant_id
-        AND tlr_kd.task_id = ${alias}.id
-        AND tlr_kd.record_type = 'key_date'
-        AND ${buildLinkedKeyDateInaccessibleSql('km_tlr', 'ke_tlr')}
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.task_linked_records tlr_m
-      JOIN public.matters tm_m
-        ON tm_m.tenant_id = tlr_m.tenant_id AND tm_m.id = tlr_m.record_id
-      WHERE tlr_m.tenant_id = ${alias}.tenant_id
-        AND tlr_m.task_id = ${alias}.id
-        AND tlr_m.record_type = 'matter'
-        AND NOT ${buildMatterAccessibleSql('tm_m')}
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.task_linked_records tlr_e
-      JOIN public.enquiries te_e
-        ON te_e.tenant_id = tlr_e.tenant_id AND te_e.id = tlr_e.record_id
-      WHERE tlr_e.tenant_id = ${alias}.tenant_id
-        AND tlr_e.task_id = ${alias}.id
-        AND tlr_e.record_type = 'enquiry'
-        AND NOT ${buildEnquiryAccessibleSql('te_e')}
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.task_linked_records tlr_q
-      JOIN public.quotes tq_q
-        ON tq_q.tenant_id = tlr_q.tenant_id AND tq_q.id = tlr_q.record_id
-      WHERE tlr_q.tenant_id = ${alias}.tenant_id
-        AND tlr_q.task_id = ${alias}.id
-        AND tlr_q.record_type = 'quote'
-        AND (
-          EXISTS (
-            SELECT 1 FROM public.matters m_tq
-            WHERE m_tq.tenant_id = tq_q.tenant_id
-              AND (m_tq.id = tq_q.converted_matter_id OR m_tq.source_quote_id = tq_q.id)
-              AND NOT ${buildMatterAccessibleSql('m_tq')}
-          )
-          OR EXISTS (
-            SELECT 1 FROM public.enquiries e_tq
-            WHERE e_tq.tenant_id = tq_q.tenant_id
-              AND e_tq.id = tq_q.source_enquiry_id
-              AND NOT ${buildEnquiryAccessibleSql('e_tq')}
-          )
-        )
-    )
-  )`;
+  return buildTaskVisibleSqlPredicate(2, 3, alias);
 }
 
 function buildDocumentAccessibleSql(alias: string): string {
   return `(
     $8::boolean = TRUE
     AND ${alias}.is_deleted = FALSE
-    AND (
-      ${alias}.primary_matter_id IS NULL
-      OR NOT EXISTS (
-        SELECT 1 FROM public.matters dm_p
-        WHERE dm_p.tenant_id = ${alias}.tenant_id
-          AND dm_p.id = ${alias}.primary_matter_id
-          AND NOT ${buildMatterAccessibleSql('dm_p')}
-      )
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.document_links dl_m
-      JOIN public.matters dm_l
-        ON dm_l.tenant_id = dl_m.tenant_id AND dm_l.id = dl_m.entity_id
-      WHERE dl_m.tenant_id = ${alias}.tenant_id
-        AND dl_m.document_id = ${alias}.id
-        AND dl_m.entity_type = 'matter'
-        AND NOT ${buildMatterAccessibleSql('dm_l')}
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.document_links dl_e
-      JOIN public.enquiries de_l
-        ON de_l.tenant_id = dl_e.tenant_id AND de_l.id = dl_e.entity_id
-      WHERE dl_e.tenant_id = ${alias}.tenant_id
-        AND dl_e.document_id = ${alias}.id
-        AND dl_e.entity_type = 'enquiry'
-        AND NOT ${buildEnquiryAccessibleSql('de_l')}
-    )
+    AND ${buildDocumentVisibleSql(alias, 2, 3)}
   )`;
 }
 
@@ -332,24 +212,7 @@ function buildRegisterAccessibleSql(alias: string): string {
         AND ($13::boolean = TRUE OR ${alias}.register_type_key = 'undertaking')
       )
     )
-    AND (
-      ${alias}.matter_id IS NULL
-      OR NOT EXISTS (
-        SELECT 1 FROM public.matters rm
-        WHERE rm.tenant_id = ${alias}.tenant_id
-          AND rm.id = ${alias}.matter_id
-          AND NOT ${buildMatterAccessibleSql('rm')}
-      )
-    )
-    AND (
-      ${alias}.enquiry_id IS NULL
-      OR NOT EXISTS (
-        SELECT 1 FROM public.enquiries re
-        WHERE re.tenant_id = ${alias}.tenant_id
-          AND re.id = ${alias}.enquiry_id
-          AND NOT ${buildEnquiryAccessibleSql('re')}
-      )
-    )
+    AND ${buildRegisterRecordVisibleSqlPredicate(2, 3, alias)}
   )`;
 }
 
@@ -593,6 +456,7 @@ export class TenantSearchRepository extends TenantScopedRepository {
         FROM public.people p
         WHERE p.tenant_id = $1
           AND p.merged_into_id IS NULL
+          AND ${buildPersonVisibleSql('p', 2)}
           AND (
             ${buildHybridMatchSql(ENTITY_EXPR.person)}
             OR EXISTS (
@@ -648,6 +512,7 @@ export class TenantSearchRepository extends TenantScopedRepository {
         FROM public.organisations o
         WHERE o.tenant_id = $1
           AND o.merged_into_id IS NULL
+          AND ${buildOrganisationVisibleSql('o', 2)}
           AND ${buildHybridMatchSql(ENTITY_EXPR.organisation)}
       ),
       matter_hits AS (

@@ -1,5 +1,9 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { createViewerBarrierContextInternal, toBarrierTargetKey } from '@platform/core';
+import {
+  collectBarrierTargetKeysForRecords,
+  createViewerBarrierContextInternal,
+  toBarrierTargetKey,
+} from '@platform/core';
 import {
   applyEffectiveDatedEmploymentHistory,
   applyLeaverEffects,
@@ -512,15 +516,24 @@ describe('Employee section, conversion paths, migration & permissions', () => {
       const p1 = store.people.find((p) => p.id === 'P-000001')!;
       const p5 = store.people.find((p) => p.id === 'P-000005')!;
       const mId = matterRes.matter!.id;
+      const barrierTargetKeys = collectBarrierTargetKeysForRecords({
+        matters: [matterRes.matter!],
+      });
+      const coveredTargetKeys = [
+        ...barrierTargetKeys.matterIds.map((id) => toBarrierTargetKey('matter', id)),
+        ...barrierTargetKeys.personIds.map((id) => toBarrierTargetKey('person', id)),
+        ...barrierTargetKeys.organisationIds.map((id) => toBarrierTargetKey('organisation', id)),
+        ...barrierTargetKeys.documentIds.map((id) => toBarrierTargetKey('document', id)),
+      ];
       const p1BarrierCtx = createViewerBarrierContextInternal({
         tenantId: 'not-a-law-firm',
         viewerId: 'P-000001',
-        coveredTargetKeys: [toBarrierTargetKey('matter', mId)],
+        coveredTargetKeys,
       });
       const p5BarrierCtx = createViewerBarrierContextInternal({
         tenantId: 'not-a-law-firm',
         viewerId: 'P-000005',
-        coveredTargetKeys: [toBarrierTargetKey('matter', mId)],
+        coveredTargetKeys,
       });
       expect(canUserAccessMatter(matterRes.matter!, 'P-000001', p1, undefined, p1BarrierCtx)).toBe(true);
       expect(canUserAccessMatter(matterRes.matter!, 'P-000005', p5, undefined, p5BarrierCtx)).toBe(false);

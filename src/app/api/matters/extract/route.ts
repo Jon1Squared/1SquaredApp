@@ -14,7 +14,7 @@ import {
   type IntakeSourceDocument,
   type MatterAiExtractionResult,
 } from '@/domain/matterAiExtract';
-import { AuthorisationError } from '@/domain/rbac';
+import { AuthorisationError, evaluateTargetBarrierAccess } from '@platform/core';
 import {
   vid,
   type ChoiceValue,
@@ -27,10 +27,12 @@ import {
   getActiveTenantConfiguration,
   getCatalogueRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getIntakeQuoteRepository,
   getPartyRepository,
 } from '@/platform/tenantRuntime';
 import { guardedRoute } from '@/server/authorize';
+import { sanitizePartyDuplicateRefsForViewer } from '@/server/informationBarrierServices';
 import { hasPersonPermission } from '@/server/rbacRuntime';
 import { emitTenantTelemetryEvent } from '@/server/telemetry';
 import {
@@ -2314,13 +2316,31 @@ export const POST = guardedRoute(
       for (const p of [...staffPeople, ...candidateMatches.people]) {
         if (!candidatePeopleMap.has(p.id)) candidatePeopleMap.set(p.id, p);
       }
+      const extractBarrierCtx =
+        await getInformationBarrierRepository().listBarrierContextForTargets(
+          tenantContext,
+          byId,
+          {
+            personIds: Array.from(candidatePeopleMap.keys()),
+            organisationIds: candidateMatches.organisations.map((o) => o.id),
+          },
+        );
       const visiblePeople = Array.from(candidatePeopleMap.values()).filter(
         (p) =>
           !p.mergedIntoId &&
-          !(p.createdFromEnquiryId && hiddenEnquiryIds.has(p.createdFromEnquiryId)),
+          !(p.createdFromEnquiryId && hiddenEnquiryIds.has(p.createdFromEnquiryId)) &&
+          evaluateTargetBarrierAccess(extractBarrierCtx, 'person', p.id, byId)
+            .allowed,
       );
       const visibleOrganisations = candidateMatches.organisations.filter(
-        (o) => !o.mergedIntoId,
+        (o) =>
+          !o.mergedIntoId &&
+          evaluateTargetBarrierAccess(
+            extractBarrierCtx,
+            'organisation',
+            o.id,
+            byId,
+          ).allowed,
       );
 
       const enriched = enrichExtractionWithCrmMatches(rawExtraction, {
@@ -2505,10 +2525,27 @@ export const POST = guardedRoute(
           matchedOrgIds.has(l.organisationId),
       );
 
+      const [safeOrganisations, safePeople] = await Promise.all([
+        sanitizePartyDuplicateRefsForViewer(
+          tenantContext,
+          byId,
+          'organisation',
+          returnedOrganisations,
+          { hasRestrictedMatterAccess: hasRestrictedAccess },
+        ),
+        sanitizePartyDuplicateRefsForViewer(
+          tenantContext,
+          byId,
+          'person',
+          returnedPeople,
+          { hasRestrictedMatterAccess: hasRestrictedAccess },
+        ),
+      ]);
+
       return NextResponse.json({
         extraction: enriched,
-        organisations: returnedOrganisations,
-        people: returnedPeople,
+        organisations: safeOrganisations,
+        people: safePeople,
         links: returnedLinks,
       });
     } catch (err) {

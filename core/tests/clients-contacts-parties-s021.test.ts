@@ -27,10 +27,12 @@ import {
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import {
+  dismissDuplicateAction,
   mergeRecordsAction,
   saveMatterAction,
   savePersonAction,
 } from '@/app/actions';
+import { isActionDenied } from '@/domain/actionResult';
 import {
   filterEmploymentForUser,
   findOpenMattersWherePersonIsParty,
@@ -66,6 +68,7 @@ import { runWithActiveActorSession } from '@/server/rbacRuntime';
 import {
   addNoteToRecord,
   createOrUpdateLink,
+  dismissDuplicateMatch,
   executeMerge,
   getEmployeeDetailsForUser,
   listAuditEntriesForRecord,
@@ -1143,15 +1146,17 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
         expect(
           blockedMatches.some(
             (bm) =>
-              bm.id ===
-              `match-restricted-search-op-1-${redactRecordId(ctx.tenantId, `search-op-1:${staffMatter.id}`)}`,
+              /^match-restricted-search-op-1-[0-9a-f]{32}$/.test(bm.id) &&
+              !bm.id.includes(staffMatter.id) &&
+              bm.id !== `match-restricted-search-op-1-${redactRecordId(ctx.tenantId, `search-op-1:${staffMatter.id}`)}`,
           ),
         ).toBe(true);
         expect(
           blockedMatches.some(
             (bm) =>
-              bm.id ===
-              `match-restricted-search-op-2-${redactRecordId(ctx.tenantId, `search-op-2:${emptyWallMatter.id}`)}`,
+              /^match-restricted-search-op-2-[0-9a-f]{32}$/.test(bm.id) &&
+              !bm.id.includes(emptyWallMatter.id) &&
+              bm.id !== `match-restricted-search-op-2-${redactRecordId(ctx.tenantId, `search-op-2:${emptyWallMatter.id}`)}`,
           ),
         ).toBe(true);
 
@@ -2166,6 +2171,210 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
       setActiveTenantConfigForTesting(null);
       await freshPoolMgr.closeAllPools();
       await getGlobalTenantPostgresPoolManager().closeAllPools();
+    }
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D (#2, #3, #28, #40): Duplicate match redaction R900, link/merge counterpart filtering, merge barrier repointing & Case D staff matter preservation', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const adminCtx = makeTenantCtx('not-a-law-firm', 'P-000001');
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    try {
+      const seed = loadCommittedSeedStore();
+      const orgTemplate = structuredClone(seed.organisations[0]!);
+      const personTemplate = structuredClone(seed.people.find((p) => !p.isEmployee) ?? seed.people[0]!);
+      const matterTemplate = structuredClone(seed.matters.find((m) => !m.isStaffMatter)!);
+
+      const cleanOrgId = 'O-S109B-S021-CLEAN';
+      const walledOrgId = 'O-S109B-S021-WALLED';
+      const cleanPersonId = 'P-S109B-S021-CLEAN';
+      const walledDupPersonId = 'P-S109B-S021-WALLED';
+      const staffMatterId = 'M-S109B-S021-STAFF';
+
+      await partyRepo.putOrganisation(adminCtx, {
+        ...orgTemplate,
+        id: cleanOrgId,
+        legalName: 'S021 Clean Unwalled Org',
+        mergedIntoId: null,
+      });
+      await partyRepo.putOrganisation(adminCtx, {
+        ...orgTemplate,
+        id: walledOrgId,
+        legalName: 'S021 Walled Restricted Org',
+        mergedIntoId: null,
+      });
+      await partyRepo.putPerson(adminCtx, {
+        ...personTemplate,
+        id: cleanPersonId,
+        firstName: 'Visible',
+        surname: 'S021-Clean',
+        isEmployee: false,
+        possibleMatchIds: [walledDupPersonId],
+        mergedIntoId: null,
+      });
+      await partyRepo.putPerson(adminCtx, {
+        ...personTemplate,
+        id: walledDupPersonId,
+        firstName: 'Walled',
+        surname: 'S021-Restricted-Dup',
+        isEmployee: false,
+        possibleMatchIds: [cleanPersonId],
+        mergedIntoId: null,
+      });
+      await partyRepo.putLink(adminCtx, {
+        id: 'LNK-S109B-S021-1',
+        personId: cleanPersonId,
+        organisationId: walledOrgId,
+        jobTitle: 'Advisor',
+        department: 'Strategy',
+        roleWithinOrganisation: 'Consultant',
+        contactRoleIds: [],
+        isPrimaryContact: false,
+        isCurrent: true,
+        startDate: '2026-01-01',
+        endDate: null,
+        contactStatusId: null,
+        createdById: 'P-000001',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-01-01T00:00:00Z',
+      });
+      await partyRepo.putMergeHistory(adminCtx, {
+        id: 'MH-S109B-S021-1',
+        recordType: 'person',
+        survivorId: cleanPersonId,
+        mergedId: walledDupPersonId,
+        mergedLabel: 'Secret Counterparty Label',
+        byId: 'P-000001',
+        at: '2026-01-02T00:00:00Z',
+        fieldsTaken: [],
+      });
+      await matterRepo.putMatter(
+        adminCtx,
+        {
+          ...matterTemplate,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109B-S021-STAFF',
+          title: 'S1-09b S021 HR Staff Matter',
+          clientId: cleanOrgId,
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(adminCtx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09b S021 Wall B1',
+          reason: 'Allow P-000001 and P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledDupPersonId },
+            { targetType: 'organisation', targetId: walledOrgId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09b S021 Wall B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledDupPersonId },
+            { targetType: 'organisation', targetId: walledOrgId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const checkSurface = async (viewerId: string, roles: string[]) => {
+        const vCtx = makeTenantCtx('not-a-law-firm', viewerId, roles);
+        const session = makeActorSession(viewerId, roles);
+        setTestEntraSessionOverride(session.verifiedSession);
+        const [links, merges, dismissRes, mergeRes] = await Promise.all([
+          partyRepo.listLinksForEntities(vCtx, { personIds: [cleanPersonId], viewerId }),
+          partyRepo.listMergeHistoryForEntity(vCtx, cleanPersonId, 'person', { viewerId }),
+          runWithActiveActorSession(session, () =>
+            dismissDuplicateMatch('person', cleanPersonId, walledDupPersonId, viewerId),
+          ),
+          runWithActiveActorSession(session, () =>
+            executeMerge('person', cleanPersonId, walledDupPersonId, viewerId),
+          ),
+        ]);
+        return { links, merges, dismissRes, mergeRes };
+      };
+
+      // Cases A (P-000006), B (P-000003), C (P-000002): links & merge history omit barriered counterparts, dismiss & merge refused
+      for (const [uid, roles] of [
+        ['P-000006', ['fee_earner', 'admin']],
+        ['P-000003', ['risk_compliance']],
+        ['P-000002', ['partner', 'admin']],
+      ] as Array<[string, string[]]>) {
+        const res = await checkSurface(uid, roles);
+        expect(res.links.some((l) => l.organisationId === walledOrgId)).toBe(false);
+        expect(res.merges.some((m) => m.mergedId === walledDupPersonId)).toBe(false);
+        expect(isActionDenied(res.dismissRes)).toBe(true);
+        expect(isActionDenied(res.mergeRes)).toBe(true);
+      }
+
+      // Allowed viewer (P-000001 with managing_partner for barrier:manage) sees counterpart links & merges and can merge with atomic target repointing
+      const allowSession = makeActorSession('P-000001', ['managing_partner', 'partner']);
+      setTestEntraSessionOverride(allowSession.verifiedSession);
+      const allowLinks = await partyRepo.listLinksForEntities(
+        makeTenantCtx('not-a-law-firm', 'P-000001', ['managing_partner', 'partner']),
+        { personIds: [cleanPersonId], viewerId: 'P-000001' },
+      );
+      expect(allowLinks.some((l) => l.organisationId === walledOrgId)).toBe(true);
+      const allowMerges = await partyRepo.listMergeHistoryForEntity(
+        makeTenantCtx('not-a-law-firm', 'P-000001', ['managing_partner', 'partner']),
+        cleanPersonId,
+        'person',
+        { viewerId: 'P-000001' },
+      );
+      expect(allowMerges.some((m) => m.mergedId === walledDupPersonId)).toBe(true);
+
+      const okMerge = await runWithActiveActorSession(allowSession, () =>
+        executeMerge('person', cleanPersonId, walledDupPersonId, 'P-000001', {
+          mfaVerified: true,
+        }),
+      );
+      expect(isActionDenied(okMerge)).toBe(false);
+      // Survivor inherited active barriers from merged person without dropping protection
+      expect(
+        (await partyRepo.getPersonById(adminCtx, cleanPersonId, { viewerId: 'P-000006' })),
+      ).toBeNull();
+      expect(
+        (await partyRepo.getPersonById(adminCtx, cleanPersonId, { viewerId: 'P-000001' })),
+      ).not.toBeNull();
+
+      // Case D: P-000003 sees pure HR staff matter on cleanOrgId
+      expect(
+        await matterRepo.getMatterById(adminCtx, staffMatterId, {
+          viewerId: 'P-000003',
+          hasRestrictedMatterAccess: true,
+        }),
+      ).not.toBeNull();
+      void dismissDuplicateAction;
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      await barrierRepo.clearTenantData(adminCtx).catch(() => undefined);
+      await resetAllDemoData('P-000001', testDataResetContext());
     }
   });
 });

@@ -1399,7 +1399,7 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
         { matterIds: matters.map((m) => m.id) },
       );
       const legacyVis = buildRecordVisibility({ teams }, viewerPerson, {
-        hiddenMatterKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
+        hiddenKeyDateIds: EMPTY_HIDDEN_KEY_DATE_IDS,
         barrierContext,
         teams,
         people: allPeopleOut,
@@ -1432,7 +1432,14 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
         loadScopedConflictSearchGraphForParity(ctxAlpha, signals, viewerId, staffPeople, teams),
       ]);
 
-      const runMatters = (graph: typeof fullGraph) =>
+      type ComparableMatterGraph = Omit<
+        typeof fullGraph,
+        'canViewPerson' | 'canViewOrganisation'
+      > & {
+        canViewPerson?: (p: Person) => boolean;
+        canViewOrganisation?: (o: Organisation) => boolean;
+      };
+      const runMatters = (graph: ComparableMatterGraph) =>
         searchMatterConflicts(
           { parties },
           {
@@ -1444,6 +1451,10 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
             tenantId: tenantAlpha,
             canView: graph.canViewMatter,
             canViewEnquiry: graph.canViewEnquiry,
+            ...(graph.canViewPerson ? { canViewPerson: graph.canViewPerson } : {}),
+            ...(graph.canViewOrganisation
+              ? { canViewOrganisation: graph.canViewOrganisation }
+              : {}),
           },
         );
 
@@ -1627,7 +1638,14 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
           teams,
         ),
       ]);
-      const runEnqArm = (graph: typeof fullEnqGraph) =>
+      type ComparableEnquiryGraph = Omit<
+        typeof fullEnqGraph,
+        'canViewPerson' | 'canViewOrganisation'
+      > & {
+        canViewPerson?: (p: Person) => boolean;
+        canViewOrganisation?: (o: Organisation) => boolean;
+      };
+      const runEnqArm = (graph: ComparableEnquiryGraph) =>
         runEnquiryConflictSearch(
           enqInput,
           graph.people,
@@ -1639,6 +1657,13 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
           graph.links,
           graph.canViewMatter,
           tenantAlpha,
+          {
+            canViewEnquiry: graph.canViewEnquiry,
+            ...(graph.canViewPerson ? { canViewPerson: graph.canViewPerson } : {}),
+            ...(graph.canViewOrganisation
+              ? { canViewOrganisation: graph.canViewOrganisation }
+              : {}),
+          },
         );
       const preEnqHits = runEnqArm(preEnqGraph);
       const fullEnqHits = runEnqArm(fullEnqGraph);

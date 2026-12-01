@@ -339,7 +339,10 @@ describe('Host Document Generation Domain & Server Services', () => {
       isStaffMatter: true,
       restrictedAccessUserIds: ['P-OTHER'],
     };
-    const staffBarrierCovered = [toBarrierTargetKey('matter', 'M-STAFF-1')];
+    const staffBarrierCovered = [
+      toBarrierTargetKey('matter', 'M-STAFF-1'),
+      toBarrierTargetKey('document', staffMatterDoc.id),
+    ];
     expect(
       canActorAccessGeneratedDocument(
         { id: 'P-HYBRID-RISK', tenantId: cfg.tenantId, roles: [] },

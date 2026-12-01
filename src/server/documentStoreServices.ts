@@ -12,6 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   canActorAccessMatterRecord,
+  collectBarrierTargetKeysForRecords,
   DocumentStoreProviderRegistry,
   TenantDocumentStoreRepository,
   applyTemplateAdditionsToOpenMattersJob,
@@ -928,7 +929,7 @@ async function loadMatterByIdForAccessCheck(
   matterId: string,
 ): Promise<Matter | null> {
   return getMatterRepository().getMatterById<Matter>(ctx, matterId, {
-    includeRestricted: true,
+    includeRestricted: true, // Reason: SharePoint permission-sync reconciles barriered matter folder state directly (`canPersonAccessMatter` applied downstream).
   });
 }
 
@@ -1374,9 +1375,11 @@ async function checkMatterAccessForActor(
   const barrierRepo = getInformationBarrierRepository();
   const [activeBarriersMap, barrierContext] = await Promise.all([
     barrierRepo.listActiveBarriersForMatterIds(ctx, [matter.id]),
-    barrierRepo.listBarrierContextForTargets(ctx, user.id, {
-      matterIds: [matter.id],
-    }),
+    barrierRepo.listBarrierContextForTargets(
+      ctx,
+      user.id,
+      collectBarrierTargetKeysForRecords({ matters: [matter] }),
+    ),
   ]);
   const activeBarriers = activeBarriersMap.get(matter.id) ?? [];
   const hasActiveInformationBarrier = activeBarriers.length > 0;
@@ -2133,16 +2136,17 @@ async function buildActorMatterVisibilityPredicate(
     activeSession && activeSession.personId === actor.id
       ? activeSession.tokenRoles
       : undefined;
-  const [matters, barrierContext, rbacConfig] = await Promise.all([
-    preloadedMatters
-      ? Promise.resolve(preloadedMatters)
-      : getMatterRepository().listMattersByIds<Matter>(ctx, uniqueIds, {
-          includeRestricted: true,
-        }),
+  const matters = preloadedMatters
+    ? preloadedMatters
+    : await getMatterRepository().listMattersByIds<Matter>(ctx, uniqueIds, {
+        // Reason: Evaluate record-level matter/client barrier & staff-matter visibility on loaded records.
+        includeRestricted: true,
+      });
+  const [barrierContext, rbacConfig] = await Promise.all([
     getInformationBarrierRepository().listBarrierContextForTargets(
       ctx,
       actor.id,
-      { matterIds: uniqueIds },
+      collectBarrierTargetKeysForRecords({ matters, matterIds: uniqueIds }),
     ),
     loadEffectiveTenantRbacConfig(ctx),
   ]);

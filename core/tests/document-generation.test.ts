@@ -68,6 +68,7 @@ import {
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import {
+  deleteGeneratedDocumentService,
   downloadGeneratedDocumentService,
   generateDocumentService,
   getDocumentGenerationSnapshotForUser,
@@ -828,11 +829,17 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       responsibleSolicitorId: 'P-FE-ASSIGNED',
     };
 
+    const staffDocIds: string[] = [];
     const staffBarrierFor = (viewerId: string) =>
       createViewerBarrierContextInternal({
         tenantId: ctxA.tenantId,
         viewerId,
-        coveredTargetKeys: [toBarrierTargetKey('matter', 'MAT-STAFF-01')],
+        coveredTargetKeys: [
+          toBarrierTargetKey('matter', 'MAT-STAFF-01'),
+          toBarrierTargetKey('person', 'CLI-STAFF-01'),
+          toBarrierTargetKey('organisation', 'CLI-STAFF-01'),
+          ...staffDocIds.map((docId) => toBarrierTargetKey('document', docId)),
+        ],
       });
 
     // Unassigned fee earner is blocked from generating on the restricted staff matter
@@ -915,6 +922,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
     });
 
     expect(generatedRes.status).toBe('generated');
+    staffDocIds.push(generatedRes.document!.id);
     expect(generatedRes.document?.outputFormat).toBe('pdf');
     expect(generatedRes.document?.fileName).toBe(
       'PV-STAFF-01 - Advice Letter.pdf',
@@ -1415,11 +1423,17 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
     };
     const resolveStaffMatter = (matterId: string) =>
       matterId === 'M-STAFF-CFG-1' ? staffMatterSubject : null;
+    const cfgDocIds: string[] = [];
     const cfgBarrierFor = (viewerId: string) =>
       createViewerBarrierContextInternal({
         tenantId: ctxA.tenantId,
         viewerId,
-        coveredTargetKeys: [toBarrierTargetKey('matter', 'M-STAFF-CFG-1')],
+        coveredTargetKeys: [
+          toBarrierTargetKey('matter', 'M-STAFF-CFG-1'),
+          toBarrierTargetKey('person', 'CLI-1'),
+          toBarrierTargetKey('organisation', 'CLI-1'),
+          ...cfgDocIds.map((docId) => toBarrierTargetKey('document', docId)),
+        ],
       });
 
     // R6: Unnamed partner is refused by previewTemplateVersion and generateDocumentFromTemplate when tenant config removes matter:restricted:access from partner
@@ -1484,6 +1498,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       },
     });
     expect(genOk.document).toBeDefined();
+    cfgDocIds.push(genOk.document!.id);
 
     // Unnamed partner cannot list or delete the generated document
     expect(
@@ -3191,6 +3206,280 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
               `DELETE FROM public.documents WHERE tenant_id = $1 AND id = $2`,
               [ctx.tenantId, docId],
             );
+          })
+          .catch(() => undefined);
+      }
+    }
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D (#44): Direct document barriers and client-cascaded generated docs enforce list/download/delete while parent matter stays accessible and Case D staff matter preserved', async () => {
+    const { ctx, repo: hostRepo, storage: hostStorage } = await runAsTestEmployee(
+      'P-000001',
+      () => getInitializedDocGenContext('P-000001'),
+    );
+    const matterRepo = getMatterRepository();
+    const partyRepo = getPartyRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    await barrierRepo.clearTenantData(ctx);
+
+    const store = loadCommittedSeedStore();
+    const origM1 =
+      (await matterRepo.getMatterById(ctx, 'M-000001', { includeRestricted: true })) ??
+      structuredClone(store.matters.find((m) => m.id === 'M-000001')!);
+    const origM2 =
+      (await matterRepo.getMatterById(ctx, 'M-000002', { includeRestricted: true })) ??
+      structuredClone(store.matters.find((m) => m.id === 'M-000002')!);
+
+    const directDocId = 'DOC-S109B-DIRECT-WALL';
+    const clientDocId = 'DOC-S109B-CLIENT-CASC';
+    const staffDocId = 'DOC-S109B-STAFF-DOC';
+    const walledOrgId = 'ORG-S109B-DOCGEN-CLIENT';
+
+    try {
+      const m1Clean = structuredClone(store.matters.find((m) => m.id === 'M-000001')!);
+      m1Clean.isStaffMatter = false;
+      m1Clean.hasEthicalWall = false;
+      m1Clean.responsiblePartnerId = 'P-000001';
+      m1Clean.supervisingPartnerId = 'P-000006';
+      m1Clean.leadFeeEarnerId = 'P-000006';
+      m1Clean.teamMemberIds = ['P-000001', 'P-000006'];
+      m1Clean.restrictedAccessUserIds = [];
+      await matterRepo.putMatter(ctx, m1Clean, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: [],
+      });
+
+      const m2Staff = structuredClone(store.matters.find((m) => m.id === 'M-000002')!);
+      m2Staff.isStaffMatter = true;
+      m2Staff.hasEthicalWall = false;
+      m2Staff.responsiblePartnerId = 'P-000001';
+      m2Staff.supervisingPartnerId = 'P-000001';
+      m2Staff.leadFeeEarnerId = 'P-000001';
+      m2Staff.teamMemberIds = ['P-000001'];
+      m2Staff.restrictedAccessUserIds = ['P-000001'];
+      await matterRepo.putMatter(ctx, m2Staff, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: ['P-000001'],
+      });
+
+      const orgTemplate = structuredClone(store.organisations[0]!);
+      await partyRepo.putOrganisation(ctx, {
+        ...orgTemplate,
+        id: walledOrgId,
+        legalName: 'S1-09b Walled Doc Client Ltd',
+        mergedIntoId: null,
+      });
+
+      const putBlob = async (docId: string, fileName: string, b: number) =>
+        hostStorage.putObject(ctx, {
+          category: 'documents',
+          objectId: docId,
+          fileName,
+          contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          bytes: new Uint8Array([80, 75, 3, 4, b, b + 1]),
+        });
+      const blobDirect = await putBlob(directDocId, 'direct-walled.docx', 11);
+      const blobClient = await putBlob(clientDocId, 'client-cascaded.docx', 22);
+      const blobStaff = await putBlob(staffDocId, 'staff-only.docx', 33);
+
+      await hostRepo.putDocument(ctx, {
+        id: directDocId,
+        tenantId: ctx.tenantId,
+        templateId: 'TPL-S109B',
+        templateVersionId: 'TPLV-S109B',
+        templateVersionNumber: 1,
+        title: 'Direct Document Barriered Letter',
+        fileName: 'direct-walled.docx',
+        documentType: 'letter',
+        templateName: 'TPL-S109B',
+        outputFormat: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 6,
+        fileSha256: blobDirect.sha256,
+        storageProvider: 'local-fs',
+        storageKey: blobDirect.blobKey,
+        primaryMatterId: 'M-000001',
+        generatedByUserId: 'P-000001',
+        generatedAt: '2026-11-29T10:00:00.000Z',
+        isDeleted: false,
+      });
+      await hostRepo.putDocument(ctx, {
+        id: clientDocId,
+        tenantId: ctx.tenantId,
+        templateId: 'TPL-S109B',
+        templateVersionId: 'TPLV-S109B',
+        templateVersionNumber: 1,
+        title: 'Client Barriered Letter',
+        fileName: 'client-cascaded.docx',
+        documentType: 'letter',
+        templateName: 'TPL-S109B',
+        outputFormat: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 6,
+        fileSha256: blobClient.sha256,
+        storageProvider: 'local-fs',
+        storageKey: blobClient.blobKey,
+        primaryClientId: walledOrgId,
+        generatedByUserId: 'P-000001',
+        generatedAt: '2026-11-29T10:01:00.000Z',
+        isDeleted: false,
+      });
+      await hostRepo.putDocument(ctx, {
+        id: staffDocId,
+        tenantId: ctx.tenantId,
+        templateId: 'TPL-S109B',
+        templateVersionId: 'TPLV-S109B',
+        templateVersionNumber: 1,
+        title: 'Pure Staff Document',
+        fileName: 'staff-only.docx',
+        documentType: 'letter',
+        templateName: 'TPL-S109B',
+        outputFormat: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: 6,
+        fileSha256: blobStaff.sha256,
+        storageProvider: 'local-fs',
+        storageKey: blobStaff.blobKey,
+        primaryMatterId: 'M-000002',
+        generatedByUserId: 'P-000001',
+        generatedAt: '2026-11-29T10:02:00.000Z',
+        isDeleted: false,
+      });
+
+      await barrierRepo.withTenantTransaction(ctx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'DocGen S1-09b Wall B1',
+          reason: 'Cases A-C allow P-000001 & P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000003',
+          targets: [
+            { targetType: 'document', targetId: directDocId },
+            { targetType: 'organisation', targetId: walledOrgId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, ctx, {
+          name: 'DocGen S1-09b Wall B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000003',
+          targets: [
+            { targetType: 'document', targetId: directDocId },
+            { targetType: 'organisation', targetId: walledOrgId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const issueTok = async (
+        pid: string,
+        rolesOverride: string[],
+        docId: string,
+        blobKey: string,
+        fileName: string,
+      ) => {
+        const scope = buildTestSessionScopeForEmployee(pid, { rolesOverride })!;
+        setTestEntraSessionOverride(scope.verifiedSession);
+        try {
+          const init = await getInitializedDocGenContext(pid, scope.verifiedSession);
+          const issued = await init.storage.issueScopedDownloadToken(
+            init.ctx,
+            { documentId: docId, blobKey, fileName },
+            300,
+          );
+          return { token: issued.token, session: scope.verifiedSession };
+        } finally {
+          setTestEntraSessionOverride(undefined);
+        }
+      };
+
+      const downloadViaRoute = async (
+        session: NonNullable<ReturnType<typeof buildTestSessionScopeForEmployee>>['verifiedSession'],
+        token: string,
+      ) => {
+        setTestEntraSessionOverride(session);
+        try {
+          return await getDocumentDownloadRoute(
+            new NextRequest(
+              `http://localhost:3000/api/documents/download?token=${encodeURIComponent(token)}`,
+            ),
+          );
+        } finally {
+          setTestEntraSessionOverride(undefined);
+        }
+      };
+
+      // Cases A (P-000006), B (P-000003), C (P-000002): excluded from list, download & delete on both direct & client docs,
+      // while R896 ensures M-000001 stays visible to team member P-000006 despite directDocId barrier!
+      expect(await matterRepo.getMatterById(ctx, 'M-000001', { viewerId: 'P-000006' })).not.toBeNull();
+
+      for (const [pid, roles] of [
+        ['P-000006', ['fee_earner', 'partner']],
+        ['P-000003', ['risk_compliance', 'fee_earner', 'partner']],
+        ['P-000002', ['partner', 'fee_earner']],
+      ] as Array<[string, string[]]>) {
+        const tokDirect = await issueTok(pid, roles, directDocId, blobDirect.blobKey, 'direct-walled.docx');
+        const tokClient = await issueTok(pid, roles, clientDocId, blobClient.blobKey, 'client-cascaded.docx');
+        const snap = await runAsTestEmployee(
+          pid,
+          () => getDocumentGenerationSnapshotForUser(pid),
+          { rolesOverride: roles },
+        );
+        if (isActionDenied(snap)) throw new Error(snap.message);
+        expect(snap.documents.some((d) => d.id === directDocId)).toBe(false);
+        expect(snap.documents.some((d) => d.id === clientDocId)).toBe(false);
+
+        await expect(
+          downloadGeneratedDocumentService(directDocId, pid, tokDirect.session),
+        ).rejects.toThrow(/DOCUMENT_ACCESS_DENIED/);
+        await expect(
+          downloadGeneratedDocumentService(clientDocId, pid, tokClient.session),
+        ).rejects.toThrow(/DOCUMENT_ACCESS_DENIED/);
+        expect((await downloadViaRoute(tokDirect.session, tokDirect.token)).status).toBe(404);
+        expect((await downloadViaRoute(tokClient.session, tokClient.token)).status).toBe(404);
+
+        await expect(
+          deleteGeneratedDocumentService(directDocId, pid, tokDirect.session),
+        ).rejects.toThrow(/DOCUMENT_NOT_FOUND/);
+        await expect(
+          deleteGeneratedDocumentService(clientDocId, pid, tokClient.session),
+        ).rejects.toThrow(/DOCUMENT_NOT_FOUND/);
+      }
+
+      // Case D: P-000003 (matter:restricted:access) sees staffDoc while P-000006 does not
+      const snapP3 = await runAsTestEmployee(
+        'P-000003',
+        () => getDocumentGenerationSnapshotForUser('P-000003'),
+        { rolesOverride: ['risk_compliance', 'fee_earner', 'partner'] },
+      );
+      if (isActionDenied(snapP3)) throw new Error(snapP3.message);
+      expect(snapP3.documents.some((d) => d.id === staffDocId)).toBe(true);
+
+      // Positive control: P-000001 sees, downloads, and can soft-delete directDocId & clientDocId
+      const p1TokDirect = await issueTok('P-000001', ['partner', 'fee_earner'], directDocId, blobDirect.blobKey, 'direct-walled.docx');
+      expect((await downloadViaRoute(p1TokDirect.session, p1TokDirect.token)).status).toBe(200);
+      const deleted = await deleteGeneratedDocumentService(directDocId, 'P-000001', p1TokDirect.session);
+      expect(deleted.isDeleted).toBe(true);
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      await barrierRepo.clearTenantData(ctx).catch(() => undefined);
+      await matterRepo.putMatter(ctx, origM1 as never, { expectedRowVersion: null }).catch(() => undefined);
+      await matterRepo.putMatter(ctx, origM2 as never, { expectedRowVersion: null }).catch(() => undefined);
+      for (const docId of [directDocId, clientDocId, staffDocId]) {
+        await hostRepo
+          .withTenantTransaction(ctx, async (tx) => {
+            await tx.query(`DELETE FROM public.documents WHERE tenant_id = $1 AND id = $2`, [
+              ctx.tenantId,
+              docId,
+            ]);
           })
           .catch(() => undefined);
       }

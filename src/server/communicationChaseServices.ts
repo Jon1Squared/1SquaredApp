@@ -32,6 +32,7 @@ import {
   type RbacConfiguration,
 } from './rbacRuntime';
 import {
+  collectBarrierTargetKeysForRecords,
   formatMinorUnitsGbp,
   poundsToMinorUnits,
   resolveChasingConfiguration,
@@ -564,10 +565,17 @@ const ENGAGEMENT_LETTER_CHASE_ADAPTER: CommunicationChaseAdapter<Matter> = {
         ctx,
         [matter.id],
       );
+    const chaseTargetKeys = collectBarrierTargetKeysForRecords({
+      matters: [matter],
+    });
     const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
       ctx.tenantId,
       activeBarriersMap,
-      [matter.id],
+      chaseTargetKeys.matterIds,
+      {
+        personIds: chaseTargetKeys.personIds,
+        organisationIds: chaseTargetKeys.organisationIds,
+      },
     );
     return {
       orderedPersonIds,
@@ -973,16 +981,30 @@ const MONEY_ON_ACCOUNT_CHASE_ADAPTER: CommunicationChaseAdapter<MoneyOnAccountCh
         ctx,
         [matter.id],
       );
+    const chaseTargetKeys = collectBarrierTargetKeysForRecords({
+      matters: [matter],
+    });
     const buildCandidateBarrierContext = buildPerPersonBarrierContextLookup(
       ctx.tenantId,
       activeBarriersMap,
-      [matter.id],
+      chaseTargetKeys.matterIds,
+      {
+        personIds: chaseTargetKeys.personIds,
+        organisationIds: chaseTargetKeys.organisationIds,
+      },
     );
-
-    return {
-      orderedPersonIds,
-      canPersonAccessSubject: (candidate) =>
-        canPersonAccessMatter(
+    const intakeRepo = getIntakeQuoteRepository();
+    const eligibleCandidateIds = new Set<string>();
+    const checkedIds = new Set<string>();
+    for (const candidateId of orderedPersonIds) {
+      if (checkedIds.has(candidateId)) continue;
+      checkedIds.add(candidateId);
+      const candidate = people.find((p) => p.id === candidateId);
+      if (!candidate || candidate.mergedIntoId || !candidate.isEmployee) {
+        continue;
+      }
+      if (
+        !canPersonAccessMatter(
           matter,
           candidate.id,
           candidate,
@@ -992,7 +1014,35 @@ const MONEY_ON_ACCOUNT_CHASE_ADAPTER: CommunicationChaseAdapter<MoneyOnAccountCh
             config: { rbac: rbacConfig },
           },
           buildCandidateBarrierContext(candidate.id),
-        ),
+        )
+      ) {
+        continue;
+      }
+      if (request.quoteId) {
+        const hasRestrictedMatterAccess = hasPersonPermission(
+          candidate,
+          'matter:restricted:access',
+          {
+            allPeople: people,
+            teams,
+            config: { rbac: rbacConfig },
+          },
+        );
+        const quoteHidden = await intakeRepo.isQuoteHiddenFromViewerInTx(
+          tx,
+          ctx,
+          request.quoteId,
+          candidate.id,
+          { hasRestrictedMatterAccess },
+        );
+        if (quoteHidden) continue;
+      }
+      eligibleCandidateIds.add(candidate.id);
+    }
+
+    return {
+      orderedPersonIds,
+      canPersonAccessSubject: (candidate) => eligibleCandidateIds.has(candidate.id),
       taskTitle: `Follow up outstanding payment on account: ${request.paymentReference} (${matter.matterNumber || matter.id})`,
       taskDescription: `Payment on account ${request.paymentReference} (${formatMinorUnitsGbp(outstandingPence)} remaining) remains unpaid after ${rule.escalateTaskDays} days. Please contact the client to follow up.`,
       failureTaskTitle: `Follow up failed money on account chase: ${request.paymentReference}`,

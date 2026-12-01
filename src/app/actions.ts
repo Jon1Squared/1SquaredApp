@@ -14,6 +14,7 @@ import {
   type GlobalSearchResponse,
   type IdentityVerificationOutcome,
   type InformationBarrierStatus,
+  type InformationBarrierTargetType,
   type IntakeEvidenceArtifactRef,
   type MatterNumberingConfig,
   type MoneyOnAccountConfiguration,
@@ -230,6 +231,8 @@ import {
   getInformationBarrierDetailForActor,
   liftInformationBarrierRecord,
   listInformationBarriersForActor,
+  previewClientBarrierImpactRecord,
+  searchBarrierTargetsRecord,
   updateInformationBarrierRecord,
   type CreateInformationBarrierInput,
   type LiftInformationBarrierInput,
@@ -547,8 +550,10 @@ export async function dismissDuplicateAction(recordType: RecordType, recordId: s
 }
 
 export async function mergeRecordsAction(recordType: RecordType, survivorId: string, mergedId: string) {
-  return guardedAction('mergeRecordsAction', async ({ personId: byId }) => {
-    const hist = await executeMerge(recordType, survivorId, mergedId, byId);
+  return guardedAction('mergeRecordsAction', async ({ personId: byId, mfaVerified }) => {
+    const hist = await executeMerge(recordType, survivorId, mergedId, byId, {
+      mfaVerified,
+    });
 
     revalidateAll();
     return hist;
@@ -2694,6 +2699,32 @@ export async function liftInformationBarrierAction(
     });
     revalidateAll();
     return res;
+  });
+}
+
+export async function previewClientBarrierImpactAction(input: {
+  readonly targetType: 'person' | 'organisation';
+  readonly targetIds: readonly string[];
+  readonly excludeDenyPersonIds?: readonly string[];
+}) {
+  return guardedAction('previewClientBarrierImpactAction', async (actor) => {
+    return previewClientBarrierImpactRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
+  });
+}
+
+export async function searchBarrierTargetsAction(input: {
+  readonly targetType: InformationBarrierTargetType;
+  readonly query: string;
+  readonly limit?: number;
+}) {
+  return guardedAction('searchBarrierTargetsAction', async (actor) => {
+    return searchBarrierTargetsRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+      mfaVerified: actor.mfaVerified,
+    });
   });
 }
 

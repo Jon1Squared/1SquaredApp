@@ -84,6 +84,8 @@ import {
   getActiveActorSession,
   hasPersonPermission,
 } from './rbacRuntime';
+import { hydrateViewerBarrierContextForRecords } from './informationBarrierServices';
+import { loadStaffPeople } from './serviceSupport';
 import type {
   ChoiceList,
   ChoiceValue,
@@ -102,7 +104,7 @@ import {
   resolveVerifiedTenantConfiguration,
   getCatalogueRepository,
   getHrAndRbacRepository,
-  getInformationBarrierRepository,
+  getIntakeQuoteRepository,
   getMatterRepository,
   getPartyRepository,
   isNonLiveDemoEnvironment,
@@ -1033,6 +1035,74 @@ export async function getDocumentGenerationSnapshotForUser(
           .map((l) => l.entityId),
       ]),
     );
+    const docIds = allDocs.map((d) => d.id);
+    const untypedDocClientIds = Array.from(
+      new Set(
+        allDocs
+          .flatMap((d) => [d.primaryClientId, d.recipientPartyId])
+          .map((id) => id?.trim())
+          .filter(Boolean) as string[],
+      ),
+    );
+    const personIdsForBarrier = Array.from(
+      new Set([
+        ...untypedDocClientIds,
+        ...allLinks
+          .filter((l) => l.entityType === 'person')
+          .map((l) => l.entityId),
+      ]),
+    );
+    const organisationIdsForBarrier = Array.from(
+      new Set([
+        ...untypedDocClientIds,
+        ...allLinks
+          .filter((l) => l.entityType === 'organisation')
+          .map((l) => l.entityId),
+      ]),
+    );
+    const referencedEnquiryIds = Array.from(
+      new Set([
+        ...allDocs
+          .map((d) => d.primaryEnquiryId)
+          .filter((id): id is string => Boolean(id)),
+        ...allLinks
+          .filter((l) => l.entityType === 'enquiry')
+          .map((l) => l.entityId),
+      ]),
+    );
+    const accessibleEnquiryIds = new Set<string>();
+    if (referencedEnquiryIds.length > 0) {
+      const [staffPeople, teams] = await Promise.all([
+        loadStaffPeople(ctx),
+        getHrAndRbacRepository().listAllTeams<Team>(ctx),
+      ]);
+      const hasRestrictedMatterAccess = hasPersonPermission(
+        user,
+        'matter:restricted:access',
+        {
+          allPeople: staffPeople,
+          teams,
+          tokenRoles: ctx.actorRoles,
+          tokenRolesActorId: actor.id,
+          config,
+        },
+      );
+      const intakeQuoteRepo = getIntakeQuoteRepository();
+      const trimmedEnquiryIds = Array.from(
+        new Set(referencedEnquiryIds.map((enqId) => enqId.trim()).filter(Boolean)),
+      );
+      const hiddenEnquiryIdSet = new Set(
+        await intakeQuoteRepo.listHiddenEnquiryIds(ctx, actor.id, {
+          ids: trimmedEnquiryIds,
+          hasRestrictedMatterAccess,
+        }),
+      );
+      for (const cleanEnqId of trimmedEnquiryIds) {
+        if (!hiddenEnquiryIdSet.has(cleanEnqId)) {
+          accessibleEnquiryIds.add(cleanEnqId);
+        }
+      }
+    }
     const referencedMatters =
       referencedMatterIds.length > 0
         ? await getMatterRepository().listMattersByIds<Matter>(
@@ -1045,11 +1115,15 @@ export async function getDocumentGenerationSnapshotForUser(
       referencedMatters.map((m) => [m.id, toMatterAccessSubject(m)!]),
     );
     const snapshotBarrierContext: ViewerBarrierContext =
-      await getInformationBarrierRepository().listBarrierContextForTargets(
-        ctx,
-        actor.id,
-        { matterIds: referencedMatterIds },
-      );
+      await hydrateViewerBarrierContextForRecords(ctx, actor.id, {
+        matters: referencedMatters,
+        documents: allDocs,
+        documentLinks: allLinks,
+        matterIds: referencedMatterIds,
+        personIds: personIdsForBarrier,
+        organisationIds: organisationIdsForBarrier,
+        documentIds: docIds,
+      });
 
     const linksByDocId = new Map<string, DocumentLinkRecord[]>();
     for (const link of allLinks) {
@@ -1063,7 +1137,12 @@ export async function getDocumentGenerationSnapshotForUser(
 
     accessibleDocs = allDocs.filter((doc) => {
       const linkedMatters = [];
+      const linkedClients: Array<{
+        entityType: 'person' | 'organisation';
+        entityId: string;
+      }> = [];
       let missingReferencedMatter = false;
+      let missingReferencedEnquiry = false;
       if (doc.primaryMatterId) {
         const m = mattersById.get(doc.primaryMatterId);
         if (!m) {
@@ -1071,6 +1150,12 @@ export async function getDocumentGenerationSnapshotForUser(
         } else {
           linkedMatters.push(m);
         }
+      }
+      if (
+        doc.primaryEnquiryId &&
+        !accessibleEnquiryIds.has(doc.primaryEnquiryId)
+      ) {
+        missingReferencedEnquiry = true;
       }
       for (const l of linksByDocId.get(doc.id) ?? []) {
         if (l.entityType === 'matter') {
@@ -1080,9 +1165,21 @@ export async function getDocumentGenerationSnapshotForUser(
           } else if (!linkedMatters.some((x) => x.id === m.id)) {
             linkedMatters.push(m);
           }
+        } else if (l.entityType === 'enquiry') {
+          if (!accessibleEnquiryIds.has(l.entityId)) {
+            missingReferencedEnquiry = true;
+          }
+        } else if (
+          l.entityType === 'person' ||
+          l.entityType === 'organisation'
+        ) {
+          linkedClients.push({
+            entityType: l.entityType,
+            entityId: l.entityId,
+          });
         }
       }
-      if (missingReferencedMatter) {
+      if (missingReferencedMatter || missingReferencedEnquiry) {
         return false;
       }
       return canActorAccessGeneratedDocument(
@@ -1091,6 +1188,7 @@ export async function getDocumentGenerationSnapshotForUser(
         linkedMatters,
         config,
         snapshotBarrierContext,
+        { linkedClients },
       );
     });
 
@@ -1546,12 +1644,21 @@ export async function previewTemplateService(
   const pdfConverter = selectDocumentPdfConverter(config, {
     converterUrl: process.env.DOC_CONVERTER_URL,
   });
-  const previewBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      ctx,
-      user.id,
-      { matterIds: matters.map((m) => m.id) },
-    );
+  const previewPersonIds = [input.personId, input.recipientPartyId].filter(
+    (id): id is string => typeof id === 'string' && id.trim().length > 0,
+  );
+  const previewOrgIds = input.organisationId?.trim()
+    ? [input.organisationId.trim()]
+    : [];
+  const previewBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    user.id,
+    {
+      matters,
+      personIds: previewPersonIds,
+      organisationIds: previewOrgIds,
+    },
+  );
 
   const accessibleMatters = matters.filter((m) =>
     canPersonAccessMatter(
@@ -1616,6 +1723,12 @@ export async function previewTemplateService(
     resolutionContext,
     barrierContext: previewBarrierContext,
     matterAccessSubject: matter ? toMatterAccessSubject(matter) : null,
+    clientTarget:
+      input.organisationId?.trim()
+        ? { targetType: 'organisation', targetId: input.organisationId.trim() }
+        : input.personId?.trim()
+          ? { targetType: 'person', targetId: input.personId.trim() }
+          : null,
     outputFormat: input.outputFormat,
   });
 
@@ -1728,12 +1841,43 @@ export async function generateDocumentService(
     },
   });
 
-  const generateBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      ctx,
-      user.id,
-      { matterIds: matter ? [matter.id] : [] },
-    );
+  const genPersonIds = Array.from(
+    new Set(
+      [
+        primaryClientEntityType === 'person' ? primaryClientId : null,
+        input.personId,
+        input.recipientPartyId,
+      ].filter((x): x is string => typeof x === 'string' && x.trim().length > 0),
+    ),
+  );
+  const genOrgIds = Array.from(
+    new Set(
+      [
+        primaryClientEntityType === 'organisation' ? primaryClientId : null,
+        input.organisationId,
+        input.recipientPartyId && input.recipientPartyEntityType === 'organisation'
+          ? input.recipientPartyId
+          : null,
+      ].filter((x): x is string => typeof x === 'string' && x.trim().length > 0),
+    ),
+  );
+  const generateBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    user.id,
+    {
+      matters: matter ? [matter] : [],
+      personIds: [
+        ...genPersonIds,
+        ...(input.recipientPartyId?.trim() ? [input.recipientPartyId.trim()] : []),
+        ...(primaryClientId?.trim() ? [primaryClientId.trim()] : []),
+      ],
+      organisationIds: [
+        ...genOrgIds,
+        ...(input.recipientPartyId?.trim() ? [input.recipientPartyId.trim()] : []),
+        ...(primaryClientId?.trim() ? [primaryClientId.trim()] : []),
+      ],
+    },
+  );
 
   let res;
   try {
@@ -1862,7 +2006,9 @@ export async function downloadGeneratedDocumentService(
     await getInitializedDocGenContext(userId, session);
   const actor = buildDocumentActorFromPerson(user, ctx);
 
-  const doc = await repo.getDocumentById(ctx, documentId);
+  const doc = await repo.getDocumentById(ctx, documentId, {
+    includeRestricted: true, // Reason: doc download/context access evaluator inspects `doc.primaryMatterId` and links before enforcing barrier checks.
+  });
   if (!doc || doc.isDeleted) {
     throw new Error('DOCUMENT_NOT_FOUND: Document not found.');
   }
@@ -1874,6 +2020,39 @@ export async function downloadGeneratedDocumentService(
       ...docLinks
         .filter((link) => link.entityType === 'matter')
         .map((link) => link.entityId),
+    ]),
+  );
+  const untypedDocClientIds = Array.from(
+    new Set(
+      [doc.primaryClientId, doc.recipientPartyId]
+        .map((x) => x?.trim())
+        .filter(Boolean) as string[],
+    ),
+  );
+  const linkedClients = docLinks
+    .filter(
+      (link): link is DocumentLinkRecord & {
+        entityType: 'person' | 'organisation';
+      } => link.entityType === 'person' || link.entityType === 'organisation',
+    )
+    .map((link) => ({
+      entityType: link.entityType,
+      entityId: link.entityId,
+    }));
+  const personIdsForBarrier = Array.from(
+    new Set([
+      ...untypedDocClientIds,
+      ...linkedClients
+        .filter((c) => c.entityType === 'person')
+        .map((c) => c.entityId),
+    ]),
+  );
+  const organisationIdsForBarrier = Array.from(
+    new Set([
+      ...untypedDocClientIds,
+      ...linkedClients
+        .filter((c) => c.entityType === 'organisation')
+        .map((c) => c.entityId),
     ]),
   );
   const referencedMatters =
@@ -1905,12 +2084,48 @@ export async function downloadGeneratedDocumentService(
     }
   }
 
-  const downloadBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
+  const downloadBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    actor.id,
+    {
+      matters: referencedMatters,
+      documents: [doc],
+      documentLinks: docLinks,
+      matterIds: linkedMatterIds,
+      documentIds: [doc.id],
+      personIds: personIdsForBarrier,
+      organisationIds: organisationIdsForBarrier,
+    },
+  );
+
+  const referencedEnquiryIds = Array.from(
+    new Set([
+      ...(doc.primaryEnquiryId ? [doc.primaryEnquiryId] : []),
+      ...docLinks
+        .filter((link) => link.entityType === 'enquiry')
+        .map((link) => link.entityId),
+    ]),
+  );
+  if (referencedEnquiryIds.length > 0) {
+    const hasRestrictedMatterAccess = await hasPersonPermission(
+      user,
+      'matter:restricted:access',
+    );
+    const intakeQuoteRepo = getIntakeQuoteRepository();
+    const hiddenEnquiryIds = await intakeQuoteRepo.listHiddenEnquiryIds(
       ctx,
       actor.id,
-      { matterIds: linkedMatterIds },
+      {
+        ids: referencedEnquiryIds,
+        hasRestrictedMatterAccess,
+      },
     );
+    if (hiddenEnquiryIds.length > 0) {
+      throw new Error(
+        'DOCUMENT_ACCESS_DENIED: You do not have permission to view or download this document.',
+      );
+    }
+  }
 
   if (
     !canActorAccessGeneratedDocument(
@@ -1919,6 +2134,7 @@ export async function downloadGeneratedDocumentService(
       linkedMatters,
       config,
       downloadBarrierContext,
+      { linkedClients },
     )
   ) {
     throw new Error(
@@ -1972,12 +2188,42 @@ export async function deleteGeneratedDocumentService(
           { includeRestricted: true },
         )
       : [];
-  const deleteBarrierContext =
-    await getInformationBarrierRepository().listBarrierContextForTargets(
-      ctx,
-      actor.id,
-      { matterIds: referencedMatterIds },
-    );
+  const untypedDelClients = Array.from(
+    new Set(
+      [existingDoc?.primaryClientId, existingDoc?.recipientPartyId]
+        .map((x) => x?.trim())
+        .filter(Boolean) as string[],
+    ),
+  );
+  const delPersonIds = Array.from(
+    new Set([
+      ...untypedDelClients,
+      ...existingLinks
+        .filter((l) => l.entityType === 'person')
+        .map((l) => l.entityId),
+    ]),
+  );
+  const delOrgIds = Array.from(
+    new Set([
+      ...untypedDelClients,
+      ...existingLinks
+        .filter((l) => l.entityType === 'organisation')
+        .map((l) => l.entityId),
+    ]),
+  );
+  const deleteBarrierContext = await hydrateViewerBarrierContextForRecords(
+    ctx,
+    actor.id,
+    {
+      matters: referencedMatters,
+      documents: existingDoc ? [existingDoc] : [],
+      documentLinks: existingLinks,
+      matterIds: referencedMatterIds,
+      documentIds: [documentId],
+      personIds: delPersonIds,
+      organisationIds: delOrgIds,
+    },
+  );
 
   return repo.withTenantTransaction(ctx, async () => {
     const deleted = await deleteGeneratedDocument({

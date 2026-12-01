@@ -95,6 +95,7 @@ interface Props {
   audit: AuditEntry[];
   merges: MergeHistory[];
   duplicateCandidates: Organisation[];
+  restrictedDuplicateWarning?: string | null;
   mergedFromId?: string | null;
   initialTab?: string;
   cddSummary?: ClientCddSummary;
@@ -293,6 +294,7 @@ export function OrganisationProfileClient({
   audit,
   merges,
   duplicateCandidates,
+  restrictedDuplicateWarning,
   mergedFromId,
   initialTab,
   cddSummary,
@@ -547,11 +549,12 @@ export function OrganisationProfileClient({
         </div>
       ) : null}
 
-      {isPossibleDuplicate ? (
+      {isPossibleDuplicate || Boolean(restrictedDuplicateWarning) ? (
         <PossibleDuplicateBanner
           record={organisation}
           candidates={duplicateCandidates}
           allSameType={allOrganisations}
+          restrictedDuplicateWarning={restrictedDuplicateWarning}
         />
       ) : null}
 

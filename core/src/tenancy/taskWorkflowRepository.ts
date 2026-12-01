@@ -28,14 +28,18 @@ import {
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
 import {
+  buildDocumentVisibleSql,
   buildEnquiryDraftOnlySqlPredicate,
   buildEnquiryVisibleSqlPredicate,
   buildLinkedKeyDateInaccessibleSql,
   buildMatterHiddenFromViewerSql,
+  buildOrganisationVisibleSql,
+  buildPersonVisibleSql,
   buildQuoteDraftOnlySqlPredicate,
   buildQuoteVisibleSqlPredicate,
   buildRegisterRecordVisibleSqlPredicate,
   buildSignOffVisibleSqlPredicate,
+  buildTargetBarrierHiddenSql,
   buildTaskVisibleSqlPredicate,
 } from './visibilitySql';
 import { TenantRegisterRepository } from './registerRepository';
@@ -1645,6 +1649,15 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
                    AND r.id = n.record_id
                    AND NOT ${buildRegisterRecordVisibleSqlPredicate(2, 4, 'r')}
                )
+               AND NOT EXISTS (
+                 SELECT 1 FROM public.documents nd
+                 WHERE nd.tenant_id = n.tenant_id
+                   AND nd.id = n.record_id
+                   AND NOT ${buildDocumentVisibleSql('nd', 2, 4)}
+               )
+               AND NOT ${buildTargetBarrierHiddenSql('person', 'n.record_id', 2, 'n.tenant_id')}
+               AND NOT ${buildTargetBarrierHiddenSql('organisation', 'n.record_id', 2, 'n.tenant_id')}
+               AND NOT ${buildTargetBarrierHiddenSql('document', 'n.record_id', 2, 'n.tenant_id')}
              ORDER BY n.created_at DESC, n.id ASC${hasLimit ? ' LIMIT $5' : ''}`,
             hasLimit
               ? [ctx.tenantId, viewerId, userId, hasRestrictedMatterAccess, limitValue]
@@ -2381,7 +2394,31 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
          UNION ALL
          SELECT t.id FROM tasks t
          WHERE t.tenant_id = $1 AND t.id = ANY($3::text[])
-           AND NOT ${buildTaskVisibleSqlPredicate(2, 4, 't')}`,
+           AND NOT ${buildTaskVisibleSqlPredicate(2, 4, 't')}
+         UNION ALL
+         SELECT kd.id FROM public.key_dates kd
+         LEFT JOIN public.matters kdm
+           ON kdm.tenant_id = kd.tenant_id AND kdm.id = kd.matter_id
+         LEFT JOIN public.enquiries kde
+           ON kde.tenant_id = kd.tenant_id AND kde.id = kd.enquiry_id
+         WHERE kd.tenant_id = $1 AND kd.id = ANY($3::text[])
+           AND ${buildLinkedKeyDateInaccessibleSql('kd', 'kdm', 'kde', 2, 4)}
+         UNION ALL
+         SELECT p.id FROM public.people p
+         WHERE p.tenant_id = $1 AND p.id = ANY($3::text[])
+           AND NOT ${buildPersonVisibleSql('p', 2)}
+         UNION ALL
+         SELECT o.id FROM public.organisations o
+         WHERE o.tenant_id = $1 AND o.id = ANY($3::text[])
+           AND NOT ${buildOrganisationVisibleSql('o', 2)}
+         UNION ALL
+         SELECT d.id FROM public.documents d
+         WHERE d.tenant_id = $1 AND d.id = ANY($3::text[])
+           AND NOT ${buildDocumentVisibleSql('d', 2, 4)}
+         UNION ALL
+         SELECT r.id FROM public.register_records r
+         WHERE r.tenant_id = $1 AND r.id = ANY($3::text[])
+           AND NOT ${buildRegisterRecordVisibleSqlPredicate(2, 4, 'r')}`,
         [ctx.tenantId, viewerId, items, hasRestrictedMatterAccess],
       );
       const hiddenIds = new Set(hiddenRes.rows.map((r) => r.id));

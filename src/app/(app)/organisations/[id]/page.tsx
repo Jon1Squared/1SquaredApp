@@ -56,6 +56,7 @@ export default async function OrganisationProfilePage({
         audit={data.audit}
         merges={data.merges}
         duplicateCandidates={data.duplicateCandidates}
+        restrictedDuplicateWarning={data.restrictedDuplicateWarning}
         mergedFromId={mergedFrom ?? null}
         initialTab={tab}
         cddSummary={data.cddSummary}

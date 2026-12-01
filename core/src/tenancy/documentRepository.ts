@@ -31,6 +31,25 @@ import {
   toNullableIsoString,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+import {
+  buildDocumentBarrierVisibleSql,
+  buildDocumentVisibleSql,
+} from './visibilitySql';
+
+export interface DocumentBarrierReadOptions {
+  readonly viewerId?: string;
+  readonly includeRestricted?: boolean;
+  readonly hasRestrictedMatterAccess?: boolean;
+}
+
+export interface DocumentBarrierTargetRef {
+  readonly id: string;
+  readonly primaryMatterId?: string;
+  readonly primaryEnquiryId?: string;
+  readonly primaryClientId?: string;
+  readonly recipientPartyId?: string;
+  readonly links: readonly DocumentLinkRecord[];
+}
 
 interface DbTemplateRow {
   id: string;
@@ -713,11 +732,26 @@ export class TenantDocumentRepository extends TenantScopedRepository {
   public async getDocumentById(
     ctx: TenantContext,
     documentId: string,
+    options?: DocumentBarrierReadOptions,
   ): Promise<GeneratedDocumentRecord | null> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
+      const params: unknown[] = [documentId, ctx.tenantId];
+      let visSql = '';
+      if (!includeRestricted) {
+        params.push(viewerId);
+        const vIdx = params.length;
+        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+          params.push(options.hasRestrictedMatterAccess);
+          visSql = ` AND ${buildDocumentVisibleSql('d', vIdx, params.length)}`;
+        } else {
+          visSql = ` AND ${buildDocumentBarrierVisibleSql('d', vIdx)}`;
+        }
+      }
       const res = await tx.query<DbDocumentRow>(
-        'SELECT * FROM documents WHERE id = $1 AND tenant_id = $2',
-        [documentId, ctx.tenantId],
+        `SELECT d.* FROM documents d WHERE d.id = $1 AND d.tenant_id = $2${visSql}`,
+        params,
       );
       const row = res.rows[0];
       if (!row) return null;
@@ -728,13 +762,126 @@ export class TenantDocumentRepository extends TenantScopedRepository {
 
   public async listDocuments(
     ctx: TenantContext,
-    options?: { includeDeleted?: boolean },
+    options?: { includeDeleted?: boolean } & DocumentBarrierReadOptions,
   ): Promise<GeneratedDocumentRecord[]> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const sql = options?.includeDeleted
-        ? 'SELECT * FROM documents WHERE tenant_id = $1 ORDER BY generated_at DESC'
-        : 'SELECT * FROM documents WHERE tenant_id = $1 AND is_deleted = FALSE ORDER BY generated_at DESC';
-      const res = await tx.query<DbDocumentRow>(sql, [ctx.tenantId]);
+      const clauses = ['d.tenant_id = $1'];
+      const params: unknown[] = [ctx.tenantId];
+      if (!options?.includeDeleted) {
+        clauses.push('d.is_deleted = FALSE');
+      }
+      if (!includeRestricted) {
+        params.push(viewerId);
+        const vIdx = params.length;
+        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+          params.push(options.hasRestrictedMatterAccess);
+          clauses.push(buildDocumentVisibleSql('d', vIdx, params.length));
+        } else {
+          clauses.push(buildDocumentBarrierVisibleSql('d', vIdx));
+        }
+      }
+      const res = await tx.query<DbDocumentRow>(
+        `SELECT d.* FROM documents d WHERE ${clauses.join(' AND ')} ORDER BY d.generated_at DESC`,
+        params,
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'GeneratedDocumentRecord');
+        return mapDocumentRow(r);
+      });
+    });
+  }
+
+  public async listDocumentTargetRefsByIds(
+    ctx: TenantContext,
+    documentIds: readonly string[],
+    tx?: TenantSqlClient,
+  ): Promise<DocumentBarrierTargetRef[]> {
+    const cleanIds = Array.from(
+      new Set(documentIds.map((id) => id?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const run = async (sqlTx: TenantSqlClient): Promise<DocumentBarrierTargetRef[]> => {
+      const [docsRes, linksRes] = await Promise.all([
+        sqlTx.query<{
+          id: string;
+          tenant_id: string;
+          primary_matter_id: string | null;
+          primary_enquiry_id: string | null;
+          primary_client_id: string | null;
+          recipient_party_id: string | null;
+        }>(
+          `SELECT id, tenant_id, primary_matter_id, primary_enquiry_id,
+                  primary_client_id, recipient_party_id
+             FROM public.documents
+            WHERE tenant_id = $1
+              AND id = ANY($2::text[])
+            ORDER BY id ASC`,
+          [ctx.tenantId, cleanIds],
+        ),
+        sqlTx.query<DbDocumentLinkRow>(
+          `SELECT * FROM public.document_links
+            WHERE tenant_id = $1
+              AND document_id = ANY($2::text[])
+            ORDER BY created_at ASC`,
+          [ctx.tenantId, cleanIds],
+        ),
+      ]);
+      const linksByDocId = new Map<string, DocumentLinkRecord[]>();
+      for (const lr of linksRes.rows) {
+        this.assertRowTenant(ctx, lr.tenant_id, 'DocumentLinkRecord');
+        const mappedLink = mapDocumentLinkRow(lr);
+        const existing = linksByDocId.get(mappedLink.documentId);
+        if (existing) existing.push(mappedLink);
+        else linksByDocId.set(mappedLink.documentId, [mappedLink]);
+      }
+      return docsRes.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'DocumentBarrierTargetRef');
+        return {
+          id: r.id,
+          ...(r.primary_matter_id ? { primaryMatterId: r.primary_matter_id } : {}),
+          ...(r.primary_enquiry_id ? { primaryEnquiryId: r.primary_enquiry_id } : {}),
+          ...(r.primary_client_id ? { primaryClientId: r.primary_client_id } : {}),
+          ...(r.recipient_party_id ? { recipientPartyId: r.recipient_party_id } : {}),
+          links: linksByDocId.get(r.id) ?? [],
+        };
+      });
+    };
+    return tx ? run(tx) : this.withTenantReadTransaction(ctx, run);
+  }
+
+  public async listDocumentsByIds(
+    ctx: TenantContext,
+    documentIds: readonly string[],
+    options?: DocumentBarrierReadOptions,
+  ): Promise<GeneratedDocumentRecord[]> {
+    const cleanIds = Array.from(
+      new Set(documentIds.map((id) => id?.trim()).filter(Boolean) as string[]),
+    );
+    if (cleanIds.length === 0) return [];
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const params: unknown[] = [ctx.tenantId, cleanIds];
+      let visSql = '';
+      if (!includeRestricted) {
+        params.push(viewerId);
+        const vIdx = params.length;
+        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+          params.push(options.hasRestrictedMatterAccess);
+          visSql = ` AND ${buildDocumentVisibleSql('d', vIdx, params.length)}`;
+        } else {
+          visSql = ` AND ${buildDocumentBarrierVisibleSql('d', vIdx)}`;
+        }
+      }
+      const res = await tx.query<DbDocumentRow>(
+        `SELECT d.* FROM documents d
+          WHERE d.tenant_id = $1
+            AND d.id = ANY($2::text[])${visSql}
+          ORDER BY d.generated_at DESC, d.id ASC`,
+        params,
+      );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'GeneratedDocumentRecord');
         return mapDocumentRow(r);
@@ -833,46 +980,39 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     ctx: TenantContext,
     entityType: 'matter' | 'organisation' | 'person' | 'enquiry',
     entityId: string,
+    options?: DocumentBarrierReadOptions,
   ): Promise<GeneratedDocumentRecord[]> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbDocumentRow>(
+      const params: unknown[] = [ctx.tenantId, entityType, entityId];
+      let visSql = '';
+      if (!includeRestricted) {
+        params.push(viewerId);
+        const vIdx = params.length;
+        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+          params.push(options.hasRestrictedMatterAccess);
+          visSql = ` AND ${buildDocumentVisibleSql('d', vIdx, params.length)}`;
+        } else {
+          visSql = ` AND ${buildDocumentBarrierVisibleSql('d', vIdx)}`;
+        }
+      }
+      const matchSql =
         entityType === 'matter'
-          ? `SELECT DISTINCT d.*
-             FROM documents d
-             LEFT JOIN document_links l
-               ON l.document_id = d.id AND l.tenant_id = d.tenant_id
-             WHERE d.tenant_id = $1
-               AND d.is_deleted = FALSE
-               AND (
-                 d.primary_matter_id = $3
-                 OR (l.entity_type = $2 AND l.entity_id = $3)
-               )
-             ORDER BY d.generated_at DESC`
+          ? `(d.primary_matter_id = $3 OR (l.entity_type = $2 AND l.entity_id = $3))`
           : entityType === 'enquiry'
-            ? `SELECT DISTINCT d.*
-               FROM documents d
-               LEFT JOIN document_links l
-                 ON l.document_id = d.id AND l.tenant_id = d.tenant_id
-               WHERE d.tenant_id = $1
-                 AND d.is_deleted = FALSE
-                 AND (
-                   d.primary_enquiry_id = $3
-                   OR (l.entity_type = $2 AND l.entity_id = $3)
-                 )
-               ORDER BY d.generated_at DESC`
-            : `SELECT DISTINCT d.*
-               FROM documents d
-               LEFT JOIN document_links l
-                 ON l.document_id = d.id AND l.tenant_id = d.tenant_id
-               WHERE d.tenant_id = $1
-                 AND d.is_deleted = FALSE
-                 AND (
-                   d.primary_client_id = $3
-                   OR d.recipient_party_id = $3
-                   OR (l.entity_type = $2 AND l.entity_id = $3)
-                 )
-               ORDER BY d.generated_at DESC`,
-        [ctx.tenantId, entityType, entityId],
+            ? `(d.primary_enquiry_id = $3 OR (l.entity_type = $2 AND l.entity_id = $3))`
+            : `(d.primary_client_id = $3 OR d.recipient_party_id = $3 OR (l.entity_type = $2 AND l.entity_id = $3))`;
+      const res = await tx.query<DbDocumentRow>(
+        `SELECT DISTINCT d.*
+           FROM documents d
+           LEFT JOIN document_links l
+             ON l.document_id = d.id AND l.tenant_id = d.tenant_id
+          WHERE d.tenant_id = $1
+            AND d.is_deleted = FALSE
+            AND ${matchSql}${visSql}
+          ORDER BY d.generated_at DESC`,
+        params,
       );
       return res.rows.map((r) => {
         this.assertRowTenant(ctx, r.tenant_id, 'GeneratedDocumentRecord');
@@ -881,15 +1021,120 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * Lists a bounded SQL-filtered and SQL-paginated page of documents visible to `viewerId`,
+   * enforcing all active barrier dimensions (`buildDocumentVisibleSql`) and staff-matter rules (`S1-09b`).
+   */
+  public async listVisibleDocumentsPage(
+    ctx: TenantContext,
+    options: {
+      readonly viewerId: string;
+      readonly hasRestrictedMatterAccess: boolean;
+      readonly entityType?: 'matter' | 'organisation' | 'person' | 'enquiry';
+      readonly entityId?: string;
+      readonly query?: string;
+      readonly limit?: number;
+      readonly offset?: number;
+    },
+  ): Promise<{
+    readonly items: GeneratedDocumentRecord[];
+    readonly totalCount: number;
+  }> {
+    const cleanViewerId = options.viewerId.trim();
+    const limit =
+      typeof options.limit === 'number' && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(200, Math.floor(options.limit)))
+        : 50;
+    const offset =
+      typeof options.offset === 'number' && Number.isFinite(options.offset)
+        ? Math.max(0, Math.floor(options.offset))
+        : 0;
+    const cleanQuery = options.query?.trim().toLowerCase() ?? '';
+    const cleanEntityId = options.entityId?.trim() ?? '';
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const params: unknown[] = [
+        ctx.tenantId,
+        cleanViewerId,
+        Boolean(options.hasRestrictedMatterAccess),
+      ];
+      const clauses = [
+        'd.tenant_id = $1',
+        'd.is_deleted = FALSE',
+        'd.deleted_at IS NULL',
+        buildDocumentVisibleSql('d', 2, 3),
+      ];
+      if (options.entityType && cleanEntityId) {
+        params.push(options.entityType, cleanEntityId);
+        const typeIdx = params.length - 1;
+        const idIdx = params.length;
+        const linkMatch = `EXISTS (
+          SELECT 1 FROM public.document_links l
+           WHERE l.tenant_id = d.tenant_id
+             AND l.document_id = d.id
+             AND l.entity_type = $${typeIdx}
+             AND l.entity_id = $${idIdx}
+        )`;
+        if (options.entityType === 'matter') {
+          clauses.push(`(d.primary_matter_id = $${idIdx} OR ${linkMatch})`);
+        } else if (options.entityType === 'enquiry') {
+          clauses.push(`(d.primary_enquiry_id = $${idIdx} OR ${linkMatch})`);
+        } else {
+          clauses.push(
+            `(d.primary_client_id = $${idIdx} OR d.recipient_party_id = $${idIdx} OR ${linkMatch})`,
+          );
+        }
+      }
+      if (cleanQuery) {
+        const escaped = cleanQuery.replace(/[\\%_]/g, '\\$&');
+        params.push(`%${escaped}%`);
+        const pat = `$${params.length}`;
+        clauses.push(
+          `(
+            lower(COALESCE(d.id, '')) LIKE ${pat} ESCAPE '\\'
+            OR lower(COALESCE(d.title, '')) LIKE ${pat} ESCAPE '\\'
+            OR lower(COALESCE(d.file_name, '')) LIKE ${pat} ESCAPE '\\'
+            OR lower(COALESCE(d.template_name, '')) LIKE ${pat} ESCAPE '\\'
+            OR lower(COALESCE(d.document_type, '')) LIKE ${pat} ESCAPE '\\'
+          )`,
+        );
+      }
+
+      const whereSql = clauses.join(' AND ');
+      const countRes = await tx.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM documents d WHERE ${whereSql}`,
+        params,
+      );
+      const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
+      const pageParams = [...params, limit, offset];
+      const rowsRes = await tx.query<DbDocumentRow>(
+        `SELECT d.*
+           FROM documents d
+          WHERE ${whereSql}
+          ORDER BY d.generated_at DESC, d.id ASC
+          LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
+        pageParams,
+      );
+      const items = rowsRes.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'GeneratedDocumentRecord');
+        return mapDocumentRow(r);
+      });
+      return { items, totalCount };
+    });
+  }
+
   public async repointMergedEntityWithDelta(
     ctx: TenantContext,
     entityType: 'organisation' | 'person',
     mergedId: string,
     survivorId: string,
+    existingTx?: TenantSqlClient,
   ): Promise<{
     updatedCount: number;
   }> {
-    return this.withTenantTransaction(ctx, async (tx) => {
+    const run = async (
+      tx: TenantSqlClient,
+    ): Promise<{ updatedCount: number }> => {
       const affectedDocsRes = await tx.query<DbDocumentRow>(
         `SELECT * FROM documents
          WHERE tenant_id = $1
@@ -960,7 +1205,12 @@ export class TenantDocumentRepository extends TenantScopedRepository {
       }
 
       return { updatedCount };
-    });
+    };
+
+    if (existingTx) {
+      return run(existingTx);
+    }
+    return this.withTenantTransaction(ctx, run);
   }
 
   public async repointMergedEntity(

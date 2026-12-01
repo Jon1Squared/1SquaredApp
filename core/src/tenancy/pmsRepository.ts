@@ -25,6 +25,7 @@ import {
   TenantScopedRepository,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+import { buildTargetBarrierHiddenSql } from './visibilitySql';
 
 export const PMS_AS_AT_UNAVAILABLE_SENTINEL = 'PMS as-at date unavailable';
 
@@ -3628,6 +3629,7 @@ export class TenantPmsRepository extends TenantScopedRepository {
   public async getClientPmsDataByCodes(
     ctx: TenantContext,
     clientCodes: readonly string[],
+    options?: { readonly hiddenMatterCodes?: readonly string[] },
   ): Promise<{
     readonly extractInfo: TenantPmsExtractInfo;
     readonly clients: TenantPmsClient[];
@@ -3636,6 +3638,9 @@ export class TenantPmsRepository extends TenantScopedRepository {
   }> {
     const cleanCodes = Array.from(
       new Set(clientCodes.map((c) => c?.trim()).filter(Boolean) as string[]),
+    );
+    const hiddenMatters = Array.from(
+      new Set((options?.hiddenMatterCodes ?? []).filter(Boolean)),
     );
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const extractInfo = await this.getExtractInfoInTx(tx, ctx);
@@ -3647,6 +3652,12 @@ export class TenantPmsRepository extends TenantScopedRepository {
           invoiceBalances: [],
         };
       }
+      const matterFilterSql =
+        hiddenMatters.length > 0 ? ' AND NOT (matter_code = ANY($3::text[]))' : '';
+      const matterArgs =
+        hiddenMatters.length > 0
+          ? [ctx.tenantId, cleanCodes, hiddenMatters]
+          : [ctx.tenantId, cleanCodes];
       const [feRes, cRes, mRes] = await Promise.all([
         tx.query<DbGenericPayloadRow>(
           `SELECT ${PMS_FEE_EARNERS_SELECT} FROM public.pms_fee_earners WHERE tenant_id = $1 ORDER BY fee_earner_id ASC`,
@@ -3657,8 +3668,8 @@ export class TenantPmsRepository extends TenantScopedRepository {
           [ctx.tenantId, cleanCodes],
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1 AND client_code = ANY($2::text[]) ORDER BY matter_code ASC`,
-          [ctx.tenantId, cleanCodes],
+          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1 AND client_code = ANY($2::text[])${matterFilterSql} ORDER BY matter_code ASC`,
+          matterArgs,
         ),
       ]);
       const clients = this.mapClientRows(ctx, cRes.rows);
@@ -3731,9 +3742,104 @@ export class TenantPmsRepository extends TenantScopedRepository {
     });
   }
 
+  private async resolveEffectiveHiddenClientCodesInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    options?: {
+      readonly hiddenClientCodes?: readonly string[];
+      readonly clientBarrierHiddenMatterCodes?: readonly string[];
+      readonly viewerId?: string;
+    },
+  ): Promise<string[]> {
+    const hiddenClients = Array.from(
+      new Set((options?.hiddenClientCodes ?? []).filter(Boolean)),
+    );
+    const clientBarrierHiddenMatters = Array.from(
+      new Set((options?.clientBarrierHiddenMatterCodes ?? []).filter(Boolean)),
+    );
+    const viewerId = options?.viewerId?.trim() ?? '';
+    const extraMatchConds: string[] = [];
+    const extraArgs: unknown[] = [ctx.tenantId];
+    if (clientBarrierHiddenMatters.length > 0) {
+      extraArgs.push(clientBarrierHiddenMatters);
+      const idx = extraArgs.length;
+      extraMatchConds.push(
+        `EXISTS (
+          SELECT 1
+            FROM public.pms_matters pm_cb
+           WHERE pm_cb.tenant_id = c.tenant_id
+             AND pm_cb.client_code = c.client_code
+             AND pm_cb.matter_code = ANY($${idx}::text[])
+        )`,
+      );
+    }
+    if (viewerId) {
+      extraArgs.push(viewerId);
+      const viewerIdx = extraArgs.length;
+      extraMatchConds.push(
+        `EXISTS (
+          SELECT 1
+            FROM public.organisations o_cb
+           WHERE o_cb.tenant_id = c.tenant_id
+             AND o_cb.merged_into_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1
+                 FROM public.pms_links pl_linked
+                WHERE pl_linked.tenant_id = c.tenant_id
+                  AND pl_linked.entity_type IN ('person', 'organisation')
+                  AND pl_linked.pms_code = c.client_code
+             )
+             AND (
+               (length(trim(COALESCE(o_cb.legal_name, ''))) > 0 AND lower(trim(o_cb.legal_name)) = lower(trim(c.client_name)))
+               OR (length(trim(COALESCE(c.company_number, ''))) > 0 AND length(trim(COALESCE(o_cb.company_number, ''))) > 0 AND lower(trim(o_cb.company_number)) = lower(trim(c.company_number)))
+             )
+             AND ${buildTargetBarrierHiddenSql('organisation', 'o_cb.id', viewerIdx, 'c.tenant_id')}
+        )`,
+        `EXISTS (
+          SELECT 1
+            FROM public.people p_cb
+           WHERE p_cb.tenant_id = c.tenant_id
+             AND p_cb.merged_into_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1
+                 FROM public.pms_links pl_linked
+                WHERE pl_linked.tenant_id = c.tenant_id
+                  AND pl_linked.entity_type IN ('person', 'organisation')
+                  AND pl_linked.pms_code = c.client_code
+             )
+             AND length(trim(concat_ws(' ', p_cb.first_name, p_cb.surname))) > 0
+             AND lower(trim(concat_ws(' ', p_cb.first_name, p_cb.surname))) = lower(trim(c.client_name))
+             AND ${buildTargetBarrierHiddenSql('person', 'p_cb.id', viewerIdx, 'c.tenant_id')}
+        )`,
+      );
+    }
+
+    if (extraMatchConds.length === 0) {
+      return hiddenClients;
+    }
+    const matchedRes = await tx.query<{ client_code: string }>(
+      `SELECT c.client_code
+         FROM public.pms_clients c
+        WHERE c.tenant_id = $1
+          AND (${extraMatchConds.join(' OR ')})`,
+      extraArgs,
+    );
+    if (matchedRes.rows.length === 0) {
+      return hiddenClients;
+    }
+    return Array.from(
+      new Set([...hiddenClients, ...matchedRes.rows.map((r) => r.client_code)]),
+    );
+  }
+
   public async getFirmFinanceRollupsSql(
     ctx: TenantContext,
-    options?: { readonly hiddenMatterCodes?: readonly string[] },
+    options?: {
+      readonly hiddenMatterCodes?: readonly string[];
+      readonly hiddenClientCodes?: readonly string[];
+      readonly clientBarrierHiddenMatterCodes?: readonly string[];
+      readonly viewerId?: string;
+    },
   ): Promise<{
     readonly extractInfo: TenantPmsExtractInfo;
     readonly feeEarners: TenantPmsFeeEarner[];
@@ -3743,13 +3849,42 @@ export class TenantPmsRepository extends TenantScopedRepository {
     readonly timeEntries: TenantPmsTimeEntry[];
     readonly payments: TenantPmsPayment[];
   }> {
-    const hidden = Array.from(
+    const hiddenMatters = Array.from(
       new Set((options?.hiddenMatterCodes ?? []).filter(Boolean)),
     );
-    const excludeClause =
-      hidden.length > 0 ? ' AND NOT (matter_code = ANY($2::text[]))' : '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const args = hidden.length > 0 ? [ctx.tenantId, hidden] : [ctx.tenantId];
+      const effectiveHiddenClients =
+        await this.resolveEffectiveHiddenClientCodesInTx(tx, ctx, options);
+
+      const clientArgs: unknown[] = [ctx.tenantId];
+      let clientExcludeClause = '';
+      if (effectiveHiddenClients.length > 0) {
+        clientArgs.push(effectiveHiddenClients);
+        clientExcludeClause = ` AND NOT (c.client_code = ANY($${clientArgs.length}::text[]))`;
+      }
+
+      const childArgs: unknown[] = [ctx.tenantId];
+      const matterExcludes: string[] = [];
+      const childExcludes: string[] = [];
+      if (hiddenMatters.length > 0) {
+        childArgs.push(hiddenMatters);
+        const idx = childArgs.length;
+        matterExcludes.push(`NOT (matter_code = ANY($${idx}::text[]))`);
+        childExcludes.push(`NOT (matter_code = ANY($${idx}::text[]))`);
+      }
+      if (effectiveHiddenClients.length > 0) {
+        childArgs.push(effectiveHiddenClients);
+        const idx = childArgs.length;
+        matterExcludes.push(`NOT (client_code = ANY($${idx}::text[]))`);
+        childExcludes.push(
+          `matter_code NOT IN (SELECT pm.matter_code FROM public.pms_matters pm WHERE pm.tenant_id = $1 AND pm.client_code = ANY($${idx}::text[]))`,
+        );
+      }
+      const matterExcludeClause =
+        matterExcludes.length > 0 ? ` AND ${matterExcludes.join(' AND ')}` : '';
+      const childExcludeClause =
+        childExcludes.length > 0 ? ` AND ${childExcludes.join(' AND ')}` : '';
+
       const [
         extractInfo,
         feRes,
@@ -3768,36 +3903,36 @@ export class TenantPmsRepository extends TenantScopedRepository {
           [ctx.tenantId],
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients WHERE tenant_id = $1 ORDER BY client_code ASC`,
-          [ctx.tenantId],
+          `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients c WHERE c.tenant_id = $1${clientExcludeClause} ORDER BY c.client_code ASC`,
+          clientArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1${excludeClause} ORDER BY matter_code ASC`,
-          args,
+          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1${matterExcludeClause} ORDER BY matter_code ASC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_FEE_ESTIMATES_SELECT} FROM public.pms_fee_estimates WHERE tenant_id = $1${excludeClause} ORDER BY estimate_date ASC, estimate_id ASC`,
-          args,
+          `SELECT ${PMS_FEE_ESTIMATES_SELECT} FROM public.pms_fee_estimates WHERE tenant_id = $1${childExcludeClause} ORDER BY estimate_date ASC, estimate_id ASC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_INVOICES_SELECT} FROM public.pms_invoices WHERE tenant_id = $1${excludeClause} ORDER BY invoice_date DESC, invoice_number DESC`,
-          args,
+          `SELECT ${PMS_INVOICES_SELECT} FROM public.pms_invoices WHERE tenant_id = $1${childExcludeClause} ORDER BY invoice_date DESC, invoice_number DESC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT * FROM public.pms_payments WHERE tenant_id = $1${excludeClause} ORDER BY payment_date ASC, receipt_id ASC`,
-          args,
+          `SELECT * FROM public.pms_payments WHERE tenant_id = $1${childExcludeClause} ORDER BY payment_date ASC, receipt_id ASC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_TIME_ENTRIES_SELECT} FROM public.pms_time_entries WHERE tenant_id = $1${excludeClause} ORDER BY entry_date DESC, time_id DESC`,
-          args,
+          `SELECT ${PMS_TIME_ENTRIES_SELECT} FROM public.pms_time_entries WHERE tenant_id = $1${childExcludeClause} ORDER BY entry_date DESC, time_id DESC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_DISBURSEMENTS_SELECT} FROM public.pms_disbursements WHERE tenant_id = $1${excludeClause} ORDER BY entry_date DESC, disbursement_id DESC`,
-          args,
+          `SELECT ${PMS_DISBURSEMENTS_SELECT} FROM public.pms_disbursements WHERE tenant_id = $1${childExcludeClause} ORDER BY entry_date DESC, disbursement_id DESC`,
+          childArgs,
         ),
         tx.query<DbGenericPayloadRow>(
-          `SELECT * FROM public.pms_client_account_entries WHERE tenant_id = $1${excludeClause} ORDER BY matter_code ASC, entry_date ASC, transaction_id ASC`,
-          args,
+          `SELECT * FROM public.pms_client_account_entries WHERE tenant_id = $1${childExcludeClause} ORDER BY matter_code ASC, entry_date ASC, transaction_id ASC`,
+          childArgs,
         ),
       ]);
 
@@ -3840,36 +3975,47 @@ export class TenantPmsRepository extends TenantScopedRepository {
     });
   }
 
-  public async getPmsAdminSummarySnapshot(ctx: TenantContext): Promise<{
+  public async getPmsAdminSummarySnapshot(
+    ctx: TenantContext,
+    options?: {
+      readonly hiddenClientCodes?: readonly string[];
+      readonly clientBarrierHiddenMatterCodes?: readonly string[];
+      readonly viewerId?: string;
+    },
+  ): Promise<{
     readonly extractInfo: TenantPmsExtractInfo;
     readonly pmsLinks: TenantPmsLinkRecord[];
     readonly feeEarners: TenantPmsFeeEarner[];
     readonly clients: TenantPmsClient[];
     readonly matters: TenantPmsMatter[];
+    readonly effectiveHiddenClientCodes: string[];
   }> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const [extractInfo, pmsLinks, feRes, cRes, mRes] = await Promise.all([
-        this.getExtractInfoInTx(tx, ctx),
-        this.listPmsLinksInTx(tx, ctx),
-        tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_FEE_EARNERS_SELECT} FROM public.pms_fee_earners WHERE tenant_id = $1 ORDER BY fee_earner_id ASC`,
-          [ctx.tenantId],
-        ),
-        tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients WHERE tenant_id = $1 ORDER BY client_code ASC`,
-          [ctx.tenantId],
-        ),
-        tx.query<DbGenericPayloadRow>(
-          `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1 ORDER BY matter_code ASC`,
-          [ctx.tenantId],
-        ),
-      ]);
+      const [extractInfo, pmsLinks, effectiveHiddenClientCodes, feRes, cRes, mRes] =
+        await Promise.all([
+          this.getExtractInfoInTx(tx, ctx),
+          this.listPmsLinksInTx(tx, ctx),
+          this.resolveEffectiveHiddenClientCodesInTx(tx, ctx, options),
+          tx.query<DbGenericPayloadRow>(
+            `SELECT ${PMS_FEE_EARNERS_SELECT} FROM public.pms_fee_earners WHERE tenant_id = $1 ORDER BY fee_earner_id ASC`,
+            [ctx.tenantId],
+          ),
+          tx.query<DbGenericPayloadRow>(
+            `SELECT ${PMS_CLIENTS_SELECT} FROM public.pms_clients WHERE tenant_id = $1 ORDER BY client_code ASC`,
+            [ctx.tenantId],
+          ),
+          tx.query<DbGenericPayloadRow>(
+            `SELECT ${PMS_MATTERS_SELECT} FROM public.pms_matters WHERE tenant_id = $1 ORDER BY matter_code ASC`,
+            [ctx.tenantId],
+          ),
+        ]);
       return {
         extractInfo,
         pmsLinks,
         feeEarners: this.mapFeeEarnerRows(ctx, feRes.rows),
         clients: this.mapClientRows(ctx, cRes.rows),
         matters: this.mapMatterRows(ctx, mRes.rows),
+        effectiveHiddenClientCodes,
       };
     });
   }

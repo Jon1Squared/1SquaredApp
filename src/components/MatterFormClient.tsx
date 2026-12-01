@@ -11574,8 +11574,10 @@ export function MatterFormClient({
                                         style={{ fontSize: 12, marginTop: 0, marginBottom: 8 }}
                                       >
                                         Do not include confidential client or party names in the
-                                        barrier name or reason. This barrier applies to this matter
-                                        only; client and document barriers are not enabled yet.
+                                        barrier name or reason. This barrier applies to this matter.
+                                        To protect a client record or an individual generated document
+                                        across matters, manage targets on the Information barriers
+                                        page.
                                       </p>
 
                                       <div

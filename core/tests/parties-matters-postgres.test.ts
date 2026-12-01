@@ -16,6 +16,7 @@ import {
   type TenantContext,
 } from '@platform/core';
 import { saveMatterAction } from '@/app/actions';
+import { isActionDenied } from '@/domain/actionResult';
 import { loadCommittedSeedStore } from '@/seed/seedSnapshot';
 import {
   getMatterRepository,
@@ -2578,6 +2579,218 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
 
       const p1Post = await checkViewer('P-000001', ['partner', 'fee_earner'], false);
       expect(p1Post.seesStaff).toBe(true);
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      await barrierRepo.clearTenantData(adminCtx).catch(() => undefined);
+      await resetAllDemoData('P-000001', testDataResetContext());
+    }
+  });
+
+  it('S1-09b (ADR 0044) Cases A-D (#2, #3, #28, #41): People/Organisation lists, attention queues, corporate groups, link/note writes & Case D staff matter preservation', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const adminCtx = makeTenantCtx('not-a-law-firm', 'P-000001');
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    try {
+      const seed = loadCommittedSeedStore();
+      const orgTemplate = structuredClone(seed.organisations[0]!);
+      const personTemplate = structuredClone(seed.people.find((p) => !p.isEmployee) ?? seed.people[0]!);
+      const matterTemplate = structuredClone(seed.matters.find((m) => !m.isStaffMatter)!);
+
+      const walledParentOrgId = 'O-S109B-PM-PARENT';
+      const cleanChildOrgId = 'O-S109B-PM-CHILD';
+      const walledPersonId = 'P-S109B-PM-CLIENT';
+      const cleanPersonId = 'P-S109B-PM-CLEAN';
+      const staffMatterId = 'M-S109B-PM-STAFF';
+
+      await partyRepo.putOrganisation(adminCtx, {
+        ...orgTemplate,
+        id: walledParentOrgId,
+        legalName: 'S109B Parent Sovereign Wall Ltd',
+        parentOrganisationId: null,
+        mergedIntoId: null,
+      });
+      await partyRepo.putOrganisation(adminCtx, {
+        ...orgTemplate,
+        id: cleanChildOrgId,
+        legalName: 'S109B Clean Subsidiary Ltd',
+        parentOrganisationId: walledParentOrgId,
+        mergedIntoId: null,
+      });
+      await partyRepo.putPerson(adminCtx, {
+        ...personTemplate,
+        id: walledPersonId,
+        firstName: 'Walled',
+        surname: 'Client-Alpha',
+        isEmployee: false,
+        mergedIntoId: null,
+        recordOwnerId: 'P-000001',
+      });
+      await partyRepo.putPerson(adminCtx, {
+        ...personTemplate,
+        id: cleanPersonId,
+        firstName: 'Unwalled',
+        surname: 'Contact-Beta',
+        isEmployee: false,
+        mergedIntoId: null,
+        recordOwnerId: 'P-000001',
+      });
+      await matterRepo.putMatter(
+        adminCtx,
+        {
+          ...matterTemplate,
+          id: staffMatterId,
+          matterNumber: 'NLF-S109B-PM-STAFF',
+          title: 'S1-09b Pure HR Staff Matter',
+          clientId: cleanChildOrgId,
+          isStaffMatter: true,
+          hasEthicalWall: false,
+          responsiblePartnerId: 'P-000001',
+          supervisingPartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000001',
+          teamMemberIds: ['P-000001'],
+          restrictedAccessUserIds: ['P-000001'],
+        },
+        { expectedRowVersion: null, sqlRestrictedAccessUserIds: ['P-000001'] },
+      );
+
+      await barrierRepo.withTenantTransaction(adminCtx, async (tx) => {
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09b Party Wall B1',
+          reason: 'Cases A-C allow P-000001 & P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledPersonId },
+            { targetType: 'organisation', targetId: walledParentOrgId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'allow' },
+          ],
+        });
+        await barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09b Party Wall B2',
+          reason: 'Case C deny P-000002',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [
+            { targetType: 'person', targetId: walledPersonId },
+            { targetType: 'organisation', targetId: walledParentOrgId },
+          ],
+          principals: [
+            { personId: 'P-000001', effect: 'allow' },
+            { personId: 'P-000002', effect: 'deny' },
+          ],
+        });
+      });
+
+      const checkPartyViewer = async (viewerId: string, roles: string[]) => {
+        const vCtx = makeTenantCtx('not-a-law-firm', viewerId, roles);
+        const session = makeActorSession(viewerId, roles);
+        setTestEntraSessionOverride(session.verifiedSession);
+        const [
+          pById,
+          pPage,
+          pSearch,
+          oById,
+          oPage,
+          corpGroup,
+          notePersonRes,
+          noteOrgRes,
+          linkRes,
+        ] = await Promise.all([
+          partyRepo.getPersonById(vCtx, walledPersonId, { viewerId }),
+          partyRepo.listPeoplePageWithCount(vCtx, { query: 'Client-Alpha', limit: 25 }),
+          partyRepo.searchPeople(vCtx, 'Client-Alpha', { viewerId }),
+          partyRepo.getOrganisationById(vCtx, walledParentOrgId, { viewerId }),
+          partyRepo.listOrganisationsPageWithCount(vCtx, { query: 'S109B Parent', limit: 25 }),
+          partyRepo.expandCorporateGroupOrganisationIds(vCtx, [cleanChildOrgId], { viewerId }),
+          runWithActiveActorSession(session, () =>
+            addNoteToRecord('person', walledPersonId, 'Confidential note check', viewerId),
+          ),
+          runWithActiveActorSession(session, () =>
+            addNoteToRecord('organisation', walledParentOrgId, 'Confidential org note', viewerId),
+          ),
+          runWithActiveActorSession(session, () =>
+            createOrUpdateLink(
+              {
+                personId: cleanPersonId,
+                organisationId: walledParentOrgId,
+                jobTitle: 'Director',
+                department: 'Board',
+                roleWithinOrganisation: 'Officer',
+                contactRoleIds: [],
+                isPrimaryContact: false,
+                isCurrent: true,
+                startDate: null,
+                endDate: null,
+                contactStatusId: null,
+              },
+              viewerId,
+            ),
+          ),
+        ]);
+        return {
+          seesAll:
+            pById !== null &&
+            pPage.items.some((p) => p.id === walledPersonId) &&
+            pSearch.some((p) => p.id === walledPersonId) &&
+            oById !== null &&
+            oPage.items.some((o) => o.id === walledParentOrgId) &&
+            corpGroup.some((o) => o.id === walledParentOrgId) &&
+            !isActionDenied(notePersonRes) &&
+            !isActionDenied(noteOrgRes) &&
+            !isActionDenied(linkRes),
+          hiddenFromAll:
+            pById === null &&
+            !pPage.items.some((p) => p.id === walledPersonId) &&
+            !pSearch.some((p) => p.id === walledPersonId) &&
+            oById === null &&
+            !oPage.items.some((o) => o.id === walledParentOrgId) &&
+            !corpGroup.some((o) => o.id === walledParentOrgId) &&
+            isActionDenied(notePersonRes) &&
+            isActionDenied(noteOrgRes) &&
+            isActionDenied(linkRes),
+        };
+      };
+
+      expect((await checkPartyViewer('P-000001', ['partner', 'fee_earner'])).seesAll).toBe(true);
+      // Case A: unlisted FE
+      expect((await checkPartyViewer('P-000006', ['fee_earner'])).hiddenFromAll).toBe(true);
+      // Case B: unlisted matter:restricted:access
+      expect((await checkPartyViewer('P-000003', ['risk_compliance'])).hiddenFromAll).toBe(true);
+      // Case C: allow + deny -> deny beats allow
+      expect((await checkPartyViewer('P-000002', ['partner', 'fee_earner'])).hiddenFromAll).toBe(true);
+
+      // Case D: non-barriered staff matter visible to P-000003; placing client barrier excludes P-000003
+      expect(
+        await matterRepo.getMatterById(adminCtx, staffMatterId, {
+          viewerId: 'P-000003',
+          hasRestrictedMatterAccess: true,
+        }),
+      ).not.toBeNull();
+      await barrierRepo.withTenantTransaction(adminCtx, (tx) =>
+        barrierRepo.createBarrierInTx(tx, adminCtx, {
+          name: 'S1-09b Child Client Staff Cascade',
+          reason: 'Case D client barrier excludes oversight from staff matter too',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000038',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: cleanChildOrgId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+      expect(
+        await matterRepo.getMatterById(adminCtx, staffMatterId, {
+          viewerId: 'P-000003',
+          hasRestrictedMatterAccess: true,
+        }),
+      ).toBeNull();
     } finally {
       setTestEntraSessionOverride(undefined);
       await barrierRepo.clearTenantData(adminCtx).catch(() => undefined);
