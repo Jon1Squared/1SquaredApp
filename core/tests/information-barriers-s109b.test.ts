@@ -4870,7 +4870,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
   });
 
   it('pms_rollups_hide_barriered_client_without_client_pms_link', async () => {
-    const { getFirmFinance } = await import('@/server/financeServices');
+    const { getFirmFinance, getPmsAdminSnapshot } = await import('@/server/financeServices');
     await resetAllDemoData('P-000001', testDataResetContext());
     const ctx = testTenantCtx('P-000001');
     const pmsRepo = getPmsRepository();
@@ -4924,26 +4924,95 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       });
       await partyRepo.putPerson(ctx, syntheticMatchPerson);
 
+      // R929: Keep linked PMS clients (both org and person) visible even when an unrelated
+      // barriered CRM record shares the exact same name.
+      const sameNameLinkedOrgLink = allLinks.find(
+        (l) =>
+          l.entityType === 'organisation' &&
+          l.onesquaredId !== 'O-000004' &&
+          l.onesquaredId !== 'O-000003',
+      );
+      const sameNameLinkedPersonLink = allLinks.find(
+        (l) =>
+          l.entityType === 'person' &&
+          l.onesquaredId !== 'P-000015' &&
+          l.onesquaredId !== 'P-000037',
+      );
+      expect(sameNameLinkedOrgLink).toBeDefined();
+      expect(sameNameLinkedPersonLink).toBeDefined();
+      const sameNameLinkedOrgClient = baselineFirm.allClientFins.find(
+        (c) => c.client_code === sameNameLinkedOrgLink!.pmsCode,
+      );
+      const sameNameLinkedPersonClient = baselineFirm.allClientFins.find(
+        (c) => c.client_code === sameNameLinkedPersonLink!.pmsCode,
+      );
+      expect(sameNameLinkedOrgClient).toBeDefined();
+      expect(sameNameLinkedPersonClient).toBeDefined();
+
+      await partyRepo.putOrganisation(
+        ctx,
+        makeClientOrganisation('ORG-R929-COLLIDE', sameNameLinkedOrgClient!.client_name),
+      );
+      const [colFirst, ...colRest] = sameNameLinkedPersonClient!.client_name.trim().split(/\s+/);
+      await partyRepo.putPerson(
+        ctx,
+        makeClientPerson({
+          id: 'PER-R929-COLLIDE',
+          firstName: colFirst ?? 'Same',
+          surname: colRest.join(' ') || 'Name',
+          email: 'r929-collide@example.invalid',
+        }),
+      );
+
+      // Clone admin P-000004 into P-R929-ALLOW-ADM so we test both blocked (P-000004)
+      // and allow-listed (P-R929-ALLOW-ADM) callers of getPmsAdminSnapshot.
+      const templateAdmin = await partyRepo.getPersonById<Person>(ctx, 'P-000004', {
+        includeRestricted: true,
+      });
+      expect(templateAdmin).not.toBeNull();
+      await partyRepo.putPerson(ctx, {
+        ...templateAdmin!,
+        id: 'P-R929-ALLOW-ADM',
+        firstName: 'R929',
+        surname: 'AllowAdmin',
+        entraObjectId: 'oid-r929-allow-admin',
+        email: 'r929-allow-admin@notalawfirm.example',
+        emails: [
+          {
+            id: 'EM-R929-ADM',
+            typeId: 'email_type.work',
+            address: 'r929-allow-admin@notalawfirm.example',
+            isPrimary: true,
+          },
+        ],
+      } as Person);
+
       // Barrier O-000004 (no pms_links at all -> org name/company match),
       // O-000003 (no client pms_link -> linked matter clientBarrierHiddenMatterCodes),
       // P-000015 (no client pms_link -> linked matter clientBarrierHiddenMatterCodes),
       // PER-SUG3-PMS (no pms_links at all -> person full-name match),
-      // allowing only P-000001 while denying P-000009 (finance:view).
+      // and the two colliding same-name CRM entities (ORG-R929-COLLIDE, PER-R929-COLLIDE),
+      // allowing P-000001 and P-R929-ALLOW-ADM while denying P-000009 (finance:view) and P-000004 (admin).
       for (const def of [
         { targetType: 'organisation' as const, targetId: 'O-000004', name: 'Bay Barrier' },
         { targetType: 'organisation' as const, targetId: 'O-000003', name: 'Brightwater Barrier' },
         { targetType: 'person' as const, targetId: 'P-000015', name: 'Price Barrier' },
         { targetType: 'person' as const, targetId: 'PER-SUG3-PMS', name: 'SJO Name Match Barrier' },
+        { targetType: 'organisation' as const, targetId: 'ORG-R929-COLLIDE', name: 'R929 Collide Org Barrier' },
+        { targetType: 'person' as const, targetId: 'PER-R929-COLLIDE', name: 'R929 Collide Person Barrier' },
       ]) {
         await barrierRepo.withTenantTransaction(ctx, (tx) =>
           barrierRepo.createBarrierInTx(tx, ctx, {
             name: def.name,
-            reason: 'Suggestion 3 test barrier',
+            reason: 'Suggestion 3 / R929 test barrier',
             sourceKind: 'manual',
             createdByPersonId: 'P-000003',
             approvedByPersonId: 'P-000003',
             targets: [{ targetType: def.targetType, targetId: def.targetId }],
-            principals: [{ personId: 'P-000001', effect: 'allow' }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-R929-ALLOW-ADM', effect: 'allow' },
+            ],
           }),
         );
       }
@@ -4954,18 +5023,34 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       expect(isActionDenied(blockedFirm)).toBe(false);
       if (isActionDenied(allowedFirm) || isActionDenied(blockedFirm)) return;
 
-      // Positive control: allow-listed P-000001 (holds finance:view) still sees all 4 clients.
+      // Positive control: allow-listed P-000001 (holds finance:view) still sees all 4 clients + linked clients.
       expect(allowedFirm.allClientFins.some((c) => c.client_code === 'BAY001')).toBe(true);
       expect(allowedFirm.allClientFins.some((c) => c.client_code === 'BRI001')).toBe(true);
       expect(allowedFirm.allClientFins.some((c) => c.client_code === 'PRI001')).toBe(true);
       expect(allowedFirm.allClientFins.some((c) => c.client_code === 'SJO001')).toBe(true);
+      expect(
+        allowedFirm.allClientFins.some((c) => c.client_code === sameNameLinkedOrgClient!.client_code),
+      ).toBe(true);
+      expect(
+        allowedFirm.allClientFins.some(
+          (c) => c.client_code === sameNameLinkedPersonClient!.client_code,
+        ),
+      ).toBe(true);
 
       // Blocked finance:view actor (P-000009) sees none of the 4 barriered clients despite
-      // missing client pms_links (and zero pms_links for BAY001 / SJO001).
+      // missing client pms_links, while BOTH same-name linked clients stay visible!
       expect(blockedFirm.allClientFins.some((c) => c.client_code === 'BAY001')).toBe(false);
       expect(blockedFirm.allClientFins.some((c) => c.client_code === 'BRI001')).toBe(false);
       expect(blockedFirm.allClientFins.some((c) => c.client_code === 'PRI001')).toBe(false);
       expect(blockedFirm.allClientFins.some((c) => c.client_code === 'SJO001')).toBe(false);
+      expect(
+        blockedFirm.allClientFins.some((c) => c.client_code === sameNameLinkedOrgClient!.client_code),
+      ).toBe(true);
+      expect(
+        blockedFirm.allClientFins.some(
+          (c) => c.client_code === sameNameLinkedPersonClient!.client_code,
+        ),
+      ).toBe(true);
 
       // Firm-wide rollups also exclude revenue from those unlinked barriered clients.
       expect(blockedFirm.pmsDepartmentFinancials.firmTotal.billedThisYear).toBeLessThan(
@@ -4974,6 +5059,37 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       expect(blockedFirm.pmsMonthlyFeesBilled.yearToDateTotal).toBeLessThan(
         allowedFirm.pmsMonthlyFeesBilled.yearToDateTotal,
       );
+
+      // R929: getPmsAdminSnapshot uses the exact same hidden set as getFirmFinance
+      const allowedAdminSnap = await runAsActionActor(
+        'P-R929-ALLOW-ADM',
+        () => getPmsAdminSnapshot('P-R929-ALLOW-ADM'),
+        { roles: ['admin'], mfaVerified: true },
+      );
+      const blockedAdminSnap = await runAsActionActor(
+        'P-000004',
+        () => getPmsAdminSnapshot('P-000004'),
+        { roles: ['admin'], mfaVerified: true },
+      );
+      expect(isActionDenied(allowedAdminSnap)).toBe(false);
+      expect(isActionDenied(blockedAdminSnap)).toBe(false);
+      if (isActionDenied(allowedAdminSnap) || isActionDenied(blockedAdminSnap)) return;
+
+      for (const code of ['BAY001', 'BRI001', 'PRI001', 'SJO001']) {
+        expect(allowedAdminSnap.pmsClients.some((c) => c.client_code === code)).toBe(true);
+        expect(blockedAdminSnap.pmsClients.some((c) => c.client_code === code)).toBe(false);
+        expect(blockedAdminSnap.pmsMatters.some((m) => m.client_code === code)).toBe(false);
+      }
+      expect(
+        blockedAdminSnap.pmsClients.some(
+          (c) => c.client_code === sameNameLinkedOrgClient!.client_code,
+        ),
+      ).toBe(true);
+      expect(
+        blockedAdminSnap.pmsClients.some(
+          (c) => c.client_code === sameNameLinkedPersonClient!.client_code,
+        ),
+      ).toBe(true);
     } finally {
       await resetAllDemoData('P-000001', testDataResetContext());
     }

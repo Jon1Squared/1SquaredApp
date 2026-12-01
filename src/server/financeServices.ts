@@ -918,23 +918,27 @@ function buildPmsAdminSnapshotFromVerifiedAuth(
       .filter((l) => l.entityType === 'matter' && !visibleMatterIdSet.has(l.onesquaredId))
       .map((l) => l.pmsCode),
   );
+  const effectiveHiddenClientCodes = new Set([
+    ...hiddenPmsClientCodes,
+    ...pmsSnap.effectiveHiddenClientCodes,
+  ]);
   const visiblePmsLinks = tenantPmsLinks.filter(
     (l) =>
       !(l.entityType === 'matter' && !visibleMatterIdSet.has(l.onesquaredId)) &&
       !(
         (l.entityType === 'person' || l.entityType === 'organisation') &&
-        hiddenPmsClientCodes.has(l.pmsCode)
+        effectiveHiddenClientCodes.has(l.pmsCode)
       ),
   );
   const extractInfo = pmsSnap.extractInfo as unknown as PmsExtractInfo;
   const pmsFeeEarners = pmsSnap.feeEarners as unknown as PmsFeeEarner[];
   const pmsClients = (pmsSnap.clients as unknown as PmsClient[]).filter(
-    (pc) => !hiddenPmsClientCodes.has(pc.client_code),
+    (pc) => !effectiveHiddenClientCodes.has(pc.client_code),
   );
   const pmsMatters = (pmsSnap.matters as unknown as PmsMatter[]).filter(
     (pm) =>
       !hiddenPmsCodes.has(pm.matter_code) &&
-      !hiddenPmsClientCodes.has(pm.client_code),
+      !effectiveHiddenClientCodes.has(pm.client_code),
   );
   const suggestedMatterMatches = suggestMatterMatches(
     visiblePmsLinks,
@@ -974,7 +978,11 @@ export async function getPmsAdminSnapshot(
     };
   }
   const store = await loadTenantCatalogueStoreView(ctx);
-  const pmsSnap = await getPmsRepository().getPmsAdminSummarySnapshot(ctx);
+  const pmsSnap = await getPmsRepository().getPmsAdminSummarySnapshot(ctx, {
+    hiddenClientCodes: Array.from(auth.hiddenPmsClientCodes),
+    clientBarrierHiddenMatterCodes: Array.from(auth.clientBarrierHiddenPmsMatterCodes),
+    viewerId: auth.actor.id,
+  });
   return buildPmsAdminSnapshotFromVerifiedAuth(auth, store.values, pmsSnap);
 }
 
