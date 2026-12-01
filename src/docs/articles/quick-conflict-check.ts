@@ -132,7 +132,7 @@ When a Risk & Compliance reviewer records a conflict decision on a matter and ch
 - Build the initial **Allow-list** of colleagues permitted to work on the matter, and optionally list anyone who must be **explicitly denied** across overlapping barriers.
 - Enter a non-confidential barrier name and compliance reason (never include client or opposing party names).
 
-Saving the decision creates the active matter barrier immediately and adds an **Information barrier** badge to the matter header. For full rules on oversight access, explicit denials, and lifting barriers, see [Information barriers & ethical walls](/docs/information-barriers).
+Saving the decision creates or updates the active matter barrier immediately and adds an **Information barrier** badge to the matter header. Re-saving a conflict decision never removes existing explicit denials or barrier targets — removing a denial or target is only possible directly from **Information barriers**. For full rules on oversight access, explicit denials, and lifting barriers, see [Information barriers & ethical walls](/docs/information-barriers).
 
 ## Related
 
