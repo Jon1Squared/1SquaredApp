@@ -5308,6 +5308,7 @@ export async function createAllLeaverBarrierReviewTasksInTx(
   ctx: TenantContext,
   tx: TenantSqlClient,
   params: {
+    readonly fromLeaverId: string;
     readonly toEmployeeId: string;
     readonly changedMatters: ReadonlyArray<{ matter: Matter }>;
     readonly changedPeople: ReadonlyArray<{ person: Person }>;
@@ -5359,12 +5360,7 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     const firstTarget = b.targets[0];
     const probeType = firstTarget?.targetType ?? 'matter';
     const probeId = firstTarget?.targetId ?? '__probe__';
-    return !evaluateBarriersListForViewer(
-      probeType,
-      probeId,
-      params.toEmployeeId,
-      [b],
-    ).allowed;
+    return !evaluateBarriersListForViewer(probeType, probeId, params.toEmployeeId, [b]).allowed;
   });
   if (blockingBarriers.length === 0) {
     return { unassignedReviewCount: 0, unassignedAffectedRecordCount: 0 };
@@ -5442,7 +5438,7 @@ export async function createAllLeaverBarrierReviewTasksInTx(
   }
 
   const candidateIdempKeys = Array.from(blockedByBarrierId.keys()).map(
-    (bId) => `barrier-leaver-reassignment:${bId}:${params.toEmployeeId}`,
+    (bId) => `barrier-leaver-reassignment:${bId}:${params.fromLeaverId}:${params.toEmployeeId}`,
   );
   const existingReviewTasks =
     await getTaskWorkflowRepository().listTasksByIdsOrIdempotencyKeys<Task>(ctx, {
@@ -5461,6 +5457,7 @@ export async function createAllLeaverBarrierReviewTasksInTx(
   for (const entry of orderedEntries) {
     const outcome = await createLeaverBarrierReviewTaskInTx(ctx, {
       barrier: entry.barrier,
+      fromLeaverId: params.fromLeaverId,
       toEmployeeId: params.toEmployeeId,
       movedTaskCount: entry.taskIds.size,
       movedEnquiryCount: entry.enquiryIds.size,
@@ -5500,6 +5497,7 @@ export async function createLeaverBarrierReviewTaskInTx(
   ctx: TenantContext,
   params: {
     readonly barrier: InformationBarrierRecord;
+    readonly fromLeaverId: string;
     readonly toEmployeeId: string;
     readonly movedTaskCount: number;
     readonly movedEnquiryCount: number;
@@ -5525,7 +5523,7 @@ export async function createLeaverBarrierReviewTaskInTx(
   if (totalAffected === 0) return 'skipped';
 
   const barrier = params.barrier;
-  const idempotencyKey = `barrier-leaver-reassignment:${barrier.id}:${params.toEmployeeId}`;
+  const idempotencyKey = `barrier-leaver-reassignment:${barrier.id}:${params.fromLeaverId}:${params.toEmployeeId}`;
   const taskRepo = getTaskWorkflowRepository();
   if (params.existingIdempotencyKeys) {
     if (params.existingIdempotencyKeys.has(idempotencyKey)) return 'skipped';

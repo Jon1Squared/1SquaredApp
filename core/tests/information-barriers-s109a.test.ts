@@ -1722,7 +1722,9 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         expect(rt.description).toContain('1 matter');
         expect(rt.description).not.toContain(barrieredMatterId);
         expect(rt.description).not.toContain(barrieredMatterTitle);
-        expect(rt.idempotencyKey).toBe(`barrier-leaver-reassignment:${barrierId}:${recipientId}`);
+        expect(rt.idempotencyKey).toBe(
+          `barrier-leaver-reassignment:${barrierId}:P-000039:${recipientId}`,
+        );
         expect(rt.linkedRecords).toEqual([
           { recordType: 'information_barrier', recordId: barrierId },
         ]);

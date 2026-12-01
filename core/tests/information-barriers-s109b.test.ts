@@ -6531,10 +6531,14 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         expect(allReviewsAfterFirst).toHaveLength(2);
 
         const clientReview = allReviewsAfterFirst.find(
-          (t) => t.idempotencyKey === `barrier-leaver-reassignment:${clientBarrierId}:${recipientId}`,
+          (t) =>
+            t.idempotencyKey ===
+            `barrier-leaver-reassignment:${clientBarrierId}:${leaverId}:${recipientId}`,
         );
         const docReview = allReviewsAfterFirst.find(
-          (t) => t.idempotencyKey === `barrier-leaver-reassignment:${docBarrierId}:${recipientId}`,
+          (t) =>
+            t.idempotencyKey ===
+            `barrier-leaver-reassignment:${docBarrierId}:${leaverId}:${recipientId}`,
         );
         expect(clientReview).toBeDefined();
         expect(docReview).toBeDefined();
@@ -6560,6 +6564,86 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           await taskRepo.listVisibleTasks<Task>(ctx3, 'P-000003', { includeRestricted: true })
         ).filter((t) => t.autoTrigger === 'barrier_leaver_reassignment');
         expect(allReviewsAfterSecond).toHaveLength(2);
+
+        // Case 5b (R941): a second leaver handed to the same colleague under the same barrier
+        // raises a new review task, and re-running that second handover creates no duplicate
+        const secondLeaverId = 'P-R941-LEAVER2';
+        await partyRepo.putPerson(ctx3, {
+          ...structuredClone(leaverPerson!),
+          id: secondLeaverId,
+          firstName: 'R941',
+          surname: 'SecondLeaver',
+          activeEmployee: false,
+          employment: {
+            ...structuredClone(leaverPerson!.employment),
+            status: 'Leaver',
+          },
+          entraObjectId: undefined,
+          emails: [],
+        });
+        const secondLeaverTaskId = await taskRepo.allocateNextTaskId(ctx3);
+        await taskRepo.putTask(ctx3, {
+          id: secondLeaverTaskId,
+          reference: secondLeaverTaskId,
+          title: 'R941 Second Leaver Client-Barriered Task',
+          description: '',
+          taskTypeId: 'task_type.general',
+          priorityId: 'task_priority.normal',
+          dueAt: '2026-12-20',
+          assignedTeamId: null,
+          assignedPersonId: secondLeaverId,
+          assignedPersonIds: [secondLeaverId],
+          status: 'To do',
+          linkedRecords: [{ recordType: 'matter', recordId: clientOwnedMatterId }],
+          createdById: 'P-000003',
+          createdAt: '2026-12-01T10:04:00.000Z',
+          updatedById: 'P-000003',
+          updatedAt: '2026-12-01T10:04:00.000Z',
+          completedById: null,
+          completedAt: null,
+          comments: [],
+          autoTrigger: null,
+        });
+
+        const secondLeaverFirstRun = await reassignLeaverOwnedRecords(
+          secondLeaverId,
+          recipientId,
+          'P-000004',
+        );
+        expect(secondLeaverFirstRun.errors).toBeUndefined();
+        const secondLeaverTaskAfter = await taskRepo.getTaskById<Task>(
+          ctx3,
+          secondLeaverTaskId,
+          { includeRestricted: true },
+        );
+        expect(secondLeaverTaskAfter?.assignedPersonId).toBe(recipientId);
+        const recipientVisibleAfterSecondLeaver = new Set(
+          (await taskRepo.listVisibleTasks<Task>(ctx3, recipientId)).map((t) => t.id),
+        );
+        expect(recipientVisibleAfterSecondLeaver.has(secondLeaverTaskId)).toBe(false);
+
+        const allReviewsAfterSecondLeaver = (
+          await taskRepo.listVisibleTasks<Task>(ctx3, 'P-000003', { includeRestricted: true })
+        ).filter((t) => t.autoTrigger === 'barrier_leaver_reassignment');
+        expect(allReviewsAfterSecondLeaver).toHaveLength(3);
+        const secondLeaverReview = allReviewsAfterSecondLeaver.find(
+          (t) =>
+            t.idempotencyKey ===
+            `barrier-leaver-reassignment:${clientBarrierId}:${secondLeaverId}:${recipientId}`,
+        );
+        expect(secondLeaverReview).toBeDefined();
+        expect(secondLeaverReview!.description).toContain('1 open task');
+
+        const secondLeaverRepeatRun = await reassignLeaverOwnedRecords(
+          secondLeaverId,
+          recipientId,
+          'P-000004',
+        );
+        expect(secondLeaverRepeatRun.errors).toBeUndefined();
+        const allReviewsAfterSecondLeaverRepeat = (
+          await taskRepo.listVisibleTasks<Task>(ctx3, 'P-000003', { includeRestricted: true })
+        ).filter((t) => t.autoTrigger === 'barrier_leaver_reassignment');
+        expect(allReviewsAfterSecondLeaverRepeat).toHaveLength(3);
 
         // Case 6: No eligible R&C reviewer -> alert goes to barrier:manage holders first (/barriers)
         await docRepo.putDocument(ctx3, {

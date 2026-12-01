@@ -1938,12 +1938,10 @@ export async function reassignLeaverOwnedRecords(
         tenantCfgForReassign.timeZone || 'Europe/London',
       ).localDate;
 
-      const reviewOutcome = await createAllLeaverBarrierReviewTasksInTx(
-        reassignCtx,
-        tx,
-        {
-          toEmployeeId,
-          changedMatters,
+      const reviewOutcome = await createAllLeaverBarrierReviewTasksInTx(reassignCtx, tx, {
+        fromLeaverId,
+        toEmployeeId,
+        changedMatters,
           changedPeople,
           changedOrganisations,
           changedTasks,
