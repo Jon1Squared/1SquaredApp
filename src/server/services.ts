@@ -30,6 +30,7 @@ import {
   mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
   notifyUnassignedLeaverBarrierReviews,
+  prepareMatterSaveEnquiryReferences,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
   runPostMergeBarrierSideEffects,
   sanitizePartyDuplicateRefsForViewer,
@@ -6736,19 +6737,12 @@ export async function saveMatterRecord(
       ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0 && !id.startsWith('ENQ-')),
     ),
   );
-  const referencedEnquiryIdsForMatterSave = Array.from(
-    new Set(
-      [
-        input.sourceEnquiryId,
-        existing?.sourceEnquiryId,
-        input.clientId?.startsWith('ENQ-') ? input.clientId : null,
-        existing?.clientId?.startsWith('ENQ-') ? existing.clientId : null,
-        ...resolvedMatterPartiesForLoad
-          .map((p) => p.linkedRecordId)
-          .filter((id): id is string => Boolean(id && id.startsWith('ENQ-'))),
-      ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
-    ),
-  );
+  const { allEnquiryIds: referencedEnquiryIdsForMatterSave, refusal: enquiryRefusal } =
+    await prepareMatterSaveEnquiryReferences(extensionCtx, {
+      input, existing, skipVisibilityCheck: opts.source === 'pms_import', viewerId: opts.byId,
+      hasRestrictedMatterAccess: () => hasPersonPermission(actingUser, 'matter:restricted:access', { allPeople: people, teams, config: { rbac: matterRbacConfig } }),
+    });
+  if (enquiryRefusal) return enquiryRefusal;
   const referencedQuoteIdsForMatterSave = Array.from(
     new Set(
       [input.sourceQuoteId, existing?.sourceQuoteId].filter(

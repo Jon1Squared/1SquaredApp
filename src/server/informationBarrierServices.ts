@@ -5321,6 +5321,153 @@ export async function canActorAccessRegisterLinkedSubjects(params: {
   return { allowed: true, deniedByMatter: false, matter };
 }
 
+function collectCleanEnquiryIds(values: ReadonlyArray<string | null | undefined>): string[] {
+  const out = new Set<string>();
+  for (const raw of values) {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (clean.startsWith('ENQ-')) {
+      out.add(clean);
+    }
+  }
+  return Array.from(out);
+}
+
+/**
+ * Collects every `ENQ-` identifier referenced by a matter save payload (`R925`),
+ * separating already-persisted unchanged field references on `existing` from newly
+ * introduced `input` references that must pass viewer visibility before promotion.
+ */
+export function collectMatterSaveEnquiryIds(
+  input: {
+    readonly sourceEnquiryId?: string | null;
+    readonly clientId?: string | null;
+    readonly additionalClientIds?: ReadonlyArray<string | null | undefined> | null;
+    readonly instructingContactId?: string | null;
+    readonly billingContactId?: string | null;
+    readonly referrerContactId?: string | null;
+    readonly parties?: ReadonlyArray<{ readonly linkedRecordId?: string | null }> | null;
+  },
+  existing?: {
+    readonly sourceEnquiryId?: string | null;
+    readonly clientId?: string | null;
+    readonly additionalClientIds?: ReadonlyArray<string | null | undefined> | null;
+    readonly instructingContactId?: string | null;
+    readonly billingContactId?: string | null;
+    readonly referrerContactId?: string | null;
+    readonly parties?: ReadonlyArray<{ readonly linkedRecordId?: string | null }> | null;
+  } | null,
+): {
+  readonly allEnquiryIds: string[];
+  readonly newInputEnquiryIds: string[];
+} {
+  const resolvedParties = input.parties ?? existing?.parties ?? [];
+  const allEnquiryIds = collectCleanEnquiryIds([
+    input.sourceEnquiryId,
+    existing?.sourceEnquiryId,
+    input.clientId,
+    existing?.clientId,
+    ...(input.additionalClientIds ?? existing?.additionalClientIds ?? []),
+    input.instructingContactId,
+    existing?.instructingContactId,
+    input.billingContactId,
+    existing?.billingContactId,
+    input.referrerContactId,
+    existing?.referrerContactId,
+    ...resolvedParties.map((p) => p.linkedRecordId),
+  ]);
+
+  const existingAdditional = new Set(collectCleanEnquiryIds(existing?.additionalClientIds ?? []));
+  const existingPartyEnqs = new Set(
+    collectCleanEnquiryIds((existing?.parties ?? []).map((p) => p.linkedRecordId)),
+  );
+  const newInputSet = new Set<string>();
+  const addIfChanged = (incoming: string | null | undefined, persisted: string | null | undefined) => {
+    const clean = typeof incoming === 'string' ? incoming.trim() : '';
+    const prev = typeof persisted === 'string' ? persisted.trim() : '';
+    if (clean.startsWith('ENQ-') && clean !== prev) {
+      newInputSet.add(clean);
+    }
+  };
+  addIfChanged(input.sourceEnquiryId, existing?.sourceEnquiryId);
+  addIfChanged(input.clientId, existing?.clientId);
+  addIfChanged(input.instructingContactId, existing?.instructingContactId);
+  addIfChanged(input.billingContactId, existing?.billingContactId);
+  addIfChanged(input.referrerContactId, existing?.referrerContactId);
+  for (const clean of collectCleanEnquiryIds(input.additionalClientIds ?? [])) {
+    if (!existingAdditional.has(clean)) newInputSet.add(clean);
+  }
+  for (const clean of collectCleanEnquiryIds((input.parties ?? []).map((p) => p.linkedRecordId))) {
+    if (!existingPartyEnqs.has(clean)) newInputSet.add(clean);
+  }
+
+  return {
+    allEnquiryIds,
+    newInputEnquiryIds: Array.from(newInputSet),
+  };
+}
+
+/**
+ * Returns any newly submitted `ENQ-` IDs on matter save that are hidden from the
+ * acting viewer or do not exist (`R925`), so callers fail with one generic error.
+ */
+export async function findHiddenOrMissingMatterSaveEnquiryIds(
+  ctx: TenantContext,
+  viewerId: string,
+  newEnquiryIds: readonly string[],
+  hasRestrictedMatterAccess: boolean,
+): Promise<string[]> {
+  if (newEnquiryIds.length === 0) return [];
+  return getIntakeQuoteRepository().listHiddenEnquiryIds(ctx, viewerId, {
+    ids: newEnquiryIds,
+    hasRestrictedMatterAccess,
+  });
+}
+
+/**
+ * Collects all `ENQ-` references for a matter save and refuses newly linked
+ * enquiry IDs that are hidden from the viewer or missing (`R925`), returning an
+ * identical generic `NOT_FOUND` response in both cases so no barrier oracle leaks.
+ */
+export async function prepareMatterSaveEnquiryReferences(
+  ctx: TenantContext,
+  params: {
+    readonly input: Parameters<typeof collectMatterSaveEnquiryIds>[0];
+    readonly existing?: Parameters<typeof collectMatterSaveEnquiryIds>[1];
+    readonly skipVisibilityCheck: boolean;
+    readonly viewerId: string;
+    readonly hasRestrictedMatterAccess: () => boolean;
+  },
+): Promise<{
+  readonly allEnquiryIds: string[];
+  readonly refusal: {
+    readonly matter: null;
+    readonly code: 'NOT_FOUND';
+    readonly message: string;
+    readonly errors: { readonly parties: string };
+  } | null;
+}> {
+  const { allEnquiryIds, newInputEnquiryIds } = collectMatterSaveEnquiryIds(
+    params.input,
+    params.existing,
+  );
+  if (newInputEnquiryIds.length > 0 && !params.skipVisibilityCheck) {
+    const hiddenOrMissing = await findHiddenOrMissingMatterSaveEnquiryIds(
+      ctx,
+      params.viewerId,
+      newInputEnquiryIds,
+      params.hasRestrictedMatterAccess(),
+    );
+    if (hiddenOrMissing.length > 0) {
+      const message = 'One or more selected parties could not be found.';
+      return {
+        allEnquiryIds,
+        refusal: { matter: null, code: 'NOT_FOUND', message, errors: { parties: message } },
+      };
+    }
+  }
+  return { allEnquiryIds, refusal: null };
+}
+
 export {
   extractEffectiveBarrierAllowedUserIds,
   type FirmAuditEntryInput,

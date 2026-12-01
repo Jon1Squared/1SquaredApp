@@ -4821,4 +4821,217 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       await resetAllDemoData('P-000001', testDataResetContext());
     }
   });
+
+  it('matter_save_via_barriered_enquiry_id_refused_and_enquiry_link_unchanged', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const adminCtx = testTenantCtx('P-000003');
+    const partyRepo = getPartyRepository();
+    const intakeRepo = getIntakeQuoteRepository();
+
+    let barrieredPersonId = '';
+    let hiddenEnquiryId = '';
+    let visibleOrgId = '';
+    const uniqueEmail = 'r925-barriered-client@example.invalid';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const pRes = await savePersonAction(
+          {
+            firstName: 'Seren',
+            surname: 'R925Barriered',
+            emails: [{ id: 'em-r925', typeId: 'email_type.work', address: uniqueEmail, isPrimary: true }],
+          } as never,
+          {},
+        );
+        expect(isActionDenied(pRes)).toBe(false);
+        barrieredPersonId = (pRes as { person: Person }).person.id;
+
+        const oRes = await saveOrganisationAction({ legalName: 'Visible Org R925 Ltd' }, {});
+        expect(isActionDenied(oRes)).toBe(false);
+        visibleOrgId = (oRes as { organisation: Organisation }).organisation.id;
+
+        // Create enquiry BEFORE applying the barrier on barrieredPersonId so P-000003
+        // can link barrieredPersonId cleanly; promoteEnquiryPersonId would otherwise create
+        // a new unbarriered Person and overwrite linkedPersonId when P-000002 cannot see it.
+        const enqRes = await saveEnquiryRecord(
+          {
+            takenById: 'P-000003',
+            channelId: 'enquiry_channel.phone',
+            firstName: 'Seren',
+            lastName: 'R925Barriered',
+            callingOnBehalfOf: '',
+            email: uniqueEmail,
+            phone: '029 2018 9250',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'R925 Protected Enquiry',
+            notes: 'Protected enquiry for Seren R925Barriered',
+            linkedPersonId: barrieredPersonId,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        );
+        expect(enqRes.errors).toBeUndefined();
+        hiddenEnquiryId = enqRes.enquiry!.id;
+
+        const bRes = await createInformationBarrierAction({
+          name: 'R925 Enquiry Promotion Block',
+          reason: 'Block matter save promotion through barriered enquiry',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'person', targetId: barrieredPersonId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    const enqBefore = await intakeRepo.getEnquiryById<Enquiry>(
+      adminCtx,
+      hiddenEnquiryId,
+      { includeRestricted: true },
+    );
+    expect(enqBefore?.linkedPersonId).toBe(barrieredPersonId);
+    const peopleCountBefore = (
+      await partyRepo.listAllPeople<Person>(adminCtx, { includeRestricted: true })
+    ).length;
+
+    const seedTemplate = cloneSeedMatterTemplate();
+    const seedMatterFieldValues = structuredClone(
+      createSeedStore().matters[0]!.fieldValues,
+    );
+    const buildPayload = (
+      overrides: Partial<Parameters<typeof saveMatterRecord>[0]>,
+    ): Parameters<typeof saveMatterRecord>[0] => ({
+      ...seedTemplate,
+      fieldValues: structuredClone(seedMatterFieldValues),
+      engagementLetterStatus: 'Not started',
+      title: 'R925 Enquiry Promotion Check',
+      clientId: visibleOrgId,
+      additionalClientIds: [],
+      instructingContactId: null,
+      billingContactId: null,
+      referrerContactId: null,
+      sourceEnquiryId: null,
+      responsiblePartnerId: 'P-000001',
+      supervisingPartnerId: 'P-000001',
+      leadFeeEarnerId: 'P-000002',
+      teamMemberIds: ['P-000001', 'P-000002'],
+      parties: [],
+      ...overrides,
+    });
+
+    const fieldCases: Array<{
+      name: string;
+      payload: Parameters<typeof saveMatterRecord>[0];
+      checkAllowed?: boolean;
+    }> = [
+      {
+        name: 'clientId',
+        payload: buildPayload({ clientId: hiddenEnquiryId }),
+        checkAllowed: true,
+      },
+      {
+        name: 'additionalClientIds',
+        payload: buildPayload({ additionalClientIds: [hiddenEnquiryId] }),
+        checkAllowed: true,
+      },
+      {
+        name: 'instructingContactId',
+        payload: buildPayload({ instructingContactId: hiddenEnquiryId }),
+      },
+      {
+        name: 'billingContactId',
+        payload: buildPayload({ billingContactId: hiddenEnquiryId }),
+      },
+      {
+        name: 'referrerContactId',
+        payload: buildPayload({ referrerContactId: hiddenEnquiryId }),
+      },
+      {
+        name: 'parties[].linkedRecordId',
+        payload: buildPayload({
+          parties: [
+            {
+              id: 'mp-r925-enq',
+              name: 'Enquiry Link Party',
+              role: 'Opponent',
+              entityType: 'person',
+              linkedRecordId: hiddenEnquiryId,
+            },
+          ],
+        }),
+        checkAllowed: true,
+      },
+      {
+        name: 'sourceEnquiryId',
+        payload: buildPayload({ sourceEnquiryId: hiddenEnquiryId }),
+      },
+    ];
+
+    // Blocked user P-000002 is refused identically to a missing enquiry across every field
+    let missingRefCode = '';
+    let missingRefMessage = '';
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const missingRes = await saveMatterRecord(
+          buildPayload({ clientId: 'ENQ-MISSING-9999' }),
+          { byId: 'P-000002', saveMode: 'draft' },
+        );
+        expect(missingRes.matter).toBeNull();
+        expect(missingRes.code).toBe('NOT_FOUND');
+        missingRefCode = missingRes.code!;
+        missingRefMessage = missingRes.message ?? '';
+        expect(missingRefMessage.toLowerCase()).not.toContain('barrier');
+
+        for (const fieldCase of fieldCases) {
+          const deniedRes = await saveMatterRecord(fieldCase.payload, {
+            byId: 'P-000002',
+            saveMode: 'draft',
+          });
+          expect(deniedRes.matter).toBeNull();
+          expect(deniedRes.code).toBe(missingRefCode);
+          expect(deniedRes.message).toBe(missingRefMessage);
+          expect(deniedRes.errors?.parties).toBe(missingRefMessage);
+        }
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+
+    const enqAfterBlocked = await intakeRepo.getEnquiryById<Enquiry>(
+      adminCtx,
+      hiddenEnquiryId,
+      { includeRestricted: true },
+    );
+    expect(enqAfterBlocked?.linkedPersonId).toBe(barrieredPersonId);
+    const peopleCountAfterBlocked = (
+      await partyRepo.listAllPeople<Person>(adminCtx, { includeRestricted: true })
+    ).length;
+    expect(peopleCountAfterBlocked).toBe(peopleCountBefore);
+
+    // Positive control: allow-listed P-000001 succeeds with the identical payloads
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        for (const fieldCase of fieldCases.filter((c) => c.checkAllowed)) {
+          const allowedRes = await saveMatterRecord(fieldCase.payload, {
+            byId: 'P-000001',
+            saveMode: 'draft',
+          });
+          expect(allowedRes.errors).toBeUndefined();
+          expect(allowedRes.matter).not.toBeNull();
+        }
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+    const enqAfterAllowed = await intakeRepo.getEnquiryById<Enquiry>(
+      adminCtx,
+      hiddenEnquiryId,
+      { includeRestricted: true },
+    );
+    expect(enqAfterAllowed?.linkedPersonId).toBe(barrieredPersonId);
+  });
 });
