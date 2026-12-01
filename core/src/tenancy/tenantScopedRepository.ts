@@ -16,6 +16,14 @@
 
 import type { TenantContext } from '../api/index';
 import {
+  captureDiagnosticStack,
+  getDiagnosticTestContext,
+  inferRepositoryMethodFromStack,
+  isNestedTxDiagnosticsEnabled,
+  recordNestedConnectionAcquisition,
+  type NestedConnectionReason,
+} from './diagnostics';
+import {
   assertValidPostgresTenantContext,
   getGlobalTenantPostgresPoolManager,
   quotePgIdentifier,
@@ -225,7 +233,8 @@ export abstract class TenantScopedRepository {
     assertValidPostgresTenantContext(ctx);
 
     const txStorage = getActiveTenantTxStorage();
-    const existingScope = joinExistingScope ? txStorage?.getStore() : undefined;
+    const ambientScope = txStorage?.getStore();
+    const existingScope = joinExistingScope ? ambientScope : undefined;
     if (
       existingScope &&
       !existingScope.closed &&
@@ -235,6 +244,42 @@ export abstract class TenantScopedRepository {
       (readOnly || !existingScope.readOnly)
     ) {
       return fn(existingScope.tx);
+    }
+
+    if (
+      isNestedTxDiagnosticsEnabled() &&
+      ambientScope &&
+      !ambientScope.closed &&
+      ambientScope.tenantId === ctx.tenantId
+    ) {
+      const reason: NestedConnectionReason = !joinExistingScope
+        ? 'autonomous'
+        : ambientScope.poolManager !== this.poolManager
+          ? 'different_pool_manager'
+          : ambientScope.databaseName !== ctx.postgresDatabaseName
+            ? 'different_database'
+            : !readOnly && ambientScope.readOnly
+              ? 'write_in_read_only_scope'
+              : 'other';
+      const stack = captureDiagnosticStack();
+      const entryMethod = !joinExistingScope
+        ? 'withAutonomousTenantTransaction'
+        : readOnly
+          ? 'withTenantReadTransaction'
+          : 'withTenantTransaction';
+      const diagCtx = getDiagnosticTestContext();
+      recordNestedConnectionAcquisition({
+        timestamp: new Date().toISOString(),
+        tenantId: ctx.tenantId,
+        repositoryClass: this.constructor?.name || 'TenantScopedRepository',
+        repositoryMethod: inferRepositoryMethodFromStack(stack, entryMethod),
+        reason,
+        outerReadOnly: ambientScope.readOnly,
+        innerReadOnly: readOnly,
+        testFile: diagCtx?.file ?? '',
+        testName: diagCtx?.testName ?? '',
+        stack,
+      });
     }
 
     const { pool, target } = await this.poolManager.getPoolForTenant(ctx);

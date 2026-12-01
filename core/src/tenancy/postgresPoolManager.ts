@@ -16,6 +16,10 @@
 
 import type * as PgTypes from 'pg';
 import type { TenantContext } from '../api/index';
+import {
+  registerTenantPoolManager,
+  type PoolMetricsSnapshot,
+} from './diagnostics';
 import { loadPgModule } from './pgDriver';
 
 const TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
@@ -516,6 +520,27 @@ export class TenantPostgresPoolManager {
 
   public constructor(options: TenantPostgresPoolManagerOptions = {}) {
     this.options = options;
+    registerTenantPoolManager(this);
+  }
+
+  public getPoolDiagnosticsSnapshot(): readonly PoolMetricsSnapshot[] {
+    const maxConnections =
+      this.options.maxConnectionsPerTenant ??
+      Number(process.env.PLATFORM_POSTGRES_POOL_MAX || 5);
+    const out: PoolMetricsSnapshot[] = [];
+    for (const [poolKey, entry] of this.pools.entries()) {
+      out.push({
+        poolKey,
+        databaseName: entry.target.databaseName,
+        host: entry.target.host,
+        port: entry.target.port,
+        totalCount: entry.pool.totalCount,
+        idleCount: entry.pool.idleCount,
+        waitingCount: entry.pool.waitingCount,
+        maxConnections,
+      });
+    }
+    return out;
   }
 
   public resolveRuntimeTarget(
