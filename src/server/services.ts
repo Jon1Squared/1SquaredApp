@@ -25641,11 +25641,13 @@ async function commitKeyDateDomainWritesInPostgres(params: {
   tasksToDeleteIds?: readonly string[];
   notificationsToUpsert?: NotificationItem[];
   auditEntries: AuditEntry[];
+  sanitizerContext?: { people?: readonly Person[]; teams?: readonly Team[]; rbacConfig?: RbacConfiguration; tenantConfig?: TenantConfiguration; knownMatters?: readonly Matter[]; knownEnquiries?: readonly Enquiry[]; knownKeyDates?: readonly KeyDate[] };
 }): Promise<void> {
   const keyDateRepo = getKeyDateRepository();
   const taskRepo = getTaskWorkflowRepository();
   await sanitizeTasksForSystemWriteInPlace(params.ctx, params.tasksToUpsert ?? [], {
-    knownKeyDates: params.keyDatesToUpsert,
+    ...params.sanitizerContext,
+    knownKeyDates: params.sanitizerContext?.knownKeyDates ?? params.keyDatesToUpsert,
   });
   await keyDateRepo.withTenantTransaction(params.ctx, async (tx) => {
     for (const deletedKdId of params.reminderStatesToDeleteKeyDateIds ?? []) {
@@ -27920,6 +27922,7 @@ export async function executeKeyDateRemindersForTenant(
               tasksToDeleteIds: deletedTaskIds,
               notificationsToUpsert: createdNotifications,
               auditEntries: stagedAudit,
+              sanitizerContext: { people, teams, rbacConfig, tenantConfig, knownMatters: matters, knownKeyDates: candidateKeyDates },
             });
           }
 

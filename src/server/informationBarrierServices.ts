@@ -5232,6 +5232,7 @@ export async function sanitizeSystemTaskAssignment(
     readonly people?: readonly Person[];
     readonly teams?: readonly Team[];
     readonly rbacConfig?: RbacConfiguration;
+    readonly tenantConfig?: TenantConfiguration;
     readonly knownMatters?: readonly Matter[];
     readonly knownEnquiries?: readonly Enquiry[];
     readonly knownQuotes?: readonly Quote[];
@@ -5269,7 +5270,7 @@ export async function sanitizeSystemTaskAssignment(
       : getHrAndRbacRepository().listAllTeams<Team>(ctx),
     params.rbacConfig
       ? Promise.resolve(params.rbacConfig)
-      : loadEffectiveTenantRbacConfig(ctx),
+      : loadEffectiveTenantRbacConfig(ctx, undefined, params.tenantConfig),
   ]);
 
   const res = await resolvePermittedSystemTaskAssignment(ctx, {
@@ -5308,6 +5309,7 @@ export async function sanitizeTasksForSystemWriteInPlace(
     readonly people?: readonly Person[];
     readonly teams?: readonly Team[];
     readonly rbacConfig?: RbacConfiguration;
+    readonly tenantConfig?: TenantConfiguration;
     readonly knownMatters?: readonly Matter[];
     readonly knownEnquiries?: readonly Enquiry[];
     readonly knownQuotes?: readonly Quote[];
@@ -5331,7 +5333,7 @@ export async function sanitizeTasksForSystemWriteInPlace(
       : getHrAndRbacRepository().listAllTeams<Team>(ctx),
     opts?.rbacConfig
       ? Promise.resolve(opts.rbacConfig)
-      : loadEffectiveTenantRbacConfig(ctx),
+      : loadEffectiveTenantRbacConfig(ctx, undefined, opts?.tenantConfig),
   ]);
 
   for (const t of openTasksNeedingCheck) {
