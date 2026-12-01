@@ -29,25 +29,27 @@ import {
   loadActiveBarrierLookupForTargets,
   loadLeaverOwnedPartiesForHandover,
   loadTaskLinkedDocumentsWithCascadeTargets,
-  loadTaskTargetBarrierLookup,
   mapConflictBarrierError,
   mapFirmAuditRecordToAuditEntry,
   notifyUnassignedLeaverBarrierReviews,
   prepareMatterSaveEnquiryReferences,
   reassignLeaverOpenTasksForHandover,
-  resolveAutomaticTaskAssignment,
-  resolveConflictReviewTaskRoutingWithBarriers,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
   runPostMergeBarrierSideEffects,
-  sanitizeEnquiryContactTaskAssignments,
   sanitizePartyDuplicateRefsForViewer,
+  splitPartiesByBarrierVisibility,
+  syncConflictBarrierMatchesInTx,
+} from './informationBarrierServices';
+import {
+  loadTaskTargetBarrierLookup,
+  resolveAutomaticTaskAssignment,
+  resolveConflictReviewTaskRoutingWithBarriers,
+  sanitizeEnquiryContactTaskAssignments,
   sanitizeRegisterSignOffTaskAssignee,
   sanitizeSystemTaskAssignment,
   sanitizeTasksForSystemWriteInPlace,
-  splitPartiesByBarrierVisibility,
   validateTaskAssigneesAndTeamAccess,
-  syncConflictBarrierMatchesInTx,
-} from './informationBarrierServices';
+} from './barrierTaskAssignmentServices';
 export { listAuditEntriesForRecord, listFirmAuditEntriesPage };
 import {
   getDocumentRepository,

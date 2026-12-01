@@ -6,6 +6,11 @@ import { describe, expect, it } from 'vitest';
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const SERVER_DIR = path.join(REPO_ROOT, 'src', 'server');
 const SERVICES_TS_PATH = path.join(SERVER_DIR, 'services.ts');
+const INFORMATION_BARRIER_SERVICES_PATH = path.join(SERVER_DIR, 'informationBarrierServices.ts');
+const BARRIER_TASK_ASSIGNMENT_SERVICES_PATH = path.join(
+  SERVER_DIR,
+  'barrierTaskAssignmentServices.ts',
+);
 
 /**
  * Extracted service modules in `src/server/` that must obey the one-way dependency
@@ -14,6 +19,7 @@ const SERVICES_TS_PATH = path.join(SERVER_DIR, 'services.ts');
 export const EXTRACTED_SERVICE_MODULES = [
   'serviceSupport.ts',
   'informationBarrierServices.ts',
+  'barrierTaskAssignmentServices.ts',
   'conflictSearchGraphServices.ts',
   'keyDateCalendarSyncService.ts',
   'moneyOnAccountServices.ts',
@@ -26,11 +32,23 @@ export const EXTRACTED_SERVICE_MODULES = [
 ] as const;
 
 /**
- * Line-count ratchet for `src/server/services.ts` captured at S1-14 (`P14`) and tightened in S1-09a.
+ * Line-count ratchet for `src/server/services.ts` captured at S1-14 (`P14`) and tightened in S1-09a / S1-09b.
  * This ceiling may only move down in future slices; any intentional increase requires
  * an explicit ratchet update with a documented reason in the commit message.
  */
-export const MAX_SERVICES_TS_LINE_COUNT = 40978;
+export const MAX_SERVICES_TS_LINE_COUNT = 40977;
+
+/**
+ * Line-count ratchet for `src/server/informationBarrierServices.ts` established in `R940`.
+ * This ceiling may only move down in future slices unless an explicit ratchet update is approved.
+ */
+export const MAX_INFORMATION_BARRIER_SERVICES_LINE_COUNT = 6274;
+
+/**
+ * Line-count ratchet for `src/server/barrierTaskAssignmentServices.ts` established in `R940`.
+ * This ceiling may only move down in future slices unless an explicit ratchet update is approved.
+ */
+export const MAX_BARRIER_TASK_ASSIGNMENT_SERVICES_LINE_COUNT = 1566;
 
 interface ServerModuleEdge {
   readonly specifier: string;
@@ -240,5 +258,21 @@ describe('S1-14 (P14): Server service module boundaries & services.ts line-count
       `src/server/services.ts grew to ${actualLines} lines (ratchet ceiling is ${MAX_SERVICES_TS_LINE_COUNT}). ` +
         'Place new server logic in an extracted module (`serviceSupport`, `moneyOnAccountServices`, `communicationChaseServices`, `engagementServices`, `outboxAdminServices`, or a new domain module) rather than growing services.ts.',
     ).toBeLessThanOrEqual(MAX_SERVICES_TS_LINE_COUNT);
+  });
+
+  it('prevents src/server/informationBarrierServices.ts from growing past the R940 line-count ratchet', () => {
+    const actualLines = countLines(INFORMATION_BARRIER_SERVICES_PATH);
+    expect(
+      actualLines,
+      `src/server/informationBarrierServices.ts grew to ${actualLines} lines (ratchet ceiling is ${MAX_INFORMATION_BARRIER_SERVICES_LINE_COUNT}).`,
+    ).toBeLessThanOrEqual(MAX_INFORMATION_BARRIER_SERVICES_LINE_COUNT);
+  });
+
+  it('prevents src/server/barrierTaskAssignmentServices.ts from growing past the R940 line-count ratchet', () => {
+    const actualLines = countLines(BARRIER_TASK_ASSIGNMENT_SERVICES_PATH);
+    expect(
+      actualLines,
+      `src/server/barrierTaskAssignmentServices.ts grew to ${actualLines} lines (ratchet ceiling is ${MAX_BARRIER_TASK_ASSIGNMENT_SERVICES_LINE_COUNT}).`,
+    ).toBeLessThanOrEqual(MAX_BARRIER_TASK_ASSIGNMENT_SERVICES_LINE_COUNT);
   });
 });
