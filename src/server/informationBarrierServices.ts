@@ -3544,6 +3544,7 @@ export function buildPerPersonBarrierContextLookup(
 export async function loadActiveBarrierLookupForTargets(
   ctx: TenantContext,
   targets: BarrierTargetLookupInput,
+  options?: { readonly tx?: TenantSqlClient },
 ): Promise<{
   readonly activeBarriers: readonly InformationBarrierRecord[];
   readonly activeBarriersByMatterId: ReadonlyMap<
@@ -3566,10 +3567,13 @@ export async function loadActiveBarrierLookupForTargets(
     new Set((targets.documentIds ?? []).map((id) => id.trim()).filter(Boolean)),
   );
   const repo = getInformationBarrierRepository();
+  const tx = options?.tx;
   const [barriersMap, matterClientIds] =
     cleanMatterIds.length > 0
       ? await Promise.all([
-          repo.listActiveBarriersForMatterIds(ctx, cleanMatterIds),
+          tx
+            ? repo.listActiveBarriersForMatterIdsInTx(tx, ctx, cleanMatterIds)
+            : repo.listActiveBarriersForMatterIds(ctx, cleanMatterIds),
           repo.listMatterClientIdsForBarrierTargets(ctx, cleanMatterIds),
         ])
       : [new Map<string, InformationBarrierRecord[]>(), [] as string[]];
@@ -3581,11 +3585,17 @@ export async function loadActiveBarrierLookupForTargets(
   const cleanOrgIds = Array.from(expandedOrgIds);
   const nonMatterBarriers =
     cleanPersonIds.length > 0 || cleanOrgIds.length > 0 || cleanDocIds.length > 0
-      ? await repo.listActiveBarriersForTargets(ctx, {
-          personIds: cleanPersonIds,
-          organisationIds: cleanOrgIds,
-          documentIds: cleanDocIds,
-        })
+      ? tx
+        ? await repo.listActiveBarriersForTargetsInTx(tx, ctx, {
+            personIds: cleanPersonIds,
+            organisationIds: cleanOrgIds,
+            documentIds: cleanDocIds,
+          })
+        : await repo.listActiveBarriersForTargets(ctx, {
+            personIds: cleanPersonIds,
+            organisationIds: cleanOrgIds,
+            documentIds: cleanDocIds,
+          })
       : ([] as InformationBarrierRecord[]);
   const dedupedBarriers = new Map<string, InformationBarrierRecord>();
   const activeBarrierMatterIds = new Set<string>();
@@ -3667,6 +3677,7 @@ export async function loadActiveBarrierLookupForMatters(
         readonly additionalClientIds?: readonly string[] | null;
       }
   >,
+  options?: { readonly tx?: TenantSqlClient },
 ): Promise<{
   readonly activeBarriers: readonly InformationBarrierRecord[];
   readonly activeBarriersByMatterId: ReadonlyMap<
@@ -3695,7 +3706,7 @@ export async function loadActiveBarrierLookupForMatters(
     matters: matterObjects,
     matterIds: rawMatterIds,
   });
-  return loadActiveBarrierLookupForTargets(ctx, targetKeys);
+  return loadActiveBarrierLookupForTargets(ctx, targetKeys, options);
 }
 
 export function buildAuditRowKey(recordType: string, recordId: string): string {
@@ -5383,6 +5394,7 @@ export async function sanitizeTasksForSystemWriteInPlace(
 export async function resolveConflictReviewTaskRoutingWithBarriers(
   ctx: TenantContext,
   params: {
+    readonly tx?: TenantSqlClient;
     readonly matter: Matter;
     readonly people: readonly Person[];
     readonly teams: readonly Team[];
@@ -5403,9 +5415,11 @@ export async function resolveConflictReviewTaskRoutingWithBarriers(
   readonly riskTaskTitle: string;
   readonly riskTaskDescription: string;
 }> {
-  const activeBarrierLookup = await loadActiveBarrierLookupForMatters(ctx, [
-    params.matter,
-  ]);
+  const activeBarrierLookup = await loadActiveBarrierLookupForMatters(
+    ctx,
+    [params.matter],
+    params.tx ? { tx: params.tx } : undefined,
+  );
   const getConflictCandidateBarrierCtx =
     activeBarrierLookup.getRecipientBarrierContext;
   const { team: resolvedRiskTeam, assigneeId: assignedReviewerId } =
@@ -5576,6 +5590,7 @@ export interface SystemTaskPreloadedContextLike {
 export async function resolveAutomaticTaskAssignment(
   ctx: TenantContext,
   params: {
+    readonly tx?: TenantSqlClient;
     readonly linkedRecords: Task['linkedRecords'];
     readonly assignedPersonId: string | null;
     readonly assignedTeamId: string | null;
@@ -5589,6 +5604,7 @@ export async function resolveAutomaticTaskAssignment(
 }> {
   const pre = params.preloadedNotificationContext;
   const res = await sanitizeSystemTaskAssignment(ctx, {
+    tx: params.tx,
     linkedRecords: params.linkedRecords,
     candidatePersonIds: [params.assignedPersonId],
     candidateTeamId: params.assignedTeamId,
@@ -5619,6 +5635,7 @@ export async function resolveAutomaticTaskAssignment(
 export async function sanitizeEnquiryContactTaskAssignments(
   ctx: TenantContext,
   params: {
+    readonly tx?: TenantSqlClient;
     readonly enquiry: Enquiry;
     readonly tasks: readonly Task[];
     readonly assignedToId: string | null;
@@ -5656,6 +5673,7 @@ export async function sanitizeEnquiryContactTaskAssignments(
   });
   for (const t of openContactTasks) {
     const res = await sanitizeSystemTaskAssignment(ctx, {
+      tx: params.tx,
       linkedRecords: t.linkedRecords,
       linkedKeyDateId: t.linkedKeyDateId,
       candidatePersonIds: [params.assignedToId],
@@ -5681,6 +5699,7 @@ export async function sanitizeEnquiryContactTaskAssignments(
 export async function sanitizeRegisterSignOffTaskAssignee(
   ctx: TenantContext,
   params: {
+    readonly tx?: TenantSqlClient;
     readonly record: Pick<
       RegisterRecord,
       'matterId' | 'personId' | 'organisationId' | 'enquiryId' | 'ownerId'
@@ -5711,6 +5730,7 @@ export async function sanitizeRegisterSignOffTaskAssignee(
     accessCheckLinks.push({ recordType: 'enquiry', recordId: params.record.enquiryId });
   }
   const res = await sanitizeSystemTaskAssignment(ctx, {
+    tx: params.tx,
     linkedRecords: accessCheckLinks,
     candidatePersonIds: [params.record.ownerId],
     people: params.people,

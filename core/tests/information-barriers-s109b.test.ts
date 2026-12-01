@@ -7910,4 +7910,147 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       { roles: ['partner', 'fee_earner'] },
     );
   });
+
+  it('R938: key-date writes, assignEnquiryRecord, and system task writes pass the write transaction client to listActiveBarriersForTargetsInTx', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx1 = testTenantCtx('P-000001');
+    const matterRepo = getMatterRepository();
+    const seedMatter = (await matterRepo.getMatterById<Matter>(ctx1, 'M-000013', {
+      includeRestricted: true,
+    }))!;
+    expect(seedMatter).toBeDefined();
+
+    type BarrierTargetsArg = {
+      matterIds?: readonly string[];
+      personIds?: readonly string[];
+      organisationIds?: readonly string[];
+      documentIds?: readonly string[];
+    };
+    const origInTx =
+      TenantInformationBarrierRepository.prototype.listActiveBarriersForTargetsInTx;
+    const origNonTx =
+      TenantInformationBarrierRepository.prototype.listActiveBarriersForTargets;
+    const inTxCalls: Array<{ hasQuery: boolean; targets: BarrierTargetsArg }> = [];
+    const nonTxCalls: Array<{ targets: BarrierTargetsArg }> = [];
+
+    const inTxSpy = vi
+      .spyOn(TenantInformationBarrierRepository.prototype, 'listActiveBarriersForTargetsInTx')
+      .mockImplementation(async function (this: TenantInformationBarrierRepository, tx, ctx, targets) {
+        inTxCalls.push({
+          hasQuery: Boolean(tx && typeof tx.query === 'function'),
+          targets: targets as BarrierTargetsArg,
+        });
+        return origInTx.call(this, tx, ctx, targets);
+      });
+    const nonTxSpy = vi
+      .spyOn(TenantInformationBarrierRepository.prototype, 'listActiveBarriersForTargets')
+      .mockImplementation(async function (this: TenantInformationBarrierRepository, ctx, targets) {
+        nonTxCalls.push({ targets: targets as BarrierTargetsArg });
+        return origNonTx.call(this, ctx, targets);
+      });
+
+    try {
+      await runAsActionActor(
+        'P-000001',
+        async () => {
+          const testOrgRes = await saveOrganisationAction({ legalName: 'R938 Enq Tx Org Ltd' }, {});
+          const testOrgId = (testOrgRes as { organisation: Organisation }).organisation.id;
+
+          // 1. Key-date write (`commitKeyDateDomainWritesInPostgres` -> `sanitizeTasksForSystemWriteInPlace`)
+          const tomorrowIso = new Date(Date.now() + 24 * 60 * 60 * 1000)
+            .toISOString()
+            .slice(0, 10);
+          inTxCalls.length = 0;
+          nonTxCalls.length = 0;
+          const kdRes = await createOrProposeKeyDateRecord(
+            {
+              matterId: 'M-000013',
+              keyDateTypeId: 'court_deadline',
+              title: 'R938 Transactional Check Key Date',
+              dueDate: tomorrowIso,
+              responsiblePersonIds: ['P-000001'],
+            },
+            'P-000001',
+          );
+          expect(kdRes.ok).toBe(true);
+          expect(
+            inTxCalls.some(
+              (c) =>
+                c.hasQuery &&
+                Array.isArray(c.targets.matterIds) &&
+                c.targets.matterIds.includes('M-000013'),
+            ),
+          ).toBe(true);
+          expect(nonTxCalls.some((c) => Array.isArray(c.targets.matterIds))).toBe(false);
+
+          // 2. Enquiry assignment (`assignEnquiryRecord` -> `sanitizeEnquiryContactTaskAssignments`)
+          const enqCreated = await saveEnquiryRecord(
+            {
+              takenById: 'P-000001',
+              channelId: 'enquiry_channel.phone',
+              firstName: 'R938',
+              lastName: 'EnquiryTxCheck',
+              callingOnBehalfOf: 'R938 Enq Tx Org Ltd',
+              email: 'r938-enq@example.invalid',
+              phone: '029 2018 9380',
+              preferredContactMethodId: 'contact_method.email',
+              practiceAreaId: 'work_type.real_estate_and_property',
+              sourceId: 'record_source.website',
+              summary: 'R938 Transactional Sanitiser Enquiry',
+              notes: 'Checks assignEnquiryRecord in-tx sanitiser',
+              linkedOrganisationId: testOrgId,
+              assignedToId: 'P-000002',
+              privacyNoticeGiven: true,
+            },
+            { byId: 'P-000001' },
+          );
+          expect(enqCreated.enquiry).toBeDefined();
+
+          inTxCalls.length = 0;
+          nonTxCalls.length = 0;
+          const assigned = await assignEnquiryRecord(
+            enqCreated.enquiry!.id,
+            'P-000001',
+            null,
+            'P-000001',
+          );
+          expect(assigned.error).toBeUndefined();
+          expect(
+            inTxCalls.some(
+              (c) =>
+                c.hasQuery &&
+                Array.isArray(c.targets.organisationIds) &&
+                c.targets.organisationIds.includes(testOrgId),
+            ),
+          ).toBe(true);
+          expect(
+            nonTxCalls.some(
+              (c) =>
+                Array.isArray(c.targets.organisationIds) &&
+                c.targets.organisationIds.includes(testOrgId),
+            ),
+          ).toBe(false);
+
+          // 3. Finance bill request (`requestMatterBill` -> `sanitizeSystemTaskAssignment` + `saveTaskRecord` in one tx)
+          inTxCalls.length = 0;
+          nonTxCalls.length = 0;
+          const billRes = await requestMatterBill(seedMatter.matterNumber, 'P-000001');
+          expect(isActionDenied(billRes)).toBe(false);
+          expect(
+            inTxCalls.some(
+              (c) =>
+                c.hasQuery &&
+                Array.isArray(c.targets.matterIds) &&
+                c.targets.matterIds.includes('M-000013'),
+            ),
+          ).toBe(true);
+          expect(nonTxCalls.some((c) => Array.isArray(c.targets.matterIds))).toBe(false);
+        },
+        { roles: ['partner', 'fee_earner', 'finance'], mfaVerified: true },
+      );
+    } finally {
+      inTxSpy.mockRestore();
+      nonTxSpy.mockRestore();
+    }
+  });
 });

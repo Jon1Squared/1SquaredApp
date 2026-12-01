@@ -8791,24 +8791,10 @@ export async function saveMatterRecord(
         }
 
         if (matter.sourceEnquiryId) {
-          await finalizeEnquiryConversionToMatter(
-            store,
-            matter.sourceEnquiryId,
-            matter,
-            opts.byId,
-            now,
-            extensionCtx,
-          );
+          await finalizeEnquiryConversionToMatter(store, matter.sourceEnquiryId, matter, opts.byId, now, extensionCtx, tx);
         }
         if (matter.sourceQuoteId) {
-          await finalizeQuoteConversionToMatter(
-            store,
-            matter.sourceQuoteId,
-            matter,
-            opts.byId,
-            now,
-            extensionCtx,
-          );
+          await finalizeQuoteConversionToMatter(store, matter.sourceQuoteId, matter, opts.byId, now, extensionCtx, tx);
         }
       } else if (previousMatterSnapshot) {
         writeAudit(store, {
@@ -8838,24 +8824,10 @@ export async function saveMatterRecord(
         }
 
         if (matter.sourceEnquiryId) {
-          await finalizeEnquiryConversionToMatter(
-            store,
-            matter.sourceEnquiryId,
-            matter,
-            opts.byId,
-            now,
-            extensionCtx,
-          );
+          await finalizeEnquiryConversionToMatter(store, matter.sourceEnquiryId, matter, opts.byId, now, extensionCtx, tx);
         }
         if (matter.sourceQuoteId) {
-          await finalizeQuoteConversionToMatter(
-            store,
-            matter.sourceQuoteId,
-            matter,
-            opts.byId,
-            now,
-            extensionCtx,
-          );
+          await finalizeQuoteConversionToMatter(store, matter.sourceQuoteId, matter, opts.byId, now, extensionCtx, tx);
         }
       }
 
@@ -8941,6 +8913,7 @@ export async function saveMatterRecord(
             riskTaskTitle,
             riskTaskDescription,
           } = await resolveConflictReviewTaskRoutingWithBarriers(extensionCtx, {
+            tx,
             matter,
             people: allPeopleWithPending,
             teams,
@@ -9003,6 +8976,7 @@ export async function saveMatterRecord(
         const currentTasks = tasks;
         await instantiateWorkTypeAutoTasksInTx({
           ctx: extensionCtx,
+          tx,
           matter,
           people: allPeopleWithPending,
           teams,
@@ -10264,6 +10238,7 @@ export async function updateMatterConflictRecord(
         if (transitionedToOpenOnConflictApproval) {
           await instantiateWorkTypeAutoTasksInTx({
             ctx: conflictCtx,
+            tx,
             matter: saved,
             people,
             teams,
@@ -15007,9 +14982,12 @@ async function raiseAutomaticTask(
     preloadedNotificationContext?: NotificationAccessContext;
     knownMatters?: readonly Matter[];
     knownEnquiries?: readonly Enquiry[];
+    tx?: TenantSqlClient;
   },
 ): Promise<Task> {
   const taskRepo = getTaskWorkflowRepository();
+  return taskRepo.withTenantTransaction(ctx, async (activeTx) => {
+  const effectiveTx = opts.tx ?? activeTx;
   const tpl = store.taskSettings.templates.find((t) => t.trigger === trigger);
   const rawTitle =
     tpl?.titleTemplate ??
@@ -15038,6 +15016,7 @@ async function raiseAutomaticTask(
     vid('task_priority', 'Normal');
 
   const sanitizedAuto = await resolveAutomaticTaskAssignment(ctx, {
+    tx: effectiveTx,
     linkedRecords: opts.linkedRecords,
     assignedPersonId: opts.assignedPersonId,
     assignedTeamId: opts.assignedTeamId,
@@ -15232,6 +15211,7 @@ async function raiseAutomaticTask(
   }
 
   return task;
+  });
 }
 
 async function completeOpenContactTasksForEnquiry(
@@ -16086,20 +16066,22 @@ export async function assignEnquiryRecord(
   enq.updatedById = byId;
 
   const assignCallBackTypeId = valueBySystemKey(store.values, 'task_type', 'call_back')?.id;
-  const { openContactTasks, sanitizedContactAssignments } =
-    await sanitizeEnquiryContactTaskAssignments(enqCtx, {
-      enquiry: enq,
-      tasks,
-      assignedToId,
-      assignedTeamId,
-      callBackTaskTypeId: assignCallBackTypeId,
-      people,
-      teams,
-      rbacConfig,
-      matters,
-    });
 
-  await intakeRepo.withTenantTransaction(enqCtx, async () => {
+  await intakeRepo.withTenantTransaction(enqCtx, async (tx) => {
+    const { openContactTasks, sanitizedContactAssignments } =
+      await sanitizeEnquiryContactTaskAssignments(enqCtx, {
+        tx,
+        enquiry: enq,
+        tasks,
+        assignedToId,
+        assignedTeamId,
+        callBackTaskTypeId: assignCallBackTypeId,
+        people,
+        teams,
+        rbacConfig,
+        matters,
+      });
+
     await intakeRepo.putEnquiry(enqCtx, enq);
 
     const newAssignee = assignedToId ? ctx.nameOf(assignedToId) : 'Unassigned';
@@ -16689,6 +16671,7 @@ export async function closeEnquiryRecord(
             byId,
             now,
             knownEnquiries: [enq],
+            tx,
           },
         );
       }
@@ -17254,6 +17237,7 @@ async function finalizeEnquiryConversionToMatter(
   byId: string,
   now: string,
   ctx: TenantContext,
+  tx?: TenantSqlClient,
 ): Promise<void> {
   const intakeRepo = getIntakeQuoteRepository();
   const taskRepo = getTaskWorkflowRepository();
@@ -17419,6 +17403,7 @@ async function finalizeEnquiryConversionToMatter(
         description: `Complete client due diligence (AML), issue engagement letter and confirm retainer monies on account for ${matter.matterNumber} (created from ${enq.reference}).`,
         byId,
         now,
+        tx,
         overridePriorityId:
           valueBySystemKey(store.values, 'task_priority', 'high')?.id ??
           vid('task_priority', 'High'),
@@ -17448,22 +17433,27 @@ async function finalizeEnquiryConversionToMatter(
         getActiveTenantConfiguration(),
         store.workTypeConfigsOverride ?? null,
       );
-    await instantiateWorkTypeAutoTasksInTx({
-      ctx,
-      matter,
-      people: convPeople,
-      teams: convTeams,
-      existingTasks: latestTasks,
-      workTypesConfig: workTypesCfgForConv,
-      values: store.values,
-      workingHoursConfig: workingHoursConfigFromStore(store),
-      trigger: 'matter_open',
-      byId,
-      nowIso: now,
-      taskRepo,
-      writeAuditFn: (entry) => writeAudit(store, entry),
-      pushNotificationFn: pushNotification,
-    });
+    const runWorkTypeAutoTasks = (activeTx: TenantSqlClient) =>
+      instantiateWorkTypeAutoTasksInTx({
+        ctx,
+        tx: activeTx,
+        matter,
+        people: convPeople,
+        teams: convTeams,
+        existingTasks: latestTasks,
+        workTypesConfig: workTypesCfgForConv,
+        values: store.values,
+        workingHoursConfig: workingHoursConfigFromStore(store),
+        trigger: 'matter_open',
+        byId,
+        nowIso: now,
+        taskRepo,
+        writeAuditFn: (entry) => writeAudit(store, entry),
+        pushNotificationFn: pushNotification,
+      });
+    await (tx
+      ? runWorkTypeAutoTasks(tx)
+      : taskRepo.withTenantTransaction(ctx, runWorkTypeAutoTasks));
   }
 }
 
@@ -19839,6 +19829,64 @@ export async function discussSignOff(
 }
 
 
+async function createSanitizedFinanceTask(
+  ctx: TenantContext,
+  params: {
+    linkedRecords: TaskLinkedRecord[];
+    candidatePersonIds: readonly (string | null | undefined)[];
+    candidateTeamId: string | null;
+    people: readonly Person[];
+    teams: readonly Team[];
+    knownMatters: readonly Matter[];
+    title: string;
+    description: string;
+    prioritySystemKey: 'High' | 'Urgent';
+    unassignedTelemetryEvent: string;
+    unassignedWarnEvent: string;
+    matterId: string;
+    actorId: string;
+  },
+): Promise<string | undefined> {
+  let assignedPersonId: string | null = null;
+  const res = await getTaskWorkflowRepository().withTenantTransaction(ctx, async (tx) => {
+    const sanitized = await sanitizeSystemTaskAssignment(ctx, {
+      tx,
+      linkedRecords: params.linkedRecords,
+      candidatePersonIds: params.candidatePersonIds,
+      candidateTeamId: params.candidateTeamId,
+      people: params.people,
+      teams: params.teams,
+      knownMatters: params.knownMatters,
+    });
+    assignedPersonId = sanitized.assignedPersonId;
+    return saveTaskRecord(
+      {
+        title: params.title,
+        description: params.description,
+        taskTypeId: vid('task_type', 'Review'),
+        priorityId: vid('task_priority', params.prioritySystemKey),
+        dueAt: toIsoDate(new Date()),
+        assignedPersonId: sanitized.assignedPersonId,
+        assignedTeamId: sanitized.assignedTeamId,
+        linkedRecords: params.linkedRecords,
+      },
+      params.actorId,
+      { internalSystemStep: true },
+    );
+  });
+  if (!assignedPersonId) {
+    emitTenantTelemetryEvent({
+      eventName: params.unassignedTelemetryEvent,
+      severity: 'warn',
+      tenantId: ctx.tenantId,
+      correlationId: ctx.correlationId,
+      properties: { matterId: params.matterId },
+    });
+    console.warn(JSON.stringify({ level: 'warn', event: params.unassignedWarnEvent, tenantId: ctx.tenantId, correlationId: ctx.correlationId }));
+  }
+  return res.task?.id;
+}
+
 export async function requestMatterBill(
   matterCode: string,
   byId: FinanceActorInput,
@@ -19888,50 +19936,23 @@ export async function requestMatterBill(
   const linkedRecords: TaskLinkedRecord[] = [
     { recordType: 'matter', recordId: targetMatter.id },
   ];
-  const sanitizedBillTask = await sanitizeSystemTaskAssignment(ctx, {
+  const taskId = await createSanitizedFinanceTask(ctx, {
     linkedRecords,
     candidatePersonIds: [targetMatter.leadFeeEarnerId],
     candidateTeamId: targetMatter.owningTeamId ?? null,
     people,
     teams,
     knownMatters: [targetMatter],
+    title: `Approve draft bill on ${matterCode} (${targetMatter.title})`,
+    description: `Billing request raised from Home page for unbilled WIP on ${matterCode}.`,
+    prioritySystemKey: 'High',
+    unassignedTelemetryEvent: 'finance.draft_bill_approval_task_unassigned',
+    unassignedWarnEvent: 'draft_bill_approval_task_unassigned',
+    matterId: targetMatter.id,
+    actorId: actor.id,
   });
-  const assignedPersonId = sanitizedBillTask.assignedPersonId;
-  const assignedTeamId = sanitizedBillTask.assignedTeamId;
-  if (!assignedPersonId) {
-    emitTenantTelemetryEvent({
-      eventName: 'finance.draft_bill_approval_task_unassigned',
-      severity: 'warn',
-      tenantId: ctx.tenantId,
-      correlationId: ctx.correlationId,
-      properties: { matterId: targetMatter.id },
-    });
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        event: 'draft_bill_approval_task_unassigned',
-        tenantId: ctx.tenantId,
-        correlationId: ctx.correlationId,
-      }),
-    );
-  }
 
-  const res = await saveTaskRecord(
-    {
-      title: `Approve draft bill on ${matterCode} (${targetMatter.title})`,
-      description: `Billing request raised from Home page for unbilled WIP on ${matterCode}.`,
-      taskTypeId: vid('task_type', 'Review'),
-      priorityId: vid('task_priority', 'High'),
-      dueAt: toIsoDate(new Date()),
-      assignedPersonId,
-      assignedTeamId,
-      linkedRecords,
-    },
-    actor.id,
-    { internalSystemStep: true },
-  );
-
-  return { ok: true, taskId: res.task?.id };
+  return { ok: true, taskId };
 }
 
 export async function flagMatterWriteOff(
@@ -20218,50 +20239,24 @@ export async function recordInvoiceCreditControlAction(
   if (input.actionType === 'escalate') {
     const rawPartnerId =
       matter.responsiblePartnerId ?? matter.supervisingPartnerId ?? null;
-    const sanitizedEsc = await sanitizeSystemTaskAssignment(ctx, {
+    const taskId = await createSanitizedFinanceTask(ctx, {
       linkedRecords,
       candidatePersonIds: [rawPartnerId],
       candidateTeamId: matter.owningTeamId ?? null,
       people,
       teams,
       knownMatters: [matter],
+      title: `Partner escalation: overdue invoice ${input.invoiceNumber} (${input.matterCode})`,
+      description:
+        input.note ||
+        `Credit control escalated overdue invoice ${input.invoiceNumber} on ${input.matterCode} for partner review / formal letter before action.`,
+      prioritySystemKey: 'Urgent',
+      unassignedTelemetryEvent: 'finance.credit_control_escalation_task_unassigned',
+      unassignedWarnEvent: 'credit_control_escalation_task_unassigned',
+      matterId: matter.id,
+      actorId: actor.id,
     });
-    const partnerId = sanitizedEsc.assignedPersonId;
-    const assignedTeamId = sanitizedEsc.assignedTeamId;
-    if (!partnerId) {
-      emitTenantTelemetryEvent({
-        eventName: 'finance.credit_control_escalation_task_unassigned',
-        severity: 'warn',
-        tenantId: ctx.tenantId,
-        correlationId: ctx.correlationId,
-        properties: { matterId: matter.id },
-      });
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          event: 'credit_control_escalation_task_unassigned',
-          tenantId: ctx.tenantId,
-          correlationId: ctx.correlationId,
-        }),
-      );
-    }
-    const res = await saveTaskRecord(
-      {
-        title: `Partner escalation: overdue invoice ${input.invoiceNumber} (${input.matterCode})`,
-        description:
-          input.note ||
-          `Credit control escalated overdue invoice ${input.invoiceNumber} on ${input.matterCode} for partner review / formal letter before action.`,
-        taskTypeId: vid('task_type', 'Review'),
-        priorityId: vid('task_priority', 'Urgent'),
-        dueAt: toIsoDate(new Date()),
-        assignedPersonId: partnerId,
-        assignedTeamId,
-        linkedRecords,
-      },
-      actor.id,
-      { internalSystemStep: true },
-    );
-    return { ok: true, taskId: res.task?.id };
+    return { ok: true, taskId };
   }
 
   const noteText =
@@ -24803,6 +24798,7 @@ async function finalizeQuoteConversionToMatter(
   byId: string,
   now: string,
   ctx: TenantContext,
+  tx?: TenantSqlClient,
 ): Promise<void> {
   const intakeRepo = getIntakeQuoteRepository();
   const quote = await intakeRepo.getQuoteById<Quote>(ctx, quoteId, {
@@ -24884,6 +24880,7 @@ async function finalizeQuoteConversionToMatter(
       byId,
       now,
       ctx,
+      tx,
     );
   }
 }
@@ -25640,11 +25637,12 @@ async function commitKeyDateDomainWritesInPostgres(params: {
 }): Promise<void> {
   const keyDateRepo = getKeyDateRepository();
   const taskRepo = getTaskWorkflowRepository();
-  await sanitizeTasksForSystemWriteInPlace(params.ctx, params.tasksToUpsert ?? [], {
-    ...params.sanitizerContext,
-    knownKeyDates: params.sanitizerContext?.knownKeyDates ?? params.keyDatesToUpsert,
-  });
   await keyDateRepo.withTenantTransaction(params.ctx, async (tx) => {
+    await sanitizeTasksForSystemWriteInPlace(params.ctx, params.tasksToUpsert ?? [], {
+      tx,
+      ...params.sanitizerContext,
+      knownKeyDates: params.sanitizerContext?.knownKeyDates ?? params.keyDatesToUpsert,
+    });
     for (const deletedKdId of params.reminderStatesToDeleteKeyDateIds ?? []) {
       await keyDateRepo.removeReminderState(params.ctx, deletedKdId);
     }
@@ -31495,6 +31493,7 @@ export async function transitionRegisterRecordService(
         );
         await runWithAuditStagingScope(async () => {
           const sanitizedSignOff = await sanitizeRegisterSignOffTaskAssignee(ctx, {
+            tx,
             record: outcome.updatedRecord,
             people,
             teams,
