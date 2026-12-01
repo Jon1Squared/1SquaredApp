@@ -43,7 +43,10 @@ import {
   toNullableIsoString,
   type TenantSqlClient,
 } from './tenantScopedRepository';
-import { buildMatterExplicitAllowJsonSql } from './visibilitySql';
+import {
+  buildMatterExplicitAllowJsonSql,
+  buildPersonHasStaffOrLeaverMarkerSqlPredicate,
+} from './visibilitySql';
 
 export const BARRIER_CONCURRENCY_CONFLICT_CODE =
   'BARRIER_CONCURRENCY_CONFLICT' as const;
@@ -1407,6 +1410,32 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
   }
 
   /**
+   * Returns any person IDs from `personIds` carrying active or former staff markers (`R923`).
+   */
+  public async listPersonIdsWithStaffOrLeaverMarker(
+    ctx: TenantContext,
+    personIds: readonly string[],
+  ): Promise<readonly string[]> {
+    const cleanIds = normalizeDistinctIds(personIds);
+    if (cleanIds.length === 0) return [];
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ tenant_id: string; id: string }>(
+        `SELECT p.tenant_id, p.id
+           FROM public.people p
+          WHERE p.tenant_id = $1
+            AND p.id = ANY($2::text[])
+            AND p.merged_into_id IS NULL
+            AND ${buildPersonHasStaffOrLeaverMarkerSqlPredicate('p')}`,
+        [ctx.tenantId, cleanIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'Person');
+        return r.id;
+      });
+    });
+  }
+
+  /**
    * Evaluates a viewer against active barrier records covering `(targetType, targetId)` in memory.
    */
   public evaluateActiveBarriersForTarget(
@@ -1467,25 +1496,11 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       const pRes = await tx.query<{
         tenant_id: string;
         id: string;
-        is_employee: boolean;
-        has_employment_record: boolean;
-        has_sensitive_record: boolean;
+        has_staff_marker: boolean;
       }>(
         `SELECT p.tenant_id,
                 p.id,
-                p.is_employee,
-                EXISTS (
-                  SELECT 1
-                    FROM public.employee_employment_records eer
-                   WHERE eer.tenant_id = p.tenant_id
-                     AND eer.person_id = p.id
-                ) AS has_employment_record,
-                EXISTS (
-                  SELECT 1
-                    FROM public.employee_sensitive_records esr
-                   WHERE esr.tenant_id = p.tenant_id
-                     AND esr.person_id = p.id
-                ) AS has_sensitive_record
+                (${buildPersonHasStaffOrLeaverMarkerSqlPredicate('p')}) AS has_staff_marker
            FROM public.people p
           WHERE p.tenant_id = $1
             AND p.id = ANY($2::text[])
@@ -1500,12 +1515,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
           'One or more target people do not exist or were merged in this tenant.',
         );
       }
-      const forbiddenEmployee = pRes.rows.find(
-        (r) =>
-          r.is_employee === true ||
-          r.has_employment_record === true ||
-          r.has_sensitive_record === true,
-      );
+      const forbiddenEmployee = pRes.rows.find((r) => r.has_staff_marker === true);
       if (forbiddenEmployee) {
         throw makeCodedError(
           BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,

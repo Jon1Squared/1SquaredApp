@@ -48,6 +48,7 @@ import {
 import {
   buildMatterBarrierHiddenSql,
   buildOrganisationVisibleSql,
+  buildPersonHasStaffOrLeaverMarkerSqlPredicate,
   buildPersonVisibleSql,
   buildTargetBarrierHiddenSql,
 } from './visibilitySql';
@@ -5260,19 +5261,7 @@ export class TenantPartyRepository extends TenantScopedRepository {
       );
     }
     if (excludeEmployeesAndLeavers) {
-      clauses.push(
-        `NOT (
-          p.is_employee = TRUE
-          OR EXISTS (
-            SELECT 1 FROM public.employee_employment_records eer_chk
-             WHERE eer_chk.tenant_id = p.tenant_id AND eer_chk.person_id = p.id
-          )
-          OR EXISTS (
-            SELECT 1 FROM public.employee_sensitive_records esr_chk
-             WHERE esr_chk.tenant_id = p.tenant_id AND esr_chk.person_id = p.id
-          )
-        )`,
-      );
+      clauses.push(`NOT (${buildPersonHasStaffOrLeaverMarkerSqlPredicate('p')})`);
     }
     if (archivedOnly) {
       if (inactiveStatusIds.length > 0) {

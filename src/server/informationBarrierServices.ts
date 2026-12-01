@@ -2845,6 +2845,7 @@ export async function previewClientBarrierImpactRecord(
       );
     }
 
+    const repo = getInformationBarrierRepository();
     const partyRepo = getPartyRepository();
     if (input.targetType === 'person') {
       assertNoEmployeePersonBarrierTargets(
@@ -2861,14 +2862,19 @@ export async function previewClientBarrierImpactRecord(
           404,
         );
       }
-      for (const p of found) {
-        if (p.isEmployee || Boolean(p.employment)) {
-          return failBarrierService(
-            BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
-            BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
-            400,
-          );
-        }
+      const staffMarkedIds = await repo.listPersonIdsWithStaffOrLeaverMarker(
+        actorCtx.ctx,
+        cleanIds,
+      );
+      if (
+        staffMarkedIds.length > 0 ||
+        found.some((p) => p.isEmployee || Boolean(p.employment))
+      ) {
+        return failBarrierService(
+          BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
+          BARRIER_EMPLOYEE_TARGET_FORBIDDEN_MESSAGE,
+          400,
+        );
       }
     } else {
       const found = await partyRepo.listOrganisationsByIds<Organisation>(
@@ -2885,7 +2891,6 @@ export async function previewClientBarrierImpactRecord(
       }
     }
 
-    const repo = getInformationBarrierRepository();
     const impact = await repo.withTenantReadTransaction(actorCtx.ctx, (tx) =>
       repo.previewClientCascadeImpactInTx(tx, actorCtx.ctx, {
         targetType: input.targetType,

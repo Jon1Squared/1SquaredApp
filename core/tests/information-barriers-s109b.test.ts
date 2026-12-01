@@ -818,6 +818,118 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         }),
       ),
     ).rejects.toThrow(BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE);
+
+    // R923: Legacy former staff with isEmployee=false and ZERO HR rows (employment/sensitive purged)
+    // must still be blocked whenever any staff marker remains (Entra OID, role assignment, work email, team).
+    const hrRepo = getHrAndRbacRepository();
+    const baseCleanClient = makeClientPerson({
+      id: 'P-R923-BASE',
+      firstName: 'Legacy',
+      surname: 'Unticked',
+      email: 'legacy@external.invalid',
+    });
+    const purgeHrRows = async (pid: string) => {
+      await barrierRepo.withTenantTransaction(ctx3, async (tx) => {
+        await tx.query('DELETE FROM public.employee_sensitive_records WHERE tenant_id = $1 AND person_id = $2', [ctx3.tenantId, pid]);
+        await tx.query('DELETE FROM public.employee_employment_records WHERE tenant_id = $1 AND person_id = $2', [ctx3.tenantId, pid]);
+      });
+    };
+
+    const legacyEntraId = 'P-R923-ENTRA';
+    await partyRepo.putPerson(ctx3, {
+      ...structuredClone(baseCleanClient),
+      id: legacyEntraId,
+      firstName: 'LegacyEntra',
+      surname: 'Marker923',
+      entraObjectId: '00000000-0000-4000-8000-000000000923',
+    });
+    await purgeHrRows(legacyEntraId);
+
+    const legacyRoleId = 'P-R923-ROLE';
+    await partyRepo.putPerson(ctx3, {
+      ...structuredClone(baseCleanClient),
+      id: legacyRoleId,
+      firstName: 'LegacyRole',
+      surname: 'Marker923',
+      appRole: 'fee_earner',
+      roles: ['fee_earner'],
+    });
+    await purgeHrRows(legacyRoleId);
+
+    const legacyWorkEmailId = 'P-R923-EMAIL';
+    await partyRepo.putPerson(ctx3, {
+      ...structuredClone(baseCleanClient),
+      id: legacyWorkEmailId,
+      firstName: 'LegacyWorkEmail',
+      surname: 'Marker923',
+    });
+    await purgeHrRows(legacyWorkEmailId);
+    await barrierRepo.withTenantTransaction(ctx3, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.person_emails (tenant_id, person_id, email_lower, source, is_primary, active)
+         VALUES ($1, $2, $3, 'firm_work_email', TRUE, TRUE)
+         ON CONFLICT DO NOTHING`,
+        [ctx3.tenantId, legacyWorkEmailId, 'former.staff.923@notalawfirm.example'],
+      );
+    });
+
+    const legacyTeamId = 'P-R923-TEAM';
+    await partyRepo.putPerson(ctx3, {
+      ...structuredClone(baseCleanClient),
+      id: legacyTeamId,
+      firstName: 'LegacyTeam',
+      surname: 'Marker923',
+    });
+    await purgeHrRows(legacyTeamId);
+    const seedTeam = (await hrRepo.listAllTeams(ctx3))[0]!;
+    await hrRepo.putTeam(ctx3, {
+      ...seedTeam,
+      memberIds: Array.from(new Set([...(seedTeam.memberIds ?? []), legacyTeamId])),
+    });
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        for (const markerPersonId of [
+          legacyEntraId,
+          legacyRoleId,
+          legacyWorkEmailId,
+          legacyTeamId,
+        ]) {
+          await expect(
+            barrierRepo.withTenantTransaction(ctx3, (tx) =>
+              barrierRepo.createBarrierInTx(tx, ctx3, {
+                name: `Refuse Legacy Staff Marker ${markerPersonId}`,
+                reason: 'R923 legacy former staff marker must be blocked',
+                sourceKind: 'manual',
+                createdByPersonId: 'P-000003',
+                approvedByPersonId: 'P-000038',
+                targets: [{ targetType: 'person', targetId: markerPersonId }],
+                principals: [{ personId: 'P-000003', effect: 'allow' }],
+              }),
+            ),
+          ).rejects.toThrow(BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE);
+
+          const prevRes = await previewClientBarrierImpactAction({
+            targetType: 'person',
+            targetIds: [markerPersonId],
+          });
+          expect((prevRes as { ok: boolean; code?: string }).ok).toBe(false);
+          expect((prevRes as { code?: string }).code).toBe(BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE);
+        }
+
+        const searchRes = await searchBarrierTargetsAction({
+          targetType: 'person',
+          query: 'Marker923',
+        });
+        expect((searchRes as { ok: boolean }).ok).toBe(true);
+        const searchIds = (
+          searchRes as { ok: true; items: readonly BarrierTargetSearchItem[] }
+        ).items.map((i) => i.targetId);
+        expect(searchIds).toEqual([]);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
   });
 
   it('client_barrier_cascades_via_client_id_and_additional_client_ids', async () => {

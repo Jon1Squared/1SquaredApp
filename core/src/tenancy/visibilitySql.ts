@@ -556,3 +556,56 @@ export function buildRegisterRecordVisibleSqlPredicate(
     )
   )`;
 }
+
+/**
+ * Shared SQL predicate evaluating to `TRUE` when a `public.people` row carries ANY active or
+ * former staff marker across schema `0031` (`R923`), even when `is_employee = FALSE` and HR rows
+ * have been purged.
+ */
+export function buildPersonHasStaffOrLeaverMarkerSqlPredicate(alias = 'p'): string {
+  return `(
+    ${alias}.is_employee = TRUE
+    OR EXISTS (
+      SELECT 1 FROM public.employee_employment_records eer_chk
+       WHERE eer_chk.tenant_id = ${alias}.tenant_id AND eer_chk.person_id = ${alias}.id
+    )
+    OR EXISTS (
+      SELECT 1 FROM public.employee_sensitive_records esr_chk
+       WHERE esr_chk.tenant_id = ${alias}.tenant_id AND esr_chk.person_id = ${alias}.id
+    )
+    OR NULLIF(trim(COALESCE(${alias}.entra_object_id, '')), '') IS NOT NULL
+    OR EXISTS (
+      SELECT 1 FROM public.person_entra_identities pei_chk
+       WHERE pei_chk.tenant_id = ${alias}.tenant_id AND pei_chk.person_id = ${alias}.id
+    )
+    OR NULLIF(trim(COALESCE(${alias}.employee_role_id, '')), '') IS NOT NULL
+    OR NULLIF(trim(COALESCE(${alias}.app_role, '')), '') IS NOT NULL
+    OR (
+      ${alias}.roles_json IS NOT NULL
+      AND jsonb_typeof(${alias}.roles_json) = 'array'
+      AND jsonb_array_length(${alias}.roles_json) > 0
+    )
+    OR (
+      ${alias}.permission_overrides_json IS NOT NULL
+      AND (
+        (jsonb_typeof(${alias}.permission_overrides_json) = 'object' AND ${alias}.permission_overrides_json <> '{}'::jsonb)
+        OR (jsonb_typeof(${alias}.permission_overrides_json) = 'array' AND jsonb_array_length(${alias}.permission_overrides_json) > 0)
+      )
+    )
+    OR ${alias}.is_fee_earner = TRUE
+    OR NULLIF(trim(COALESCE(${alias}.department_id, '')), '') IS NOT NULL
+    OR NULLIF(trim(COALESCE(${alias}.office_id, '')), '') IS NOT NULL
+    OR NULLIF(trim(COALESCE(${alias}.supervisor_id, '')), '') IS NOT NULL
+    OR EXISTS (
+      SELECT 1 FROM public.person_emails pe_chk
+       WHERE pe_chk.tenant_id = ${alias}.tenant_id
+         AND pe_chk.person_id = ${alias}.id
+         AND pe_chk.source = 'firm_work_email'
+    )
+    OR EXISTS (
+      SELECT 1 FROM public.teams t_chk
+       WHERE t_chk.tenant_id = ${alias}.tenant_id
+         AND (t_chk.member_ids_json ? ${alias}.id OR t_chk.lead_ids_json ? ${alias}.id)
+    )
+  )`;
+}
