@@ -1637,6 +1637,27 @@ function pickMoreRestrictiveMatch(
     : existing;
 }
 
+function submittedDecisionRestrictivenessRank(
+  decision: ConflictCheckMatch['reviewerDecision'],
+): number {
+  if (decision === 'decline') return 3;
+  if (decision === 'approve_with_conditions') return 2;
+  if (decision === 'approve') return 1;
+  return 0; // undecided never overrides an explicit reviewer decision
+}
+
+function pickMoreRestrictiveSubmittedDecision(
+  existing: ConflictCheckMatch | undefined,
+  candidate: ConflictCheckMatch | undefined,
+): ConflictCheckMatch | undefined {
+  if (!existing) return candidate;
+  if (!candidate) return existing;
+  return submittedDecisionRestrictivenessRank(candidate.reviewerDecision) >
+    submittedDecisionRestrictivenessRank(existing.reviewerDecision)
+    ? candidate
+    : existing;
+}
+
 /**
  * Reconciles server-computed conflict matches with client-submitted and previously stored matches:
  * - Server-computed matches are authoritative and cannot be omitted by the client.
@@ -1687,11 +1708,11 @@ export function reconcileServerConflictMatches(params: {
       const looseK = restrictedLooseKey(sub);
       submittedRestrictedByStrictKey.set(
         strictK,
-        pickMoreRestrictiveMatch(submittedRestrictedByStrictKey.get(strictK), sub)!,
+        pickMoreRestrictiveSubmittedDecision(submittedRestrictedByStrictKey.get(strictK), sub)!,
       );
       submittedRestrictedByLooseKey.set(
         looseK,
-        pickMoreRestrictiveMatch(submittedRestrictedByLooseKey.get(looseK), sub)!,
+        pickMoreRestrictiveSubmittedDecision(submittedRestrictedByLooseKey.get(looseK), sub)!,
       );
     }
   }
@@ -1718,8 +1739,8 @@ export function reconcileServerConflictMatches(params: {
       : priorById;
     const submittedByMatchId = submittedById.get(m.id);
     const submitted = m.restricted
-      ? pickMoreRestrictiveMatch(
-          pickMoreRestrictiveMatch(
+      ? pickMoreRestrictiveSubmittedDecision(
+          pickMoreRestrictiveSubmittedDecision(
             submittedByMatchId,
             submittedRestrictedByStrictKey.get(restrictedStrictKey(m)),
           ),
@@ -1769,7 +1790,7 @@ export function reconcileServerConflictMatches(params: {
         delete fixed.reviewedByName;
         delete fixed.reviewedAt;
       }
-    } else if (fixed.restricted && !fixed.reviewerDecision && submitted?.reviewerDecision) {
+    } else if (fixed.restricted && submitted?.reviewerDecision) {
       fixed.reviewerDecision = submitted.reviewerDecision;
       fixed.reviewerConditionType =
         submitted.reviewerDecision === 'approve_with_conditions'
@@ -1794,16 +1815,32 @@ export function reconcileServerConflictMatches(params: {
     ) {
       continue;
     }
-    const prior =
-      storedById.get(sub.id) ??
-      (sub.restricted
-        ? storedRestrictedByStrictKey.get(restrictedStrictKey(sub)) ??
-          storedRestrictedByLooseKey.get(restrictedLooseKey(sub))
-        : undefined);
+    const prior = sub.restricted
+      ? pickMoreRestrictiveMatch(
+          pickMoreRestrictiveMatch(
+            storedById.get(sub.id),
+            storedRestrictedByStrictKey.get(restrictedStrictKey(sub)),
+          ),
+          storedRestrictedByLooseKey.get(restrictedLooseKey(sub)),
+        )
+      : storedById.get(sub.id);
     if (!prior && !params.canReviewConditions) {
       continue;
     }
     seenIds.add(sub.id);
+    if (sub.restricted) {
+      seenRestrictedKeys.add(restrictedStrictKey(sub));
+      seenRestrictedKeys.add(restrictedLooseKey(sub));
+    }
+    const effectiveSubmitted = sub.restricted
+      ? pickMoreRestrictiveSubmittedDecision(
+          pickMoreRestrictiveSubmittedDecision(
+            sub,
+            submittedRestrictedByStrictKey.get(restrictedStrictKey(sub)),
+          ),
+          submittedRestrictedByLooseKey.get(restrictedLooseKey(sub)),
+        ) ?? sub
+      : sub;
     const extra: ConflictCheckMatch = {
       ...sub,
       barrierName: undefined,
@@ -1811,18 +1848,18 @@ export function reconcileServerConflictMatches(params: {
       barrierAllowPersonIds: undefined,
       barrierDenyPersonIds: undefined,
       barrierTargets: undefined,
-      ...(params.canReviewConditions && sub.reviewerDecision
+      ...(params.canReviewConditions && effectiveSubmitted.reviewerDecision
         ? {
-            reviewerDecision: sub.reviewerDecision,
+            reviewerDecision: effectiveSubmitted.reviewerDecision,
             reviewerConditionType:
-              sub.reviewerDecision === 'approve_with_conditions'
-                ? sub.reviewerConditionType ?? 'consent_obtained'
+              effectiveSubmitted.reviewerDecision === 'approve_with_conditions'
+                ? effectiveSubmitted.reviewerConditionType ?? 'consent_obtained'
                 : null,
-            reviewerNote: sub.reviewerNote,
-            reviewedById: params.reviewerUserId ?? sub.reviewedById ?? null,
-            reviewedByName: params.reviewerDisplayName ?? sub.reviewedByName ?? null,
-            reviewedAt: params.reviewedAtIso ?? sub.reviewedAt ?? null,
-            ...extractBarrierConditionFields(sub),
+            reviewerNote: effectiveSubmitted.reviewerNote,
+            reviewedById: params.reviewerUserId ?? effectiveSubmitted.reviewedById ?? null,
+            reviewedByName: params.reviewerDisplayName ?? effectiveSubmitted.reviewedByName ?? null,
+            reviewedAt: params.reviewedAtIso ?? effectiveSubmitted.reviewedAt ?? null,
+            ...extractBarrierConditionFields(effectiveSubmitted),
           }
         : prior?.reviewerDecision
           ? {

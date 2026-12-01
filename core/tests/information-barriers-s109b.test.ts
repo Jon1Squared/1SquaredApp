@@ -5920,6 +5920,104 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       const [collapsed] = collapse([serverHit], stored);
       expect(collapsed?.reviewerDecision).toBe('decline');
     }
+
+    // 6. R936: non-reviewer submitting the approved legacy duplicate's ID (both main loop & trailing loop)
+    // still takes pickMoreRestrictiveMatch across all stored duplicates -> stays decline
+    for (const stored of [
+      [makeLegacyHit('legacy-approve-id', 'approve'), makeLegacyHit('legacy-decline-id', 'decline')],
+      [makeLegacyHit('legacy-decline-id', 'decline'), makeLegacyHit('legacy-approve-id', 'approve')],
+    ]) {
+      const submittedApproveId = makeLegacyHit('legacy-approve-id', 'approve');
+      const mainCollapsed = reconcileServerConflictMatches({
+        serverMatches: [serverHit],
+        existingStoredMatches: stored,
+        submittedMatches: [submittedApproveId],
+        canReviewConditions: false,
+      });
+      expect(mainCollapsed).toHaveLength(1);
+      expect(mainCollapsed[0]?.reviewerDecision).toBe('decline');
+
+      // Trailing loop (empty serverMatches, non-matching submitted IDs sharing restricted key)
+      const trailingCollapsed = reconcileServerConflictMatches({
+        serverMatches: [],
+        existingStoredMatches: stored,
+        submittedMatches: [
+          submittedApproveId,
+          makeLegacyHit('legacy-decline-id', 'approve'),
+        ],
+        canReviewConditions: false,
+      });
+      expect(trailingCollapsed).toHaveLength(1);
+      expect(trailingCollapsed[0]?.reviewerDecision).toBe('decline');
+    }
+
+    // 7. R936: reviewer approving a collapsed entry whose legacy duplicate was submitted undecided
+    // records the reviewer's explicit approval (undecided never overrides explicit decision), while
+    // conflicting explicit reviewer decisions still pick the most restrictive explicit decision.
+    for (const stored of [
+      [makeLegacyHit('legacy-a', 'decline'), makeLegacyHit('legacy-b', undefined)],
+      [makeLegacyHit('legacy-b', undefined), makeLegacyHit('legacy-a', 'decline')],
+    ]) {
+      for (const submitted of [
+        [makeLegacyHit('legacy-a', undefined), makeLegacyHit('legacy-b', 'approve')],
+        [makeLegacyHit('legacy-b', 'approve'), makeLegacyHit('legacy-a', undefined)],
+      ]) {
+        const mainReviewed = reconcileServerConflictMatches({
+          serverMatches: [serverHit],
+          existingStoredMatches: stored,
+          submittedMatches: submitted,
+          canReviewConditions: true,
+          reviewerUserId: 'P-000003',
+        });
+        expect(mainReviewed).toHaveLength(1);
+        expect(mainReviewed[0]?.reviewerDecision).toBe('approve');
+
+        const trailingReviewed = reconcileServerConflictMatches({
+          serverMatches: [],
+          existingStoredMatches: stored,
+          submittedMatches: submitted,
+          canReviewConditions: true,
+          reviewerUserId: 'P-000003',
+        });
+        expect(trailingReviewed).toHaveLength(1);
+        expect(trailingReviewed[0]?.reviewerDecision).toBe('approve');
+      }
+
+      // Conflicting explicit reviewer decisions on the same key -> most restrictive explicit wins
+      for (const [expectedDecision, submittedConflict] of [
+        [
+          'decline',
+          [makeLegacyHit('legacy-a', 'approve'), makeLegacyHit('legacy-b', 'decline')],
+        ],
+        [
+          'approve_with_conditions',
+          [
+            makeLegacyHit('legacy-a', 'approve'),
+            makeLegacyHit('legacy-b', 'approve_with_conditions'),
+          ],
+        ],
+      ] as const) {
+        const conflictMain = reconcileServerConflictMatches({
+          serverMatches: [serverHit],
+          existingStoredMatches: stored,
+          submittedMatches: [...submittedConflict],
+          canReviewConditions: true,
+          reviewerUserId: 'P-000003',
+        });
+        expect(conflictMain).toHaveLength(1);
+        expect(conflictMain[0]?.reviewerDecision).toBe(expectedDecision);
+
+        const conflictTrailing = reconcileServerConflictMatches({
+          serverMatches: [],
+          existingStoredMatches: stored,
+          submittedMatches: [...submittedConflict],
+          canReviewConditions: true,
+          reviewerUserId: 'P-000003',
+        });
+        expect(conflictTrailing).toHaveLength(1);
+        expect(conflictTrailing[0]?.reviewerDecision).toBe(expectedDecision);
+      }
+    }
   });
 
   it('task_assignment_refused_for_assignee_barriered_from_linked_client', async () => {
