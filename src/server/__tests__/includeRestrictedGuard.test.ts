@@ -32,7 +32,7 @@ const MAX_INCLUDE_RESTRICTED_BY_FILE: Readonly<Record<string, IncludeRestrictedC
   'src/server/documentGenerationServices.ts': { max: 5, maxUncommented: 4 },
   'src/server/documentStoreServices.ts': { max: 2, maxUncommented: 0 },
   'src/server/engagementServices.ts': { max: 1, maxUncommented: 1 },
-  'src/server/informationBarrierServices.ts': { max: 22, maxUncommented: 10 },
+  'src/server/informationBarrierServices.ts': { max: 21, maxUncommented: 9 },
   'src/server/keyDateCalendarSyncService.ts': { max: 4, maxUncommented: 4 },
   'src/server/moneyOnAccountServices.ts': { max: 7, maxUncommented: 7 },
   'src/server/pageLoaders.ts': { max: 2, maxUncommented: 0 },
@@ -40,12 +40,13 @@ const MAX_INCLUDE_RESTRICTED_BY_FILE: Readonly<Record<string, IncludeRestrictedC
   'src/server/storePostgresImport.ts': { max: 2, maxUncommented: 0 },
 };
 
-const EXACT_TOTAL_INCLUDE_RESTRICTED = 201;
+const EXACT_TOTAL_INCLUDE_RESTRICTED = 200;
 
 export interface PassThroughSpec {
   readonly file: string;
   readonly expr: string;
   readonly expectedCount: number;
+  readonly expectedBindingExpr?: string;
 }
 
 /**
@@ -53,7 +54,13 @@ export interface PassThroughSpec {
  * Any new pass-through or change in count fails the guard immediately.
  */
 const ALLOWED_INCLUDE_RESTRICTED_PASS_THROUGHS: readonly PassThroughSpec[] = [
-  { file: 'core/src/tenancy/matterRepository.ts', expr: 'includeRestricted', expectedCount: 1 },
+  {
+    file: 'core/src/tenancy/matterRepository.ts',
+    expr: 'includeRestricted',
+    expectedCount: 1,
+    expectedBindingExpr:
+      "typeof viewerOrOptions === 'object' && viewerOrOptions !== null ? Boolean(viewerOrOptions.includeRestricted) : false",
+  },
   { file: 'core/src/tenancy/partyRepository.ts', expr: 'options?.includeRestricted', expectedCount: 2 },
   { file: 'core/src/tenancy/rateOverrideRepository.ts', expr: 'params.includeRestricted', expectedCount: 1 },
 ];
@@ -121,7 +128,21 @@ function classifyIncludeRestrictedInitializer(
 ): 'literal_true' | 'literal_false' | 'non_literal' {
   const unwrapped = unwrapTsExpression(expr);
   if (unwrapped.kind === ts.SyntaxKind.TrueKeyword) return 'literal_true';
-  if (unwrapped.kind === ts.SyntaxKind.FalseKeyword) return 'literal_false';
+  if (
+    unwrapped.kind === ts.SyntaxKind.FalseKeyword ||
+    unwrapped.kind === ts.SyntaxKind.NullKeyword
+  ) {
+    return 'literal_false';
+  }
+  if (ts.isIdentifier(unwrapped) && unwrapped.text === 'undefined') {
+    return 'literal_false';
+  }
+  if (ts.isNumericLiteral(unwrapped)) {
+    return Number(unwrapped.text) === 0 ? 'literal_false' : 'literal_true';
+  }
+  if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) {
+    return unwrapped.text === '' ? 'literal_false' : 'literal_true';
+  }
   if (
     ts.isPrefixUnaryExpression(unwrapped) &&
     unwrapped.operator === ts.SyntaxKind.ExclamationToken
@@ -134,6 +155,72 @@ function classifyIncludeRestrictedInitializer(
     }
   }
   return 'non_literal';
+}
+
+const INCLUDE_RESTRICTED_ASSIGNMENT_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+]);
+
+function isIncludeRestrictedAssignmentTarget(lhs: ts.Expression): boolean {
+  const target = unwrapTsExpression(lhs);
+  if (ts.isIdentifier(target)) {
+    return target.text === 'includeRestricted';
+  }
+  if (ts.isPropertyAccessExpression(target)) {
+    return target.name.text === 'includeRestricted';
+  }
+  if (ts.isElementAccessExpression(target)) {
+    const arg = unwrapTsExpression(target.argumentExpression);
+    return (
+      (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) &&
+      arg.text === 'includeRestricted'
+    );
+  }
+  return false;
+}
+
+function getBindingElementPropertyName(node: ts.BindingElement): string | null {
+  if (node.propertyName) {
+    return getPropertyNameText(node.propertyName);
+  }
+  if (ts.isIdentifier(node.name)) {
+    return node.name.text;
+  }
+  return null;
+}
+
+function findEnclosingIncludeRestrictedBindingExpr(
+  node: ts.Node,
+  sourceFile: ts.SourceFile,
+): string | null {
+  const targetPos = node.getStart(sourceFile);
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (ts.isBlock(cur) || ts.isSourceFile(cur)) {
+      for (let i = cur.statements.length - 1; i >= 0; i -= 1) {
+        const stmt = cur.statements[i]!;
+        if (stmt.getStart(sourceFile) >= targetPos) continue;
+        if (ts.isVariableStatement(stmt)) {
+          const decls = stmt.declarationList.declarations;
+          for (let j = decls.length - 1; j >= 0; j -= 1) {
+            const decl = decls[j]!;
+            if (
+              ts.isIdentifier(decl.name) &&
+              decl.name.text === 'includeRestricted' &&
+              decl.initializer
+            ) {
+              return decl.initializer.getText(sourceFile).replace(/\s+/g, ' ').trim();
+            }
+          }
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return null;
 }
 
 export function scanIncludeRestrictedTrueInSource(
@@ -155,8 +242,10 @@ export function scanIncludeRestrictedTrueInSource(
   let total = 0;
   const uncommentedLines: number[] = [];
   const passThroughHits: Array<{ expr: string; line: number }> = [];
-  const allowedExprSet = new Set(
-    allowedPassThroughs.filter((p) => p.file === fileName).map((p) => p.expr),
+  const allowedByExpr = new Map(
+    allowedPassThroughs
+      .filter((p) => p.file === fileName)
+      .map((p) => [p.expr, p] as const),
   );
 
   const recordCountedSite = (node: ts.Node) => {
@@ -180,7 +269,7 @@ export function scanIncludeRestrictedTrueInSource(
         recordCountedSite(node);
       } else if (kind === 'non_literal') {
         const exprText = node.initializer.getText(sourceFile).replace(/\s+/g, '');
-        if (allowedExprSet.has(exprText)) {
+        if (allowedByExpr.has(exprText)) {
           const lineIdx = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
           passThroughHits.push({ expr: exprText, line: lineIdx + 1 });
         } else {
@@ -191,10 +280,45 @@ export function scanIncludeRestrictedTrueInSource(
       ts.isShorthandPropertyAssignment(node) &&
       node.name.text === 'includeRestricted'
     ) {
-      if (allowedExprSet.has('includeRestricted')) {
-        const lineIdx = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
-        passThroughHits.push({ expr: 'includeRestricted', line: lineIdx + 1 });
+      const spec = allowedByExpr.get('includeRestricted');
+      if (spec) {
+        const bindingExpr = spec.expectedBindingExpr
+          ? findEnclosingIncludeRestrictedBindingExpr(node, sourceFile)
+          : null;
+        if (!spec.expectedBindingExpr || bindingExpr === spec.expectedBindingExpr) {
+          const lineIdx = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
+          passThroughHits.push({ expr: 'includeRestricted', line: lineIdx + 1 });
+        } else {
+          recordCountedSite(node);
+        }
       } else {
+        recordCountedSite(node);
+      }
+    } else if (
+      ts.isBinaryExpression(node) &&
+      INCLUDE_RESTRICTED_ASSIGNMENT_OPERATORS.has(node.operatorToken.kind) &&
+      isIncludeRestrictedAssignmentTarget(node.left)
+    ) {
+      const kind = classifyIncludeRestrictedInitializer(node.right);
+      if (kind === 'literal_true') {
+        recordCountedSite(node);
+      } else if (kind === 'non_literal') {
+        const exprText = node.right.getText(sourceFile).replace(/\s+/g, '');
+        if (allowedByExpr.has(exprText)) {
+          const lineIdx = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
+          passThroughHits.push({ expr: exprText, line: lineIdx + 1 });
+        } else {
+          recordCountedSite(node);
+        }
+      }
+    } else if (
+      ts.isBindingElement(node) &&
+      ts.isObjectBindingPattern(node.parent) &&
+      getBindingElementPropertyName(node) === 'includeRestricted' &&
+      node.initializer
+    ) {
+      const kind = classifyIncludeRestrictedInitializer(node.initializer);
+      if (kind !== 'literal_false') {
         recordCountedSite(node);
       }
     }
@@ -206,7 +330,7 @@ export function scanIncludeRestrictedTrueInSource(
 }
 
 describe('includeRestricted AST ratchet guard (R922 / R932)', () => {
-  it('detects literal, wrapped, !0, quoted, computed-key, shorthand, and non-allow-listed computed includeRestricted sites while allowing explicit pass-throughs and ignoring false/!1', () => {
+  it('detects literal, wrapped, !0, quoted, computed-key, shorthand, assignment, destructuring default, and non-allow-listed computed includeRestricted sites while allowing pinned pass-throughs and ignoring falsy literals', () => {
     const sample = [
       'const a = repo.getPerson(ctx, id, { includeRestricted: true });',
       '// Reason: conflict resolver redacts before returning to caller',
@@ -221,15 +345,43 @@ describe('includeRestricted AST ratchet guard (R922 / R932)', () => {
       'const j = repo.getPerson(ctx, id, { includeRestricted });',
       'const k = repo.getPerson(ctx, id, { includeRestricted: this.isSystemReminderSchedulerContext(ctx) });',
       'const l = repo.getPerson(ctx, id, { includeRestricted: options?.includeRestricted });',
+      'opts.includeRestricted = true;',
+      "opts['includeRestricted'] ||= true;",
+      'includeRestricted = someFlag;',
+      'opts.includeRestricted = false;',
+      'const { includeRestricted: irDefault = true } = opts;',
+      'const { includeRestricted: irSafe = false } = opts;',
     ].join('\n');
 
     const res = scanIncludeRestrictedTrueInSource(sample, 'sample.ts', [
       { file: 'sample.ts', expr: 'options?.includeRestricted', expectedCount: 1 },
     ]);
-    // Ignored: c (false), d (!1), l (explicit pass-through); b has // Reason: within window.
-    expect(res.total).toBe(9);
-    expect(res.uncommentedLines).toEqual([1, 6, 7, 8, 9, 10, 11, 12]);
+    // Ignored: c (false), d (!1), l (explicit pass-through), line 17 (opts.includeRestricted = false),
+    // line 19 ({ includeRestricted: irSafe = false }); b has // Reason: within window.
+    expect(res.total).toBe(13);
+    expect(res.uncommentedLines).toEqual([1, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18]);
     expect(res.passThroughHits).toEqual([{ expr: 'options?.includeRestricted', line: 13 }]);
+
+    const pinnedSample = [
+      'function validPassThrough(opts?: { includeRestricted?: boolean }) {',
+      '  const includeRestricted = Boolean(opts?.includeRestricted);',
+      '  return { includeRestricted };',
+      '}',
+      'function mutatedBinding() {',
+      '  const includeRestricted = true;',
+      '  return { includeRestricted };',
+      '}',
+    ].join('\n');
+    const pinnedRes = scanIncludeRestrictedTrueInSource(pinnedSample, 'pinned.ts', [
+      {
+        file: 'pinned.ts',
+        expr: 'includeRestricted',
+        expectedCount: 1,
+        expectedBindingExpr: 'Boolean(opts?.includeRestricted)',
+      },
+    ]);
+    expect(pinnedRes.passThroughHits).toEqual([{ expr: 'includeRestricted', line: 3 }]);
+    expect(pinnedRes.uncommentedLines).toEqual([7]);
   });
 
   it('keeps production includeRestricted counts at exact per-file baselines, enforces explicit pass-throughs, and rejects unlisted files', () => {

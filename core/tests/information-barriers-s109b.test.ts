@@ -93,6 +93,7 @@ import {
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
   createInformationBarrierRecord,
   liftInformationBarrierRecord,
+  listAuditEntriesForRecord,
   updateInformationBarrierRecord,
   type BarrierTargetSearchItem,
   type InformationBarrierView,
@@ -5779,6 +5780,39 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     const missingAdditionalPayload = buildPayload({ additionalClientIds: ['ORG-MISSING-927'] });
     const barrieredContactPayload = buildPayload({ instructingContactId: barrieredPersonId });
     const missingContactPayload = buildPayload({ instructingContactId: 'P-MISSING-927' });
+    const makeConflictCheckWithParty = (id: string, linkedRecordId: string) => ({
+      status: 'Cleared' as const,
+      outcomeLabel: 'Cleared by fee earner' as const,
+      declarationConfirmed: true,
+      reviewerMessage: '',
+      lastRunAtDisplay: '01 Dec 2026',
+      lastRunById: 'P-000001',
+      lastRunByName: 'Partner One',
+      submittedAtDisplay: '01 Dec 2026',
+      submittedById: 'P-000001',
+      submittedByName: 'Partner One',
+      approvedAtDisplay: null,
+      approvedById: null,
+      approvedByName: null,
+      parties: [
+        {
+          id,
+          name: 'Unrelated Conflict Label',
+          entityType: 'organisation' as const,
+          role: 'Opponent',
+          linkedRecordId,
+        },
+      ],
+      matches: [],
+      comments: [],
+      runs: [],
+    });
+    const barrieredConflictPartyPayload = buildPayload({
+      conflictCheckRecord: makeConflictCheckWithParty('cp-r927-1', barrieredOrgId),
+    });
+    const missingConflictPartyPayload = buildPayload({
+      conflictCheckRecord: makeConflictCheckWithParty('cp-r927-2', 'ORG-CONFLICT-MISSING-927'),
+    });
 
     await runAsActionActor(
       'P-000002',
@@ -5788,6 +5822,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           [barrieredPartyPayload, missingPartyPayload],
           [barrieredAdditionalPayload, missingAdditionalPayload],
           [barrieredContactPayload, missingContactPayload],
+          [barrieredConflictPartyPayload, missingConflictPartyPayload],
         ] as const;
 
         for (const [barrieredPayload, missingPayload] of pairs) {
@@ -5821,6 +5856,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           barrieredPartyPayload,
           barrieredAdditionalPayload,
           barrieredContactPayload,
+          barrieredConflictPartyPayload,
         ]) {
           const allowedRes = await saveMatterRecord(payload, {
             byId: 'P-000001',
@@ -7439,4 +7475,263 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       setActiveTenantConfigForTesting(null);
     }
   }, 60_000);
+
+  it('Suggestion 3: listAuditEntriesForRecord filters key_date (direct and composite prefix) and task key-date links without false-positive hiding', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx1 = testTenantCtx('P-000001');
+    const taskRepo = getTaskWorkflowRepository();
+    const auditRepo = getAuditRepository();
+    const seed = loadCommittedSeedStore();
+
+    let barOrgId = '';
+    let visOrgId = '';
+    let barEnqId = '';
+    let visEnqId = '';
+    let barMatterId = '';
+    let barKdId = '';
+    let visKdId = '';
+    let kdTaskId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const barOrgRes = await saveOrganisationAction({ legalName: 'Sug3 Barriered Audit Org' }, {});
+        expect(isActionDenied(barOrgRes)).toBe(false);
+        barOrgId = (barOrgRes as { organisation: Organisation }).organisation.id;
+
+        const visOrgRes = await saveOrganisationAction({ legalName: 'Sug3 Visible Audit Org' }, {});
+        expect(isActionDenied(visOrgRes)).toBe(false);
+        visOrgId = (visOrgRes as { organisation: Organisation }).organisation.id;
+
+        const bRes = await createInformationBarrierAction({
+          name: 'Suggestion 3 Audit Org Wall',
+          reason: 'Verify scoped key_date and task audit visibility',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: barOrgId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        });
+        expect(isActionDenied(bRes)).toBe(false);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const barEnqRes = await saveEnquiryRecord(
+          {
+            firstName: 'Sug3',
+            lastName: 'BarrieredEnq',
+            email: 'sug3-bar@example.invalid',
+            phone: '029 2018 9360',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'Sug3 Barriered Enquiry',
+            notes: 'Hidden from P-000002',
+            linkedOrganisationId: barOrgId,
+            assignedToId: 'P-000001',
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000001' },
+        );
+        expect(barEnqRes.enquiry).toBeDefined();
+        barEnqId = barEnqRes.enquiry!.id;
+
+        const visEnqRes = await saveEnquiryRecord(
+          {
+            firstName: 'Sug3',
+            lastName: 'VisibleEnq',
+            email: 'sug3-vis@example.invalid',
+            phone: '029 2018 9361',
+            preferredContactMethodId: 'contact_method.email',
+            practiceAreaId: 'work_type.real_estate_and_property',
+            sourceId: 'record_source.website',
+            summary: 'Sug3 Visible Enquiry',
+            notes: 'Visible to P-000002',
+            linkedOrganisationId: visOrgId,
+            assignedToId: 'P-000001',
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000001' },
+        );
+        expect(visEnqRes.enquiry).toBeDefined();
+        visEnqId = visEnqRes.enquiry!.id;
+
+        const barMatterRes = await saveMatterRecord(
+          {
+            ...cloneSeedMatterTemplate(),
+            fieldValues: structuredClone(seed.matters[0]!.fieldValues),
+            engagementLetterStatus: 'Not started',
+            title: 'Sug3 Barriered Audit Matter',
+            clientId: barOrgId,
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000001',
+            teamMemberIds: ['P-000001'],
+            parties: [],
+          },
+          { byId: 'P-000001', saveMode: 'draft' },
+        );
+        expect(barMatterRes.errors, JSON.stringify(barMatterRes)).toBeUndefined();
+        expect(barMatterRes.matter, JSON.stringify(barMatterRes)).not.toBeNull();
+        barMatterId = barMatterRes.matter!.id;
+
+        const barKdRes = await createOrProposeKeyDateRecord(
+          {
+            enquiryId: barEnqId,
+            keyDateTypeId: 'limitation',
+            title: 'Sug3 Barriered Enquiry Key Date',
+            dueDate: '2027-07-01',
+            responsiblePersonIds: ['P-000001'],
+          },
+          'P-000001',
+        );
+        expect(barKdRes.ok).toBe(true);
+        barKdId = barKdRes.keyDate!.id;
+
+        const visKdRes = await createOrProposeKeyDateRecord(
+          {
+            enquiryId: visEnqId,
+            keyDateTypeId: 'limitation',
+            title: 'Sug3 Visible Enquiry Key Date',
+            dueDate: '2027-07-02',
+            responsiblePersonIds: ['P-000001'],
+          },
+          'P-000001',
+        );
+        expect(visKdRes.ok).toBe(true);
+        visKdId = visKdRes.keyDate!.id;
+
+        kdTaskId = await taskRepo.allocateNextTaskId(ctx1);
+        await taskRepo.putTask(ctx1, {
+          id: kdTaskId,
+          reference: kdTaskId,
+          title: 'Sug3 Task Linked Via KeyDate Only',
+          description: 'Must be hidden via linkedKeyDateId barrier check',
+          taskTypeId: 'task_type.review',
+          priorityId: 'task_priority.normal',
+          dueAt: '2027-07-01',
+          assignedTeamId: null,
+          assignedPersonId: 'P-000001',
+          assignedPersonIds: ['P-000001'],
+          status: 'To do',
+          linkedRecords: [{ recordType: 'key_date' as unknown as 'matter', recordId: barKdId }],
+          linkedKeyDateId: barKdId,
+          autoTrigger: null,
+          createdById: 'P-000001',
+          createdAt: '2026-12-01T10:00:00.000Z',
+          updatedById: 'P-000001',
+          updatedAt: '2026-12-01T10:00:00.000Z',
+          completedById: null,
+          completedAt: null,
+          comments: [],
+        });
+
+        await Promise.all([
+          auditRepo.appendAuditEntry(ctx1, {
+            id: 'AU-SUG3-KD-DIRECT',
+            recordType: 'key_date',
+            recordId: barKdId,
+            action: 'create',
+            field: 'dueDate',
+            oldValue: null,
+            newValue: '2027-07-01',
+            byId: 'P-000001',
+            at: '2026-12-01T10:00:00.000Z',
+          }),
+          auditRepo.appendAuditEntry(ctx1, {
+            id: 'AU-SUG3-KD-COMP-ENQ',
+            recordType: 'key_date',
+            recordId: `${barEnqId}:limitation`,
+            action: 'create',
+            field: 'notApplicable',
+            oldValue: null,
+            newValue: 'barriered enquiry composite audit',
+            byId: 'P-000001',
+            at: '2026-12-01T10:00:00.000Z',
+          }),
+          auditRepo.appendAuditEntry(ctx1, {
+            id: 'AU-SUG3-KD-COMP-VIS',
+            recordType: 'key_date',
+            recordId: `${visEnqId}:limitation`,
+            action: 'create',
+            field: 'notApplicable',
+            oldValue: null,
+            newValue: 'visible enquiry composite audit',
+            byId: 'P-000001',
+            at: '2026-12-01T10:00:00.000Z',
+          }),
+          auditRepo.appendAuditEntry(ctx1, {
+            id: 'AU-SUG3-KD-COMP-MATTER',
+            recordType: 'key_date',
+            recordId: `${barMatterId}:limitation`,
+            action: 'create',
+            field: 'notApplicable',
+            oldValue: null,
+            newValue: 'barriered matter composite audit',
+            byId: 'P-000001',
+            at: '2026-12-01T10:00:00.000Z',
+          }),
+          auditRepo.appendAuditEntry(ctx1, {
+            id: 'AU-SUG3-KD-VIS',
+            recordType: 'key_date',
+            recordId: visKdId,
+            action: 'create',
+            field: 'dueDate',
+            oldValue: null,
+            newValue: '2027-07-02',
+            byId: 'P-000001',
+            at: '2026-12-01T10:00:00.000Z',
+          }),
+          auditRepo.appendAuditEntry(ctx1, {
+            id: 'AU-SUG3-TASK-KD',
+            recordType: 'task',
+            recordId: kdTaskId,
+            action: 'create',
+            field: null,
+            oldValue: null,
+            newValue: 'task via key date',
+            byId: 'P-000001',
+            at: '2026-12-01T10:00:00.000Z',
+          }),
+        ]);
+      },
+      { roles: ['partner', 'fee_earner'], mfaVerified: true },
+    );
+
+    // Blocked user P-000002 cannot view barriered key_date, composite hidden prefixes, or key-date-linked task audit entries
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        expect(await listAuditEntriesForRecord('key_date', barKdId, 'P-000002')).toEqual([]);
+        expect(await listAuditEntriesForRecord('key_date', `${barEnqId}:limitation`, 'P-000002')).toEqual([]);
+        expect(await listAuditEntriesForRecord('key_date', `${barMatterId}:limitation`, 'P-000002')).toEqual([]);
+        expect(await listAuditEntriesForRecord('task', kdTaskId, 'P-000002')).toEqual([]);
+
+        // Visible enquiry direct key_date and composite enquiry prefix remain visible (no false-positive hiding)
+        expect((await listAuditEntriesForRecord('key_date', visKdId, 'P-000002')).length).toBeGreaterThan(0);
+        expect(
+          (await listAuditEntriesForRecord('key_date', `${visEnqId}:limitation`, 'P-000002')).length,
+        ).toBeGreaterThan(0);
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+
+    // Allow-listed P-000001 sees all four hidden audit records cleanly
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        expect((await listAuditEntriesForRecord('key_date', barKdId, 'P-000001')).length).toBeGreaterThan(0);
+        expect(
+          (await listAuditEntriesForRecord('key_date', `${barEnqId}:limitation`, 'P-000001')).length,
+        ).toBeGreaterThan(0);
+        expect(
+          (await listAuditEntriesForRecord('key_date', `${barMatterId}:limitation`, 'P-000001')).length,
+        ).toBeGreaterThan(0);
+        expect((await listAuditEntriesForRecord('task', kdTaskId, 'P-000001')).length).toBeGreaterThan(0);
+      },
+      { roles: ['partner', 'fee_earner'] },
+    );
+  });
 });

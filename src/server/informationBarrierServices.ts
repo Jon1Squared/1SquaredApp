@@ -4357,62 +4357,46 @@ export async function listAuditEntriesForRecord(
       return [];
     }
   } else if (recordType === 'task') {
-    const [t, hiddenTaskIds] = await Promise.all([
-      taskRepo.getTaskById<Task>(ctx, recordId, { includeRestricted: true }),
-      taskRepo.listHiddenTaskIds(ctx, viewer.id, {
-        hasRestrictedMatterAccess: hasRestrictedAccess,
-      }),
-    ]);
-    if (!t || hiddenTaskIds.includes(t.id)) {
+    const t = await taskRepo.getTaskById<Task>(ctx, recordId, {
+      viewerId: viewer.id,
+      hasRestrictedMatterAccess: hasRestrictedAccess,
+    });
+    if (!t) {
       return [];
     }
-    const [hiddenMatterIds, hiddenEnquiryIds] = await Promise.all([
-      matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
-        hasRestrictedMatterAccess: hasRestrictedAccess,
-      }),
-      getIntakeQuoteRepository().listHiddenEnquiryIds(ctx, viewer.id, {
-        hasRestrictedMatterAccess: hasRestrictedAccess,
-      }),
-    ]);
-    const hiddenKdIds =
-      await getKeyDateRepository().listHiddenKeyDateIdsForMattersAndEnquiries(
-        ctx,
-        { hiddenMatterIds, hiddenEnquiryIds },
-      );
-    if (
-      (t.linkedKeyDateId && hiddenKdIds.has(t.linkedKeyDateId)) ||
-      t.linkedRecords.some(
-        (lr) =>
-          (lr as { recordType: string }).recordType === 'key_date' &&
-          hiddenKdIds.has(lr.recordId),
-      )
-    ) {
-      return [];
+    const candidateKdIds = Array.from(
+      new Set(
+        [
+          t.linkedKeyDateId,
+          ...t.linkedRecords
+            .filter((lr) => (lr as { recordType: string }).recordType === 'key_date')
+            .map((lr) => lr.recordId),
+        ]
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    if (candidateKdIds.length > 0) {
+      const hiddenKdIds =
+        await getKeyDateRepository().listHiddenKeyDateIdsForViewerByIds(
+          ctx,
+          candidateKdIds,
+          viewer.id,
+          { hasRestrictedMatterAccess: hasRestrictedAccess },
+        );
+      if (hiddenKdIds.size > 0) {
+        return [];
+      }
     }
   } else if (recordType === 'key_date') {
-    const [hiddenMatterIdList, hiddenEnquiryIdList] = await Promise.all([
-      matterRepo.listHiddenRestrictedMatterIds(ctx, viewer.id, {
-        hasRestrictedMatterAccess: hasRestrictedAccess,
-      }),
-      getIntakeQuoteRepository().listHiddenEnquiryIds(ctx, viewer.id, {
-        hasRestrictedMatterAccess: hasRestrictedAccess,
-      }),
-    ]);
-    const hiddenMatterIds = new Set(hiddenMatterIdList);
-    const hiddenEnquiryIds = new Set(hiddenEnquiryIdList);
-    const hiddenKeyDateIds =
-      await getKeyDateRepository().listHiddenKeyDateIdsForMattersAndEnquiries(
+    const isHiddenKd =
+      await getKeyDateRepository().isKeyDateAuditRecordHiddenForViewer(
         ctx,
-        { hiddenMatterIds, hiddenEnquiryIds },
+        recordId,
+        viewer.id,
+        { hasRestrictedMatterAccess: hasRestrictedAccess },
       );
-    if (hiddenKeyDateIds.has(recordId)) {
-      return [];
-    }
-    const prefix = recordId.split(':')[0];
-    if (
-      prefix &&
-      (hiddenMatterIds.has(prefix) || hiddenEnquiryIds.has(prefix))
-    ) {
+    if (isHiddenKd) {
       return [];
     }
   } else if (recordType === 'person') {
@@ -6586,6 +6570,9 @@ export function collectMatterSaveEnquiryIds(
     readonly billingContactId?: string | null;
     readonly referrerContactId?: string | null;
     readonly parties?: ReadonlyArray<{ readonly linkedRecordId?: string | null }> | null;
+    readonly conflictCheckRecord?: {
+      readonly parties?: ReadonlyArray<{ readonly linkedRecordId?: string | null }> | null;
+    } | null;
   },
   existing?: {
     readonly sourceEnquiryId?: string | null;
@@ -6595,12 +6582,17 @@ export function collectMatterSaveEnquiryIds(
     readonly billingContactId?: string | null;
     readonly referrerContactId?: string | null;
     readonly parties?: ReadonlyArray<{ readonly linkedRecordId?: string | null }> | null;
+    readonly conflictCheckRecord?: {
+      readonly parties?: ReadonlyArray<{ readonly linkedRecordId?: string | null }> | null;
+    } | null;
   } | null,
 ): {
   readonly allEnquiryIds: string[];
   readonly newInputEnquiryIds: string[];
 } {
   const resolvedParties = input.parties ?? existing?.parties ?? [];
+  const resolvedConflictParties =
+    input.conflictCheckRecord?.parties ?? existing?.conflictCheckRecord?.parties ?? [];
   const allEnquiryIds = collectCleanEnquiryIds([
     input.sourceEnquiryId,
     existing?.sourceEnquiryId,
@@ -6614,11 +6606,17 @@ export function collectMatterSaveEnquiryIds(
     input.referrerContactId,
     existing?.referrerContactId,
     ...resolvedParties.map((p) => p.linkedRecordId),
+    ...resolvedConflictParties.map((p) => p.linkedRecordId),
   ]);
 
   const existingAdditional = new Set(collectCleanEnquiryIds(existing?.additionalClientIds ?? []));
   const existingPartyEnqs = new Set(
     collectCleanEnquiryIds((existing?.parties ?? []).map((p) => p.linkedRecordId)),
+  );
+  const existingConflictPartyEnqs = new Set(
+    collectCleanEnquiryIds(
+      (existing?.conflictCheckRecord?.parties ?? []).map((p) => p.linkedRecordId),
+    ),
   );
   const newInputSet = new Set<string>();
   const addIfChanged = (incoming: string | null | undefined, persisted: string | null | undefined) => {
@@ -6638,6 +6636,11 @@ export function collectMatterSaveEnquiryIds(
   }
   for (const clean of collectCleanEnquiryIds((input.parties ?? []).map((p) => p.linkedRecordId))) {
     if (!existingPartyEnqs.has(clean)) newInputSet.add(clean);
+  }
+  for (const clean of collectCleanEnquiryIds(
+    (input.conflictCheckRecord?.parties ?? []).map((p) => p.linkedRecordId),
+  )) {
+    if (!existingConflictPartyEnqs.has(clean)) newInputSet.add(clean);
   }
 
   return {
@@ -6738,6 +6741,7 @@ export function findUnavailableMatterSavePartyRefusal(params: {
       params.existing?.billingContactId,
       params.existing?.referrerContactId,
       ...(params.existing?.parties ?? []).map((p) => p.linkedRecordId),
+      ...(params.existing?.conflictCheckRecord?.parties ?? []).map((p) => p.linkedRecordId),
     ]
       .map((id) => (typeof id === 'string' ? id.trim() : ''))
       .filter(Boolean),
@@ -6749,6 +6753,7 @@ export function findUnavailableMatterSavePartyRefusal(params: {
     params.input.billingContactId,
     params.input.referrerContactId,
     ...(params.input.parties ?? []).map((p) => p.linkedRecordId),
+    ...(params.input.conflictCheckRecord?.parties ?? []).map((p) => p.linkedRecordId),
   ].some((raw) => {
     const clean = typeof raw === 'string' ? raw.trim() : '';
     return (

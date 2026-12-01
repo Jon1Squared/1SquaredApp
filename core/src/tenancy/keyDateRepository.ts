@@ -932,6 +932,155 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     });
   }
 
+  public async listHiddenKeyDateIdsForViewerByIds(
+    ctx: TenantContext,
+    keyDateIds: Iterable<string>,
+    viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
+  ): Promise<ReadonlySet<string>> {
+    const cleanIds = Array.from(
+      new Set(
+        Array.from(keyDateIds)
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    if (cleanIds.length === 0) {
+      return new Set<string>();
+    }
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{
+        tenant_id: string;
+        id: string;
+        matter_id: string | null;
+        enquiry_id: string | null;
+      }>(
+        `SELECT tenant_id, id, matter_id, enquiry_id
+         FROM key_dates
+         WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+        [ctx.tenantId, cleanIds],
+      );
+      const hidden = new Set<string>();
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'KeyDate');
+        if (
+          row.matter_id &&
+          !(await this.checkMatterVisibleInTx(
+            tx,
+            ctx,
+            row.matter_id,
+            viewerId,
+            hasRestrictedMatterAccess,
+          ))
+        ) {
+          hidden.add(row.id);
+          continue;
+        }
+        if (
+          row.enquiry_id &&
+          !(await this.checkEnquiryVisibleInTx(
+            tx,
+            ctx,
+            row.enquiry_id,
+            viewerId,
+            hasRestrictedMatterAccess,
+          ))
+        ) {
+          hidden.add(row.id);
+        }
+      }
+      return hidden;
+    });
+  }
+
+  public async isKeyDateAuditRecordHiddenForViewer(
+    ctx: TenantContext,
+    recordId: string,
+    viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
+  ): Promise<boolean> {
+    const cleanId = typeof recordId === 'string' ? recordId.trim() : '';
+    if (!cleanId) return false;
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const kdRes = await tx.query<{
+        tenant_id: string;
+        id: string;
+        matter_id: string | null;
+        enquiry_id: string | null;
+      }>(
+        `SELECT tenant_id, id, matter_id, enquiry_id
+         FROM key_dates
+         WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, cleanId],
+      );
+      const kdRow = kdRes.rows[0];
+      if (kdRow) {
+        this.assertRowTenant(ctx, kdRow.tenant_id, 'KeyDate');
+        if (
+          kdRow.matter_id &&
+          !(await this.checkMatterVisibleInTx(
+            tx,
+            ctx,
+            kdRow.matter_id,
+            viewerId,
+            hasRestrictedMatterAccess,
+          ))
+        ) {
+          return true;
+        }
+        if (
+          kdRow.enquiry_id &&
+          !(await this.checkEnquiryVisibleInTx(
+            tx,
+            ctx,
+            kdRow.enquiry_id,
+            viewerId,
+            hasRestrictedMatterAccess,
+          ))
+        ) {
+          return true;
+        }
+      }
+
+      const prefix = cleanId.split(':')[0]?.trim() ?? '';
+      if (prefix) {
+        const matterRes = await tx.query<{ tenant_id: string; hidden: boolean }>(
+          `SELECT m.tenant_id,
+                  ${buildMatterHiddenFromViewerSql('m', 3, 4)} AS hidden
+           FROM public.matters m
+           WHERE m.tenant_id = $1 AND m.id = $2`,
+          [ctx.tenantId, prefix, viewerId, hasRestrictedMatterAccess],
+        );
+        const matterRow = matterRes.rows[0];
+        if (matterRow) {
+          this.assertRowTenant(ctx, matterRow.tenant_id, 'Matter');
+          if (matterRow.hidden) {
+            return true;
+          }
+        }
+
+        const enquiryRes = await tx.query<{ tenant_id: string; hidden: boolean }>(
+          `SELECT e.tenant_id,
+                  NOT ${buildEnquiryVisibleSqlPredicate(3, 4, 'e')} AS hidden
+           FROM public.enquiries e
+           WHERE e.tenant_id = $1 AND e.id = $2`,
+          [ctx.tenantId, prefix, viewerId, hasRestrictedMatterAccess],
+        );
+        const enquiryRow = enquiryRes.rows[0];
+        if (enquiryRow) {
+          this.assertRowTenant(ctx, enquiryRow.tenant_id, 'Enquiry');
+          if (enquiryRow.hidden) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    });
+  }
+
   public async listKeyDatesForExceptionsReport(
     ctx: TenantContext,
     viewerId: string = ctx.actorId,
