@@ -3402,20 +3402,25 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       const hasRestricted = Boolean(options?.hasRestrictedMatterAccess);
       const pred = buildEnquiryVisibleSqlPredicate(2, 3);
       const res = filterIds
-        ? await tx.query<{ tenant_id: string; id: string }>(
-            `SELECT e.tenant_id, e.id FROM enquiries e
-             WHERE e.tenant_id = $1 AND e.id = ANY($4::text[]) AND NOT ${pred}
-             ORDER BY e.id ASC`,
+        ? await tx.query<{ tenant_id: string | null; id: string }>(
+            `SELECT e.tenant_id, u.id
+               FROM unnest($4::text[]) AS u(id)
+               LEFT JOIN enquiries e
+                 ON e.tenant_id = $1 AND e.id = u.id
+              WHERE e.id IS NULL OR NOT ${pred}
+              ORDER BY u.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted, filterIds],
           )
-        : await tx.query<{ tenant_id: string; id: string }>(
+        : await tx.query<{ tenant_id: string | null; id: string }>(
             `SELECT e.tenant_id, e.id FROM enquiries e
              WHERE e.tenant_id = $1 AND NOT ${pred}
              ORDER BY e.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted],
           );
       return res.rows.map((r) => {
-        this.assertRowTenant(ctx, r.tenant_id, 'enquiries.listHiddenEnquiryIds');
+        if (r.tenant_id !== null) {
+          this.assertRowTenant(ctx, r.tenant_id, 'enquiries.listHiddenEnquiryIds');
+        }
         return r.id;
       });
     });

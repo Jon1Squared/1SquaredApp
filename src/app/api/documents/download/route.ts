@@ -125,17 +125,19 @@ export const GET = guardedRoute(
             'matter:restricted:access',
           );
           const intakeQuoteRepo = getIntakeQuoteRepository();
-          for (const enqId of referencedEnquiryIds) {
-            const enq = await intakeQuoteRepo.getEnquiryById(ctx, enqId, {
-              viewerId: user.id,
+          const hiddenEnquiryIds = await intakeQuoteRepo.listHiddenEnquiryIds(
+            ctx,
+            user.id,
+            {
+              ids: referencedEnquiryIds,
               hasRestrictedMatterAccess,
-            });
-            if (!enq) {
-              return NextResponse.json(
-                { error: 'Document not found.' },
-                { status: 404 },
-              );
-            }
+            },
+          );
+          if (hiddenEnquiryIds.length > 0) {
+            return NextResponse.json(
+              { error: 'Document not found.' },
+              { status: 404 },
+            );
           }
         }
         const referencedMatters =

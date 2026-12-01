@@ -12,12 +12,14 @@
  * Invented fixtures only (`not-a-law-firm`, `tenant-alpha`, `tenant-bravo`, `P-0000NN`).
  */
 
+import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BARRIER_EMPLOYEE_TARGET_FORBIDDEN_CODE,
   SharePointDocumentStoreProvider,
   TenantDocumentRepository,
   TenantInformationBarrierRepository,
+  TenantIntakeQuoteRepository,
   TenantOutboxRepository,
   canAccessMatter,
   canActorAccessGeneratedDocument,
@@ -68,6 +70,17 @@ import {
   flushDocumentLifecycleSyncForTesting,
   resetDocumentStoreSingletonsForTesting,
 } from '@/server/documentStoreServices';
+import {
+  downloadGeneratedDocumentService,
+  getDocumentGenerationSnapshotForUser,
+  getInitializedDocGenContext,
+} from '@/server/documentGenerationServices';
+import {
+  createSignedEntraSessionCookie,
+  setTestEntraSessionOverride,
+  verifySignedEntraSessionCookie,
+} from '@/server/entraAuth';
+import { GET as getDocumentDownloadRoute } from '@/app/api/documents/download/route';
 import {
   BARRIER_MASKED_TARGET_LABEL,
   RESTRICTED_DUPLICATE_WARNING_MESSAGE,
@@ -4392,5 +4405,245 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       },
       { roles: ['admin', 'partner'], mfaVerified: true },
     );
+  });
+
+  it('docgen_snapshot_and_download_batch_hidden_enquiry_lookup', async () => {
+    await resetAllDemoData('P-000003', testDataResetContext());
+    const ctx3 = testTenantCtx('P-000003');
+    const iqRepo = getIntakeQuoteRepository();
+
+    let barrieredClientId = '';
+    let walledEnqId = '';
+    let visibleEnqId = '';
+
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const orgRes = await saveOrganisationAction(
+          { legalName: 'R924 Batched Enquiry Client Ltd' },
+          {},
+        );
+        barrieredClientId = (orgRes as { organisation: Organisation }).organisation.id;
+
+        const templateEnq = structuredClone(loadCommittedSeedStore().enquiries[0]!);
+        const visEnqRes = await saveEnquiryRecord(
+          {
+            ...templateEnq,
+            firstName: 'Visible',
+            lastName: 'DocGenR924',
+            callingOnBehalfOf: 'Visible Co R924',
+            linkedPersonId: null,
+            linkedOrganisationId: null,
+            convertedMatterId: null,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        );
+        visibleEnqId = visEnqRes.enquiry!.id;
+
+        const wallEnqRes = await saveEnquiryRecord(
+          {
+            ...templateEnq,
+            firstName: 'Walled',
+            lastName: 'DocGenR924',
+            callingOnBehalfOf: 'R924 Batched Enquiry Client Ltd',
+            linkedPersonId: null,
+            linkedOrganisationId: barrieredClientId,
+            convertedMatterId: null,
+            privacyNoticeGiven: true,
+          },
+          { byId: 'P-000003' },
+        );
+        walledEnqId = wallEnqRes.enquiry!.id;
+
+        const bRes = await createInformationBarrierAction({
+          name: 'R924 Enquiry Doc Barrier',
+          reason: 'Batch enquiry doc visibility check',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'organisation', targetId: barrieredClientId }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        });
+        expect((bRes as { ok: boolean }).ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'partner'], mfaVerified: true },
+    );
+
+    const makeSession = (personId: string, roles: string[]) =>
+      verifySignedEntraSessionCookie(
+        createSignedEntraSessionCookie({
+          personId,
+          oid: `00000000-0000-4000-8000-${personId.replace(/\D/g, '').padStart(12, '0')}`,
+          tid: '00000000-0000-4000-8000-000000000099',
+          tenantId: ctx3.tenantId,
+          sub: personId,
+          email: `${personId.toLowerCase()}@notalawfirm.example`,
+          displayName: `Actor ${personId}`,
+          entraRoles: roles,
+          mappedRoles: roles,
+          entraGroups: [],
+          mfaVerified: true,
+          amr: ['pwd', 'mfa'],
+          authenticatedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+        }),
+      )!;
+
+    const p1Session = makeSession('P-000001', ['partner', 'fee_earner']);
+    const p2Session = makeSession('P-000002', ['partner', 'fee_earner']);
+
+    setTestEntraSessionOverride(p1Session);
+    let hostInit: Awaited<ReturnType<typeof getInitializedDocGenContext>>;
+    try {
+      hostInit = await getInitializedDocGenContext('P-000001', p1Session);
+    } finally {
+      setTestEntraSessionOverride(undefined);
+    }
+
+    const visDocId = 'DOC-R924-VIS';
+    const wallDocId = 'DOC-R924-WALL';
+    const blobVis = await hostInit.storage.putObject(hostInit.ctx, {
+      category: 'documents',
+      objectId: visDocId,
+      fileName: 'vis-r924.docx',
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      bytes: new Uint8Array([80, 75, 3, 4, 1, 1]),
+    });
+    const blobWall = await hostInit.storage.putObject(hostInit.ctx, {
+      category: 'documents',
+      objectId: wallDocId,
+      fileName: 'wall-r924.docx',
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      bytes: new Uint8Array([80, 75, 3, 4, 2, 2]),
+    });
+
+    await hostInit.repo.putDocument(hostInit.ctx, {
+      id: visDocId,
+      tenantId: hostInit.ctx.tenantId,
+      templateId: 'TPL-R924',
+      templateVersionId: 'TPLV-R924',
+      templateVersionNumber: 1,
+      title: 'Visible Enquiry Doc R924',
+      fileName: 'vis-r924.docx',
+      documentType: 'letter',
+      templateName: 'TPL-R924',
+      outputFormat: 'docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      fileSizeBytes: 6,
+      fileSha256: blobVis.sha256,
+      storageProvider: 'local-fs',
+      storageKey: blobVis.blobKey,
+      primaryMatterId: null,
+      primaryEnquiryId: visibleEnqId,
+      generatedByUserId: 'P-000001',
+      generatedAt: '2026-11-30T10:00:00.000Z',
+      isDeleted: false,
+    });
+    await hostInit.repo.putDocument(hostInit.ctx, {
+      id: wallDocId,
+      tenantId: hostInit.ctx.tenantId,
+      templateId: 'TPL-R924',
+      templateVersionId: 'TPLV-R924',
+      templateVersionNumber: 1,
+      title: 'Walled Multi-Enquiry Doc R924',
+      fileName: 'wall-r924.docx',
+      documentType: 'letter',
+      templateName: 'TPL-R924',
+      outputFormat: 'docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      fileSizeBytes: 6,
+      fileSha256: blobWall.sha256,
+      storageProvider: 'local-fs',
+      storageKey: blobWall.blobKey,
+      primaryMatterId: null,
+      primaryEnquiryId: walledEnqId,
+      generatedByUserId: 'P-000001',
+      generatedAt: '2026-11-30T10:05:00.000Z',
+      isDeleted: false,
+    });
+    await hostInit.repo.putDocumentLink(hostInit.ctx, {
+      id: 'DL-R924-VIS',
+      tenantId: hostInit.ctx.tenantId,
+      documentId: wallDocId,
+      entityType: 'enquiry',
+      entityId: visibleEnqId,
+      linkRole: 'source_enquiry',
+      createdAt: '2026-11-30T10:05:00.000Z',
+    });
+
+    // Ensure repo singleton is warm before spying
+    expect((await iqRepo.listHiddenEnquiryIds(ctx3, 'P-000001', { ids: [visibleEnqId] })).length).toBe(0);
+
+    setTestEntraSessionOverride(p2Session);
+    let p2Init: Awaited<ReturnType<typeof getInitializedDocGenContext>>;
+    try {
+      p2Init = await getInitializedDocGenContext('P-000002', p2Session);
+    } finally {
+      setTestEntraSessionOverride(undefined);
+    }
+    const p2TokWall = await p2Init.storage.issueScopedDownloadToken(
+      p2Init.ctx,
+      { documentId: wallDocId, blobKey: blobWall.blobKey, fileName: 'wall-r924.docx' },
+      300,
+    );
+
+    const p1TokWall = await hostInit.storage.issueScopedDownloadToken(
+      hostInit.ctx,
+      { documentId: wallDocId, blobKey: blobWall.blobKey, fileName: 'wall-r924.docx' },
+      300,
+    );
+
+    const getSpy = vi.spyOn(TenantIntakeQuoteRepository.prototype, 'getEnquiryById');
+    const batchSpy = vi.spyOn(TenantIntakeQuoteRepository.prototype, 'listHiddenEnquiryIds');
+    try {
+      setTestEntraSessionOverride(p2Session);
+      const p2Snap = await getDocumentGenerationSnapshotForUser('P-000002', p2Session);
+      expect(isActionDenied(p2Snap)).toBe(false);
+      if (!isActionDenied(p2Snap)) {
+        expect(p2Snap.documents.some((d) => d.id === visDocId)).toBe(true);
+        expect(p2Snap.documents.some((d) => d.id === wallDocId)).toBe(false);
+      }
+
+      await expect(
+        downloadGeneratedDocumentService(wallDocId, 'P-000002', p2Session),
+      ).rejects.toThrow(/DOCUMENT_ACCESS_DENIED/);
+
+      const routeDenied = await getDocumentDownloadRoute(
+        new NextRequest(
+          `http://localhost:3000/api/documents/download?token=${encodeURIComponent(p2TokWall.token)}`,
+        ),
+      );
+      expect(routeDenied.status).toBe(404);
+
+      // Positive control: allow-listed P-000001 sees both docs and succeeds on download service & HTTP route
+      setTestEntraSessionOverride(p1Session);
+      const p1Snap = await getDocumentGenerationSnapshotForUser('P-000001', p1Session);
+      expect(isActionDenied(p1Snap)).toBe(false);
+      if (!isActionDenied(p1Snap)) {
+        expect(p1Snap.documents.some((d) => d.id === visDocId)).toBe(true);
+        expect(p1Snap.documents.some((d) => d.id === wallDocId)).toBe(true);
+      }
+      const p1Download = await downloadGeneratedDocumentService(wallDocId, 'P-000001', p1Session);
+      expect(p1Download.fileName).toBe('wall-r924.docx');
+      const routeAllowed = await getDocumentDownloadRoute(
+        new NextRequest(
+          `http://localhost:3000/api/documents/download?token=${encodeURIComponent(p1TokWall.token)}`,
+        ),
+      );
+      expect(routeAllowed.status).toBe(200);
+
+      expect(getSpy).toHaveBeenCalledTimes(0);
+      expect(batchSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+      const multiEnqBatches = batchSpy.mock.calls.filter(
+        (call) =>
+          Array.isArray(call[2]?.ids) &&
+          call[2]!.ids!.includes(visibleEnqId) &&
+          call[2]!.ids!.includes(walledEnqId),
+      );
+      expect(multiEnqBatches.length).toBeGreaterThanOrEqual(4);
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      getSpy.mockRestore();
+      batchSpy.mockRestore();
+    }
   });
 });

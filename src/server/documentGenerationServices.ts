@@ -1088,13 +1088,15 @@ export async function getDocumentGenerationSnapshotForUser(
         },
       );
       const intakeQuoteRepo = getIntakeQuoteRepository();
-      for (const enqId of referencedEnquiryIds) {
-        const enq = await intakeQuoteRepo.getEnquiryById(ctx, enqId, {
-          viewerId: actor.id,
+      const hiddenEnquiryIdSet = new Set(
+        await intakeQuoteRepo.listHiddenEnquiryIds(ctx, actor.id, {
+          ids: referencedEnquiryIds,
           hasRestrictedMatterAccess,
-        });
-        if (enq) {
-          accessibleEnquiryIds.add(enq.id);
+        }),
+      );
+      for (const enqId of referencedEnquiryIds) {
+        if (!hiddenEnquiryIdSet.has(enqId)) {
+          accessibleEnquiryIds.add(enqId);
         }
       }
     }
@@ -2107,16 +2109,18 @@ export async function downloadGeneratedDocumentService(
       'matter:restricted:access',
     );
     const intakeQuoteRepo = getIntakeQuoteRepository();
-    for (const enqId of referencedEnquiryIds) {
-      const enq = await intakeQuoteRepo.getEnquiryById(ctx, enqId, {
-        viewerId: actor.id,
+    const hiddenEnquiryIds = await intakeQuoteRepo.listHiddenEnquiryIds(
+      ctx,
+      actor.id,
+      {
+        ids: referencedEnquiryIds,
         hasRestrictedMatterAccess,
-      });
-      if (!enq) {
-        throw new Error(
-          'DOCUMENT_ACCESS_DENIED: You do not have permission to view or download this document.',
-        );
-      }
+      },
+    );
+    if (hiddenEnquiryIds.length > 0) {
+      throw new Error(
+        'DOCUMENT_ACCESS_DENIED: You do not have permission to view or download this document.',
+      );
     }
   }
 
