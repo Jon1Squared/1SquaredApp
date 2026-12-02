@@ -629,6 +629,11 @@ export type VisibilityCteScope =
  * Factors recursive visibility and active-barrier predicates into `WITH ... AS MATERIALIZED`
  * CTE definitions so Postgres evaluates active barriers once per query rather than expanding
  * deeply nested correlated SubPlans (`B37`). Returns comma-separated CTE bodies without `WITH`.
+ *
+ * Note (S1): Table names inside these CTEs are intentionally unqualified (`information_barriers`,
+ * `matters`, etc.) rather than `public.`-qualified so PostgreSQL `search_path` resolution preserves
+ * `SQLSTATE 42P01` on forged tenant contexts lacking `USAGE` on `public` (tested in
+ * `core/tests/isolation.test.ts` R439).
  */
 export function buildVisibilityCteDefinitions(options: {
   readonly scope: VisibilityCteScope;
@@ -640,7 +645,8 @@ export function buildVisibilityCteDefinitions(options: {
   const { scope } = options;
   const t = `$${options.tenantParamIndex ?? 1}::text`;
   const viewerIdx = options.viewerParamIndex ?? 2;
-  const v = `$${viewerIdx}::text`;
+  // R942: Coalesce NULL viewers to '' once so every hidden CTE fails closed identically to ''.
+  const v = `COALESCE($${viewerIdx}::text, '')`;
   const r = toSqlBooleanExpr(options.hasRestrictedAccessExpr ?? 'FALSE');
   const includeStaff = options.includeStaffMatterCheck !== false;
 
@@ -696,12 +702,13 @@ export function buildVisibilityCteDefinitions(options: {
       ? `OR (
         NOT (COALESCE(${r}, FALSE) = TRUE)
         AND (m.is_staff_matter = TRUE OR jsonb_array_length(${allowJson}) > 0)
-        AND (
+        AND COALESCE(
           CASE
             WHEN jsonb_array_length(${allowJson}) > 0
               THEN NOT (${v} <> '' AND COALESCE(${allowJson} ? ${v}, FALSE))
             ELSE NOT (${v} <> '' AND ${namedParticipantSql})
-          END
+          END,
+          TRUE
         )
       )`
       : '';
@@ -733,7 +740,19 @@ export function buildVisibilityCteDefinitions(options: {
 
   if (needEnquiry) {
     const draftCheck = includeStaff
-      ? `NOT ${buildEnquiryDraftOnlySqlPredicate(viewerIdx, 'e')}\n       OR `
+      ? `COALESCE(
+        NOT (
+          e.status <> 'Draft'
+          OR (
+            ${v} <> ''
+            AND (
+              COALESCE(e.created_by_id = ${v}, FALSE)
+              OR COALESCE(e.taken_by_id = ${v}, FALSE)
+            )
+          )
+        ),
+        TRUE
+      )\n       OR `
       : '';
     ctes.push(`_vis_hidden_enquiries AS MATERIALIZED (
   SELECT e.id

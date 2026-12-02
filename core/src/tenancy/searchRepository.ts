@@ -176,20 +176,20 @@ function buildKeyDateAccessibleSql(alias: string): string {
     AND ${alias}.team_id = ANY($12::text[])
     AND (
       ${alias}.matter_id IS NULL
-      OR EXISTS (
+      OR NOT EXISTS (
         SELECT 1 FROM public.matters kdm
         WHERE kdm.tenant_id = ${alias}.tenant_id
           AND kdm.id = ${alias}.matter_id
-          AND ${buildMatterAccessibleSql('kdm')}
+          AND NOT ${buildMatterAccessibleSql('kdm')}
       )
     )
     AND (
       ${alias}.enquiry_id IS NULL
-      OR EXISTS (
+      OR NOT EXISTS (
         SELECT 1 FROM public.enquiries kde
         WHERE kde.tenant_id = ${alias}.tenant_id
           AND kde.id = ${alias}.enquiry_id
-          AND ${buildEnquiryAccessibleSql('kde')}
+          AND NOT ${buildEnquiryAccessibleSql('kde')}
       )
     )
   )`;
