@@ -380,4 +380,46 @@ describe('S0-01 & S1-01 (R371): /api/address-lookup POST route, GET 405 stub, an
     expect(resolveCalls[0]!.method).toBe('POST');
     expect(JSON.parse(String(resolveCalls[0]!.body))).toEqual({ id: 'paf_1001' });
   });
+
+  it('S1-11 regression (Item 34): PersonFormClient and EnquiryFormClient use POST address-lookup pickers without auto-selecting suggestions[0] or scanning in-memory records', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const personSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/PersonFormClient.tsx'),
+      'utf8',
+    );
+    const enquirySrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/EnquiryFormClient.tsx'),
+      'utf8',
+    );
+
+    for (const [name, src] of [
+      ['PersonFormClient.tsx', personSrc],
+      ['EnquiryFormClient.tsx', enquirySrc],
+    ] as const) {
+      expect(src, `${name} should call searchAddressSuggestions`).toContain(
+        'searchAddressSuggestions(',
+      );
+      expect(src, `${name} should resolve chosen suggestion via resolveAddressSuggestion`).toContain(
+        'resolveAddressSuggestion(',
+      );
+      // Never auto-select the first returned premise (`suggestions[0]`) without user interaction
+      expect(src, `${name} must not auto-select suggestions[0]`).not.toMatch(
+        /suggestions\s*\[\s*0\s*\]|suggestions\.at\(\s*0\s*\)/,
+      );
+      // Never copy addresses by scanning in-memory people/organisations on postcode lookup
+      expect(src, `${name} must not scan in-memory people on postcode lookup`).not.toMatch(
+        /people\.find\([^)]*postcode/i,
+      );
+      expect(src, `${name} must not scan in-memory organisations on postcode lookup`).not.toMatch(
+        /organisations\.find\([^)]*postcode/i,
+      );
+    }
+
+    // Both forms render multiple selectable premises (`listbox` / `option` or dropdown list) for explicit user choice
+    expect(personSrc).toContain('aria-label="Matching UK addresses"');
+    expect(personSrc).toContain('modalAddressSuggestions.map(');
+    expect(enquirySrc).toContain('aria-label="Address suggestions"');
+    expect(enquirySrc).toContain('addressSuggestions.map(');
+  });
 });

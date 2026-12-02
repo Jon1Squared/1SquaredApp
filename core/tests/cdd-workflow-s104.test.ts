@@ -2216,6 +2216,184 @@ describe('S1-04 (ADR 0039): Client Due Diligence (CDD) workflow, evidence securi
     expect(registersConfigJsonSchema.properties.typeOverrides).toHaveProperty('allOf');
   }, 45_000);
 
+  it('7g. S1-11 (Item 4 CDD client reuse): completing client CDD once satisfies the opening gate across two distinct matters for the same client without re-doing CDD', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const ctx = testTenantCtx('P-000004', {
+      roles: ['admin', 'partner'],
+      mfaVerified: true,
+    });
+    const regRepo = new TenantRegisterRepository();
+    const startOrLoadClientCddAction = (
+      actionsModule as Record<string, (...args: unknown[]) => Promise<unknown>>
+    ).startOrLoadClientCddAction!;
+    const recordCddChecklistItemAction = (
+      actionsModule as Record<string, (...args: unknown[]) => Promise<unknown>>
+    ).recordCddChecklistItemAction!;
+    const completeClientCddAction = (
+      actionsModule as Record<string, (...args: unknown[]) => Promise<unknown>>
+    ).completeClientCddAction!;
+    const openProspectiveMatterAction = (
+      actionsModule as Record<string, (...args: unknown[]) => Promise<unknown>>
+    ).openProspectiveMatterAction!;
+
+    const baseRiskAnswers: Record<string, string> = {
+      inScopeMlr: 'Yes, in scope',
+      instructionMakesSense: 'Yes',
+      moveMoneyWithoutTransaction: 'No',
+      clientRelationshipStatus: 'Existing, CDD current',
+      clientDealingMethod: 'Met in person',
+      complexOwnershipStructure: 'No',
+      thirdPartyInstructions: 'No',
+      highRiskJurisdictionLink: 'No',
+      crossBorderFundsOrAssets: 'No',
+      holdClientMoney: 'No',
+      matterFundingSource: 'The client',
+      sourceOfFundsUnderstood: 'Yes',
+      unusualPaymentRequests: 'No',
+      regularTeamWork: 'Yes',
+      capacityAndSupervision: 'Yes',
+      imminentDeadlines: 'No',
+      feeBasis: 'Fixed fee',
+      moneyOnAccountRequested: 'Yes',
+      valueOrExposure: 'Within normal range',
+      limitationOfLiabilityProposed: 'No',
+      reputationOrEthicalConcerns: 'No',
+      sensitiveSectorOrMedia: 'No',
+      specialCategoryDataOrConfidentiality: 'No',
+    };
+    const clearedConflict = {
+      status: 'Cleared' as const,
+      outcomeLabel: 'Cleared by fee earner' as const,
+      declarationConfirmed: true,
+      reviewerMessage: '',
+      lastRunAtDisplay: '2 Dec 2026',
+      lastRunById: 'P-000002',
+      lastRunByName: 'Dafydd Evans',
+      submittedAtDisplay: '2 Dec 2026',
+      submittedByName: 'Dafydd Evans',
+      parties: [],
+      matches: [],
+      runs: [],
+      comments: [],
+    };
+
+    // 1. Before client CDD exists, saving Matter 1 for Bay Cafés Ltd (O-000004) stays Prospective (blocked on cdd_complete)
+    const matter1Save = await runAsActionActor(
+      'P-000002',
+      () =>
+        saveMatterRecord(
+          {
+            title: 'S1-11 Client CDD Reuse Matter One',
+            clientId: 'O-000004',
+            practiceAreaId: 'work_type.corporate_and_commercial',
+            workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+            conflictCheckRecord: clearedConflict,
+            riskAssessment: { answers: baseRiskAnswers },
+          },
+          { byId: 'P-000002', saveMode: 'submit_cleared' },
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(matter1Save.errors).toBeUndefined();
+    expect(matter1Save.matter).not.toBeNull();
+    expect(matter1Save.matter!.matterStatusId).toBe('matter_status.prospective_enquiry');
+
+    // 2. Record & complete Standard CDD once on client O-000004
+    const loadedCdd = (await runAsActionActor(
+      'P-000002',
+      () =>
+        startOrLoadClientCddAction({
+          subjectType: 'organisation',
+          subjectId: 'O-000004',
+          createIfMissing: true,
+        }),
+      { roles: ['fee_earner'], mfaVerified: false },
+    )) as {
+      ok: boolean;
+      summary: {
+        record: { id: string };
+        checklistItems: Array<{ itemKey: string }>;
+      };
+    };
+    expect(loadedCdd.ok).toBe(true);
+    const clientCddRecordId = loadedCdd.summary.record.id;
+    for (const item of loadedCdd.summary.checklistItems) {
+      const itemRes = (await runAsActionActor(
+        'P-000002',
+        () =>
+          recordCddChecklistItemAction({
+            recordId: clientCddRecordId,
+            itemKey: item.itemKey,
+            status: 'recorded',
+            note: `Checked ${item.itemKey}`,
+          }),
+        { roles: ['fee_earner'], mfaVerified: false },
+      )) as { ok: boolean };
+      expect(itemRes.ok).toBe(true);
+    }
+    const completedCdd = (await runAsActionActor(
+      'P-000002',
+      () =>
+        completeClientCddAction({
+          recordId: clientCddRecordId,
+          manualSummaryNote: 'Client-level CDD completed for reuse across matters',
+        }),
+      { roles: ['fee_earner'], mfaVerified: false },
+    )) as { ok: boolean; record: { status: string } };
+    expect(completedCdd.ok).toBe(true);
+    expect(completedCdd.record.status).toBe('recorded');
+
+    // 3. Open Matter 1 cleanly using the completed client CDD record
+    const openedMatter1 = (await runAsActionActor(
+      'P-000002',
+      () => openProspectiveMatterAction(matter1Save.matter!.id),
+      { roles: ['fee_earner'], mfaVerified: false },
+    )) as { ok?: boolean; matter?: Matter | null; errors?: Record<string, string>; error?: string };
+    expect(openedMatter1.errors).toBeUndefined();
+    expect(openedMatter1.ok).toBe(true);
+    expect(openedMatter1.matter?.matterStatusId).toBe('matter_status.active');
+
+    // 4. Create Matter 2 for the same client (O-000004): opens immediately without re-recording CDD
+    const matter2Save = await runAsActionActor(
+      'P-000002',
+      () =>
+        saveMatterRecord(
+          {
+            title: 'S1-11 Client CDD Reuse Matter Two',
+            clientId: 'O-000004',
+            practiceAreaId: 'work_type.corporate_and_commercial',
+            workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+            conflictCheckRecord: clearedConflict,
+            riskAssessment: { answers: baseRiskAnswers },
+          },
+          { byId: 'P-000002', saveMode: 'submit_cleared' },
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(matter2Save.errors).toBeUndefined();
+    expect(matter2Save.matter).not.toBeNull();
+    expect(matter2Save.matter!.id).not.toBe(matter1Save.matter!.id);
+    expect(matter2Save.matter!.matterStatusId).toBe('matter_status.active');
+
+    // 5. Only one active/recorded client-level CDD record exists for O-000004
+    const orgCddRecords = await regRepo.listVisibleRegisterRecords(ctx, 'P-000001', {
+      registerTypeKey: 'cdd',
+      organisationId: 'O-000004',
+      canViewCdd: true,
+    });
+    const activeRecorded = orgCddRecords.filter((r) => r.status === 'recorded');
+    expect(activeRecorded).toHaveLength(1);
+    expect(activeRecorded[0]!.id).toBe(clientCddRecordId);
+  }, 45_000);
+
   it('S1-09a (ADR 0044) Cases A-D: Matter evidence upload (/api/evidence/upload) and download (/api/evidence/download) enforce active barriers over named roles, matter:restricted:access, B1 allow + B2 deny, and pure HR staff matters', async () => {
     await resetAllDemoData('P-000004', testDataResetContext());
     const ctx = testTenantCtx('P-000004', {
