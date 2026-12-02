@@ -8154,8 +8154,9 @@ export async function saveMatterRecord(
     };
   }
 
-  // S1-05 / B37 (R744, Owner Answer 7): Validate closure preconditions and allocate the permanent
-  // matter number BEFORE opening the main write transaction so allocation never needs a second connection.
+  // S1-05 / B37 (R744, R944; ADR 0040 amended 2 Dec 2026): Pre-validate closure preconditions and
+  // allocate the permanent matter number BEFORE the main write transaction so allocation never needs
+  // a second connection. Validation failures waste no numbers; an in-TX concurrent-change race may use one.
   const needsPermanentMatterNumber =
     !isDraftSave &&
     (!matter.matterNumber ||
