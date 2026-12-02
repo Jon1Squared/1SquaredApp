@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_API_VERSION,
   CORE_TENANT_MIGRATIONS,
@@ -2574,72 +2574,15 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
     expect(rematchRes.ok).toBe(true);
   }, 45_000);
 
-  it('6. R822 / Q8 canonical gate rule: table-driven 6+ cases across all 5 opening paths, reversal vs open race, sibling chase isolation & reversal after opening', async () => {
-    await resetAllDemoData('P-000004', testDataResetContext());
-    const { raw } = makeMoaTestConfig();
-    setActiveTenantConfigForTesting(raw, {});
+  describe('6. R822 / Q8 canonical gate rule: opening-gate matrix, concurrency race, sibling chase isolation & post-opening reversal', () => {
+    let moaRawConfig: Record<string, unknown>;
     const ctxFee = testTenantCtx('P-000002');
     const auditRepo = new TenantAuditRepository();
     const matterRepo = new TenantMatterRepository();
     const regRepo = new TenantRegisterRepository();
     const chasingRepo = new TenantChasingRepository();
+    let cellSeq = 0;
 
-    // Upgrade O-000001 CDD to High-risk completed once up front so both Low-risk and High-risk gate paths never fail on CDD
-    await runAsActionActor(
-      'P-000001',
-      async () => {
-        const o1Upgraded = await startOrLoadClientCddRecord(
-          {
-            subjectType: 'organisation',
-            subjectId: 'O-000001',
-            upgradeToHighRisk: true,
-            reason: 'High-risk jurisdictional matter requires High-tier CDD',
-          },
-          'P-000001',
-        );
-        expect(o1Upgraded.ok).toBe(true);
-        if (o1Upgraded.ok && o1Upgraded.summary.record) {
-          for (const item of o1Upgraded.summary.checklistItems) {
-            if (item.status !== 'recorded') {
-              const recRes = await recordCddChecklistItemRecord(
-                {
-                  recordId: o1Upgraded.summary.record.id,
-                  itemKey: item.itemKey,
-                  status: 'recorded',
-                  note: 'Verified High-risk CDD item for S1-08 matrix',
-                },
-                'P-000001',
-              );
-              expect(recRes.ok).toBe(true);
-            }
-          }
-          const compRes = await completeClientCddRecord(
-            { recordId: o1Upgraded.summary.record.id },
-            'P-000001',
-          );
-          expect(compRes.ok).toBe(true);
-        }
-      },
-      { roles: ['partner'], mfaVerified: false },
-    );
-
-    // Pure unit verification of Case 4(b) & Case 5(a)
-    expect(
-      evaluateMatterFundsOnAccountGate({
-        requests: [{ id: 'R1', status: 'received', requestedAmountPence: 20_000 }],
-        receipts: [{ requestId: 'R1', amountPence: 20_000, reversedAt: null }],
-        agreedAmountPence: null,
-      }).fundsOnAccountSatisfied,
-    ).toBe(true);
-    expect(
-      evaluateMatterFundsOnAccountGate({
-        requests: [{ id: 'R1', status: 'cancelled', requestedAmountPence: 50_000 }],
-        receipts: [],
-        agreedAmountPence: 50_000,
-      }).fundsOnAccountSatisfied,
-    ).toBe(false);
-
-    // R870: Table-driven matrix of all 6 gate cases (Cases 1, 2, 3, 4a, 4b, 5a, 5b, 6) across all 5 real opening paths
     type GateOpeningPath =
       | 'open_prospective_matter'
       | 'save_matter'
@@ -2663,24 +2606,64 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
       'costs_sign_off',
       'high_risk_compliance_approve',
     ];
-    const GATE_CASES: ReadonlyArray<{
+
+    beforeAll(async () => {
+      await resetAllDemoData('P-000004', testDataResetContext());
+      const { raw } = makeMoaTestConfig();
+      moaRawConfig = raw;
+      setActiveTenantConfigForTesting(moaRawConfig, {});
+
+      // Upgrade O-000001 CDD to High-risk completed once up front so both Low-risk and High-risk gate paths never fail on CDD
+      await runAsActionActor(
+        'P-000001',
+        async () => {
+          const o1Upgraded = await startOrLoadClientCddRecord(
+            {
+              subjectType: 'organisation',
+              subjectId: 'O-000001',
+              upgradeToHighRisk: true,
+              reason: 'High-risk jurisdictional matter requires High-tier CDD',
+            },
+            'P-000001',
+          );
+          expect(o1Upgraded.ok).toBe(true);
+          if (o1Upgraded.ok && o1Upgraded.summary.record) {
+            for (const item of o1Upgraded.summary.checklistItems) {
+              if (item.status !== 'recorded') {
+                const recRes = await recordCddChecklistItemRecord(
+                  {
+                    recordId: o1Upgraded.summary.record.id,
+                    itemKey: item.itemKey,
+                    status: 'recorded',
+                    note: 'Verified High-risk CDD item for S1-08 matrix',
+                  },
+                  'P-000001',
+                );
+                expect(recRes.ok).toBe(true);
+              }
+            }
+            const compRes = await completeClientCddRecord(
+              { recordId: o1Upgraded.summary.record.id },
+              'P-000001',
+            );
+            expect(compRes.ok).toBe(true);
+          }
+        },
+        { roles: ['partner'], mfaVerified: false },
+      );
+    });
+
+    beforeEach(() => {
+      // Re-apply active test config after the outer afterEach clears it between tests
+      setActiveTenantConfigForTesting(moaRawConfig, {});
+    });
+
+    async function runGateMatrixForCase(gateCase: {
       readonly key: GateCaseKey;
       readonly agreedPence: number | null;
       readonly expectedAllowed: boolean;
-    }> = [
-      { key: 'case1_no_request', agreedPence: 50_000, expectedAllowed: false },
-      { key: 'case2_part_received', agreedPence: 50_000, expectedAllowed: false },
-      { key: 'case3_paid_below_agreed', agreedPence: 50_000, expectedAllowed: false },
-      { key: 'case4a_paid_to_agreed', agreedPence: 50_000, expectedAllowed: true },
-      { key: 'case4b_no_agreed_single_paid', agreedPence: null, expectedAllowed: true },
-      { key: 'case5a_cancelled_only', agreedPence: 50_000, expectedAllowed: false },
-      { key: 'case5b_cancelled_plus_paid', agreedPence: 50_000, expectedAllowed: true },
-      { key: 'case6_reversed_before_open', agreedPence: 50_000, expectedAllowed: false },
-    ];
-
-    let cellSeq = 0;
-    for (const pathKind of GATE_PATHS) {
-      for (const gateCase of GATE_CASES) {
+    }): Promise<void> {
+      for (const pathKind of GATE_PATHS) {
         cellSeq += 1;
         const isConflictPath = pathKind === 'conflict_approve';
         const isHroPath = pathKind === 'high_risk_compliance_approve';
@@ -2948,135 +2931,117 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
       }
     }
 
-    // Sibling chase isolation + Finance CDD redaction + Concurrent reversal vs open race + Post-opening reversal + Partner HRO override
-    const raceMatter = await createConveyancingProspectiveMatter({
-      title: 'S1-08 Race & Sibling Chase Matter',
-      retainerMoniesOnAccountPence: 50_000,
-      signedEngagement: true,
+    it('6a. R822 / Q8 pure unit evaluation of evaluateMatterFundsOnAccountGate Case 4(b) & Case 5(a)', () => {
+      expect(
+        evaluateMatterFundsOnAccountGate({
+          requests: [{ id: 'R1', status: 'received', requestedAmountPence: 20_000 }],
+          receipts: [{ requestId: 'R1', amountPence: 20_000, reversedAt: null }],
+          agreedAmountPence: null,
+        }).fundsOnAccountSatisfied,
+      ).toBe(true);
+      expect(
+        evaluateMatterFundsOnAccountGate({
+          requests: [{ id: 'R1', status: 'cancelled', requestedAmountPence: 50_000 }],
+          receipts: [],
+          agreedAmountPence: 50_000,
+        }).fundsOnAccountSatisfied,
+      ).toBe(false);
     });
-    const finGateInitial = await runAsActionActor(
-      'P-000009',
-      () => getMatterOpeningGateStateRecord(raceMatter.id, 'P-000009'),
-      { roles: ['finance'], mfaVerified: false },
-    );
-    expect(finGateInitial.ok).toBe(true);
-    if (finGateInitial.ok) {
-      expect(
-        finGateInitial.evaluation.preconditions.find((p) => p.key === 'cdd_complete')?.statusSummary,
-      ).toBe('Not available to you');
-      expect(
-        finGateInitial.evaluation.preconditions
-          .filter((p) => p.required && !p.satisfied)
-          .map((p) => p.key),
-      ).toEqual(['funds_on_account']);
-    }
 
-    const reqSiblingA = await runAsActionActor(
-      'P-000002',
-      () =>
-        createAndSendMoneyOnAccountRequestAction({
-          matterId: raceMatter.id,
-          requestedAmountPence: 25_000,
-          idempotencyKey: 'race-sib-a',
-        }),
-      { roles: ['fee_earner'], mfaVerified: false },
-    );
-    const reqSiblingB = await runAsActionActor(
-      'P-000002',
-      () =>
-        createAndSendMoneyOnAccountRequestAction({
-          matterId: raceMatter.id,
-          requestedAmountPence: 25_000,
-          idempotencyKey: 'race-sib-b',
-        }),
-      { roles: ['fee_earner'], mfaVerified: false },
-    );
-    if (!reqSiblingA.ok || !reqSiblingB.ok) throw new Error('Failed sending sibling requests');
-    expect(reqSiblingA.chase?.status).toBe('active');
-    expect(reqSiblingB.chase?.status).toBe('active');
+    it('6b. R822 / Q8 gate matrix Case 1 (no request) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case1_no_request', agreedPence: 50_000, expectedAllowed: false });
+    });
 
-    const payA = await runAsActionActor(
-      'P-000009',
-      () =>
-        recordMoneyOnAccountReceiptAction({
-          requestId: reqSiblingA.request.id,
-          amountPence: 25_000,
-          receivedDate: '2026-11-27',
-        }),
-      { roles: ['finance'], mfaVerified: false },
-    );
-    expect(payA.ok).toBe(true);
-    expect((await chasingRepo.getChaseById(ctxFee, reqSiblingA.chase!.id))?.status).toBe('stopped');
-    expect((await chasingRepo.getChaseById(ctxFee, reqSiblingB.chase!.id))?.status).toBe('active');
+    it('6c. R822 / Q8 gate matrix Case 2 (part received) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case2_part_received', agreedPence: 50_000, expectedAllowed: false });
+    });
 
-    const payB = await runAsActionActor(
-      'P-000009',
-      () =>
-        recordMoneyOnAccountReceiptAction({
-          requestId: reqSiblingB.request.id,
-          amountPence: 25_000,
-          receivedDate: '2026-11-27',
-        }),
-      { roles: ['finance'], mfaVerified: false },
-    );
-    if (!payB.ok) throw new Error(String(payB.error));
-    expect((await chasingRepo.getChaseById(ctxFee, reqSiblingB.chase!.id))?.status).toBe('stopped');
+    it('6d. R822 / Q8 gate matrix Case 3 (paid below agreed) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case3_paid_below_agreed', agreedPence: 50_000, expectedAllowed: false });
+    });
 
-    // Race test: reverse vs open running concurrently must produce a strictly consistent commit order
-    const [raceRevRes, raceOpenRes] = await Promise.all([
-      runAsTestActor(
+    it('6e. R822 / Q8 gate matrix Case 4a (paid to agreed across two receipts) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case4a_paid_to_agreed', agreedPence: 50_000, expectedAllowed: true });
+    });
+
+    it('6f. R822 / Q8 gate matrix Case 4b (no agreed amount, single paid receipt) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case4b_no_agreed_single_paid', agreedPence: null, expectedAllowed: true });
+    });
+
+    it('6g. R822 / Q8 gate matrix Case 5a (cancelled request only) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case5a_cancelled_only', agreedPence: 50_000, expectedAllowed: false });
+    });
+
+    it('6h. R822 / Q8 gate matrix Case 5b (cancelled plus paid replacement) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case5b_cancelled_plus_paid', agreedPence: 50_000, expectedAllowed: true });
+    });
+
+    it('6i. R822 / Q8 gate matrix Case 6 (reversed receipt before opening) across all 5 opening paths', async () => {
+      await runGateMatrixForCase({ key: 'case6_reversed_before_open', agreedPence: 50_000, expectedAllowed: false });
+    });
+
+    it('6j. R822 / Q8 sibling chase isolation, Finance CDD redaction, concurrent reversal vs open race & post-opening reversal', async () => {
+      const raceMatter = await createConveyancingProspectiveMatter({
+        title: 'S1-08 Race & Sibling Chase Matter',
+        retainerMoniesOnAccountPence: 50_000,
+        signedEngagement: true,
+      });
+      const finGateInitial = await runAsActionActor(
         'P-000009',
-        () =>
-          reverseMoneyOnAccountReceiptRecord(
-            {
-              receiptId: payB.receipt.id,
-              reason: 'Concurrent reversal vs open check',
-            },
-            'P-000009',
-            {
-              tenantCtx: testTenantCtx('P-000009', {
-                roles: ['finance'],
-                mfaVerified: false,
-              }),
-            },
-          ),
+        () => getMatterOpeningGateStateRecord(raceMatter.id, 'P-000009'),
         { roles: ['finance'], mfaVerified: false },
-      ),
-      runAsTestActor(
-        'P-000002',
-        () =>
-          openProspectiveMatterRecord(raceMatter.id, 'P-000002', {
-            tenantCtx: testTenantCtx('P-000002', {
-              roles: ['fee_earner'],
-              mfaVerified: false,
-            }),
-          }),
-        { roles: ['fee_earner'], mfaVerified: false },
-      ),
-    ]);
-    expect(raceRevRes.ok).toBe(true);
-    const postRaceMatter = await matterRepo.getMatterById<Matter>(ctxFee, raceMatter.id);
-    if (!raceOpenRes.ok) {
-      expect(isActionDenied(raceOpenRes)).toBe(false);
-      if (!isActionDenied(raceOpenRes)) {
-        expect(raceOpenRes.code).toBe('MATTER_OPENING_GATE_BLOCKED');
-      }
-      expect(postRaceMatter?.matterStatusId).toBe('matter_status.prospective_enquiry');
-      const gateAfterLostRace = await runAsActionActor(
-        'P-000002',
-        () => getMatterOpeningGateStateRecord(raceMatter.id, 'P-000002'),
-        { roles: ['fee_earner'], mfaVerified: false },
       );
-      expect(gateAfterLostRace.ok).toBe(true);
-      if (gateAfterLostRace.ok) {
+      expect(finGateInitial.ok).toBe(true);
+      if (finGateInitial.ok) {
         expect(
-          gateAfterLostRace.evaluation.preconditions
+          finGateInitial.evaluation.preconditions.find((p) => p.key === 'cdd_complete')?.statusSummary,
+        ).toBe('Not available to you');
+        expect(
+          finGateInitial.evaluation.preconditions
             .filter((p) => p.required && !p.satisfied)
             .map((p) => p.key),
         ).toEqual(['funds_on_account']);
       }
-      // Replace reversed £250 and open cleanly
-      await runAsActionActor(
+
+      const reqSiblingA = await runAsActionActor(
+        'P-000002',
+        () =>
+          createAndSendMoneyOnAccountRequestAction({
+            matterId: raceMatter.id,
+            requestedAmountPence: 25_000,
+            idempotencyKey: 'race-sib-a',
+          }),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      const reqSiblingB = await runAsActionActor(
+        'P-000002',
+        () =>
+          createAndSendMoneyOnAccountRequestAction({
+            matterId: raceMatter.id,
+            requestedAmountPence: 25_000,
+            idempotencyKey: 'race-sib-b',
+          }),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      if (!reqSiblingA.ok || !reqSiblingB.ok) throw new Error('Failed sending sibling requests');
+      expect(reqSiblingA.chase?.status).toBe('active');
+      expect(reqSiblingB.chase?.status).toBe('active');
+
+      const payA = await runAsActionActor(
+        'P-000009',
+        () =>
+          recordMoneyOnAccountReceiptAction({
+            requestId: reqSiblingA.request.id,
+            amountPence: 25_000,
+            receivedDate: '2026-11-27',
+          }),
+        { roles: ['finance'], mfaVerified: false },
+      );
+      expect(payA.ok).toBe(true);
+      expect((await chasingRepo.getChaseById(ctxFee, reqSiblingA.chase!.id))?.status).toBe('stopped');
+      expect((await chasingRepo.getChaseById(ctxFee, reqSiblingB.chase!.id))?.status).toBe('active');
+
+      const payB = await runAsActionActor(
         'P-000009',
         () =>
           recordMoneyOnAccountReceiptAction({
@@ -3086,111 +3051,180 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
           }),
         { roles: ['finance'], mfaVerified: false },
       );
-      const openClean = await runAsActionActor(
+      if (!payB.ok) throw new Error(String(payB.error));
+      expect((await chasingRepo.getChaseById(ctxFee, reqSiblingB.chase!.id))?.status).toBe('stopped');
+
+      // Race test: reverse vs open running concurrently must produce a strictly consistent commit order
+      const [raceRevRes, raceOpenRes] = await Promise.all([
+        runAsTestActor(
+          'P-000009',
+          () =>
+            reverseMoneyOnAccountReceiptRecord(
+              {
+                receiptId: payB.receipt.id,
+                reason: 'Concurrent reversal vs open check',
+              },
+              'P-000009',
+              {
+                tenantCtx: testTenantCtx('P-000009', {
+                  roles: ['finance'],
+                  mfaVerified: false,
+                }),
+              },
+            ),
+          { roles: ['finance'], mfaVerified: false },
+        ),
+        runAsTestActor(
+          'P-000002',
+          () =>
+            openProspectiveMatterRecord(raceMatter.id, 'P-000002', {
+              tenantCtx: testTenantCtx('P-000002', {
+                roles: ['fee_earner'],
+                mfaVerified: false,
+              }),
+            }),
+          { roles: ['fee_earner'], mfaVerified: false },
+        ),
+      ]);
+      expect(raceRevRes.ok).toBe(true);
+      const postRaceMatter = await matterRepo.getMatterById<Matter>(ctxFee, raceMatter.id);
+      if (!raceOpenRes.ok) {
+        expect(isActionDenied(raceOpenRes)).toBe(false);
+        if (!isActionDenied(raceOpenRes)) {
+          expect(raceOpenRes.code).toBe('MATTER_OPENING_GATE_BLOCKED');
+        }
+        expect(postRaceMatter?.matterStatusId).toBe('matter_status.prospective_enquiry');
+        const gateAfterLostRace = await runAsActionActor(
+          'P-000002',
+          () => getMatterOpeningGateStateRecord(raceMatter.id, 'P-000002'),
+          { roles: ['fee_earner'], mfaVerified: false },
+        );
+        expect(gateAfterLostRace.ok).toBe(true);
+        if (gateAfterLostRace.ok) {
+          expect(
+            gateAfterLostRace.evaluation.preconditions
+              .filter((p) => p.required && !p.satisfied)
+              .map((p) => p.key),
+          ).toEqual(['funds_on_account']);
+        }
+        // Replace reversed £250 and open cleanly
+        await runAsActionActor(
+          'P-000009',
+          () =>
+            recordMoneyOnAccountReceiptAction({
+              requestId: reqSiblingB.request.id,
+              amountPence: 25_000,
+              receivedDate: '2026-11-27',
+            }),
+          { roles: ['finance'], mfaVerified: false },
+        );
+        const openClean = await runAsActionActor(
+          'P-000002',
+          () => openProspectiveMatterAction(raceMatter.id),
+          { roles: ['fee_earner'], mfaVerified: false },
+        );
+        expect(openClean.ok).toBe(true);
+      } else {
+        expect(postRaceMatter?.matterStatusId).toBe('matter_status.active');
+        const [matterAudits, receiptAudits] = await Promise.all([
+          auditRepo.listAuditEntriesForRecord(ctxFee, 'matter', raceMatter.id),
+          auditRepo.listAuditEntriesForRecord(ctxFee, 'money_on_account_receipt', payB.receipt.id),
+        ]);
+        const openAudit = matterAudits.find((a) => a.field === 'Matter opening (Open matter)');
+        const revAudit = receiptAudits.find((a) => a.field === 'Money on account receipt reversed');
+        expect(openAudit).toBeDefined();
+        expect(revAudit).toBeDefined();
+        expect(openAudit!.seq).toBeTypeOf('number');
+        expect(revAudit!.seq).toBeTypeOf('number');
+        expect(openAudit!.seq!).toBeLessThan(revAudit!.seq!);
+      }
+
+      const activeCheck = await matterRepo.getMatterById<Matter>(ctxFee, raceMatter.id);
+      expect(activeCheck?.matterStatusId).toBe('matter_status.active');
+
+      // Reversal AFTER opening leaves matter Open and does NOT reopen the opening gate
+      const allReceiptsAfterOpen = await new TenantMoneyOnAccountRepository().listReceiptsForMatter(
+        testTenantCtx('P-000009'),
+        raceMatter.id,
+      );
+      const activeRcpt = allReceiptsAfterOpen.find((r) => !r.reversedAt)!;
+      const revAfterOpen = await runAsActionActor(
+        'P-000009',
+        () =>
+          reverseMoneyOnAccountReceiptAction({
+            receiptId: activeRcpt.id,
+            reason: 'Post-opening reversal test',
+          }),
+        { roles: ['finance'], mfaVerified: false },
+      );
+      expect(revAfterOpen.ok).toBe(true);
+      expect((await matterRepo.getMatterById<Matter>(ctxFee, raceMatter.id))?.matterStatusId).toBe(
+        'matter_status.active',
+      );
+    });
+
+    it('6k. R751 high-risk matter blocked on funds_on_account -> Partner override -> explicit Open matter', async () => {
+      const hroOvrMatter = await createConveyancingProspectiveMatter({
+        title: 'S1-08 High Risk Override Path',
+        retainerMoniesOnAccountPence: 50_000,
+        riskAnswers: HIGH_RISK_ANSWERS,
+        riskFollowUps: HIGH_RISK_FOLLOW_UPS,
+        responsiblePartnerId: 'P-000005',
+        leadFeeEarnerId: 'P-000002',
+        signedEngagement: true,
+      });
+      const hroList = await regRepo.listVisibleRegisterRecords(
+        testTenantCtx('P-000004'),
+        'P-000004',
+        { includeRestricted: true, registerTypeKey: 'high_risk_opening', matterId: hroOvrMatter.id },
+      );
+      const hroOvrId = hroList[0]!.id;
+      await runAsActionActor(
+        'P-000001',
+        () =>
+          transitionRegisterRecordService(
+            { recordId: hroOvrId, transitionKey: 'partner_approve', comment: 'Partner stage approved' },
+            'P-000001',
+          ),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      await runAsActionActor(
+        'P-000003',
+        () =>
+          transitionRegisterRecordService(
+            { recordId: hroOvrId, transitionKey: 'compliance_approve', comment: 'Compliance stage approved' },
+            'P-000003',
+          ),
+        { roles: ['risk_compliance'], mfaVerified: false },
+      );
+      expect((await matterRepo.getMatterById<Matter>(ctxFee, hroOvrMatter.id))?.matterStatusId).toBe(
+        'matter_status.prospective_enquiry',
+      );
+      const ovrRes = await runAsActionActor(
+        'P-000001',
+        () =>
+          overrideMatterOpeningPreconditionAction({
+            matterId: hroOvrMatter.id,
+            preconditionKey: 'funds_on_account',
+            reason: 'Partner undertaking received pending same-day CHAPS transfer.',
+          }),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      expect(ovrRes.ok).toBe(true);
+      if (ovrRes.ok) {
+        expect(ovrRes.evaluation.canOpen).toBe(true);
+      }
+      const openHro = await runAsActionActor(
         'P-000002',
-        () => openProspectiveMatterAction(raceMatter.id),
+        () => openProspectiveMatterAction(hroOvrMatter.id),
         { roles: ['fee_earner'], mfaVerified: false },
       );
-      expect(openClean.ok).toBe(true);
-    } else {
-      expect(postRaceMatter?.matterStatusId).toBe('matter_status.active');
-      const [matterAudits, receiptAudits] = await Promise.all([
-        auditRepo.listAuditEntriesForRecord(ctxFee, 'matter', raceMatter.id),
-        auditRepo.listAuditEntriesForRecord(ctxFee, 'money_on_account_receipt', payB.receipt.id),
-      ]);
-      const openAudit = matterAudits.find((a) => a.field === 'Matter opening (Open matter)');
-      const revAudit = receiptAudits.find((a) => a.field === 'Money on account receipt reversed');
-      expect(openAudit).toBeDefined();
-      expect(revAudit).toBeDefined();
-      expect(openAudit!.seq).toBeTypeOf('number');
-      expect(revAudit!.seq).toBeTypeOf('number');
-      expect(openAudit!.seq!).toBeLessThan(revAudit!.seq!);
-    }
-
-    const activeCheck = await matterRepo.getMatterById<Matter>(ctxFee, raceMatter.id);
-    expect(activeCheck?.matterStatusId).toBe('matter_status.active');
-
-    // Reversal AFTER opening leaves matter Open and does NOT reopen the opening gate
-    const allReceiptsAfterOpen = await new TenantMoneyOnAccountRepository().listReceiptsForMatter(
-      testTenantCtx('P-000009'),
-      raceMatter.id,
-    );
-    const activeRcpt = allReceiptsAfterOpen.find((r) => !r.reversedAt)!;
-    const revAfterOpen = await runAsActionActor(
-      'P-000009',
-      () =>
-        reverseMoneyOnAccountReceiptAction({
-          receiptId: activeRcpt.id,
-          reason: 'Post-opening reversal test',
-        }),
-      { roles: ['finance'], mfaVerified: false },
-    );
-    expect(revAfterOpen.ok).toBe(true);
-    expect((await matterRepo.getMatterById<Matter>(ctxFee, raceMatter.id))?.matterStatusId).toBe(
-      'matter_status.active',
-    );
-
-    // High-risk matter blocked on funds_on_account -> Partner funds_on_account override -> explicit Open matter (R751)
-    const hroOvrMatter = await createConveyancingProspectiveMatter({
-      title: 'S1-08 High Risk Override Path',
-      retainerMoniesOnAccountPence: 50_000,
-      riskAnswers: HIGH_RISK_ANSWERS,
-      riskFollowUps: HIGH_RISK_FOLLOW_UPS,
-      responsiblePartnerId: 'P-000005',
-      leadFeeEarnerId: 'P-000002',
-      signedEngagement: true,
+      expect(openHro.ok).toBe(true);
+      expect((await matterRepo.getMatterById<Matter>(ctxFee, hroOvrMatter.id))?.matterStatusId).toBe(
+        'matter_status.active',
+      );
     });
-    const hroList = await regRepo.listVisibleRegisterRecords(
-      testTenantCtx('P-000004'),
-      'P-000004',
-      { includeRestricted: true, registerTypeKey: 'high_risk_opening', matterId: hroOvrMatter.id },
-    );
-    const hroOvrId = hroList[0]!.id;
-    await runAsActionActor(
-      'P-000001',
-      () =>
-        transitionRegisterRecordService(
-          { recordId: hroOvrId, transitionKey: 'partner_approve', comment: 'Partner stage approved' },
-          'P-000001',
-        ),
-      { roles: ['partner'], mfaVerified: false },
-    );
-    await runAsActionActor(
-      'P-000003',
-      () =>
-        transitionRegisterRecordService(
-          { recordId: hroOvrId, transitionKey: 'compliance_approve', comment: 'Compliance stage approved' },
-          'P-000003',
-        ),
-      { roles: ['risk_compliance'], mfaVerified: false },
-    );
-    expect((await matterRepo.getMatterById<Matter>(ctxFee, hroOvrMatter.id))?.matterStatusId).toBe(
-      'matter_status.prospective_enquiry',
-    );
-    const ovrRes = await runAsActionActor(
-      'P-000001',
-      () =>
-        overrideMatterOpeningPreconditionAction({
-          matterId: hroOvrMatter.id,
-          preconditionKey: 'funds_on_account',
-          reason: 'Partner undertaking received pending same-day CHAPS transfer.',
-        }),
-      { roles: ['partner'], mfaVerified: false },
-    );
-    expect(ovrRes.ok).toBe(true);
-    if (ovrRes.ok) {
-      expect(ovrRes.evaluation.canOpen).toBe(true);
-    }
-    const openHro = await runAsActionActor(
-      'P-000002',
-      () => openProspectiveMatterAction(hroOvrMatter.id),
-      { roles: ['fee_earner'], mfaVerified: false },
-    );
-    expect(openHro.ok).toBe(true);
-    expect((await matterRepo.getMatterById<Matter>(ctxFee, hroOvrMatter.id))?.matterStatusId).toBe(
-      'matter_status.active',
-    );
-  }, 120_000);
+  });
 
   it('7. Rule 9 two-tenant isolation, forged tenant-bravo claim (TENANCY_FORGERY_DETECTED), and restricted staff-matter refusal (Lesson 5)', async () => {
     await provisionPostgresClusterRolesAndDatabases({

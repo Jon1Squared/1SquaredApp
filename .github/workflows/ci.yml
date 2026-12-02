@@ -134,7 +134,23 @@ jobs:
         run: grep -q "extModule_0" src/platform/generated/extensionRegistry.ts
 
       - name: Run unit, contract & two-tenant isolation tests
-        run: npm test
+        env:
+          PLATFORM_DIAG_NESTED_TX: '1'
+          PLATFORM_DIAG_STALLS: '1'
+          PLATFORM_DIAG_OUTPUT_DIR: test-results/b37-diagnostics
+        run: |
+          echo "Runner CPU count: $(nproc)"
+          free -m
+          npm test
+
+      - name: Upload B37 diagnostic summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b37-ci-diagnostics
+          path: test-results/b37-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Verify production build
         env:

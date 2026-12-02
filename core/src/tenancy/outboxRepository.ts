@@ -53,10 +53,12 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 import {
-  buildEnquiryVisibleSqlPredicate,
-  buildMatterHiddenFromViewerSql,
-  buildQuoteVisibleSqlPredicate,
-  buildTargetBarrierHiddenSql,
+  buildCteEnquiryVisibleSql,
+  buildCteMatterHiddenSql,
+  buildCteMatterVisibleSql,
+  buildCteQuoteVisibleSql,
+  buildCteTargetBarrierHiddenSql,
+  buildVisibilityCtePrefix,
 } from './visibilitySql';
 
 export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 5;
@@ -370,7 +372,7 @@ function buildAdminOutboxVisibleWhereSql(): string {
         SELECT 1 FROM public.matters m
          WHERE m.tenant_id = eo.tenant_id
            AND m.id = eo.matter_id
-           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 'FALSE')}
+           AND ${buildCteMatterVisibleSql('m')}
       )
     )
     AND (
@@ -379,7 +381,7 @@ function buildAdminOutboxVisibleWhereSql(): string {
         SELECT 1 FROM public.quotes q
          WHERE q.tenant_id = eo.tenant_id
            AND q.id = eo.quote_id
-           AND ${buildQuoteVisibleSqlPredicate(2, 'FALSE', 'q')}
+           AND ${buildCteQuoteVisibleSql('q')}
       )
     )
     AND (
@@ -388,16 +390,16 @@ function buildAdminOutboxVisibleWhereSql(): string {
         SELECT 1 FROM public.enquiries e
          WHERE e.tenant_id = eo.tenant_id
            AND e.id = eo.enquiry_id
-           AND ${buildEnquiryVisibleSqlPredicate(2, 'FALSE', 'e')}
+           AND ${buildCteEnquiryVisibleSql('e')}
       )
     )
     AND (
       eo.target_person_id IS NULL
-      OR NOT ${buildTargetBarrierHiddenSql('person', 'eo.target_person_id', 2, 'eo.tenant_id')}
+      OR NOT ${buildCteTargetBarrierHiddenSql('person', 'eo.target_person_id')}
     )
     AND (
       eo.target_organisation_id IS NULL
-      OR NOT ${buildTargetBarrierHiddenSql('organisation', 'eo.target_organisation_id', 2, 'eo.tenant_id')}
+      OR NOT ${buildCteTargetBarrierHiddenSql('organisation', 'eo.target_organisation_id')}
     )
     AND (
       eo.related_matter_ids_json IS NULL
@@ -408,7 +410,7 @@ function buildAdminOutboxVisibleWhereSql(): string {
           JOIN public.matters m_rel
             ON m_rel.tenant_id = eo.tenant_id
            AND m_rel.id = rm.matter_id
-         WHERE ${buildMatterHiddenFromViewerSql('m_rel', 2, 'FALSE')}
+         WHERE ${buildCteMatterHiddenSql('m_rel')}
       )
     )
   )`;
@@ -643,11 +645,11 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     super({ poolManager: options.poolManager });
     this.auditRepo =
       options.auditRepo ??
-      new TenantAuditRepository({ poolManager: this.poolManager });
+      new TenantAuditRepository({ poolManager: this.explicitPoolManager });
     this.barrierRepo =
       options.barrierRepo ??
       new TenantInformationBarrierRepository({
-        poolManager: this.poolManager,
+        poolManager: this.explicitPoolManager,
         auditRepo: this.auditRepo,
       });
   }
@@ -1485,6 +1487,12 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     const cleanViewerId = params.viewerId?.trim() ?? '';
     const limit = Math.max(1, Math.min(200, Math.floor(params.limit ?? 50)));
     const offset = Math.max(0, Math.floor(params.offset ?? 0));
+    const ctePrefix = buildVisibilityCtePrefix({
+      scope: 'quote',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 'FALSE',
+    });
     const visibilitySql = buildAdminOutboxVisibleWhereSql();
 
     return this.withTenantReadTransaction(ctx, async (tx) => {
@@ -1519,7 +1527,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         created_at: Date | string;
         updated_at: Date | string;
       }>(
-        `SELECT eo.tenant_id, eo.id, eo.template_key, eo.recipients_json, eo.subject,
+        `${ctePrefix}SELECT eo.tenant_id, eo.id, eo.template_key, eo.recipients_json, eo.subject,
                 eo.attachments_json, eo.status, eo.attempt_count, eo.next_attempt_at,
                 eo.sent_at, eo.last_error_code, eo.content_scrubbed_at,
                 eo.matter_id, eo.quote_id, eo.enquiry_id,
@@ -1572,6 +1580,12 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     const cleanId = params.outboxId?.trim() ?? '';
     const cleanViewerId = params.viewerId?.trim() ?? '';
     if (!cleanId) return null;
+    const ctePrefix = buildVisibilityCtePrefix({
+      scope: 'quote',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 'FALSE',
+    });
     const visibilitySql = buildAdminOutboxVisibleWhereSql();
 
     return this.withTenantReadTransaction(ctx, async (tx) => {
@@ -1597,7 +1611,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         created_at: Date | string;
         updated_at: Date | string;
       }>(
-        `SELECT eo.tenant_id, eo.id, eo.template_key, eo.recipients_json, eo.subject,
+        `${ctePrefix}SELECT eo.tenant_id, eo.id, eo.template_key, eo.recipients_json, eo.subject,
                 eo.text_body, eo.attachments_json, eo.status, eo.attempt_count,
                 eo.next_attempt_at, eo.sent_at, eo.provider_message_id, eo.last_error_code,
                 eo.content_scrubbed_at, eo.matter_id, eo.quote_id, eo.enquiry_id,
@@ -1654,6 +1668,12 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     if (!cleanId || !Number.isInteger(params.ordinal) || params.ordinal < 0) {
       return null;
     }
+    const ctePrefix = buildVisibilityCtePrefix({
+      scope: 'quote',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 'FALSE',
+    });
     const visibilitySql = buildAdminOutboxVisibleWhereSql();
 
     return this.withTenantReadTransaction(ctx, async (tx) => {
@@ -1667,7 +1687,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         sha256: string;
         content_bytes: Buffer;
       }>(
-        `SELECT a.tenant_id, a.outbox_id, a.ordinal, a.file_name,
+        `${ctePrefix}SELECT a.tenant_id, a.outbox_id, a.ordinal, a.file_name,
                 a.content_type, a.byte_size, a.sha256, a.content_bytes
            FROM public.email_outbox_attachments a
            JOIN public.email_outbox eo

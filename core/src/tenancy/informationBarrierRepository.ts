@@ -271,7 +271,7 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
     super({ poolManager: options.poolManager });
     this.auditRepo =
       options.auditRepo ??
-      new TenantAuditRepository({ poolManager: this.poolManager });
+      new TenantAuditRepository({ poolManager: this.explicitPoolManager });
   }
 
   public async allocateNextBarrierIdInTx(

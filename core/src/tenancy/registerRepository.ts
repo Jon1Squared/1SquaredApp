@@ -30,8 +30,10 @@ import {
 } from '../domain/registers/index';
 import { TenantAuditRepository } from './auditRepository';
 import {
+  buildCteRegisterRecordVisibleSql,
   buildMatterHiddenFromViewerSql,
   buildRegisterRecordVisibleSqlPredicate,
+  buildVisibilityCtePrefix,
 } from './visibilitySql';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import {
@@ -294,7 +296,7 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     super({ poolManager: options.poolManager });
     this.auditRepo =
       options.auditRepo ??
-      new TenantAuditRepository({ poolManager: this.poolManager });
+      new TenantAuditRepository({ poolManager: this.explicitPoolManager });
   }
 
   public async allocateNextRecordIdsInTx(
@@ -663,10 +665,15 @@ export class TenantRegisterRepository extends TenantScopedRepository {
             [ctx.tenantId, recordId],
           )
         : await tx.query<DbRegisterRecordRow>(
-            `SELECT * FROM public.register_records r
+            `${buildVisibilityCtePrefix({
+               scope: 'register',
+               tenantParamIndex: 1,
+               viewerParamIndex: 2,
+               hasRestrictedAccessExpr: 6,
+             })}SELECT * FROM public.register_records r
              WHERE r.tenant_id = $1
                AND r.id = $3
-               AND ${buildRegisterRecordVisibleSqlPredicate(2, 6)}
+               AND ${buildCteRegisterRecordVisibleSql('r')}
                AND ${buildRegisterEmployeeClientVisibleSqlPredicate({
                  viewerParamIndex: 2,
                  canViewCddParamIndex: 4,
@@ -710,9 +717,17 @@ export class TenantRegisterRepository extends TenantScopedRepository {
             ),
             hasRestrictedMatterAccess,
           ];
+      const ctePrefix = includeRestricted
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'register',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 5,
+          });
       const clauses: string[] = ['r.tenant_id = $1'];
       if (!includeRestricted) {
-        clauses.push(buildRegisterRecordVisibleSqlPredicate(2, 5));
+        clauses.push(buildCteRegisterRecordVisibleSql('r'));
         clauses.push(
           buildRegisterEmployeeClientVisibleSqlPredicate({
             viewerParamIndex: 2,
@@ -777,7 +792,7 @@ export class TenantRegisterRepository extends TenantScopedRepository {
           ? `ORDER BY CASE WHEN r.due_at IS NOT NULL THEN 0 ELSE 1 END ASC, r.due_at ASC, r.updated_at DESC, r.id ASC`
           : `ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC`;
       const res = await tx.query<DbRegisterRecordRow>(
-        `SELECT * FROM public.register_records r
+        `${ctePrefix}SELECT * FROM public.register_records r
          WHERE ${clauses.join(' AND ')}
          ${orderByClause}${limitClause}`,
         params,
@@ -816,10 +831,15 @@ export class TenantRegisterRepository extends TenantScopedRepository {
             [ctx.tenantId, registerRecordId],
           )
         : await tx.query<{ tenant_id: string }>(
-            `SELECT r.tenant_id FROM public.register_records r
+            `${buildVisibilityCtePrefix({
+               scope: 'register',
+               tenantParamIndex: 1,
+               viewerParamIndex: 2,
+               hasRestrictedAccessExpr: 6,
+             })}SELECT r.tenant_id FROM public.register_records r
              WHERE r.tenant_id = $1
                AND r.id = $3
-               AND ${buildRegisterRecordVisibleSqlPredicate(2, 6)}
+               AND ${buildCteRegisterRecordVisibleSql('r')}
                AND ${buildRegisterEmployeeClientVisibleSqlPredicate({
                  viewerParamIndex: 2,
                  canViewCddParamIndex: 4,

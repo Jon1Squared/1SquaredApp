@@ -42,6 +42,10 @@ import {
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
 import {
+  buildCteEnquiryHiddenSql,
+  buildCteEnquiryVisibleSql,
+  buildCteQuoteHiddenSql,
+  buildCteQuoteVisibleSql,
   buildEnquiryDraftOnlySqlPredicate,
   buildEnquiryVisibleSqlPredicate,
   buildMatterExplicitAllowJsonSql,
@@ -49,6 +53,8 @@ import {
   buildQuoteDraftOnlySqlPredicate,
   buildQuoteVisibleSqlPredicate,
   buildTargetBarrierHiddenSql,
+  buildVisibilityCteDefinitions,
+  buildVisibilityCtePrefix,
 } from './visibilitySql';
 export interface EnquiryBarrierTargetRef {
   readonly id: string;
@@ -1427,14 +1433,22 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const viewerId = options?.viewerId ?? ctx.actorId;
-      const predicate = buildEnquiryVisibleSqlPredicate(2, 3);
+      const ctePrefix = includeRestricted
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'enquiry',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          });
+      const predicate = buildCteEnquiryVisibleSql('e');
       const res = includeRestricted
         ? await tx.query<EnquiryRow>(
             `SELECT * FROM enquiries e WHERE e.tenant_id = $1 AND e.id = $2`,
             [ctx.tenantId, enquiryId],
           )
         : await tx.query<EnquiryRow>(
-            `SELECT * FROM enquiries e
+            `${ctePrefix}SELECT * FROM enquiries e
              WHERE e.tenant_id = $1
                AND e.id = $4
                AND ${predicate}`,
@@ -1501,7 +1515,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       hasRestrictedMatterAccess?: boolean;
       canViewQuotes?: boolean;
     },
-  ): { readonly whereSql: string; readonly params: unknown[] } {
+  ): { readonly ctePrefix: string; readonly whereSql: string; readonly params: unknown[] } {
     const includeRestricted = Boolean(options?.includeRestricted);
     const hasRestrictedMatterAccess = Boolean(
       options?.hasRestrictedMatterAccess,
@@ -1509,9 +1523,17 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     const params: unknown[] = includeRestricted
       ? [ctx.tenantId]
       : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+    const ctePrefix = includeRestricted
+      ? ''
+      : buildVisibilityCtePrefix({
+          scope: 'enquiry',
+          tenantParamIndex: 1,
+          viewerParamIndex: 2,
+          hasRestrictedAccessExpr: 3,
+        });
     const clauses: string[] = ['e.tenant_id = $1'];
     if (!includeRestricted) {
-      clauses.push(buildEnquiryVisibleSqlPredicate(2, 3));
+      clauses.push(buildCteEnquiryVisibleSql('e'));
     }
     if (options?.status) {
       params.push(options.status);
@@ -1663,7 +1685,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
          )`,
       );
     }
-    return { whereSql: clauses.join(' AND '), params };
+    return { ctePrefix, whereSql: clauses.join(' AND '), params };
   }
 
   public async listVisibleEnquiries<T = TenantEnquiryRecord>(
@@ -1700,13 +1722,13 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     const hasRestrictedMatterAccess = Boolean(
       options?.hasRestrictedMatterAccess,
     );
-    const { whereSql, params } = this.buildVisibleEnquiriesWhereSql(
+    const { ctePrefix, whereSql, params } = this.buildVisibleEnquiriesWhereSql(
       ctx,
       viewerId,
       options,
     );
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      let sql = `SELECT * FROM enquiries e
+      let sql = `${ctePrefix}SELECT * FROM enquiries e
          WHERE ${whereSql}
          ORDER BY e.received_at DESC, e.id ASC`;
       if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
@@ -1792,14 +1814,14 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       typeof options?.offset === 'number' && Number.isFinite(options.offset)
         ? Math.max(0, Math.floor(options.offset))
         : 0;
-    const { whereSql, params } = this.buildVisibleEnquiriesWhereSql(
+    const { ctePrefix, whereSql, params } = this.buildVisibleEnquiriesWhereSql(
       ctx,
       viewerId,
       options,
     );
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const countRes = await tx.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM enquiries e WHERE ${whereSql}`,
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt FROM enquiries e WHERE ${whereSql}`,
         params,
       );
       const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
@@ -1814,7 +1836,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
           : offset;
       const pageParams = [...params, limit, effectiveOffset];
       const res = await tx.query<EnquiryRow>(
-        `SELECT * FROM enquiries e
+        `${ctePrefix}SELECT * FROM enquiries e
          WHERE ${whereSql}
          ORDER BY e.received_at DESC, e.id ASC
          LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
@@ -2278,14 +2300,22 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       options?.hasRestrictedMatterAccess,
     );
     const viewerId = options?.viewerId ?? ctx.actorId;
-    const predicate = buildQuoteVisibleSqlPredicate(2, 3);
+    const ctePrefix = includeRestricted
+      ? ''
+      : buildVisibilityCtePrefix({
+          scope: 'quote',
+          tenantParamIndex: 1,
+          viewerParamIndex: 2,
+          hasRestrictedAccessExpr: 3,
+        });
+    const predicate = buildCteQuoteVisibleSql('q');
     const res = includeRestricted
       ? await tx.query<QuoteRow>(
           `SELECT * FROM quotes q WHERE q.tenant_id = $1 AND q.id = $2 FOR UPDATE OF q`,
           [ctx.tenantId, cleanId],
         )
       : await tx.query<QuoteRow>(
-          `SELECT * FROM quotes q
+          `${ctePrefix}SELECT * FROM quotes q
            WHERE q.tenant_id = $1
              AND q.id = $4
              AND ${predicate}
@@ -2315,14 +2345,22 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const viewerId = options?.viewerId ?? ctx.actorId;
-      const predicate = buildQuoteVisibleSqlPredicate(2, 3);
+      const ctePrefix = includeRestricted
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'quote',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          });
+      const predicate = buildCteQuoteVisibleSql('q');
       const res = includeRestricted
         ? await tx.query<QuoteRow>(
             `SELECT * FROM quotes q WHERE q.tenant_id = $1 AND q.id = $2`,
             [ctx.tenantId, quoteId],
           )
         : await tx.query<QuoteRow>(
-            `SELECT * FROM quotes q
+            `${ctePrefix}SELECT * FROM quotes q
              WHERE q.tenant_id = $1
                AND q.id = $4
                AND ${predicate}`,
@@ -2372,18 +2410,30 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       excludeIds?: readonly string[];
       includeRestricted?: boolean;
       hasRestrictedMatterAccess?: boolean;
+      omitVisibilityParams?: boolean;
     },
-  ): { readonly whereSql: string; readonly params: unknown[] } {
+  ): { readonly ctePrefix: string; readonly whereSql: string; readonly params: unknown[] } {
     const includeRestricted = Boolean(options?.includeRestricted);
+    const omitVisibilityParams = Boolean(options?.omitVisibilityParams);
     const hasRestrictedMatterAccess = Boolean(
       options?.hasRestrictedMatterAccess,
     );
-    const params: unknown[] = includeRestricted
-      ? [ctx.tenantId]
-      : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+    const params: unknown[] =
+      includeRestricted || omitVisibilityParams
+        ? [ctx.tenantId]
+        : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+    const ctePrefix =
+      includeRestricted || omitVisibilityParams
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'quote',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          });
     const clauses: string[] = ['q.tenant_id = $1'];
     if (!includeRestricted) {
-      clauses.push(buildQuoteVisibleSqlPredicate(2, 3));
+      clauses.push(buildCteQuoteVisibleSql('q'));
     }
     if (options?.status) {
       params.push(options.status);
@@ -2559,7 +2609,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
          )`,
       );
     }
-    return { whereSql: clauses.join(' AND '), params };
+    return { ctePrefix, whereSql: clauses.join(' AND '), params };
   }
 
   public async listVisibleQuotes<T = TenantQuoteRecord>(
@@ -2581,13 +2631,13 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       hasRestrictedMatterAccess?: boolean;
     },
   ): Promise<T[]> {
-    const { whereSql, params } = this.buildVisibleQuotesWhereSql(
+    const { ctePrefix, whereSql, params } = this.buildVisibleQuotesWhereSql(
       ctx,
       viewerId,
       options,
     );
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      let sql = `SELECT * FROM quotes q
+      let sql = `${ctePrefix}SELECT * FROM quotes q
          WHERE ${whereSql}
          ORDER BY q.created_at DESC, q.id ASC`;
       if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
@@ -2656,14 +2706,14 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       typeof options?.offset === 'number' && Number.isFinite(options.offset)
         ? Math.max(0, Math.floor(options.offset))
         : 0;
-    const { whereSql, params } = this.buildVisibleQuotesWhereSql(
+    const { ctePrefix, whereSql, params } = this.buildVisibleQuotesWhereSql(
       ctx,
       viewerId,
       options,
     );
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const countRes = await tx.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM quotes q WHERE ${whereSql}`,
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt FROM quotes q WHERE ${whereSql}`,
         params,
       );
       const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
@@ -2678,7 +2728,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
           : offset;
       const pageParams = [...params, limit, effectiveOffset];
       const res = await tx.query<QuoteRow>(
-        `SELECT * FROM quotes q
+        `${ctePrefix}SELECT * FROM quotes q
          WHERE ${whereSql}
          ORDER BY q.created_at DESC, q.id ASC
          LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
@@ -2719,7 +2769,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         NonNullable<
           Parameters<TenantIntakeQuoteRepository['buildVisibleQuotesWhereSql']>[2]
         >,
-        'includeRestricted'
+        'includeRestricted' | 'omitVisibilityParams'
       >;
       todayYmd: string;
       emergencyUrgencyIds?: readonly string[];
@@ -2819,6 +2869,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         ...options.quoteOptions,
         includeRestricted: false,
         hasRestrictedMatterAccess,
+        omitVisibilityParams: options.includeEnquiries,
       });
       const baseCount = combinedParams.length;
       const dayIdx = `$${quoteBuilt.params.length + 1}`;
@@ -2859,6 +2910,12 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     }
 
     const unionSql = branches.join('\nUNION ALL\n');
+    const queueCteDefs = buildVisibilityCteDefinitions({
+      scope: 'quote',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 3,
+    });
     const orderBySql =
       options.sortBy === 'urgency'
         ? `u.urgency_rank ${dirSql}, u.sort_ts ASC, u.kind ASC, u.id ASC`
@@ -2874,7 +2931,8 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         enquiries_count: number;
         quotes_count: number;
       }>(
-        `WITH combined AS (${unionSql})
+        `WITH ${queueCteDefs},
+         combined AS (${unionSql})
          SELECT
            COUNT(*)::int AS total_count,
            COUNT(*) FILTER (WHERE kind = 'enquiry')::int AS enquiries_count,
@@ -2897,7 +2955,8 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
 
       const pageParams = [...combinedParams, limit, effectiveOffset];
       const pageRes = await tx.query<{ kind: 'enquiry' | 'quote'; id: string }>(
-        `WITH combined AS (${unionSql})
+        `WITH ${queueCteDefs},
+         combined AS (${unionSql})
          SELECT u.kind, u.id
          FROM combined u
          ORDER BY ${orderBySql}
@@ -3098,14 +3157,22 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const viewerId = options?.viewerId ?? ctx.actorId;
-      const predicate = buildQuoteVisibleSqlPredicate(2, 3);
+      const ctePrefix = includeRestricted
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'quote',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          });
+      const predicate = buildCteQuoteVisibleSql('q');
       const res = includeRestricted
         ? await tx.query<QuoteRow>(
             `SELECT * FROM quotes q WHERE q.tenant_id = $1 AND (q.id = $2 OR q.quote_reference = $2) LIMIT 1`,
             [ctx.tenantId, key],
           )
         : await tx.query<QuoteRow>(
-            `SELECT * FROM quotes q
+            `${ctePrefix}SELECT * FROM quotes q
              WHERE q.tenant_id = $1
                AND (q.id = $4 OR q.quote_reference = $4)
                AND ${predicate}
@@ -3225,15 +3292,22 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       );
       const viewerId = (options?.viewerId ?? ctx.actorId ?? '').trim() || '__none__';
       const sqlParams: unknown[] = [ctx.tenantId, cleanIds];
+      let ctePrefix = '';
       const whereClauses = ['e.tenant_id = $1', 'e.id = ANY($2::text[])'];
       if (!includeRestricted) {
         sqlParams.push(viewerId, hasRestrictedMatterAccess);
         const vIdx = sqlParams.length - 1;
         const rIdx = sqlParams.length;
-        whereClauses.push(buildEnquiryVisibleSqlPredicate(vIdx, rIdx));
+        ctePrefix = buildVisibilityCtePrefix({
+          scope: 'enquiry',
+          tenantParamIndex: 1,
+          viewerParamIndex: vIdx,
+          hasRestrictedAccessExpr: rIdx,
+        });
+        whereClauses.push(buildCteEnquiryVisibleSql('e'));
       }
       const res = await tx.query<EnquiryRow>(
-        `SELECT * FROM enquiries e
+        `${ctePrefix}SELECT * FROM enquiries e
          WHERE ${whereClauses.join(' AND ')}
          ORDER BY e.id ASC`,
         sqlParams,
@@ -3278,15 +3352,22 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       );
       const viewerId = (options?.viewerId ?? ctx.actorId ?? '').trim() || '__none__';
       const sqlParams: unknown[] = [ctx.tenantId, cleanIds];
+      let ctePrefix = '';
       const whereClauses = ['q.tenant_id = $1', 'q.id = ANY($2::text[])'];
       if (!includeRestricted) {
         sqlParams.push(viewerId, hasRestrictedMatterAccess);
         const vIdx = sqlParams.length - 1;
         const rIdx = sqlParams.length;
-        whereClauses.push(buildQuoteVisibleSqlPredicate(vIdx, rIdx));
+        ctePrefix = buildVisibilityCtePrefix({
+          scope: 'quote',
+          tenantParamIndex: 1,
+          viewerParamIndex: vIdx,
+          hasRestrictedAccessExpr: rIdx,
+        });
+        whereClauses.push(buildCteQuoteVisibleSql('q'));
       }
       const res = await tx.query<QuoteRow>(
-        `SELECT * FROM quotes q
+        `${ctePrefix}SELECT * FROM quotes q
          WHERE ${whereClauses.join(' AND ')}
          ORDER BY q.id ASC`,
         sqlParams,
@@ -3450,6 +3531,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         sqlParams.push(params.excludeEnquiryId.trim());
         whereClauses.push(`e.id <> $${sqlParams.length}`);
       }
+      let ctePrefix = '';
       if (!params.includeAll) {
         sqlParams.push(
           params.viewerId ?? ctx.actorId,
@@ -3457,14 +3539,20 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         );
         const vIdx = sqlParams.length - 1;
         const rIdx = sqlParams.length;
-        whereClauses.push(buildEnquiryVisibleSqlPredicate(vIdx, rIdx));
+        ctePrefix = buildVisibilityCtePrefix({
+          scope: 'enquiry',
+          tenantParamIndex: 1,
+          viewerParamIndex: vIdx,
+          hasRestrictedAccessExpr: rIdx,
+        });
+        whereClauses.push(buildCteEnquiryVisibleSql('e'));
       }
 
       const scoreExpr = scoreParts.length > 0 ? scoreParts.join(' + ') : '0';
       sqlParams.push(candidateLimit);
       const limitIdx = sqlParams.length;
       const res = await tx.query<EnquiryRow>(
-        `SELECT * FROM enquiries e
+        `${ctePrefix}SELECT * FROM enquiries e
          WHERE ${whereClauses.join(' AND ')}
          ORDER BY (${scoreExpr}) DESC, e.received_at DESC, e.id ASC
          LIMIT $${limitIdx}`,
@@ -3505,20 +3593,26 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     if (filterIds && filterIds.length === 0) return [];
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const hasRestricted = Boolean(options?.hasRestrictedMatterAccess);
-      const pred = buildEnquiryVisibleSqlPredicate(2, 3);
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'enquiry',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const hiddenPred = buildCteEnquiryHiddenSql('e');
       const res = filterIds
         ? await tx.query<{ tenant_id: string | null; id: string }>(
-            `SELECT e.tenant_id, u.id
+            `${ctePrefix}SELECT e.tenant_id, u.id
                FROM unnest($4::text[]) AS u(id)
                LEFT JOIN enquiries e
                  ON e.tenant_id = $1 AND e.id = u.id
-              WHERE e.id IS NULL OR NOT ${pred}
+              WHERE e.id IS NULL OR ${hiddenPred}
               ORDER BY u.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted, filterIds],
           )
         : await tx.query<{ tenant_id: string | null; id: string }>(
-            `SELECT e.tenant_id, e.id FROM enquiries e
-             WHERE e.tenant_id = $1 AND NOT ${pred}
+            `${ctePrefix}SELECT e.tenant_id, e.id FROM enquiries e
+             WHERE e.tenant_id = $1 AND ${hiddenPred}
              ORDER BY e.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted],
           );
@@ -3541,11 +3635,17 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     if (!cleanId) return false;
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const hasRestricted = Boolean(options?.hasRestrictedMatterAccess);
-      const pred = buildEnquiryVisibleSqlPredicate(2, 3);
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'enquiry',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const hiddenPred = buildCteEnquiryHiddenSql('e');
       const res = await tx.query<{ is_hidden: boolean }>(
-        `SELECT EXISTS (
+        `${ctePrefix}SELECT EXISTS (
            SELECT 1 FROM enquiries e
-           WHERE e.tenant_id = $1 AND e.id = $4 AND NOT ${pred}
+           WHERE e.tenant_id = $1 AND e.id = $4 AND ${hiddenPred}
          ) AS is_hidden`,
         [ctx.tenantId, viewerId, hasRestricted, cleanId],
       );
@@ -3564,17 +3664,23 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     if (filterIds && filterIds.length === 0) return [];
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const hasRestricted = Boolean(options?.hasRestrictedMatterAccess);
-      const pred = buildQuoteVisibleSqlPredicate(2, 3);
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'quote',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const hiddenPred = buildCteQuoteHiddenSql('q');
       const res = filterIds
         ? await tx.query<{ tenant_id: string; id: string }>(
-            `SELECT q.tenant_id, q.id FROM quotes q
-             WHERE q.tenant_id = $1 AND q.id = ANY($4::text[]) AND NOT ${pred}
+            `${ctePrefix}SELECT q.tenant_id, q.id FROM quotes q
+             WHERE q.tenant_id = $1 AND q.id = ANY($4::text[]) AND ${hiddenPred}
              ORDER BY q.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted, filterIds],
           )
         : await tx.query<{ tenant_id: string; id: string }>(
-            `SELECT q.tenant_id, q.id FROM quotes q
-             WHERE q.tenant_id = $1 AND NOT ${pred}
+            `${ctePrefix}SELECT q.tenant_id, q.id FROM quotes q
+             WHERE q.tenant_id = $1 AND ${hiddenPred}
              ORDER BY q.id ASC`,
             [ctx.tenantId, viewerId, hasRestricted],
           );
@@ -3595,11 +3701,17 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     const cleanId = quoteId?.trim();
     if (!cleanId) return false;
     const hasRestricted = Boolean(options?.hasRestrictedMatterAccess);
-    const pred = buildQuoteVisibleSqlPredicate(2, 3);
+    const ctePrefix = buildVisibilityCtePrefix({
+      scope: 'quote',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 3,
+    });
+    const hiddenPred = buildCteQuoteHiddenSql('q');
     const res = await tx.query<{ is_hidden: boolean }>(
-      `SELECT EXISTS (
+      `${ctePrefix}SELECT EXISTS (
          SELECT 1 FROM quotes q
-         WHERE q.tenant_id = $1 AND q.id = $4 AND NOT ${pred}
+         WHERE q.tenant_id = $1 AND q.id = $4 AND ${hiddenPred}
        ) AS is_hidden`,
       [ctx.tenantId, viewerId, hasRestricted, cleanId],
     );

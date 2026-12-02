@@ -31,12 +31,15 @@ import type {
 import { addWorkingDays, formatDate, toIsoDate, type WorkingHoursConfig } from '@/domain/dates';
 import { isWorkingAtFirm } from '@/domain/employment';
 import { resolveEmployeeRoles } from '@/domain/homeConfig';
+import { evaluateMatterKeyDateClosureGate } from '@/domain/keyDates';
+import type { KeyDate, KeyDatesConfig } from '@/domain/keyDates.types';
 import {
   calculateDestructionDate,
   formatRetentionPeriodLabel,
   isClosedOrArchivedMatterStatus,
   resolveWorkTypeAutoTaskTemplates,
   resolveWorkTypeRetention,
+  validateMatterClosureDate,
 } from '@/domain/workTypeConfig';
 import { canPersonAccessMatter } from './rbacRuntime';
 
@@ -561,4 +564,114 @@ export function syncOrgDepartmentsForPracticeAreaValue(
     }
   }
   return changed;
+}
+
+export async function validateMatterClosurePreconditions(params: {
+  prevMatter: Pick<Matter, 'id' | 'matterStatusId' | 'openedAt' | 'closedAt'> | null | undefined;
+  nextStatusId: string;
+  nextOpenedAt: string | null | undefined;
+  rawClosedAt: unknown;
+  matterTypeId: string;
+  isDraftSave: boolean;
+  values: readonly ChoiceValue[];
+  tenantTodayIso: string;
+  timeZone: string;
+  loadKeyDatesConfig?: () => Promise<KeyDatesConfig>;
+  loadKeyDatesForMatter?: (matterId: string) => Promise<KeyDate[]>;
+}): Promise<
+  | {
+      ok: false;
+      failure: { matter: null; code: string; message: string; errors: Record<string, string> };
+    }
+  | { ok: true; validatedClosedAtInput?: string }
+> {
+  const wasClosedOrArchived = params.prevMatter
+    ? isClosedOrArchivedMatterStatus(params.prevMatter.matterStatusId, params.values)
+    : false;
+  const isClosedOrArchivedNow = isClosedOrArchivedMatterStatus(
+    params.nextStatusId,
+    params.values,
+  );
+  if (
+    params.prevMatter &&
+    !params.isDraftSave &&
+    isClosedOrArchivedNow &&
+    params.loadKeyDatesConfig &&
+    params.loadKeyDatesForMatter
+  ) {
+    const kdConfig = await params.loadKeyDatesConfig();
+    if (kdConfig.enabled) {
+      const matterKds = await params.loadKeyDatesForMatter(params.prevMatter.id);
+      const closeGate = evaluateMatterKeyDateClosureGate(
+        kdConfig,
+        params.matterTypeId,
+        matterKds,
+      );
+      if (!closeGate.canClose) {
+        const msg = `Cannot close matter while ${closeGate.openKeyDates.length} key date(s) remain open (${closeGate.openKeyDates.map((d) => `${d.title} [${d.status}]`).join(', ')}). Resolve them as met, missed, or waived first.`;
+        return {
+          ok: false,
+          failure: {
+            matter: null,
+            code: 'OPEN_KEY_DATES_BLOCK_CLOSURE',
+            message: `OPEN_KEY_DATES_BLOCK_CLOSURE: ${msg}`,
+            errors: { keyDates: msg },
+          },
+        };
+      }
+    }
+  }
+  const trimmedInputClosedAt =
+    typeof params.rawClosedAt === 'string' ? params.rawClosedAt.trim() : '';
+  if (!wasClosedOrArchived && isClosedOrArchivedNow) {
+    const dateCheck = validateMatterClosureDate({
+      rawClosedAt: params.rawClosedAt as string | null | undefined,
+      openedAt: params.prevMatter?.openedAt || params.nextOpenedAt,
+      tenantTodayIso: params.tenantTodayIso,
+      timeZone: params.timeZone,
+    });
+    if (!dateCheck.ok) {
+      return {
+        ok: false,
+        failure: {
+          matter: null,
+          code: dateCheck.code,
+          message: dateCheck.message,
+          errors: { closedAt: dateCheck.message },
+        },
+      };
+    }
+    return { ok: true, validatedClosedAtInput: dateCheck.closedAt };
+  }
+  if (!isClosedOrArchivedNow) {
+    if (trimmedInputClosedAt) {
+      const msg =
+        'INVALID_CLOSURE_DATE: Closure date may only be supplied when closing a matter.';
+      return {
+        ok: false,
+        failure: {
+          matter: null,
+          code: 'INVALID_CLOSURE_DATE',
+          message: msg,
+          errors: { closedAt: msg },
+        },
+      };
+    }
+    return { ok: true };
+  }
+  const existingClosedIso = (params.prevMatter?.closedAt ?? '').trim().slice(0, 10);
+  if (trimmedInputClosedAt && trimmedInputClosedAt.slice(0, 10) !== existingClosedIso) {
+    const msg =
+      'INVALID_CLOSURE_DATE: Cannot change the closure date of an already-closed matter; reopen it first.';
+    return {
+      ok: false,
+      failure: {
+        matter: null,
+        code: 'INVALID_CLOSURE_DATE',
+        message: msg,
+        errors: { closedAt: msg },
+      },
+    };
+  }
+  return { ok: true };
 }

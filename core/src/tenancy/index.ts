@@ -33,6 +33,7 @@ export * from './keyVaultSecrets';
 export * from './tenantRegistry';
 export * from './postgresPoolManager';
 export * from './tenantScopedRepository';
+export * from './diagnostics';
 export * from './keyDateRepository';
 export * from './auditRepository';
 export * from './partyRepository';

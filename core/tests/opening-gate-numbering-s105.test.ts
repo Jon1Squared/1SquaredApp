@@ -3571,4 +3571,114 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
       { roles: ['finance'], mfaVerified: false },
     );
   }, 45_000);
+
+  it('20. R944 (ADR 0040, 2 Dec 2026): submitting a draft with a stale rowVersion returns MATTER_CONCURRENCY_CONFLICT without saving and sequence never regresses', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    setActiveTenantConfigForTesting(
+      {
+        ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+        featureFlags: {
+          ...(notALawFirmBaseConfig.featureFlags as Record<string, unknown>),
+          enableMatterCostsGovernance: false,
+        },
+      },
+      {},
+    );
+
+    const matterRepo = new TenantMatterRepository();
+    const ctx = testTenantCtx('P-000002');
+
+    await runAsActionActor(
+      'P-000002',
+      async () => {
+        const baseline = await saveMatterRecord(
+          {
+            title: 'R944 Baseline Matter',
+            clientId: 'O-000001',
+            practiceAreaId: 'work_type.corporate_and_commercial',
+            workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+            conflictCheckRecord: makeConflictRecord('P-000002', 'Dafydd Evans', 'Cleared'),
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { byId: 'P-000002', saveMode: 'submit_cleared' },
+        );
+        expect(baseline.errors).toBeUndefined();
+        expect(baseline.matter).not.toBeNull();
+        const seqBefore = Number(baseline.matter!.numberSequenceValue);
+        expect(seqBefore).toBeGreaterThan(0);
+
+        const draftV1 = await saveMatterRecord(
+          {
+            title: 'R944 Draft Title v1',
+            clientId: 'O-000001',
+            practiceAreaId: 'work_type.corporate_and_commercial',
+            workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+            conflictCheckRecord: makeConflictRecord('P-000002', 'Dafydd Evans', 'Cleared'),
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { byId: 'P-000002', saveMode: 'draft' },
+        );
+        expect(draftV1.errors).toBeUndefined();
+        expect(draftV1.matter).not.toBeNull();
+        expect(draftV1.matter!.matterNumber).toMatch(/^DRAFT/);
+        const draftId = draftV1.matter!.id;
+        const staleRowVersion = draftV1.matter!.rowVersion ?? 1;
+
+        const draftV2 = await saveMatterRecord(
+          {
+            ...draftV1.matter!,
+            title: 'R944 Draft Title v2',
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { id: draftId, byId: 'P-000002', saveMode: 'draft', expectedRowVersion: staleRowVersion },
+        );
+        expect(draftV2.errors).toBeUndefined();
+        expect(draftV2.matter).not.toBeNull();
+        expect(draftV2.matter!.rowVersion).toBe(staleRowVersion + 1);
+        expect(draftV2.matter!.matterNumber).toMatch(/^DRAFT/);
+
+        const staleSubmit = await saveMatterRecord(
+          {
+            ...draftV2.matter!,
+            title: 'R944 Stale Submit Attempt',
+            conflictCheckRecord: makeConflictRecord('P-000002', 'Dafydd Evans', 'Cleared'),
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { id: draftId, byId: 'P-000002', saveMode: 'submit_cleared', expectedRowVersion: staleRowVersion },
+        );
+        expect(staleSubmit.matter).toBeNull();
+        expect((staleSubmit as { code?: string }).code).toBe('MATTER_CONCURRENCY_CONFLICT');
+        expect(staleSubmit.errors?.conflict).toBeDefined();
+
+        const persistedAfterConflict = await matterRepo.getMatterById<Matter>(ctx, draftId);
+        expect(persistedAfterConflict).not.toBeNull();
+        expect(persistedAfterConflict!.matterNumber).toMatch(/^DRAFT/);
+        expect(persistedAfterConflict!.title).toBe('R944 Draft Title v2');
+        expect(persistedAfterConflict!.rowVersion).toBe(staleRowVersion + 1);
+
+        const freshSubmit = await saveMatterRecord(
+          {
+            ...draftV2.matter!,
+            title: 'R944 Fresh Submit After Conflict',
+            conflictCheckRecord: makeConflictRecord('P-000002', 'Dafydd Evans', 'Cleared'),
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { id: draftId, byId: 'P-000002', saveMode: 'submit_cleared', expectedRowVersion: staleRowVersion + 1 },
+        );
+        expect(freshSubmit.errors).toBeUndefined();
+        expect(freshSubmit.matter).not.toBeNull();
+        expect(freshSubmit.matter!.matterNumber).toMatch(/^PEN001-\d{4}$/);
+        expect(Number(freshSubmit.matter!.numberSequenceValue)).toBeGreaterThan(seqBefore);
+      },
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+  });
 });

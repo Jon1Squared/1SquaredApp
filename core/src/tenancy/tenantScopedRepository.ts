@@ -16,6 +16,14 @@
 
 import type { TenantContext } from '../api/index';
 import {
+  captureDiagnosticStack,
+  getDiagnosticTestContext,
+  inferRepositoryMethodFromStack,
+  isNestedTxDiagnosticsEnabled,
+  recordNestedConnectionAcquisition,
+  type NestedConnectionReason,
+} from './diagnostics';
+import {
   assertValidPostgresTenantContext,
   getGlobalTenantPostgresPoolManager,
   quotePgIdentifier,
@@ -162,17 +170,20 @@ export function toNullableIsoString(val: unknown): string | null {
 }
 
 export abstract class TenantScopedRepository {
-  protected readonly poolManager: TenantPostgresPoolManager;
+  protected readonly explicitPoolManager?: TenantPostgresPoolManager;
   protected readonly requiredSchemaVersion: string;
   protected readonly statementTimeoutMs: number;
+
+  protected get poolManager(): TenantPostgresPoolManager {
+    return this.explicitPoolManager ?? getGlobalTenantPostgresPoolManager();
+  }
 
   public constructor(options?: {
     poolManager?: TenantPostgresPoolManager;
     requiredSchemaVersion?: string;
     statementTimeoutMs?: number;
   }) {
-    this.poolManager =
-      options?.poolManager ?? getGlobalTenantPostgresPoolManager();
+    this.explicitPoolManager = options?.poolManager;
     this.requiredSchemaVersion =
       options?.requiredSchemaVersion ?? CORE_REQUIRED_SCHEMA_VERSION;
     this.statementTimeoutMs = options?.statementTimeoutMs ?? 15_000;
@@ -223,13 +234,15 @@ export abstract class TenantScopedRepository {
     overrideStatementTimeoutMs?: number,
   ): Promise<T> {
     assertValidPostgresTenantContext(ctx);
+    const poolManager = this.poolManager;
 
     const txStorage = getActiveTenantTxStorage();
-    const existingScope = joinExistingScope ? txStorage?.getStore() : undefined;
+    const ambientScope = txStorage?.getStore();
+    const existingScope = joinExistingScope ? ambientScope : undefined;
     if (
       existingScope &&
       !existingScope.closed &&
-      existingScope.poolManager === this.poolManager &&
+      existingScope.poolManager === poolManager &&
       existingScope.tenantId === ctx.tenantId &&
       existingScope.databaseName === ctx.postgresDatabaseName &&
       (readOnly || !existingScope.readOnly)
@@ -237,7 +250,43 @@ export abstract class TenantScopedRepository {
       return fn(existingScope.tx);
     }
 
-    const { pool, target } = await this.poolManager.getPoolForTenant(ctx);
+    if (
+      isNestedTxDiagnosticsEnabled() &&
+      ambientScope &&
+      !ambientScope.closed &&
+      ambientScope.tenantId === ctx.tenantId
+    ) {
+      const reason: NestedConnectionReason = !joinExistingScope
+        ? 'autonomous'
+        : ambientScope.poolManager !== poolManager
+          ? 'different_pool_manager'
+          : ambientScope.databaseName !== ctx.postgresDatabaseName
+            ? 'different_database'
+            : !readOnly && ambientScope.readOnly
+              ? 'write_in_read_only_scope'
+              : 'other';
+      const stack = captureDiagnosticStack();
+      const entryMethod = !joinExistingScope
+        ? 'withAutonomousTenantTransaction'
+        : readOnly
+          ? 'withTenantReadTransaction'
+          : 'withTenantTransaction';
+      const diagCtx = getDiagnosticTestContext();
+      recordNestedConnectionAcquisition({
+        timestamp: new Date().toISOString(),
+        tenantId: ctx.tenantId,
+        repositoryClass: this.constructor?.name || 'TenantScopedRepository',
+        repositoryMethod: inferRepositoryMethodFromStack(stack, entryMethod),
+        reason,
+        outerReadOnly: ambientScope.readOnly,
+        innerReadOnly: readOnly,
+        testFile: diagCtx?.file ?? '',
+        testName: diagCtx?.testName ?? '',
+        stack,
+      });
+    }
+
+    const { pool, target } = await poolManager.getPoolForTenant(ctx);
     let rawClient;
     try {
       rawClient = await pool.connect();
@@ -264,7 +313,7 @@ export abstract class TenantScopedRepository {
       );
 
       if (
-        !this.poolManager.isTenantSchemaReady(
+        !poolManager.isTenantSchemaReady(
           target.databaseName,
           this.requiredSchemaVersion,
         )
@@ -312,7 +361,7 @@ export abstract class TenantScopedRepository {
               : {}),
           });
         }
-        this.poolManager.markTenantSchemaReady(
+        poolManager.markTenantSchemaReady(
           target.databaseName,
           this.requiredSchemaVersion,
         );
@@ -354,7 +403,7 @@ export abstract class TenantScopedRepository {
             } catch (queryErr) {
               if ((queryErr as { code?: string })?.code === '42P01') {
                 // A missing relation means the schema changed under us (R437): re-check next time.
-                this.poolManager.invalidateSchemaReadiness(target.databaseName);
+                poolManager.invalidateSchemaReadiness(target.databaseName);
               }
               const sanitizedErr = sanitizePostgresError(queryErr, 'query');
               if (!queuedQueryError) {
@@ -416,7 +465,7 @@ export abstract class TenantScopedRepository {
       };
 
       const scope: ActiveTenantTransactionScope = {
-        poolManager: this.poolManager,
+        poolManager,
         tenantId: ctx.tenantId,
         databaseName: ctx.postgresDatabaseName,
         readOnly,
