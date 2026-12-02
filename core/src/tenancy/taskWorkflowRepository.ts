@@ -28,19 +28,21 @@ import {
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
 import {
-  buildDocumentVisibleSql,
+  buildCteDocumentHiddenSql,
+  buildCteEnquiryHiddenSql,
+  buildCteKeyDateHiddenSql,
+  buildCteMatterHiddenSql,
+  buildCteQuoteHiddenSql,
+  buildCteRegisterRecordHiddenSql,
+  buildCteRegisterRecordVisibleSql,
+  buildCteTargetBarrierHiddenSql,
+  buildCteTaskHiddenSql,
+  buildCteTaskVisibleSql,
   buildEnquiryDraftOnlySqlPredicate,
-  buildEnquiryVisibleSqlPredicate,
-  buildLinkedKeyDateInaccessibleSql,
-  buildMatterHiddenFromViewerSql,
-  buildOrganisationVisibleSql,
-  buildPersonVisibleSql,
   buildQuoteDraftOnlySqlPredicate,
-  buildQuoteVisibleSqlPredicate,
-  buildRegisterRecordVisibleSqlPredicate,
   buildSignOffVisibleSqlPredicate,
-  buildTargetBarrierHiddenSql,
   buildTaskVisibleSqlPredicate,
+  buildVisibilityCtePrefix,
 } from './visibilitySql';
 import { TenantRegisterRepository } from './registerRepository';
 export interface TenantTaskLinkedRecord {
@@ -890,14 +892,22 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const viewerId = options?.viewerId ?? ctx.actorId;
-      const pred = buildTaskVisibleSqlPredicate(2, 3);
+      const ctePrefix = includeRestricted
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'task',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          });
+      const pred = buildCteTaskVisibleSql('t');
       const res = includeRestricted
         ? await tx.query<TaskRow>(
             `SELECT * FROM tasks t WHERE t.tenant_id = $1 AND t.id = $2`,
             [ctx.tenantId, taskId],
           )
         : await tx.query<TaskRow>(
-            `SELECT * FROM tasks t
+            `${ctePrefix}SELECT * FROM tasks t
              WHERE t.tenant_id = $1
                AND t.id = $4
                AND ${pred}`,
@@ -981,7 +991,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
       includeRestricted?: boolean;
       hasRestrictedMatterAccess?: boolean;
     },
-  ): { readonly whereSql: string; readonly params: unknown[] } {
+  ): { readonly ctePrefix: string; readonly whereSql: string; readonly params: unknown[] } {
     const includeRestricted = Boolean(options?.includeRestricted);
     const hasRestrictedMatterAccess = Boolean(
       options?.hasRestrictedMatterAccess,
@@ -989,9 +999,17 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     const params: unknown[] = includeRestricted
       ? [ctx.tenantId]
       : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+    const ctePrefix = includeRestricted
+      ? ''
+      : buildVisibilityCtePrefix({
+          scope: 'task',
+          tenantParamIndex: 1,
+          viewerParamIndex: 2,
+          hasRestrictedAccessExpr: 3,
+        });
     const clauses: string[] = ['t.tenant_id = $1'];
     if (!includeRestricted) {
-      clauses.push(buildTaskVisibleSqlPredicate(2, 3));
+      clauses.push(buildCteTaskVisibleSql('t'));
     }
     if (options?.status) {
       params.push(options.status);
@@ -1220,7 +1238,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
          )`,
       );
     }
-    return { whereSql: clauses.join(' AND '), params };
+    return { ctePrefix, whereSql: clauses.join(' AND '), params };
   }
 
   public async listVisibleTasks<T = TenantTaskRecord>(
@@ -1242,7 +1260,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     },
   ): Promise<T[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const { whereSql, params } = this.buildVisibleTasksWhereSql(
+      const { ctePrefix, whereSql, params } = this.buildVisibleTasksWhereSql(
         ctx,
         viewerId,
         options,
@@ -1254,7 +1272,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
       }
 
       const res = await tx.query<TaskRow>(
-        `SELECT * FROM tasks t
+        `${ctePrefix}SELECT * FROM tasks t
          WHERE ${whereSql}
          ORDER BY t.created_at DESC, t.id ASC${limitClause}`,
         params,
@@ -1319,7 +1337,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         ? Math.max(0, Math.floor(options.offset))
         : 0;
     const dirSql = options?.sortDir === 'desc' ? 'DESC' : 'ASC';
-    const { whereSql, params } = this.buildVisibleTasksWhereSql(ctx, viewerId, {
+    const { ctePrefix, whereSql, params } = this.buildVisibleTasksWhereSql(ctx, viewerId, {
       statusFilter: options?.statusFilter,
       overdueBeforeIso: options?.overdueBeforeIso,
       overdueNowLocalIso: options?.overdueNowLocalIso,
@@ -1334,7 +1352,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     });
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const countRes = await tx.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM tasks t WHERE ${whereSql}`,
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt FROM tasks t WHERE ${whereSql}`,
         params,
       );
       const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
@@ -1392,7 +1410,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
 
       pageParams.push(limit, effectiveOffset);
       const res = await tx.query<TaskRow>(
-        `SELECT * FROM tasks t
+        `${ctePrefix}SELECT * FROM tasks t
          WHERE ${whereSql}
          ORDER BY ${orderBySql}
          LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
@@ -1434,10 +1452,16 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     const hasRestrictedMatterAccess = Boolean(
       options?.hasRestrictedMatterAccess,
     );
-    const predicate = buildTaskVisibleSqlPredicate(2, 5);
+    const ctePrefix = buildVisibilityCtePrefix({
+      scope: 'task',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 5,
+    });
+    const predicate = buildCteTaskVisibleSql('t');
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const res = await tx.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt
          FROM public.tasks t
          WHERE t.tenant_id = $1
            AND t.status IN ('To do', 'In progress', 'Waiting')
@@ -1606,58 +1630,39 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
             hasLimit ? [ctx.tenantId, userId, limitValue] : [ctx.tenantId, userId],
           )
         : await tx.query<NotificationRow>(
-            `SELECT * FROM notifications n
+            `${buildVisibilityCtePrefix({
+               scope: 'all',
+               tenantParamIndex: 1,
+               viewerParamIndex: 2,
+               hasRestrictedAccessExpr: 4,
+             })}SELECT * FROM notifications n
              WHERE n.tenant_id = $1
                AND n.user_id = $3
                AND NOT EXISTS (
-                 SELECT 1 FROM matters m
-                 WHERE m.tenant_id = n.tenant_id
-                   AND (m.id = n.record_id OR m.id = n.matter_id)
-                   AND ${buildMatterHiddenFromViewerSql('m', 2, 4)}
+                 SELECT 1 FROM _vis_hidden_matters _vhm
+                  WHERE _vhm.id = n.record_id OR _vhm.id = n.matter_id
                )
                AND NOT EXISTS (
-                 SELECT 1 FROM key_dates kd
-                 LEFT JOIN matters km
-                   ON km.tenant_id = kd.tenant_id AND km.id = kd.matter_id
-                 LEFT JOIN enquiries ke
-                   ON ke.tenant_id = kd.tenant_id AND ke.id = kd.enquiry_id
-                 WHERE kd.tenant_id = n.tenant_id
-                   AND kd.id = n.record_id
-                   AND ${buildLinkedKeyDateInaccessibleSql('kd', 'km', 'ke', 2, 4)}
+                 SELECT 1 FROM _vis_hidden_key_dates _vhkd WHERE _vhkd.id = n.record_id
                )
                AND NOT EXISTS (
-                 SELECT 1 FROM enquiries e
-                 WHERE e.tenant_id = n.tenant_id
-                   AND e.id = n.record_id
-                   AND NOT ${buildEnquiryVisibleSqlPredicate(2, 4, 'e')}
+                 SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = n.record_id
                )
                AND NOT EXISTS (
-                 SELECT 1 FROM quotes q
-                 WHERE q.tenant_id = n.tenant_id
-                   AND q.id = n.record_id
-                   AND NOT ${buildQuoteVisibleSqlPredicate(2, 4, 'q')}
+                 SELECT 1 FROM _vis_hidden_quotes _vhq WHERE _vhq.id = n.record_id
                )
                AND NOT EXISTS (
-                 SELECT 1 FROM tasks t
-                 WHERE t.tenant_id = n.tenant_id
-                   AND t.id = n.record_id
-                   AND NOT ${buildTaskVisibleSqlPredicate(2, 4, 't')}
+                 SELECT 1 FROM _vis_hidden_tasks _vht WHERE _vht.id = n.record_id
                )
                AND NOT EXISTS (
-                 SELECT 1 FROM public.register_records r
-                 WHERE r.tenant_id = n.tenant_id
-                   AND r.id = n.record_id
-                   AND NOT ${buildRegisterRecordVisibleSqlPredicate(2, 4, 'r')}
+                 SELECT 1 FROM _vis_hidden_register_records _vhr WHERE _vhr.id = n.record_id
                )
                AND NOT EXISTS (
-                 SELECT 1 FROM public.documents nd
-                 WHERE nd.tenant_id = n.tenant_id
-                   AND nd.id = n.record_id
-                   AND NOT ${buildDocumentVisibleSql('nd', 2, 4)}
+                 SELECT 1 FROM _vis_hidden_documents _vhd WHERE _vhd.id = n.record_id
                )
-               AND NOT ${buildTargetBarrierHiddenSql('person', 'n.record_id', 2, 'n.tenant_id')}
-               AND NOT ${buildTargetBarrierHiddenSql('organisation', 'n.record_id', 2, 'n.tenant_id')}
-               AND NOT ${buildTargetBarrierHiddenSql('document', 'n.record_id', 2, 'n.tenant_id')}
+               AND NOT ${buildCteTargetBarrierHiddenSql('person', 'n.record_id')}
+               AND NOT ${buildCteTargetBarrierHiddenSql('organisation', 'n.record_id')}
+               AND NOT ${buildCteTargetBarrierHiddenSql('document', 'n.record_id')}
              ORDER BY n.created_at DESC, n.id ASC${hasLimit ? ' LIMIT $5' : ''}`,
             hasLimit
               ? [ctx.tenantId, viewerId, userId, hasRestrictedMatterAccess, limitValue]
@@ -2019,14 +2024,19 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
             [ctx.tenantId, signOffId],
           )
         : await tx.query<RegisterSignOffRow>(
-            `SELECT tenant_id, id, register_type_key, reference, title, status,
+            `${buildVisibilityCtePrefix({
+               scope: 'register',
+               tenantParamIndex: 1,
+               viewerParamIndex: 2,
+               hasRestrictedAccessExpr: 4,
+             })}SELECT tenant_id, id, register_type_key, reference, title, status,
                     matter_id, owner_id, assigned_approver_id, decided_by_id, decided_at,
                     field_values_json, row_version, created_at
              FROM public.register_records r
              WHERE r.tenant_id = $1
                AND r.register_type_key = 'sign_off'
                AND r.id = $3
-               AND ${buildRegisterRecordVisibleSqlPredicate(2, 4, 'r')}`,
+               AND ${buildCteRegisterRecordVisibleSql('r')}`,
             [ctx.tenantId, viewerId, signOffId, hasRestrictedMatterAccess],
           );
       const row = res.rows[0];
@@ -2060,8 +2070,16 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         'r.tenant_id = $1',
         "r.register_type_key = 'sign_off'",
       ];
+      const ctePrefix = includeRestricted
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'register',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          });
       if (!includeRestricted) {
-        clauses.push(buildRegisterRecordVisibleSqlPredicate(2, 3, 'r'));
+        clauses.push(buildCteRegisterRecordVisibleSql('r'));
       }
       if (options?.status) {
         const canonicalFilter = mapSignOffStatusToRegisterStatus(options.status);
@@ -2076,7 +2094,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
       }
 
       const res = await tx.query<RegisterSignOffRow>(
-        `SELECT tenant_id, id, register_type_key, reference, title, status,
+        `${ctePrefix}SELECT tenant_id, id, register_type_key, reference, title, status,
                 matter_id, owner_id, assigned_approver_id, decided_by_id, decided_at,
                 field_values_json, row_version, created_at
          FROM public.register_records r
@@ -2122,7 +2140,15 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const viewerId = options?.viewerId ?? ctx.actorId;
-      const pred = buildTaskVisibleSqlPredicate(2, 3);
+      const ctePrefix = includeRestricted
+        ? ''
+        : buildVisibilityCtePrefix({
+            scope: 'task',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          });
+      const pred = buildCteTaskVisibleSql('t');
       const res = includeRestricted
         ? await tx.query<TaskRow>(
             `SELECT * FROM tasks t
@@ -2131,7 +2157,7 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
             [ctx.tenantId, cleanIds],
           )
         : await tx.query<TaskRow>(
-            `SELECT * FROM tasks t
+            `${ctePrefix}SELECT * FROM tasks t
              WHERE t.tenant_id = $1
                AND t.id = ANY($4::text[])
                AND ${pred}
@@ -2258,10 +2284,15 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
       const hasRestrictedMatterAccess = Boolean(
         options?.hasRestrictedMatterAccess,
       );
-      const pred = buildTaskVisibleSqlPredicate(2, 3);
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'task',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
       const res = await tx.query<{ tenant_id: string; id: string }>(
-        `SELECT t.tenant_id, t.id FROM tasks t
-         WHERE t.tenant_id = $1 AND NOT ${pred}
+        `${ctePrefix}SELECT t.tenant_id, t.id FROM tasks t
+         WHERE t.tenant_id = $1 AND ${buildCteTaskHiddenSql('t')}
          ORDER BY t.id ASC`,
         [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
       );
@@ -2380,45 +2411,46 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         options?.hasRestrictedMatterAccess,
       );
       const hiddenRes = await tx.query<{ id: string }>(
-        `SELECT m.id FROM matters m
+        `${buildVisibilityCtePrefix({
+           scope: 'all',
+           tenantParamIndex: 1,
+           viewerParamIndex: 2,
+           hasRestrictedAccessExpr: 4,
+         })}SELECT m.id FROM matters m
          WHERE m.tenant_id = $1 AND m.id = ANY($3::text[])
-           AND ${buildMatterHiddenFromViewerSql('m', 2, 4)}
+           AND ${buildCteMatterHiddenSql('m')}
          UNION ALL
          SELECT e.id FROM enquiries e
          WHERE e.tenant_id = $1 AND e.id = ANY($3::text[])
-           AND NOT ${buildEnquiryVisibleSqlPredicate(2, 4, 'e')}
+           AND ${buildCteEnquiryHiddenSql('e')}
          UNION ALL
          SELECT q.id FROM quotes q
          WHERE q.tenant_id = $1 AND q.id = ANY($3::text[])
-           AND NOT ${buildQuoteVisibleSqlPredicate(2, 4, 'q')}
+           AND ${buildCteQuoteHiddenSql('q')}
          UNION ALL
          SELECT t.id FROM tasks t
          WHERE t.tenant_id = $1 AND t.id = ANY($3::text[])
-           AND NOT ${buildTaskVisibleSqlPredicate(2, 4, 't')}
+           AND ${buildCteTaskHiddenSql('t')}
          UNION ALL
          SELECT kd.id FROM public.key_dates kd
-         LEFT JOIN public.matters kdm
-           ON kdm.tenant_id = kd.tenant_id AND kdm.id = kd.matter_id
-         LEFT JOIN public.enquiries kde
-           ON kde.tenant_id = kd.tenant_id AND kde.id = kd.enquiry_id
          WHERE kd.tenant_id = $1 AND kd.id = ANY($3::text[])
-           AND ${buildLinkedKeyDateInaccessibleSql('kd', 'kdm', 'kde', 2, 4)}
+           AND ${buildCteKeyDateHiddenSql('kd')}
          UNION ALL
          SELECT p.id FROM public.people p
          WHERE p.tenant_id = $1 AND p.id = ANY($3::text[])
-           AND NOT ${buildPersonVisibleSql('p', 2)}
+           AND ${buildCteTargetBarrierHiddenSql('person', 'p.id')}
          UNION ALL
          SELECT o.id FROM public.organisations o
          WHERE o.tenant_id = $1 AND o.id = ANY($3::text[])
-           AND NOT ${buildOrganisationVisibleSql('o', 2)}
+           AND ${buildCteTargetBarrierHiddenSql('organisation', 'o.id')}
          UNION ALL
          SELECT d.id FROM public.documents d
          WHERE d.tenant_id = $1 AND d.id = ANY($3::text[])
-           AND NOT ${buildDocumentVisibleSql('d', 2, 4)}
+           AND ${buildCteDocumentHiddenSql('d')}
          UNION ALL
          SELECT r.id FROM public.register_records r
          WHERE r.tenant_id = $1 AND r.id = ANY($3::text[])
-           AND NOT ${buildRegisterRecordVisibleSqlPredicate(2, 4, 'r')}`,
+           AND ${buildCteRegisterRecordHiddenSql('r')}`,
         [ctx.tenantId, viewerId, items, hasRestrictedMatterAccess],
       );
       const hiddenIds = new Set(hiddenRes.rows.map((r) => r.id));

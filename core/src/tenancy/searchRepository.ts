@@ -16,14 +16,14 @@ import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import { buildRegisterEmployeeClientVisibleSqlPredicate } from './registerRepository';
 import { TenantScopedRepository } from './tenantScopedRepository';
 import {
-  buildDocumentVisibleSql,
-  buildEnquiryVisibleSqlPredicate,
-  buildMatterHiddenFromViewerSql,
-  buildOrganisationVisibleSql,
-  buildPersonVisibleSql,
-  buildQuoteVisibleSqlPredicate,
-  buildRegisterRecordVisibleSqlPredicate,
-  buildTaskVisibleSqlPredicate,
+  buildCteDocumentVisibleSql,
+  buildCteEnquiryVisibleSql,
+  buildCteMatterVisibleSql,
+  buildCteQuoteVisibleSql,
+  buildCteRegisterRecordVisibleSql,
+  buildCteTargetBarrierHiddenSql,
+  buildCteTaskVisibleSql,
+  buildVisibilityCteDefinitions,
 } from './visibilitySql';
 
 export type GlobalSearchEntityType =
@@ -147,26 +147,26 @@ function normalizeSearchQuery(rawQuery: string): {
  * - Single participant list via `buildMatterNamedParticipantSqlCondition` (excludes `relationshipPartnerId`).
  */
 function buildMatterAccessibleSql(alias: string): string {
-  return `(NOT ${buildMatterHiddenFromViewerSql(alias, 2, 3)})`;
+  return buildCteMatterVisibleSql(alias);
 }
 
 function buildEnquiryAccessibleSql(alias: string): string {
-  return buildEnquiryVisibleSqlPredicate(2, 3, alias);
+  return buildCteEnquiryVisibleSql(alias);
 }
 
 function buildQuoteAccessibleSql(alias: string): string {
-  return `($9::boolean = TRUE AND ${buildQuoteVisibleSqlPredicate(2, 3, alias)})`;
+  return `($9::boolean = TRUE AND ${buildCteQuoteVisibleSql(alias)})`;
 }
 
 function buildTaskAccessibleSql(alias: string): string {
-  return buildTaskVisibleSqlPredicate(2, 3, alias);
+  return buildCteTaskVisibleSql(alias);
 }
 
 function buildDocumentAccessibleSql(alias: string): string {
   return `(
     $8::boolean = TRUE
     AND ${alias}.is_deleted = FALSE
-    AND ${buildDocumentVisibleSql(alias, 2, 3)}
+    AND ${buildCteDocumentVisibleSql(alias)}
   )`;
 }
 
@@ -176,20 +176,20 @@ function buildKeyDateAccessibleSql(alias: string): string {
     AND ${alias}.team_id = ANY($12::text[])
     AND (
       ${alias}.matter_id IS NULL
-      OR NOT EXISTS (
+      OR EXISTS (
         SELECT 1 FROM public.matters kdm
         WHERE kdm.tenant_id = ${alias}.tenant_id
           AND kdm.id = ${alias}.matter_id
-          AND NOT ${buildMatterAccessibleSql('kdm')}
+          AND ${buildMatterAccessibleSql('kdm')}
       )
     )
     AND (
       ${alias}.enquiry_id IS NULL
-      OR NOT EXISTS (
+      OR EXISTS (
         SELECT 1 FROM public.enquiries kde
         WHERE kde.tenant_id = ${alias}.tenant_id
           AND kde.id = ${alias}.enquiry_id
-          AND NOT ${buildEnquiryAccessibleSql('kde')}
+          AND ${buildEnquiryAccessibleSql('kde')}
       )
     )
   )`;
@@ -212,7 +212,7 @@ function buildRegisterAccessibleSql(alias: string): string {
         AND ($13::boolean = TRUE OR ${alias}.register_type_key = 'undertaking')
       )
     )
-    AND ${buildRegisterRecordVisibleSqlPredicate(2, 3, alias)}
+    AND ${buildCteRegisterRecordVisibleSql(alias)}
   )`;
 }
 
@@ -394,6 +394,12 @@ export class TenantSearchRepository extends TenantScopedRepository {
 
     const searchSql = `
       WITH
+      ${buildVisibilityCteDefinitions({
+        scope: 'all',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      })},
       person_hits AS (
         SELECT
           p.id AS id,
@@ -456,7 +462,7 @@ export class TenantSearchRepository extends TenantScopedRepository {
         FROM public.people p
         WHERE p.tenant_id = $1
           AND p.merged_into_id IS NULL
-          AND ${buildPersonVisibleSql('p', 2)}
+          AND NOT ${buildCteTargetBarrierHiddenSql('person', 'p.id')}
           AND (
             ${buildHybridMatchSql(ENTITY_EXPR.person)}
             OR EXISTS (
@@ -512,7 +518,7 @@ export class TenantSearchRepository extends TenantScopedRepository {
         FROM public.organisations o
         WHERE o.tenant_id = $1
           AND o.merged_into_id IS NULL
-          AND ${buildOrganisationVisibleSql('o', 2)}
+          AND NOT ${buildCteTargetBarrierHiddenSql('organisation', 'o.id')}
           AND ${buildHybridMatchSql(ENTITY_EXPR.organisation)}
       ),
       matter_hits AS (

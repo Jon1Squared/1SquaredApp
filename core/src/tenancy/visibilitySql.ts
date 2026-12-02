@@ -613,3 +613,350 @@ export function buildPersonHasStaffOrLeaverMarkerSqlPredicate(alias = 'p'): stri
     )
   )`;
 }
+
+export type VisibilityCteScope =
+  | 'denied_targets'
+  | 'matter'
+  | 'enquiry'
+  | 'quote'
+  | 'document'
+  | 'key_date'
+  | 'task'
+  | 'register'
+  | 'all';
+
+/**
+ * Factors recursive visibility and active-barrier predicates into `WITH ... AS MATERIALIZED`
+ * CTE definitions so Postgres evaluates active barriers once per query rather than expanding
+ * deeply nested correlated SubPlans (`B37`). Returns comma-separated CTE bodies without `WITH`.
+ */
+export function buildVisibilityCteDefinitions(options: {
+  readonly scope: VisibilityCteScope;
+  readonly tenantParamIndex?: number;
+  readonly viewerParamIndex?: number;
+  readonly hasRestrictedAccessExpr?: SqlBooleanExpr;
+  readonly includeStaffMatterCheck?: boolean;
+}): string {
+  const { scope } = options;
+  const t = `$${options.tenantParamIndex ?? 1}::text`;
+  const viewerIdx = options.viewerParamIndex ?? 2;
+  const v = `$${viewerIdx}::text`;
+  const r = toSqlBooleanExpr(options.hasRestrictedAccessExpr ?? 'FALSE');
+  const includeStaff = options.includeStaffMatterCheck !== false;
+
+  const needMatter = scope !== 'denied_targets';
+  const needEnquiry =
+    scope === 'enquiry' ||
+    scope === 'quote' ||
+    scope === 'document' ||
+    scope === 'key_date' ||
+    scope === 'task' ||
+    scope === 'register' ||
+    scope === 'all';
+  const needQuote = scope === 'quote' || scope === 'task' || scope === 'all';
+  const needDocument = scope === 'document' || scope === 'task' || scope === 'all';
+  const needKeyDate = scope === 'key_date' || scope === 'task' || scope === 'all';
+  const needTask = scope === 'task' || scope === 'all';
+  const needRegister = scope === 'register' || scope === 'all';
+
+  const ctes: string[] = [];
+  ctes.push(`_vis_denied_targets AS MATERIALIZED (
+  SELECT DISTINCT ibt.target_type, ibt.target_id
+    FROM information_barrier_targets ibt
+    JOIN information_barriers ib
+      ON ib.tenant_id = ibt.tenant_id
+     AND ib.id = ibt.barrier_id
+   WHERE ibt.tenant_id = ${t}
+     AND ib.status = 'active'
+     AND (
+       ${v} = ''
+       OR EXISTS (
+         SELECT 1
+           FROM information_barrier_principals ibp_d
+          WHERE ibp_d.tenant_id = ib.tenant_id
+            AND ibp_d.barrier_id = ib.id
+            AND ibp_d.person_id = ${v}
+            AND ibp_d.effect = 'deny'
+       )
+       OR NOT EXISTS (
+         SELECT 1
+           FROM information_barrier_principals ibp_a
+          WHERE ibp_a.tenant_id = ib.tenant_id
+            AND ibp_a.barrier_id = ib.id
+            AND ibp_a.person_id = ${v}
+            AND ibp_a.effect = 'allow'
+       )
+     )
+)`);
+
+  if (needMatter) {
+    const allowJson = buildMatterExplicitAllowJsonSql('m');
+    const namedParticipantSql = buildMatterNamedParticipantSqlCondition('m', v);
+    const staffClause = includeStaff
+      ? `OR (
+        NOT (COALESCE(${r}, FALSE) = TRUE)
+        AND (m.is_staff_matter = TRUE OR jsonb_array_length(${allowJson}) > 0)
+        AND (
+          CASE
+            WHEN jsonb_array_length(${allowJson}) > 0
+              THEN NOT (${v} <> '' AND COALESCE(${allowJson} ? ${v}, FALSE))
+            ELSE NOT (${v} <> '' AND ${namedParticipantSql})
+          END
+        )
+      )`
+      : '';
+    ctes.push(`_vis_hidden_matters AS MATERIALIZED (
+  SELECT m.id
+    FROM matters m
+   WHERE m.tenant_id = ${t}
+     AND (
+       EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type = 'matter' AND _vdt.target_id = m.id
+       )
+       OR EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE (
+            _vdt.target_type = CASE WHEN m.client_type = 'organisation' THEN 'organisation' ELSE 'person' END
+            AND _vdt.target_id = m.client_id
+          )
+          OR (
+            _vdt.target_type IN ('person', 'organisation')
+            AND jsonb_typeof(m.additional_client_ids_json) = 'array'
+            AND m.additional_client_ids_json ? _vdt.target_id
+          )
+       )
+       ${staffClause}
+     )
+)`);
+  }
+
+  if (needEnquiry) {
+    const draftCheck = includeStaff
+      ? `NOT ${buildEnquiryDraftOnlySqlPredicate(viewerIdx, 'e')}\n       OR `
+      : '';
+    ctes.push(`_vis_hidden_enquiries AS MATERIALIZED (
+  SELECT e.id
+    FROM enquiries e
+   WHERE e.tenant_id = ${t}
+     AND (
+       ${draftCheck}(COALESCE(e.linked_person_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type = 'person' AND _vdt.target_id = e.linked_person_id
+       ))
+       OR (COALESCE(e.linked_organisation_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = e.linked_organisation_id
+       ))
+       OR EXISTS (
+         SELECT 1 FROM matters m_enq
+         JOIN _vis_hidden_matters _vhm ON _vhm.id = m_enq.id
+        WHERE m_enq.tenant_id = e.tenant_id
+          AND (m_enq.id = e.converted_matter_id OR m_enq.source_enquiry_id = e.id)
+       )
+     )
+)`);
+  }
+
+  if (needQuote) {
+    ctes.push(`_vis_hidden_quotes AS MATERIALIZED (
+  SELECT q.id
+    FROM quotes q
+   WHERE q.tenant_id = ${t}
+     AND (
+       (COALESCE(q.client_person_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type = 'person' AND _vdt.target_id = q.client_person_id
+       ))
+       OR (COALESCE(q.client_organisation_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = q.client_organisation_id
+       ))
+       OR EXISTS (
+         SELECT 1 FROM matters m_q
+         JOIN _vis_hidden_matters _vhm ON _vhm.id = m_q.id
+        WHERE m_q.tenant_id = q.tenant_id
+          AND (m_q.id = q.converted_matter_id OR m_q.source_quote_id = q.id)
+       )
+       OR (COALESCE(q.source_enquiry_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = q.source_enquiry_id
+       ))
+     )
+)`);
+  }
+
+  if (needDocument) {
+    ctes.push(`_vis_hidden_documents AS MATERIALIZED (
+  SELECT d.id
+    FROM documents d
+   WHERE d.tenant_id = ${t}
+     AND (
+       EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type = 'document' AND _vdt.target_id = d.id
+       )
+       OR (COALESCE(d.primary_matter_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = d.primary_matter_id
+       ))
+       OR (COALESCE(d.primary_enquiry_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = d.primary_enquiry_id
+       ))
+       OR (COALESCE(d.primary_client_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type IN ('person', 'organisation') AND _vdt.target_id = d.primary_client_id
+       ))
+       OR (COALESCE(d.recipient_party_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt
+          WHERE _vdt.target_type IN ('person', 'organisation') AND _vdt.target_id = d.recipient_party_id
+       ))
+       OR EXISTS (
+         SELECT 1 FROM document_links dl
+          WHERE dl.tenant_id = d.tenant_id
+            AND dl.document_id = d.id
+            AND (
+              (dl.entity_type = 'matter' AND EXISTS (SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = dl.entity_id))
+              OR (dl.entity_type = 'enquiry' AND EXISTS (SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = dl.entity_id))
+              OR (dl.entity_type = 'person' AND EXISTS (SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'person' AND _vdt.target_id = dl.entity_id))
+              OR (dl.entity_type = 'organisation' AND EXISTS (SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = dl.entity_id))
+            )
+       )
+     )
+)`);
+  }
+
+  if (needKeyDate) {
+    ctes.push(`_vis_hidden_key_dates AS MATERIALIZED (
+  SELECT kd.id
+    FROM key_dates kd
+   WHERE kd.tenant_id = ${t}
+     AND (
+       (kd.matter_id IS NOT NULL AND EXISTS (
+         SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = kd.matter_id
+       ))
+       OR (kd.enquiry_id IS NOT NULL AND EXISTS (
+         SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = kd.enquiry_id
+       ))
+     )
+)`);
+  }
+
+  if (needTask) {
+    ctes.push(`_vis_hidden_tasks AS MATERIALIZED (
+  SELECT t.id
+    FROM tasks t
+   WHERE t.tenant_id = ${t}
+     AND (
+       (t.linked_key_date_id IS NOT NULL AND EXISTS (
+         SELECT 1 FROM _vis_hidden_key_dates _vhkd WHERE _vhkd.id = t.linked_key_date_id
+       ))
+       OR EXISTS (
+         SELECT 1 FROM task_linked_records tlr
+          WHERE tlr.tenant_id = t.tenant_id
+            AND tlr.task_id = t.id
+            AND (
+              (tlr.record_type = 'key_date' AND EXISTS (SELECT 1 FROM _vis_hidden_key_dates _vhkd WHERE _vhkd.id = tlr.record_id))
+              OR (tlr.record_type = 'matter' AND EXISTS (SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = tlr.record_id))
+              OR (tlr.record_type = 'enquiry' AND EXISTS (SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = tlr.record_id))
+              OR (tlr.record_type = 'quote' AND EXISTS (SELECT 1 FROM _vis_hidden_quotes _vhq WHERE _vhq.id = tlr.record_id))
+              OR (tlr.record_type = 'person' AND EXISTS (SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'person' AND _vdt.target_id = tlr.record_id))
+              OR (tlr.record_type = 'organisation' AND EXISTS (SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = tlr.record_id))
+              OR (tlr.record_type = 'document' AND EXISTS (SELECT 1 FROM _vis_hidden_documents _vhd WHERE _vhd.id = tlr.record_id))
+            )
+       )
+     )
+)`);
+  }
+
+  if (needRegister) {
+    ctes.push(`_vis_hidden_register_records AS MATERIALIZED (
+  SELECT r.id
+    FROM register_records r
+   WHERE r.tenant_id = ${t}
+     AND (
+       (COALESCE(r.matter_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = r.matter_id
+       ))
+       OR (COALESCE(r.person_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'person' AND _vdt.target_id = r.person_id
+       ))
+       OR (COALESCE(r.organisation_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = r.organisation_id
+       ))
+       OR (COALESCE(r.enquiry_id, '') <> '' AND EXISTS (
+         SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = r.enquiry_id
+       ))
+     )
+)`);
+  }
+
+  return ctes.join(',\n');
+}
+
+export function buildVisibilityCtePrefix(options: {
+  readonly scope: VisibilityCteScope;
+  readonly tenantParamIndex?: number;
+  readonly viewerParamIndex?: number;
+  readonly hasRestrictedAccessExpr?: SqlBooleanExpr;
+  readonly includeStaffMatterCheck?: boolean;
+}): string {
+  return `WITH\n${buildVisibilityCteDefinitions(options)}\n`;
+}
+
+export function buildCteTargetBarrierHiddenSql(
+  targetType: InformationBarrierTargetType,
+  targetIdExpr: string,
+): string {
+  return `EXISTS (SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = '${targetType}' AND _vdt.target_id = ${targetIdExpr})`;
+}
+
+export function buildCteMatterHiddenSql(alias = 'm'): string {
+  return `EXISTS (SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = ${alias}.id)`;
+}
+
+export function buildCteMatterVisibleSql(alias = 'm'): string {
+  return `(NOT ${buildCteMatterHiddenSql(alias)})`;
+}
+
+export function buildCteEnquiryHiddenSql(alias = 'e'): string {
+  return `EXISTS (SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = ${alias}.id)`;
+}
+
+export function buildCteEnquiryVisibleSql(alias = 'e'): string {
+  return `(NOT ${buildCteEnquiryHiddenSql(alias)})`;
+}
+
+export function buildCteQuoteHiddenSql(alias = 'q'): string {
+  return `EXISTS (SELECT 1 FROM _vis_hidden_quotes _vhq WHERE _vhq.id = ${alias}.id)`;
+}
+
+export function buildCteQuoteVisibleSql(alias = 'q'): string {
+  return `(NOT ${buildCteQuoteHiddenSql(alias)})`;
+}
+
+export function buildCteDocumentHiddenSql(alias = 'd'): string {
+  return `EXISTS (SELECT 1 FROM _vis_hidden_documents _vhd WHERE _vhd.id = ${alias}.id)`;
+}
+
+export function buildCteDocumentVisibleSql(alias = 'd'): string {
+  return `(NOT ${buildCteDocumentHiddenSql(alias)})`;
+}
+
+export function buildCteKeyDateHiddenSql(alias = 'kd'): string {
+  return `EXISTS (SELECT 1 FROM _vis_hidden_key_dates _vhkd WHERE _vhkd.id = ${alias}.id)`;
+}
+
+export function buildCteTaskHiddenSql(alias = 't'): string {
+  return `EXISTS (SELECT 1 FROM _vis_hidden_tasks _vht WHERE _vht.id = ${alias}.id)`;
+}
+
+export function buildCteTaskVisibleSql(alias = 't'): string {
+  return `(NOT ${buildCteTaskHiddenSql(alias)})`;
+}
+
+export function buildCteRegisterRecordHiddenSql(alias = 'r'): string {
+  return `EXISTS (SELECT 1 FROM _vis_hidden_register_records _vhr WHERE _vhr.id = ${alias}.id)`;
+}
+
+export function buildCteRegisterRecordVisibleSql(alias = 'r'): string {
+  return `(NOT ${buildCteRegisterRecordHiddenSql(alias)})`;
+}

@@ -32,8 +32,8 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 import {
-  buildDocumentBarrierVisibleSql,
-  buildDocumentVisibleSql,
+  buildCteDocumentVisibleSql,
+  buildVisibilityCtePrefix,
 } from './visibilitySql';
 
 export interface DocumentBarrierReadOptions {
@@ -738,19 +738,26 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = [documentId, ctx.tenantId];
+      let ctePrefix = '';
       let visSql = '';
       if (!includeRestricted) {
         params.push(viewerId);
         const vIdx = params.length;
-        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+        const hasRestrictedBool = typeof options?.hasRestrictedMatterAccess === 'boolean';
+        if (hasRestrictedBool) {
           params.push(options.hasRestrictedMatterAccess);
-          visSql = ` AND ${buildDocumentVisibleSql('d', vIdx, params.length)}`;
-        } else {
-          visSql = ` AND ${buildDocumentBarrierVisibleSql('d', vIdx)}`;
         }
+        ctePrefix = buildVisibilityCtePrefix({
+          scope: 'document',
+          tenantParamIndex: 2,
+          viewerParamIndex: vIdx,
+          hasRestrictedAccessExpr: hasRestrictedBool ? params.length : 'FALSE',
+          includeStaffMatterCheck: hasRestrictedBool,
+        });
+        visSql = ` AND ${buildCteDocumentVisibleSql('d')}`;
       }
       const res = await tx.query<DbDocumentRow>(
-        `SELECT d.* FROM documents d WHERE d.id = $1 AND d.tenant_id = $2${visSql}`,
+        `${ctePrefix}SELECT d.* FROM documents d WHERE d.id = $1 AND d.tenant_id = $2${visSql}`,
         params,
       );
       const row = res.rows[0];
@@ -769,21 +776,28 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const clauses = ['d.tenant_id = $1'];
       const params: unknown[] = [ctx.tenantId];
+      let ctePrefix = '';
       if (!options?.includeDeleted) {
         clauses.push('d.is_deleted = FALSE');
       }
       if (!includeRestricted) {
         params.push(viewerId);
         const vIdx = params.length;
-        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+        const hasRestrictedBool = typeof options?.hasRestrictedMatterAccess === 'boolean';
+        if (hasRestrictedBool) {
           params.push(options.hasRestrictedMatterAccess);
-          clauses.push(buildDocumentVisibleSql('d', vIdx, params.length));
-        } else {
-          clauses.push(buildDocumentBarrierVisibleSql('d', vIdx));
         }
+        ctePrefix = buildVisibilityCtePrefix({
+          scope: 'document',
+          tenantParamIndex: 1,
+          viewerParamIndex: vIdx,
+          hasRestrictedAccessExpr: hasRestrictedBool ? params.length : 'FALSE',
+          includeStaffMatterCheck: hasRestrictedBool,
+        });
+        clauses.push(buildCteDocumentVisibleSql('d'));
       }
       const res = await tx.query<DbDocumentRow>(
-        `SELECT d.* FROM documents d WHERE ${clauses.join(' AND ')} ORDER BY d.generated_at DESC`,
+        `${ctePrefix}SELECT d.* FROM documents d WHERE ${clauses.join(' AND ')} ORDER BY d.generated_at DESC`,
         params,
       );
       return res.rows.map((r) => {
@@ -864,19 +878,26 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = [ctx.tenantId, cleanIds];
+      let ctePrefix = '';
       let visSql = '';
       if (!includeRestricted) {
         params.push(viewerId);
         const vIdx = params.length;
-        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+        const hasRestrictedBool = typeof options?.hasRestrictedMatterAccess === 'boolean';
+        if (hasRestrictedBool) {
           params.push(options.hasRestrictedMatterAccess);
-          visSql = ` AND ${buildDocumentVisibleSql('d', vIdx, params.length)}`;
-        } else {
-          visSql = ` AND ${buildDocumentBarrierVisibleSql('d', vIdx)}`;
         }
+        ctePrefix = buildVisibilityCtePrefix({
+          scope: 'document',
+          tenantParamIndex: 1,
+          viewerParamIndex: vIdx,
+          hasRestrictedAccessExpr: hasRestrictedBool ? params.length : 'FALSE',
+          includeStaffMatterCheck: hasRestrictedBool,
+        });
+        visSql = ` AND ${buildCteDocumentVisibleSql('d')}`;
       }
       const res = await tx.query<DbDocumentRow>(
-        `SELECT d.* FROM documents d
+        `${ctePrefix}SELECT d.* FROM documents d
           WHERE d.tenant_id = $1
             AND d.id = ANY($2::text[])${visSql}
           ORDER BY d.generated_at DESC, d.id ASC`,
@@ -986,16 +1007,23 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
     return this.withTenantReadTransaction(ctx, async (tx) => {
       const params: unknown[] = [ctx.tenantId, entityType, entityId];
+      let ctePrefix = '';
       let visSql = '';
       if (!includeRestricted) {
         params.push(viewerId);
         const vIdx = params.length;
-        if (typeof options?.hasRestrictedMatterAccess === 'boolean') {
+        const hasRestrictedBool = typeof options?.hasRestrictedMatterAccess === 'boolean';
+        if (hasRestrictedBool) {
           params.push(options.hasRestrictedMatterAccess);
-          visSql = ` AND ${buildDocumentVisibleSql('d', vIdx, params.length)}`;
-        } else {
-          visSql = ` AND ${buildDocumentBarrierVisibleSql('d', vIdx)}`;
         }
+        ctePrefix = buildVisibilityCtePrefix({
+          scope: 'document',
+          tenantParamIndex: 1,
+          viewerParamIndex: vIdx,
+          hasRestrictedAccessExpr: hasRestrictedBool ? params.length : 'FALSE',
+          includeStaffMatterCheck: hasRestrictedBool,
+        });
+        visSql = ` AND ${buildCteDocumentVisibleSql('d')}`;
       }
       const matchSql =
         entityType === 'matter'
@@ -1004,7 +1032,7 @@ export class TenantDocumentRepository extends TenantScopedRepository {
             ? `(d.primary_enquiry_id = $3 OR (l.entity_type = $2 AND l.entity_id = $3))`
             : `(d.primary_client_id = $3 OR d.recipient_party_id = $3 OR (l.entity_type = $2 AND l.entity_id = $3))`;
       const res = await tx.query<DbDocumentRow>(
-        `SELECT DISTINCT d.*
+        `${ctePrefix}SELECT DISTINCT d.*
            FROM documents d
            LEFT JOIN document_links l
              ON l.document_id = d.id AND l.tenant_id = d.tenant_id
@@ -1058,11 +1086,17 @@ export class TenantDocumentRepository extends TenantScopedRepository {
         cleanViewerId,
         Boolean(options.hasRestrictedMatterAccess),
       ];
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'document',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
       const clauses = [
         'd.tenant_id = $1',
         'd.is_deleted = FALSE',
         'd.deleted_at IS NULL',
-        buildDocumentVisibleSql('d', 2, 3),
+        buildCteDocumentVisibleSql('d'),
       ];
       if (options.entityType && cleanEntityId) {
         params.push(options.entityType, cleanEntityId);
@@ -1102,13 +1136,13 @@ export class TenantDocumentRepository extends TenantScopedRepository {
 
       const whereSql = clauses.join(' AND ');
       const countRes = await tx.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM documents d WHERE ${whereSql}`,
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt FROM documents d WHERE ${whereSql}`,
         params,
       );
       const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
       const pageParams = [...params, limit, offset];
       const rowsRes = await tx.query<DbDocumentRow>(
-        `SELECT d.*
+        `${ctePrefix}SELECT d.*
            FROM documents d
           WHERE ${whereSql}
           ORDER BY d.generated_at DESC, d.id ASC
