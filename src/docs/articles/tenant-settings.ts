@@ -6,7 +6,7 @@ export const tenantSettingsArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'Per-tenant configuration settings in base.json and environment overlays, their defaults, runtime enforcement, and reserved status.',
-  updated: '2026-11-27',
+  updated: '2026-12-02',
   body: `
 Every tenant deployment is configured through \`config/base.json\` and optional per-environment overlays (\`config/environments/dev.json\`, \`test.json\`, \`training.json\`, \`demo.json\`, \`live.json\`). Settings are validated at startup against \`core/schemas/tenant-config.schema.json\` and the core Zod configuration engine.
 
@@ -67,14 +67,14 @@ Per-tenant Practice Management System (PMS) extract datasets and PMS links are s
 | Setting | Default | Status | Notes |
 |---|---|---|---|
 | \`integrations.aiProviderChoice\` | \`"disabled"\` | Active | \`"anthropic"\`, \`"azure_openai_uk"\`, or \`"disabled"\` (ADR-0031) |
-| \`integrations.email.provider\` | \`"disabled"\` | Active | Outbound transactional email provider: \`"disabled"\` (default safe hold — queues messages in \`pending\` status so MFA-verified administrators can review them in **Administration → Email Outbox** without sending external mail), \`"dev_catcher"\` (non-live SMTP catcher), \`"graph"\` (Microsoft Graph app-only certificate), or \`"acs"\` (fail-closed placeholder returning \`EMAIL_PROVIDER_NOT_IMPLEMENTED\` until Stage 1) |
+| \`integrations.email.provider\` | \`"disabled"\` | Active | Outbound transactional email provider: \`"disabled"\` (default safe hold — queues messages in \`pending\` status so MFA-verified administrators can review them in **Administration → Email Outbox** without sending external mail), \`"dev_catcher"\` (non-live SMTP catcher), \`"graph"\` (Microsoft Graph app-only certificate), or \`"acs"\` (fail-closed placeholder returning \`EMAIL_PROVIDER_NOT_IMPLEMENTED\`; deferred to a later stage) |
 | \`integrations.email.senderAddress\` | Optional | Active | Shared mailbox From address (and target Graph \`/users/{mailbox}/sendMail\` mailbox) |
 | \`integrations.email.replyTo\` | Optional | Active | Optional Reply-To mailbox address set on outbound messages |
 | \`integrations.email.outboxContentRetentionDays\` | \`30\` | Active | Days after terminal send/drop/failure before outbox message subjects, bodies, attachments, and recipient addresses are scrubbed |
 | \`integrations.email.recipientAllowList\` | \`[]\` | Active | Non-live recipient domain suffixes and permitted synthetic addresses; empty allow-list fails closed outside \`live\` |
 | \`integrations.email.recipientAllowListVaultRef\` | Optional | Active | Tenant Key Vault secret ref (\`kv://...\`) storing non-live permitted tester emails without committing PII to git |
 | \`integrations.email.graph.*\` | Optional | Active | Microsoft Graph certificate settings (\`tenantId\`, \`clientId\`, \`certificateVaultRef\`, 40-hex SHA-1 \`certificateThumbprint\`) |
-| \`integrations.email.acs.connectionVaultRef\` | Optional | Active | Tenant Key Vault secret ref reserved for the Stage 1 Azure Communication Services adapter |
+| \`integrations.email.acs.connectionVaultRef\` | Optional | Active | Tenant Key Vault secret ref reserved for a future Azure Communication Services adapter (deferred beyond Stage 1) |
 | \`integrations.email.devCatcher.*\` | Optional | Active | Local SMTP catcher settings (\`host\`, \`port\`, \`secure\`) for \`dev\` and \`test\` environments (forbidden in \`live\`) |
 | \`integrations.teams.provider\` | \`"disabled"\` | Active | Microsoft Teams Activity Feed delivery provider: \`"disabled"\` (default safe no-op), \`"dev_catcher"\` (non-live HTTP catcher, forbidden in \`live\`), or \`"graph"\` (Microsoft Graph app-only \`TeamsActivity.Send\`) |
 | \`integrations.teams.teamsAppId\` | Optional | Active | Entra / Teams manifest application ID used for Teams entity deep-link \`webUrl\` generation |

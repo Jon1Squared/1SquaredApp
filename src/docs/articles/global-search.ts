@@ -6,7 +6,7 @@ export const globalSearchArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'How global search queries PostgreSQL full-text and trigram indexes across nine record types whilst enforcing permissions and restricted-matter rules before ranking or counting.',
-  updated: '2026-11-23',
+  updated: '2026-12-02',
   body: `
 The global search bar on **Home** and in the top navigation bar runs live searches directly on the server as you type. The full searchable directory is never loaded into the browser when you open a page.
 
@@ -35,7 +35,7 @@ Migration \`0018_tenant_search_indexes_expand\` enables full-text and trigram se
 
 All access control executes on the server **before** ranking, counting or pagination—so restricted or unpermitted records never contribute to either search hits or facet totals (and two-tenant isolation tests verify that exact cross-tenant record ID and reference queries return zero hits across tenants, \`R587\`):
 
-- **Staff matters & ethical walls**: Matters with \`isStaffMatter\`, \`hasEthicalWall\`, or a non-empty allowlist (\`restrictedAccessUserIdsFallback\`) are visible only to users holding \`matter:restricted:access\`, named partners/supervisors/fee earners/team members, or explicit allowlist members. Linked enquiries, quotes, tasks, documents (across both document links and primary matter links), key dates, and register records inherit the same restriction.
+- **Staff matters & information barriers**: Staff matters without an active information barrier are visible to users holding \`matter:restricted:access\`, named matter partners/supervisors/fee earners/team members, and listed allow-list members. Records protected by an active **information barrier** (whether covering a matter, person, organisation, or generated document) are visible strictly to people on that barrier’s allow-list who are not on its deny-list, even if they hold \`matter:restricted:access\`; client barriers cascade to hide that client’s matters, enquiries, quotes, client due diligence records, and linked documents from excluded users.
 - **Role permissions**:
   - \`document:view\` is required for documents.
   - \`quote:view\` is required for quotes (and quote amounts in subtitles are hidden unless the user also holds \`finance:view\` or \`finance:view_matter\`).

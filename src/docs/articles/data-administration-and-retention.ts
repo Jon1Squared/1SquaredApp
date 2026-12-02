@@ -6,7 +6,7 @@ export const dataAdministrationAndRetentionArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'How non-live demo data reset and clean-deployment clear operations are protected by admin-only MFA permissions and audited, and how scheduled and manual unconverted enquiry retention anonymisation is enforced.',
-  updated: '2026-11-21',
+  updated: '2026-12-02',
   body: `
 1Squared separates destructive environment data administration from routine firm configuration and enforces strict retention eligibility rules before personal data on closed enquiries can be anonymised.
 
@@ -43,7 +43,7 @@ All administrative configuration mutations in the \`/admin\` console require mul
 
 - **Append-only (and pre-outbox historical rows, \`R616\`)**: Audit entries are stored in the tenant's own database. The application role may only insert and read them; any attempt to edit or delete an entry is refused by the database. New enquiry emails write only \`email-queued\` outbox references with zero addresses or bodies (\`email_outbox\` payloads are scrubbed automatically after \`outboxContentRetentionDays\`); any historical pre-outbox \`email-sent\` audit rows remain subject to the append-only database audit retention model and cannot be retro-mutated by the application role.
 - **Written with the change it describes**: An audit entry is saved in the same transaction as the change it records (for example key-date and Document Generation changes). If either fails, neither is saved.
-- **Scoped views**: The **Firm audit log** section in **Admin** requires \`admin:access\` with verified MFA (\`MFA_REQUIRED\` if MFA is unverified) and shows up to 250 visible entries per page in reverse sequence order, with a **Next** cursor link (\`?auditBeforeSeq=…\`) to page through older entries. Entries about restricted staff matters and sensitive or payroll HR records are filtered out before filling each page for viewers without access.
+- **Scoped views**: The **Firm audit log** section in **Admin** requires \`admin:access\` with verified MFA (\`MFA_REQUIRED\` if MFA is unverified) and shows up to 250 visible entries per page in reverse sequence order, with a **Next** cursor link (\`?auditBeforeSeq=…\`) to page through older entries. Entries about restricted staff matters, active information barriers, barrier-protected matters, clients or documents, and sensitive or payroll HR records are filtered out before filling each page for viewers without access (including System Administrators for barrier-protected records).
 - **Demo reset**: Loading the demo dataset reloads the audit log from the demo data, so audit reference numbers (\`AU-…\`) start again from the demo sequence.
 
 ## Matter closure retention and destruction due dates
