@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   captureStallDiagnosticSnapshot,
+  clearNestedConnectionAcquisitions,
   fingerprintSql,
   getGlobalTenantPostgresPoolManager,
   getNestedConnectionAcquisitions,
+  getNestedConnectionOverflowCount,
+  isNestedTxDiagnosticsEnabled,
+  isStallDiagnosticsEnabled,
+  MAX_NESTED_CONNECTION_EVENTS,
+  recordNestedConnectionAcquisition,
   setGlobalTenantPostgresPoolManagerForTesting,
   TenantAuditRepository,
   TenantChasingRepository,
@@ -58,6 +64,71 @@ async function withNestedDiagFlag<T>(
 }
 
 describe('B37: Connection starvation and stall diagnostics', () => {
+  it('R946: caps recorded nested connection events at MAX_NESTED_CONNECTION_EVENTS and counts overflow', () => {
+    clearNestedConnectionAcquisitions();
+    try {
+      const total = MAX_NESTED_CONNECTION_EVENTS + 5;
+      for (let i = 0; i < total; i += 1) {
+        recordNestedConnectionAcquisition({
+          timestamp: '2026-12-02T12:00:00.000Z',
+          tenantId: 'not-a-law-firm',
+          repositoryClass: 'OverflowProbeRepository',
+          repositoryMethod: 'probe',
+          reason: 'autonomous',
+          outerReadOnly: false,
+          innerReadOnly: false,
+          testFile: 'core/tests/b37-diagnostics.test.ts',
+          testName: 'R946 overflow test',
+          stack: [],
+        });
+      }
+      expect(getNestedConnectionAcquisitions()).toHaveLength(
+        MAX_NESTED_CONNECTION_EVENTS,
+      );
+      expect(getNestedConnectionOverflowCount()).toBe(5);
+    } finally {
+      clearNestedConnectionAcquisitions();
+    }
+    expect(getNestedConnectionAcquisitions()).toHaveLength(0);
+    expect(getNestedConnectionOverflowCount()).toBe(0);
+  });
+
+  it('R946: disables nested-tx and stall diagnostics outside test environments even when flags are set', () => {
+    const env = process.env as Record<string, string | undefined>;
+    const prevNodeEnv = env.NODE_ENV;
+    const prevVitest = env.VITEST;
+    const prevNested = env.PLATFORM_DIAG_NESTED_TX;
+    const prevStalls = env.PLATFORM_DIAG_STALLS;
+    try {
+      env.PLATFORM_DIAG_NESTED_TX = '1';
+      env.PLATFORM_DIAG_STALLS = '1';
+
+      env.NODE_ENV = 'production';
+      delete env.VITEST;
+      expect(isNestedTxDiagnosticsEnabled()).toBe(false);
+      expect(isStallDiagnosticsEnabled()).toBe(false);
+
+      env.NODE_ENV = 'test';
+      delete env.VITEST;
+      expect(isNestedTxDiagnosticsEnabled()).toBe(true);
+      expect(isStallDiagnosticsEnabled()).toBe(true);
+
+      env.NODE_ENV = 'production';
+      env.VITEST = 'true';
+      expect(isNestedTxDiagnosticsEnabled()).toBe(true);
+      expect(isStallDiagnosticsEnabled()).toBe(true);
+    } finally {
+      if (prevNodeEnv === undefined) delete env.NODE_ENV;
+      else env.NODE_ENV = prevNodeEnv;
+      if (prevVitest === undefined) delete env.VITEST;
+      else env.VITEST = prevVitest;
+      if (prevNested === undefined) delete env.PLATFORM_DIAG_NESTED_TX;
+      else env.PLATFORM_DIAG_NESTED_TX = prevNested;
+      if (prevStalls === undefined) delete env.PLATFORM_DIAG_STALLS;
+      else env.PLATFORM_DIAG_STALLS = prevStalls;
+    }
+  });
+
   it('stays off by default when PLATFORM_DIAG_NESTED_TX is unset', async () => {
     const ctx = testDataResetContext();
     const probeRepo = new DiagnosticProbeRepository();
@@ -163,23 +234,118 @@ describe('B37: Connection starvation and stall diagnostics', () => {
     }
   });
 
-  it('fingerprints SQL by stripping literals and capping length at 80 chars', () => {
+  it('R948: scrubs string, E-escape, unterminated, dollar-quoted, UUID, hex, and exponent numeric literals below the 80-char cap', () => {
+    const cases: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+      [
+        "SELECT col1 FROM t WHERE a = 'secret' AND b = $1",
+        'SELECT col1 FROM t WHERE a = ? AND b = $1',
+        ['secret'],
+      ],
+      [
+        "SELECT v2 FROM t WHERE a = E'it\\'s secret' AND b = 1",
+        'SELECT v2 FROM t WHERE a = ? AND b = ?',
+        ['secret'],
+      ],
+      [
+        "SELECT * FROM t WHERE a = E'trail \\\\' AND b = 2",
+        'SELECT * FROM t WHERE a = ? AND b = ?',
+        ['trail'],
+      ],
+      [
+        "SELECT * FROM t WHERE a = 'unterminated secret",
+        'SELECT * FROM t WHERE a = ?',
+        ['unterminated secret'],
+      ],
+      [
+        "SELECT * FROM t WHERE a = E'unterminated \\' secret",
+        'SELECT * FROM t WHERE a = ?',
+        ['unterminated', 'secret'],
+      ],
+      [
+        'SELECT * FROM t WHERE a = $tag$Secret Body$tag$',
+        'SELECT * FROM t WHERE a = ?',
+        ['Secret Body'],
+      ],
+      [
+        'SELECT * FROM t WHERE a = $tag$Truncated secret',
+        'SELECT * FROM t WHERE a = ?',
+        ['Truncated secret'],
+      ],
+      [
+        'SELECT * FROM t WHERE x = 1e5 AND y = 1.5E-3 AND z = 123.45',
+        'SELECT * FROM t WHERE x = ? AND y = ? AND z = ?',
+        ['1e5', '1.5E-3', '123.45'],
+      ],
+      [
+        'SELECT u FROM t WHERE h = 0xdead AND u = 123e4567-e89b-12d3-a456-426614174000',
+        'SELECT u FROM t WHERE h = ? AND u = ?',
+        ['0xdead', '123e4567'],
+      ],
+    ];
+
+    for (const [sql, expected, forbiddenFragments] of cases) {
+      expect(sql.length).toBeLessThan(80);
+      const fp = fingerprintSql(sql);
+      expect(fp.length).toBeLessThan(80);
+      expect(fp).toBe(expected);
+      for (const fragment of forbiddenFragments) {
+        expect(fp).not.toContain(fragment);
+      }
+    }
+  });
+
+  it('R948: caps scrubbed SQL fingerprints at 80 characters', () => {
     const sampleSql = `
-      SELECT id, title FROM public.matters
+      SELECT id, title, description, created_at, updated_at, owner_id, status_id
+      FROM public.matters
       WHERE tenant_id = 'not-a-law-firm'
         AND id = '123e4567-e89b-12d3-a456-426614174000'
-        AND seq > 42
         AND body = $tag$Secret Client Note Here$tag$
         AND amount = 123.45
     `;
     const fp = fingerprintSql(sampleSql);
-    expect(fp.length).toBeLessThanOrEqual(80);
+    expect(fp.length).toBe(80);
     expect(fp).not.toContain('not-a-law-firm');
     expect(fp).not.toContain('123e4567');
-    expect(fp).not.toContain('42');
     expect(fp).not.toContain('Secret Client Note Here');
     expect(fp).not.toContain('123.45');
-    expect(fp).toContain('WHERE tenant_id = ?');
+    expect(fp).toContain('SELECT id, title');
+  });
+
+  it('R947: skips Postgres and PgBouncer snapshots without attempting a connection when admin password is unset', async () => {
+    const env = process.env as Record<string, string | undefined>;
+    const prevPassword = env.PLATFORM_POSTGRES_ADMIN_PASSWORD;
+    const prevHost = env.PLATFORM_POSTGRES_MIGRATE_HOST;
+    const prevPort = env.PLATFORM_POSTGRES_PORT;
+    const prevMigratePort = env.PLATFORM_POSTGRES_MIGRATE_PORT;
+    try {
+      delete env.PLATFORM_POSTGRES_ADMIN_PASSWORD;
+      // Non-routable RFC 5737 IP so any attempted connection would fail/time out with pgError
+      env.PLATFORM_POSTGRES_MIGRATE_HOST = '192.0.2.1';
+      env.PLATFORM_POSTGRES_MIGRATE_PORT = '5432';
+      env.PLATFORM_POSTGRES_PORT = '6432';
+
+      const snap = await captureStallDiagnosticSnapshot({
+        file: 'core/tests/b37-diagnostics.test.ts',
+        testName: 'r947-missing-credentials',
+        elapsedMs: 10_005,
+      });
+      expect(snap.postgresSnapshot).toBe('skipped (no admin credentials)');
+      expect(snap.pgError).toBeUndefined();
+      expect(snap.pgBouncerError).toBeUndefined();
+      expect(snap.pgActivity).toEqual([]);
+      expect(snap.pgLockPairs).toEqual([]);
+      expect(snap.pgBouncerPools).toEqual([]);
+    } finally {
+      if (prevPassword === undefined) delete env.PLATFORM_POSTGRES_ADMIN_PASSWORD;
+      else env.PLATFORM_POSTGRES_ADMIN_PASSWORD = prevPassword;
+      if (prevHost === undefined) delete env.PLATFORM_POSTGRES_MIGRATE_HOST;
+      else env.PLATFORM_POSTGRES_MIGRATE_HOST = prevHost;
+      if (prevPort === undefined) delete env.PLATFORM_POSTGRES_PORT;
+      else env.PLATFORM_POSTGRES_PORT = prevPort;
+      if (prevMigratePort === undefined) delete env.PLATFORM_POSTGRES_MIGRATE_PORT;
+      else env.PLATFORM_POSTGRES_MIGRATE_PORT = prevMigratePort;
+    }
   });
 
   it('captures pool and fingerprinted Postgres activity snapshots without throwing', async () => {

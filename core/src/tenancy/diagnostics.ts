@@ -105,6 +105,7 @@ export interface StallDiagnosticSnapshot {
   readonly file: string;
   readonly testName: string;
   readonly elapsedMs: number;
+  readonly postgresSnapshot?: string;
   readonly pools: readonly PoolMetricsSnapshot[];
   readonly pgActivity: readonly PgActivityDiagnosticRow[];
   readonly pgLockPairs: readonly PgLockPairDiagnosticRow[];
@@ -117,9 +118,12 @@ export interface PoolMetricsProvider {
   getPoolDiagnosticsSnapshot(): readonly PoolMetricsSnapshot[];
 }
 
+export const MAX_NESTED_CONNECTION_EVENTS = 10_000;
+
 interface DiagnosticsGlobalState {
   currentContext: DiagnosticTestContext | null;
   events: NestedConnectionAcquisitionEvent[];
+  overflowCount: number;
 }
 
 const B37_DIAGNOSTICS_SYMBOL = Symbol.for('platform.core.b37DiagnosticsState');
@@ -130,8 +134,10 @@ function getDiagnosticsState(): DiagnosticsGlobalState {
   const g = globalThis as Record<symbol, unknown>;
   let state = g[B37_DIAGNOSTICS_SYMBOL] as DiagnosticsGlobalState | undefined;
   if (!state) {
-    state = { currentContext: null, events: [] };
+    state = { currentContext: null, events: [], overflowCount: 0 };
     g[B37_DIAGNOSTICS_SYMBOL] = state;
+  } else if (typeof state.overflowCount !== 'number') {
+    state.overflowCount = 0;
   }
   return state;
 }
@@ -148,16 +154,23 @@ function getPoolManagersRegistry(): Set<WeakRef<PoolMetricsProvider>> {
   return registry;
 }
 
-export function isNestedTxDiagnosticsEnabled(): boolean {
+function isTestEnvironment(): boolean {
   return (
     typeof process !== 'undefined' &&
+    (process.env?.NODE_ENV === 'test' || Boolean(process.env?.VITEST))
+  );
+}
+
+export function isNestedTxDiagnosticsEnabled(): boolean {
+  return (
+    isTestEnvironment() &&
     process.env?.PLATFORM_DIAG_NESTED_TX === '1'
   );
 }
 
 export function isStallDiagnosticsEnabled(): boolean {
   return (
-    typeof process !== 'undefined' &&
+    isTestEnvironment() &&
     process.env?.PLATFORM_DIAG_STALLS === '1'
   );
 }
@@ -207,17 +220,27 @@ export function getDiagnosticTestContext(): DiagnosticTestContext | null {
 }
 
 export function clearNestedConnectionAcquisitions(): void {
-  getDiagnosticsState().events = [];
+  const state = getDiagnosticsState();
+  state.events = [];
+  state.overflowCount = 0;
 }
 
 export function getNestedConnectionAcquisitions(): readonly NestedConnectionAcquisitionEvent[] {
   return [...getDiagnosticsState().events];
 }
 
+export function getNestedConnectionOverflowCount(): number {
+  return getDiagnosticsState().overflowCount;
+}
+
 export function recordNestedConnectionAcquisition(
   event: NestedConnectionAcquisitionEvent,
 ): void {
   const state = getDiagnosticsState();
+  if (state.events.length >= MAX_NESTED_CONNECTION_EVENTS) {
+    state.overflowCount += 1;
+    return;
+  }
   state.events.push(event);
 }
 
@@ -281,19 +304,24 @@ export function summariseNestedConnectionAcquisitions(
  * Strips SQL string/dollar/hex/UUID/numeric literals and caps at 80 characters
  * so diagnostic logs never expose row data or literal parameter values.
  */
+const SQL_STRING_LITERAL_RE =
+  /\$([a-zA-Z_][a-zA-Z0-9_]*|)\$[\s\S]*?(?:\$\1\$|$)|(?<![a-zA-Z0-9_$])[eE]'(?:\\[\s\S]|''|[^'\\])*(?:'|\\?$)|'(?:''|[^'])*(?:'|$)/g;
+
 export function fingerprintSql(rawQuery: string | null | undefined): string {
   if (!rawQuery) {
     return '';
   }
   const scrubbed = rawQuery
-    .replace(/\$([a-zA-Z0-9_]*)\$[\s\S]*?\$\1\$/g, '?')
-    .replace(/'(?:''|[^'])*'/g, '?')
+    .replace(SQL_STRING_LITERAL_RE, '?')
     .replace(
       /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g,
       '?',
     )
     .replace(/\b0x[0-9a-fA-F]+\b/g, '?')
-    .replace(/\b\d+(?:\.\d+)?\b/g, '?')
+    .replace(
+      /(?<![a-zA-Z0-9_$])(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)\b/g,
+      '?',
+    )
     .replace(/\s+/g, ' ')
     .trim();
   return scrubbed.slice(0, 80);
@@ -370,34 +398,36 @@ export async function captureStallDiagnosticSnapshot(context: {
   const pgActivity: PgActivityDiagnosticRow[] = [];
   const pgLockPairs: PgLockPairDiagnosticRow[] = [];
   const pgBouncerPools: PgBouncerPoolDiagnosticRow[] = [];
+  let postgresSnapshot: string | undefined;
   let pgError: string | undefined;
   let pgBouncerError: string | undefined;
 
   if (typeof window === 'undefined' && typeof process !== 'undefined') {
-    const pg = await loadPgModule().catch((err: unknown) => {
-      pgError = err instanceof Error ? err.message : 'Failed to load pg module';
-      return null;
-    });
+    const adminUser = process.env.PLATFORM_POSTGRES_ADMIN_USER?.trim() ?? '';
+    const adminPassword = process.env.PLATFORM_POSTGRES_ADMIN_PASSWORD ?? '';
+    if (!adminUser || !adminPassword) {
+      postgresSnapshot = 'skipped (no admin credentials)';
+    } else {
+      const pg = await loadPgModule().catch((err: unknown) => {
+        pgError = err instanceof Error ? err.message : 'Failed to load pg module';
+        return null;
+      });
 
-    if (pg) {
-      const migrateHost =
-        process.env.PLATFORM_POSTGRES_MIGRATE_HOST?.trim() ||
-        process.env.PLATFORM_POSTGRES_HOST?.trim() ||
-        '127.0.0.1';
-      const migratePort = Number(
-        process.env.PLATFORM_POSTGRES_MIGRATE_PORT || 5432,
-      );
-      const runtimeHost =
-        process.env.PLATFORM_POSTGRES_HOST?.trim() || migrateHost;
-      const runtimePort = Number(
-        process.env.PLATFORM_POSTGRES_PORT || migratePort,
-      );
-      const adminUser =
-        process.env.PLATFORM_POSTGRES_ADMIN_USER?.trim() || 'postgres';
-      const adminPassword =
-        process.env.PLATFORM_POSTGRES_ADMIN_PASSWORD ?? 'postgres';
+      if (pg) {
+        const migrateHost =
+          process.env.PLATFORM_POSTGRES_MIGRATE_HOST?.trim() ||
+          process.env.PLATFORM_POSTGRES_HOST?.trim() ||
+          '127.0.0.1';
+        const migratePort = Number(
+          process.env.PLATFORM_POSTGRES_MIGRATE_PORT || 5432,
+        );
+        const runtimeHost =
+          process.env.PLATFORM_POSTGRES_HOST?.trim() || migrateHost;
+        const runtimePort = Number(
+          process.env.PLATFORM_POSTGRES_PORT || migratePort,
+        );
 
-      let pgClient: PgTypes.Client | null = null;
+        let pgClient: PgTypes.Client | null = null;
       try {
         pgClient = new pg.Client({
           host: migrateHost,
@@ -550,11 +580,12 @@ export async function captureStallDiagnosticSnapshot(context: {
               poolMode: String(row.pool_mode ?? ''),
             });
           }
-        } catch (err) {
-          pgBouncerError =
-            err instanceof Error ? err.message : 'PgBouncer snapshot failed';
-        } finally {
-          await pgbClient?.end().catch(() => {});
+          } catch (err) {
+            pgBouncerError =
+              err instanceof Error ? err.message : 'PgBouncer snapshot failed';
+          } finally {
+            await pgbClient?.end().catch(() => {});
+          }
         }
       }
     }
@@ -565,6 +596,7 @@ export async function captureStallDiagnosticSnapshot(context: {
     file: context.file,
     testName: context.testName,
     elapsedMs: context.elapsedMs,
+    ...(postgresSnapshot ? { postgresSnapshot } : {}),
     pools,
     pgActivity,
     pgLockPairs,
