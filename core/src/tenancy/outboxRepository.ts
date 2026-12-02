@@ -645,11 +645,11 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     super({ poolManager: options.poolManager });
     this.auditRepo =
       options.auditRepo ??
-      new TenantAuditRepository({ poolManager: this.poolManager });
+      new TenantAuditRepository({ poolManager: this.explicitPoolManager });
     this.barrierRepo =
       options.barrierRepo ??
       new TenantInformationBarrierRepository({
-        poolManager: this.poolManager,
+        poolManager: this.explicitPoolManager,
         auditRepo: this.auditRepo,
       });
   }

@@ -2,13 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   captureStallDiagnosticSnapshot,
   fingerprintSql,
+  getGlobalTenantPostgresPoolManager,
   getNestedConnectionAcquisitions,
+  setGlobalTenantPostgresPoolManagerForTesting,
   TenantAuditRepository,
+  TenantChasingRepository,
   TenantMatterRepository,
   TenantPostgresPoolManager,
+  TenantRegisterRepository,
   TenantScopedRepository,
   type TenantContext,
 } from '@platform/core';
+import type { Matter } from '@/domain/types';
 import { testDataResetContext } from '@/test/testTenantContexts';
 
 class DiagnosticProbeRepository extends TenantScopedRepository {
@@ -196,5 +201,206 @@ describe('B37: Connection starvation and stall diagnostics', () => {
       }
       expect(Array.isArray(snap.pgLockPairs)).toBe(true);
     });
+  });
+
+  it('R945: child repositories follow a swapped global pool manager with 0 nested acquisitions and atomic rollback', async () => {
+    const ctx = { ...testDataResetContext(), actorId: 'P-000001' };
+
+    // Construct singleton-style repositories BEFORE swapping the global pool manager
+    const matterRepo = new TenantMatterRepository();
+    const chasingRepo = new TenantChasingRepository();
+    const regRepo = new TenantRegisterRepository();
+    const auditRepo = new TenantAuditRepository();
+
+    const baseMatter = (await matterRepo.getMatterById<Matter>(ctx, 'M-000001', {
+      includeRestricted: true,
+    }))!;
+    const tempMatterId = await matterRepo.allocateNextMatterId(ctx);
+    const nowIso = '2026-12-02T12:00:00.000Z';
+    const createdMatter = await matterRepo.putMatter<Matter>(
+      ctx,
+      {
+        ...baseMatter,
+        id: tempMatterId,
+        matterNumber: `B37R945-${tempMatterId}`,
+        title: 'R945 Parent-Child Pool Manager Probe',
+      },
+      { expectedRowVersion: null },
+    );
+
+    const chaseRes = await chasingRepo.withTenantTransaction(ctx, (tx) =>
+      chasingRepo.startOrReplaceChaseInTx(tx, ctx, {
+        entityKind: 'engagement_letter',
+        entityId: tempMatterId,
+        matterId: tempMatterId,
+        recipientEmail: 'client@notalawfirm.example',
+        recipientName: 'R945 Client',
+        sentAt: nowIso,
+        nextActionAt: '2026-12-09T12:00:00.000Z',
+        createdByPersonId: 'P-000001',
+      }),
+    );
+    const chaseId = chaseRes.chase.id;
+
+    const swappedPoolMgr = new TenantPostgresPoolManager({
+      maxConnectionsPerTenant: 2,
+    });
+    const explicitPoolMgr = new TenantPostgresPoolManager({
+      maxConnectionsPerTenant: 2,
+    });
+    await getGlobalTenantPostgresPoolManager().closeAllPools();
+    const previousMgr = setGlobalTenantPostgresPoolManagerForTesting(swappedPoolMgr);
+
+    try {
+      await withNestedDiagFlag(true, async () => {
+        // 1. deleteMatterById exercises matterRepo's internal child `this.auditRepo.appendAuditEntries`
+        const startDeleteIdx = getNestedConnectionAcquisitions().length;
+        await expect(
+          matterRepo.withTenantTransaction(ctx, async () => {
+            const deleted = await matterRepo.deleteMatterById(ctx, tempMatterId);
+            expect(deleted).toBe(true);
+            throw new Error('R945_FORCE_ROLLBACK_DELETE');
+          }),
+        ).rejects.toThrow('R945_FORCE_ROLLBACK_DELETE');
+        expect(getNestedConnectionAcquisitions().slice(startDeleteIdx)).toEqual([]);
+
+        const matterStillExists = await matterRepo.getMatterById<Matter>(
+          ctx,
+          tempMatterId,
+          { includeRestricted: true },
+        );
+        expect(matterStillExists?.title).toBe('R945 Parent-Child Pool Manager Probe');
+        const chaseAuditsAfterRollback = await auditRepo.listAuditEntriesForRecord(
+          ctx,
+          'communication_chase',
+          chaseId,
+        );
+        expect(chaseAuditsAfterRollback).toEqual([]);
+
+        // 2. Matter write + child Register write + Audit write inside parent matter transaction
+        const tempRegId = await regRepo.allocateNextRecordId(ctx, {
+          idPrefix: 'REG',
+          padDigits: 6,
+        });
+        const startWriteIdx = getNestedConnectionAcquisitions().length;
+        await expect(
+          matterRepo.withTenantTransaction(ctx, async () => {
+            await matterRepo.putMatter(
+              ctx,
+              {
+                ...createdMatter,
+                title: 'R945 Rolled Back Title',
+              },
+              { expectedRowVersion: createdMatter.rowVersion ?? 1 },
+            );
+            await regRepo.createRegisterRecord(
+              ctx,
+              {
+                id: tempRegId,
+                registerTypeKey: 'undertaking',
+                reference: `R-${tempRegId}`,
+                title: 'R945 Rolled Back Register',
+                status: 'recorded',
+                matterId: tempMatterId,
+                fieldValues: {},
+                createdById: 'P-000001',
+              },
+              {
+                auditEntries: [
+                  {
+                    recordType: 'matter',
+                    recordId: tempMatterId,
+                    action: 'update',
+                    field: 'R945 rollback audit check',
+                    oldValue: 'before',
+                    newValue: 'after',
+                    byId: 'P-000001',
+                    at: nowIso,
+                  },
+                ],
+              },
+            );
+            throw new Error('R945_FORCE_ROLLBACK_WRITE');
+          }),
+        ).rejects.toThrow('R945_FORCE_ROLLBACK_WRITE');
+        expect(getNestedConnectionAcquisitions().slice(startWriteIdx)).toEqual([]);
+
+        const matterAfterWriteRollback = await matterRepo.getMatterById<Matter>(
+          ctx,
+          tempMatterId,
+          { includeRestricted: true },
+        );
+        expect(matterAfterWriteRollback?.title).toBe(
+          'R945 Parent-Child Pool Manager Probe',
+        );
+        expect(
+          await regRepo.getRegisterRecordById(ctx, tempRegId, {
+            includeRestricted: true,
+          }),
+        ).toBeNull();
+        const matterAudits = await auditRepo.listAuditEntriesForRecord(
+          ctx,
+          'matter',
+          tempMatterId,
+        );
+        expect(
+          matterAudits.some((a) => a.field === 'R945 rollback audit check'),
+        ).toBe(false);
+
+        // 3. Explicit pool manager passed to parent propagates to child auditRepo even after global swap
+        const explicitRegRepo = new TenantRegisterRepository({
+          poolManager: explicitPoolMgr,
+        });
+        const explicitRegId = await explicitRegRepo.allocateNextRecordId(ctx, {
+          idPrefix: 'REG',
+          padDigits: 6,
+        });
+        const startExplicitIdx = getNestedConnectionAcquisitions().length;
+        await expect(
+          explicitRegRepo.withTenantTransaction(ctx, async () => {
+            await explicitRegRepo.createRegisterRecord(
+              ctx,
+              {
+                id: explicitRegId,
+                registerTypeKey: 'undertaking',
+                reference: `R-${explicitRegId}`,
+                title: 'R945 Explicit Pool Probe',
+                status: 'recorded',
+                matterId: tempMatterId,
+                fieldValues: {},
+                createdById: 'P-000001',
+              },
+              {
+                auditEntries: [
+                  {
+                    recordType: 'matter',
+                    recordId: tempMatterId,
+                    action: 'update',
+                    field: 'R945 explicit rollback audit',
+                    oldValue: 'x',
+                    newValue: 'y',
+                    byId: 'P-000001',
+                    at: nowIso,
+                  },
+                ],
+              },
+            );
+            throw new Error('R945_EXPLICIT_ROLLBACK');
+          }),
+        ).rejects.toThrow('R945_EXPLICIT_ROLLBACK');
+        expect(getNestedConnectionAcquisitions().slice(startExplicitIdx)).toEqual([]);
+      });
+    } finally {
+      await swappedPoolMgr.closeAllPools();
+      await explicitPoolMgr.closeAllPools();
+      setGlobalTenantPostgresPoolManagerForTesting(previousMgr ?? null);
+      await chasingRepo.withTenantTransaction(ctx, async (tx) => {
+        await tx.query(
+          `DELETE FROM public.communication_chases WHERE tenant_id = $1 AND id = $2`,
+          [ctx.tenantId, chaseId],
+        );
+      });
+      await matterRepo.deleteMatterById(ctx, tempMatterId);
+    }
   });
 });

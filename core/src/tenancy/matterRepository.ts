@@ -859,7 +859,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
     super({ poolManager: options.poolManager });
     this.auditRepo =
       options.auditRepo ??
-      new TenantAuditRepository({ poolManager: this.poolManager });
+      new TenantAuditRepository({ poolManager: this.explicitPoolManager });
   }
 
   // ============================================================================
