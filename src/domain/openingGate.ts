@@ -159,6 +159,10 @@ export interface MatterOpeningGateView {
   readonly highRiskRecord: OpeningGateHighRiskRecordView | null;
   readonly canOverridePermission: boolean;
   readonly canEditMatter: boolean;
+  readonly missingRequiredKeyDateTypes?: readonly {
+    readonly id: string;
+    readonly label: string;
+  }[];
 }
 
 export const OPENING_GATE_PRECONDITION_LABELS: Record<
@@ -538,6 +542,30 @@ export const OPENING_GATE_INCONSISTENT_CODE = 'OPENING_GATE_INCONSISTENT' as con
 
 export const OPENING_GATE_INCONSISTENT_USER_MESSAGE =
   "This matter can't be opened yet. Refresh the page and check the opening checklist.";
+
+export const OPENING_GATE_KEY_DATES_ROLLBACK_CODE =
+  'OPENING_GATE_KEY_DATES_BLOCKED' as const;
+
+export function createOpeningGateKeyDatesRollbackError(
+  message: string,
+): Error & { code: typeof OPENING_GATE_KEY_DATES_ROLLBACK_CODE } {
+  const err = new Error(message) as Error & {
+    code: typeof OPENING_GATE_KEY_DATES_ROLLBACK_CODE;
+  };
+  err.code = OPENING_GATE_KEY_DATES_ROLLBACK_CODE;
+  return err;
+}
+
+export function formatMissingRequiredKeyDatesMessage(
+  missingLabels: readonly string[],
+  options?: { readonly isNewMatter?: boolean },
+): string {
+  const labelText = missingLabels.join(', ');
+  if (options?.isNewMatter) {
+    return `This matter can't open until its required key dates are added or marked not applicable (${labelText}).`;
+  }
+  return `Matter cannot open until required key date(s) are recorded or marked not applicable: ${labelText}.`;
+}
 
 export function createOpeningGateInconsistentError(): Error & {
   code: typeof OPENING_GATE_INCONSISTENT_CODE;
