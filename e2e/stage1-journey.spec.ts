@@ -1426,4 +1426,168 @@ test.describe.serial('S1-11: Stage 1 full UI journeys', () => {
       await partnerContext.close();
     }
   });
+
+  test('4. R956: Dispute Resolution draft page marks Limitation date not applicable without reload and clears checklist row on submit', async ({
+    browser,
+  }) => {
+    test.setTimeout(180_000);
+    const suffix = `${Date.now().toString(36)}-${Math.floor(Math.random() * 10_000)}`;
+    const matterToken = `r956${crypto.randomBytes(4).toString('hex')}`;
+    const matterTitle = `Dispute Resolution draft N/A ${matterToken} ${suffix}`;
+
+    const feContext = await browser.newContext({
+      storageState: storageStatePathFor('fee_earner'),
+    });
+    const fePage = await feContext.newPage();
+    const feErrors = attachPageErrorCollector(fePage);
+    try {
+      await fePage.goto('/matters/new');
+      await expect(fePage.locator('#nm-description')).toBeVisible({ timeout: 15_000 });
+      await expect(fePage.getByTestId('draft-matter-key-dates-section')).toHaveCount(0);
+
+      // Select Penarth Estates Ltd (O-000001) as client & Alun Davies as instructing contact
+      await fePage.locator('#nm-add-client-btn').click();
+      await expect(fePage.locator('#client-lookup-org')).toBeVisible({ timeout: 10_000 });
+      await fePage.locator('#client-lookup-org').fill('Penarth Estates');
+      const clientCheckbox = fePage.getByLabel('Select Penarth Estates Ltd as client');
+      await expect(clientCheckbox).toBeVisible({ timeout: 15_000 });
+      await clientCheckbox.check();
+      await fePage.getByRole('button', { name: /Add selected as client/i }).click();
+
+      const instSelect = fePage.locator('#nm-instructing');
+      if ((await instSelect.count()) > 0 && !(await instSelect.inputValue())) {
+        const instSearch = fePage.getByRole('searchbox', {
+          name: 'Search instructing contacts',
+        });
+        await instSearch.fill('Alun Davies');
+        await expect(instSelect.locator('option[value="P-000017"]')).toHaveCount(1, {
+          timeout: 15_000,
+        });
+        await instSelect.selectOption('P-000017');
+      }
+
+      await fePage.locator('#nm-description').fill(matterTitle);
+      await fePage.locator('#nm-department').selectOption('work_type.dispute_resolution');
+      await fePage
+        .locator('#nm-worktype')
+        .selectOption('work_type.dispute_resolution_pre_action_correspondence');
+      if (!(await fePage.locator('#nm-partner').inputValue())) {
+        await fePage.locator('#nm-partner').selectOption({ index: 1 });
+      }
+      if (!(await fePage.locator('#nm-fee-earner').inputValue())) {
+        await fePage.locator('#nm-fee-earner').selectOption({ index: 1 });
+      }
+
+      await expect(fePage.getByTestId('draft-missing-key-dates-notice')).toContainText(
+        'Limitation date',
+        { timeout: 10_000 },
+      );
+
+      // Save draft -> KeyDatesPanel appears and allows marking Limitation date Not applicable on the draft page
+      await fePage.getByRole('button', { name: 'Save draft', exact: true }).first().click();
+      await expect(fePage.getByTestId('draft-matter-key-dates-section')).toBeVisible({
+        timeout: 20_000,
+      });
+
+      const naBtn = fePage.getByTestId('mark-kd-na-limitation-btn');
+      await expect(naBtn).toBeVisible({ timeout: 15_000 });
+      await naBtn.click();
+      await fePage
+        .getByTestId('kd-na-reason-input')
+        .fill('Declaratory pre-action claim; statutory limitation date not applicable.');
+      await fePage.getByTestId('kd-na-save-btn').click();
+
+      // Notice and opening-gate banner both disappear reactively without any page reload
+      await expect(fePage.getByTestId('draft-missing-key-dates-notice')).toHaveCount(0, {
+        timeout: 15_000,
+      });
+      await expect(fePage.getByTestId('key-dates-opening-gate-banner')).toHaveCount(0, {
+        timeout: 15_000,
+      });
+
+      // Add opposing party (O-000016), run conflict check, clear matches & submit to Prospective
+      const partiesSection = fePage.locator('section[aria-labelledby="card-2-heading"]');
+      const addPartyBtn = partiesSection.getByRole('button', { name: 'Add party' });
+      if (!(await addPartyBtn.isVisible())) {
+        await fePage.locator('#card-2-heading').click();
+      }
+      const clientCapSelect = partiesSection.locator(
+        'select[aria-label="Client\'s role in this matter"]',
+      );
+      if ((await clientCapSelect.count()) > 0 && !(await clientCapSelect.first().inputValue())) {
+        await clientCapSelect.first().selectOption({ index: 1 });
+      }
+      await addPartyBtn.click();
+      await expect(fePage.locator('#nm-party-relationship')).toBeVisible({ timeout: 10_000 });
+      await fePage.locator('#nm-party-relationship').selectOption('OP');
+      const partyCapSelect = fePage.locator('#nm-party-capacity-select');
+      await expect(partyCapSelect).toBeEnabled({ timeout: 10_000 });
+      await partyCapSelect.selectOption({ index: 1 });
+      await fePage
+        .getByRole('searchbox', { name: 'Search existing organisations' })
+        .fill('Ty Glas Development Limited');
+      const existingOrgSelect = fePage.locator('#nm-party-existing-search');
+      await expect(existingOrgSelect.locator('option[value="O-000016"]')).toHaveCount(1, {
+        timeout: 10_000,
+      });
+      await existingOrgSelect.selectOption('O-000016');
+      await fePage
+        .getByRole('button', { name: /Add Ty Glas Development Limited as party/i })
+        .click();
+
+      const conflictSearchSection = fePage.getByRole('region', {
+        name: '5 · CONFLICT SEARCH',
+      });
+      const conflictMaxBtn = conflictSearchSection.getByRole('button', { name: 'Maximise' });
+      if ((await conflictMaxBtn.count()) > 0 && (await conflictMaxBtn.first().isVisible())) {
+        await conflictMaxBtn.first().click();
+      }
+      await fePage.getByRole('button', { name: 'Run conflict search' }).first().click();
+      await expect(conflictSearchSection).toContainText('Last run', { timeout: 15_000 });
+
+      const sameNoConflictBtns = conflictSearchSection.getByRole('button', {
+        name: 'Same – no conflict',
+      });
+      const matchCount = await sameNoConflictBtns.count();
+      for (let i = 0; i < matchCount; i++) {
+        const btn = sameNoConflictBtns.nth(i);
+        if (await btn.isEnabled()) {
+          await btn.click();
+        }
+      }
+      const noteInputs = conflictSearchSection.locator(
+        'input[placeholder*="Explain why there is no conflict"]',
+      );
+      const noteCount = await noteInputs.count();
+      for (let i = 0; i < noteCount; i++) {
+        await noteInputs.nth(i).fill('Checked prior dispute matter — unrelated claim.');
+      }
+
+      const outcomeSection = fePage.getByRole('region', {
+        name: '6 · OUTCOME AND DECLARATION',
+      });
+      const outcomeMaxBtn = outcomeSection.getByRole('button', { name: 'Maximise' });
+      if ((await outcomeMaxBtn.count()) > 0 && (await outcomeMaxBtn.first().isVisible())) {
+        await outcomeMaxBtn.first().click();
+      }
+      await expect(outcomeSection).toContainText('Cleared by fee earner', { timeout: 15_000 });
+      await fePage.getByLabel(/I confirm the parties listed are complete/).check();
+
+      const submitBtn = fePage.getByRole('button', { name: 'Submit', exact: true });
+      await expect(submitBtn).toBeEnabled({ timeout: 10_000 });
+      await submitBtn.click();
+
+      await expect(fePage.locator('[data-testid="matter-error-summary"]')).toHaveCount(0);
+      await expect(fePage).toHaveURL(/\/matters\/(M-\d+)$/, { timeout: 25_000 });
+
+      // Prospective opening checklist appears with no opening-required-key-dates-row
+      await expect(fePage.getByTestId('matter-opening-gate-panel')).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(fePage.getByTestId('opening-required-key-dates-row')).toHaveCount(0);
+      expect(feErrors).toEqual([]);
+    } finally {
+      await feContext.close();
+    }
+  });
 });
