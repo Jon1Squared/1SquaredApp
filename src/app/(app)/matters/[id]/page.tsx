@@ -63,6 +63,14 @@ export default async function MatterProfilePage({
           aiProviderChoice={shell.aiProviderChoice}
           enableMatterCostsGovernance={shell.enableMatterCostsGovernance}
           tenantId={shell.tenantId}
+          keyDatesConfig={shell.keyDatesConfig}
+          keyDates={data.keyDates}
+          keyDateNotApplicable={data.keyDateNotApplicable}
+          keyDateReminderStates={data.keyDateReminderStates}
+          keyDateCalendarSyncs={data.keyDateCalendarSyncs}
+          userKeyDatePermissions={shell.currentUserKeyDatePermissions}
+          canVerifyByKeyDateId={data.canVerifyByKeyDateId}
+          teams={shell.teams}
         />
       );
     }

@@ -138,6 +138,15 @@ import {
   type ClientPriorMatterSummary,
   type CustomKeyDateEntry,
 } from '@/domain/matterOpeningRecord';
+import { evaluateMatterKeyDateOpeningGate } from '@/domain/keyDates';
+import type {
+  KeyDate,
+  KeyDateCalendarSync,
+  KeyDateNotApplicable,
+  KeyDatePermission,
+  KeyDateReminderState,
+  KeyDatesConfig,
+} from '@/domain/keyDates.types';
 import { formatGbp, quoteWorkTypeSummary } from '@/domain/quotes';
 import type {
   ChoiceList,
@@ -170,6 +179,7 @@ import type {
   Person,
   PersonOrganisationLink,
   Quote,
+  Team,
 } from '@/domain/types';
 import {
   CreateTaskModal,
@@ -180,6 +190,7 @@ import {
   collectUnmappedFormErrors,
   FormServerErrorSummary,
 } from './FormServerErrorSummary';
+import { KeyDatesPanel } from './KeyDatesPanel';
 import { OrganisationFormClient } from './OrganisationFormClient';
 import { PersonFormClient } from './PersonFormClient';
 import { StatusPill } from './SearchBox';
@@ -235,6 +246,14 @@ interface MatterFormClientProps {
   canViewCdd?: boolean;
   tenantId: string;
   initialServerSaveErrors?: Record<string, string>;
+  keyDatesConfig?: KeyDatesConfig;
+  keyDates?: KeyDate[];
+  keyDateNotApplicable?: KeyDateNotApplicable[];
+  keyDateReminderStates?: KeyDateReminderState[];
+  keyDateCalendarSyncs?: KeyDateCalendarSync[];
+  userKeyDatePermissions?: KeyDatePermission[];
+  canVerifyByKeyDateId?: Record<string, { allowed: boolean; reason?: string }>;
+  teams?: Team[];
 }
 
 type OptionalTabKey =
@@ -347,6 +366,14 @@ export function MatterFormClient({
   canViewCdd = false,
   tenantId,
   initialServerSaveErrors = {},
+  keyDatesConfig,
+  keyDates = [],
+  keyDateNotApplicable = [],
+  keyDateReminderStates = [],
+  keyDateCalendarSyncs = [],
+  userKeyDatePermissions = [],
+  canVerifyByKeyDateId = {},
+  teams = [],
 }: MatterFormClientProps) {
   const router = useRouter();
   const { showToast } = useToast();
@@ -4554,9 +4581,63 @@ export function MatterFormClient({
     };
   }
 
+  const [savedDraftMatter, setSavedDraftMatter] = useState<Matter | null>(
+    existing ?? null,
+  );
   const [savedDraftMatterId, setSavedDraftMatterId] = useState<string | null>(
     existing?.id ?? null,
   );
+  const [draftCreatedKeyDates, setDraftCreatedKeyDates] = useState<KeyDate[]>([]);
+  const [draftCreatedNotApplicable, setDraftCreatedNotApplicable] = useState<
+    KeyDateNotApplicable[]
+  >([]);
+  const persistedDraftMatter = savedDraftMatter ?? existing ?? null;
+  const effectiveKeyDates = useMemo(() => {
+    const byId = new Map<string, KeyDate>();
+    for (const kd of keyDates) byId.set(kd.id, kd);
+    for (const kd of draftCreatedKeyDates) byId.set(kd.id, kd);
+    return Array.from(byId.values());
+  }, [keyDates, draftCreatedKeyDates]);
+  const effectiveKeyDateNotApplicable = useMemo(() => {
+    const byKey = new Map<string, KeyDateNotApplicable>();
+    for (const na of keyDateNotApplicable) {
+      byKey.set(`${na.matterId}:${na.keyDateTypeId}`, na);
+    }
+    for (const na of draftCreatedNotApplicable) {
+      byKey.set(`${na.matterId}:${na.keyDateTypeId}`, na);
+    }
+    return Array.from(byKey.values());
+  }, [keyDateNotApplicable, draftCreatedNotApplicable]);
+  const effectiveDraftMatter = useMemo(() => {
+    if (!persistedDraftMatter) return null;
+    return {
+      ...persistedDraftMatter,
+      practiceAreaId: practiceAreaId || persistedDraftMatter.practiceAreaId,
+      workTypeSubcategoryId:
+        workTypeSubcategoryId || persistedDraftMatter.workTypeSubcategoryId,
+    };
+  }, [persistedDraftMatter, practiceAreaId, workTypeSubcategoryId]);
+  const draftKeyDateGate = useMemo(() => {
+    if (!keyDatesConfig?.enabled) return null;
+    const targetMatterTypeId =
+      effectiveDraftMatter?.matterTypeId ||
+      practiceAreaId ||
+      existing?.practiceAreaId ||
+      '';
+    return evaluateMatterKeyDateOpeningGate(
+      keyDatesConfig,
+      targetMatterTypeId,
+      effectiveKeyDates,
+      effectiveKeyDateNotApplicable,
+    );
+  }, [
+    keyDatesConfig,
+    effectiveDraftMatter,
+    practiceAreaId,
+    existing?.practiceAreaId,
+    effectiveKeyDates,
+    effectiveKeyDateNotApplicable,
+  ]);
   const [savedMatterRowVersion, setSavedMatterRowVersion] = useState<number>(
     existing?.rowVersion ?? 1,
   );
@@ -4818,6 +4899,7 @@ export function MatterFormClient({
         return;
       }
       if (res.matter) {
+        setSavedDraftMatter(res.matter);
         setSavedDraftMatterId(res.matter.id);
         if (res.matter.rowVersion != null) {
           setSavedMatterRowVersion(res.matter.rowVersion);
@@ -4933,6 +5015,7 @@ export function MatterFormClient({
         }
         if (draftRes.matter) {
           targetMatterId = draftRes.matter.id;
+          setSavedDraftMatter(draftRes.matter);
           setSavedDraftMatterId(draftRes.matter.id);
           if (draftRes.matter.rowVersion != null) {
             setSavedMatterRowVersion(draftRes.matter.rowVersion);
@@ -5404,6 +5487,7 @@ export function MatterFormClient({
           return;
         }
         if (res.matter) {
+          setSavedDraftMatter(res.matter);
           setSavedDraftMatterId(res.matter.id);
           if (res.matter.rowVersion != null) {
             setSavedMatterRowVersion(res.matter.rowVersion);
@@ -12102,6 +12186,55 @@ export function MatterFormClient({
           </section>
 
           {/* ================================================================
+              REQUIRED KEY DATES (saved draft / pending matter only)
+              ================================================================ */}
+          {effectiveDraftMatter?.id &&
+          keyDatesConfig?.enabled &&
+          userKeyDatePermissions.includes('keydate:view') ? (
+            <section
+              className="new-enquiry-card"
+              data-testid="draft-matter-key-dates-section"
+              aria-label="Required key dates"
+            >
+              <div className="new-enquiry-card__top">
+                <div>
+                  <h2 className="new-enquiry-card__label">
+                    REQUIRED KEY DATES
+                  </h2>
+                  <div
+                    style={{
+                      fontSize: 12.5,
+                      color: 'var(--text-secondary)',
+                      marginTop: 3,
+                    }}
+                  >
+                    Add required dates or mark a type not applicable before opening.
+                  </div>
+                </div>
+              </div>
+              <KeyDatesPanel
+                matter={effectiveDraftMatter}
+                config={keyDatesConfig}
+                keyDates={effectiveKeyDates}
+                notApplicableRecords={effectiveKeyDateNotApplicable}
+                reminderStates={keyDateReminderStates}
+                calendarSyncs={keyDateCalendarSyncs}
+                currentUser={currentUser}
+                userPermissions={userKeyDatePermissions}
+                canVerifyByKeyDateId={canVerifyByKeyDateId}
+                teams={teams}
+                employees={employees}
+                onKeyDateCreated={(createdKd) =>
+                  setDraftCreatedKeyDates((prev) => [...prev, createdKd])
+                }
+                onNotApplicableRecorded={(naRec) =>
+                  setDraftCreatedNotApplicable((prev) => [...prev, naRec])
+                }
+              />
+            </section>
+          ) : null}
+
+          {/* ================================================================
               CARD 6 · MORE DETAILS (optional, collapsed by default)
               ================================================================ */}
           <section
@@ -13024,6 +13157,28 @@ export function MatterFormClient({
                 </div>
               </li>
             </ul>
+            {draftKeyDateGate &&
+            !draftKeyDateGate.canOpen &&
+            draftKeyDateGate.missingKeyDateTypes.length > 0 ? (
+              <div
+                data-testid="draft-missing-key-dates-notice"
+                style={{
+                  marginTop: 10,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                  fontSize: 12,
+                  color: '#92400e',
+                }}
+              >
+                <strong>Required before opening:</strong>{' '}
+                {draftKeyDateGate.missingKeyDateTypes.map((t) => t.label).join(', ')}.{' '}
+                {effectiveDraftMatter?.id
+                  ? 'Add or mark not applicable in Required key dates below.'
+                  : 'Save a draft first or submit to Prospective to add key dates.'}
+              </div>
+            ) : null}
           </section>
         </aside>
       </div>
