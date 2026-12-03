@@ -378,6 +378,10 @@ export function KeyDatesPanel({
     });
   }
 
+  const naTypeLabel = naTypeId
+    ? (keyDateTypes.find((t) => t.id === naTypeId)?.label ?? naTypeId)
+    : '';
+
   return (
     <div
       className="card"
@@ -545,7 +549,7 @@ export function KeyDatesPanel({
           }}
         >
           <h4 style={{ margin: '0 0 8px', fontSize: 13 }}>
-            Record &ldquo;{naTypeId}&rdquo; as Not Applicable
+            Record &ldquo;{naTypeLabel}&rdquo; as Not Applicable
           </h4>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <input
@@ -574,7 +578,7 @@ export function KeyDatesPanel({
                   } else {
                     setFeedback({
                       kind: 'ok',
-                      text: `Recorded "${naTypeId}" as not applicable.`,
+                      text: `Recorded "${naTypeLabel}" as not applicable.`,
                     });
                     setNaTypeId(null);
                     if ('record' in res && res.record) {
