@@ -583,7 +583,6 @@ import {
   buildKeyDateReminderIdempotencyKey,
   carryEnquiryKeyDatesToMatter,
   evaluateMatterKeyDateClosureGate,
-  evaluateMatterKeyDateOpeningGate,
   proposeProvisionalKeyDate,
   recordKeyDateNotApplicable,
   rejectProposedKeyDate,
