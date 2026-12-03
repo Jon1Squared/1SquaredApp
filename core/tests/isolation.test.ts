@@ -5323,7 +5323,8 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
         'risk-r179@notalawfirm.example',
       );
 
-      // 1. Brand-new matter (and existing Prospective fixture M-000008) whose matterTypeId requires 'limitation' is refused on submit_cleared without the required key date
+      // 1. Existing Prospective fixture M-000008 whose Stage 1 preconditions keep it Prospective stays Prospective with a key-date warning,
+      //    while a ready-to-open existing matter (fixtureM8ReadyOpenWithoutKd) or ready-to-open brand-new matter (newOpenWithoutKd) requiring 'limitation' is refused on submit_cleared without the required key date
       const fixtureM8 = store.matters.find((m) => m.id === 'M-000008')!;
       const r179ClearedConflict = {
         status: 'Cleared' as const,
@@ -5356,8 +5357,33 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
             { id: fixtureM8.id, byId: partner.id, saveMode: 'submit_cleared' },
           ),
       );
-      expect(fixtureM8OpenWithoutKd.matter).toBeNull();
-      expect(fixtureM8OpenWithoutKd.errors?.keyDates).toMatch(
+      expect(fixtureM8OpenWithoutKd.errors).toBeUndefined();
+      expect(fixtureM8OpenWithoutKd.matter?.matterStatusId).toBe(
+        prospectiveStatusId,
+      );
+      expect(fixtureM8OpenWithoutKd.matter?.openedAt).toBeNull();
+      expect(
+        fixtureM8OpenWithoutKd.warnings?.some((w) =>
+          /required key date.*Limitation date/i.test(w),
+        ),
+      ).toBe(true);
+
+      const fixtureM8ReadyOpenWithoutKd = await runWithActiveActorSession(
+        partnerSession,
+        async () =>
+          saveMatterRecord(
+            {
+              ...fixtureM8OpenWithoutKd.matter!,
+              clientId: baseMatter.clientId,
+              workTypeSubcategoryId: baseMatter.workTypeSubcategoryId,
+              matterTypeId: 'matter_type.litigation',
+              conflictCheckRecord: r179ClearedConflict,
+            },
+            { id: fixtureM8.id, byId: partner.id, saveMode: 'submit_cleared' },
+          ),
+      );
+      expect(fixtureM8ReadyOpenWithoutKd.matter).toBeNull();
+      expect(fixtureM8ReadyOpenWithoutKd.errors?.keyDates).toMatch(
         /Matter cannot open until required key date\(s\) are recorded or marked not applicable.*Limitation date/i,
       );
 
@@ -5384,7 +5410,7 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       );
       expect(newOpenWithoutKd.matter).toBeNull();
       expect(newOpenWithoutKd.errors?.keyDates).toMatch(
-        /Save the matter as a draft and add its required key dates before opening/i,
+        /This matter can't open until its required key dates are added or marked not applicable.*Limitation date/i,
       );
 
       // 2. Saving as a draft succeeds; attempting to open the saved draft without the required key date is refused with errors.keyDates

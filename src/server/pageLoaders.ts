@@ -2656,6 +2656,11 @@ export async function loadMatterDetailPageData(
         readonly displayName: string;
         readonly jobTitle: string;
       }>;
+      keyDates: KeyDate[];
+      keyDateNotApplicable: KeyDateNotApplicable[];
+      keyDateReminderStates: KeyDateReminderState[];
+      keyDateCalendarSyncs: KeyDateCalendarSync[];
+      canVerifyByKeyDateId: Record<string, { allowed: boolean; reason?: string }>;
     }
   | {
       kind: 'profile';
@@ -2734,6 +2739,7 @@ export async function loadMatterDetailPageData(
       enquiriesById,
       enquiriesByConverted,
       matterRateOverridesRes,
+      matterKeyDates,
     ] = await Promise.all([
       shell.canViewQuotes && matter.sourceQuoteId
         ? intakeRepo.listQuotesByIds<Quote>(ctx, [matter.sourceQuoteId], {
@@ -2758,6 +2764,7 @@ export async function loadMatterDetailPageData(
         hasRestrictedMatterAccess,
       }),
       listMatterRateOverridesRecord(matter.id, currentUserId),
+      getMatterKeyDatesSnapshot(matter.id, currentUserId),
     ]);
     const initialQuote = quotesById[0] ?? quotesByConverted[0] ?? null;
     if (initialQuote) {
@@ -2825,6 +2832,7 @@ export async function loadMatterDetailPageData(
       enquiries: initialEnquiry ? [initialEnquiry] : [],
       quotes: initialQuote ? [initialQuote] : [],
       links,
+      keyDates: matterKeyDates.keyDates,
     });
     const rolesByPersonId: Record<string, HomeRoleKey[]> = {};
     for (const emp of shell.staffPeopleRaw) {
@@ -2922,6 +2930,11 @@ export async function loadMatterDetailPageData(
         practiceManagerId: practiceManager?.id ?? null,
       },
       eligibleBarrierApprovers: resolveEligibleBarrierApprovers(shell),
+      keyDates: matterKeyDates.keyDates,
+      keyDateNotApplicable: matterKeyDates.keyDateNotApplicable,
+      keyDateReminderStates: matterKeyDates.keyDateReminderStates,
+      keyDateCalendarSyncs: matterKeyDates.keyDateCalendarSyncs,
+      canVerifyByKeyDateId: matterKeyDates.canVerifyByKeyDateId,
     };
   }
 
@@ -3027,6 +3040,7 @@ export async function loadMatterDetailPageData(
           highRiskRecord: openingGateRes.highRiskRecord,
           canOverridePermission: openingGateRes.canOverridePermission,
           canEditMatter: openingGateRes.canEditMatter,
+          missingRequiredKeyDateTypes: openingGateRes.missingRequiredKeyDateTypes,
         }
       : undefined;
   const cddGatePre = openingGateState?.evaluation.preconditions.find(
@@ -3295,6 +3309,11 @@ export async function loadMatterFormPageData(
     readonly displayName: string;
     readonly jobTitle: string;
   }>;
+  keyDates: KeyDate[];
+  keyDateNotApplicable: KeyDateNotApplicable[];
+  keyDateReminderStates: KeyDateReminderState[];
+  keyDateCalendarSyncs: KeyDateCalendarSync[];
+  canVerifyByKeyDateId: Record<string, { allowed: boolean; reason?: string }>;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess } = shell;
@@ -3348,7 +3367,7 @@ export async function loadMatterFormPageData(
   const ratePracticeAreaId =
     existingMatter?.practiceAreaId ?? initialQuoteDirect?.practiceAreaId ?? null;
 
-  const [initialRatesRes, matterRateOverridesRes] = await Promise.all([
+  const [initialRatesRes, matterRateOverridesRes, matterKeyDates] = await Promise.all([
     rateClientId || ratePracticeAreaId || existingMatter?.id
       ? resolveApplicableRatesRecord(
           {
@@ -3367,6 +3386,15 @@ export async function loadMatterFormPageData(
     existingMatter?.id
       ? listMatterRateOverridesRecord(existingMatter.id, currentUserId)
       : Promise.resolve(null),
+    existingMatter?.id
+      ? getMatterKeyDatesSnapshot(existingMatter.id, currentUserId)
+      : Promise.resolve({
+          keyDates: [] as KeyDate[],
+          keyDateNotApplicable: [] as KeyDateNotApplicable[],
+          keyDateReminderStates: [] as KeyDateReminderState[],
+          keyDateCalendarSyncs: [] as KeyDateCalendarSync[],
+          canVerifyByKeyDateId: {} as Record<string, { allowed: boolean; reason?: string }>,
+        }),
   ]);
 
   const orgIdsForLinks = Array.from(
@@ -3409,6 +3437,7 @@ export async function loadMatterFormPageData(
     enquiries: initialEnquiry ? [initialEnquiry] : [],
     quotes: initialQuoteDirect ? [initialQuoteDirect] : [],
     links,
+    keyDates: matterKeyDates.keyDates,
     extraPersonIds: [params.clientId, params.instructingContactId],
     extraOrgIds: [params.clientId],
   });
@@ -3497,6 +3526,11 @@ export async function loadMatterFormPageData(
       practiceManagerId: practiceManager?.id ?? null,
     },
     eligibleBarrierApprovers: resolveEligibleBarrierApprovers(shell),
+    keyDates: matterKeyDates.keyDates,
+    keyDateNotApplicable: matterKeyDates.keyDateNotApplicable,
+    keyDateReminderStates: matterKeyDates.keyDateReminderStates,
+    keyDateCalendarSyncs: matterKeyDates.keyDateCalendarSyncs,
+    canVerifyByKeyDateId: matterKeyDates.canVerifyByKeyDateId,
   };
   });
 }

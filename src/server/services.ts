@@ -4,7 +4,9 @@ import { resolveRequestCorrelationId } from './correlationId';
 import { storeEvidenceBlobAndCreateArtifact } from './evidenceUploadStore';
 import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
 import {
+  assertRequiredKeyDatesForActiveSave,
   CALENDAR_SYNC_WARNING_MESSAGE,
+  evaluateRequiredKeyDatesForMatter,
   getKeyDatesConfig,
   runPostCommitKeyDateCalendarSync,
   syncKeyDateCalendarsForMatterIds,
@@ -312,6 +314,7 @@ import {
   isMatterEngagementSignedForGate,
   OPENING_GATE_INCONSISTENT_CODE,
   OPENING_GATE_INCONSISTENT_USER_MESSAGE,
+  OPENING_GATE_KEY_DATES_ROLLBACK_CODE,
   OPENING_GATE_OVERRIDE_ERROR_CODES,
   resolveMatterRiskSystemKey,
   resolveOpeningGateCddOutcome,
@@ -580,7 +583,6 @@ import {
   buildKeyDateReminderIdempotencyKey,
   carryEnquiryKeyDatesToMatter,
   evaluateMatterKeyDateClosureGate,
-  evaluateMatterKeyDateOpeningGate,
   proposeProvisionalKeyDate,
   recordKeyDateNotApplicable,
   rejectProposedKeyDate,
@@ -4721,6 +4723,7 @@ async function runMatterOpeningGate(params: {
   extensionCtx: TenantContext;
   tenantCfg: ReturnType<typeof getActiveTenantConfiguration>;
   effectiveCostsConfig?: MatterCostsConfig;
+  hasRestrictedMatterAccess?: boolean;
   costsHookInput: {
     matterId: string;
     workBasis: ReturnType<typeof resolveMatterCostsSnapshot>['workBasis'];
@@ -4744,6 +4747,7 @@ async function runMatterOpeningGate(params: {
     extensionCtx,
     tenantCfg,
     effectiveCostsConfig,
+    hasRestrictedMatterAccess = false,
     costsHookInput,
     now,
   } = params;
@@ -4776,39 +4780,8 @@ async function runMatterOpeningGate(params: {
   }
 
   // 2. Key-dates opening gate (when the Key Dates module is enabled for the tenant, S0-15).
-  const kdConfig = await getKeyDatesConfig({ ctx: extensionCtx });
-  if (kdConfig.enabled) {
-    const keyDateRepo = getKeyDateRepository();
-    const targetMatterTypeId = matter.matterTypeId || matter.practiceAreaId;
-    const matterKds = isNewMatter
-      ? []
-      : await keyDateRepo.listKeyDatesForMatter(
-          extensionCtx,
-          matter.id,
-          extensionCtx.actorId,
-        );
-    const matterNas = isNewMatter
-      ? []
-      : await keyDateRepo.listNotApplicableForMatter(
-          extensionCtx,
-          matter.id,
-          extensionCtx.actorId,
-        );
-    const openGate = evaluateMatterKeyDateOpeningGate(
-      kdConfig,
-      targetMatterTypeId,
-      matterKds,
-      matterNas,
-    );
-    if (!openGate.canOpen) {
-      const missingLabels = openGate.missingKeyDateTypes
-        .map((t) => t.label)
-        .join(', ');
-      errors.keyDates = isNewMatter
-        ? `Save the matter as a draft and add its required key dates before opening (${missingLabels}).`
-        : `Matter cannot open until required key date(s) are recorded or marked not applicable: ${missingLabels}.`;
-    }
-  }
+  const kdGate = await evaluateRequiredKeyDatesForMatter({ ctx: extensionCtx, matter, isNewMatter, hasRestrictedMatterAccess, tenantConfig: effectiveTenantCfg });
+  if (!kdGate.canOpen && kdGate.errorMessage) errors.keyDates = kdGate.errorMessage;
 
   // 3. beforeMatterOpen extension hook (when Matter Costs Governance is enabled for the tenant).
   const host = getPlatformExtensionHost();
@@ -5039,6 +5012,7 @@ async function resolveClientCddStatusInTx(params: {
   tenantCfg?: TenantConfiguration;
   people?: readonly Person[];
   organisations?: readonly Organisation[];
+  lockRows?: boolean;
 }): Promise<{
   status: CddWorkflowStatus;
   isExpired: boolean;
@@ -5058,6 +5032,7 @@ async function resolveClientCddStatusInTx(params: {
     tenantCfg,
     people,
     organisations,
+    lockRows = true,
   } = params;
   const uniqueClientIds = Array.from(
     new Set(params.clientIds.map((id) => (id ?? '').trim()).filter(Boolean)),
@@ -5151,7 +5126,7 @@ async function resolveClientCddStatusInTx(params: {
       tx,
       ctx,
       { subjectType, subjectId: clientId, registerTypeKey: 'cdd' },
-      { forShare: true },
+      { forShare: lockRows },
     );
     const activeRecord =
       records.find((r) => r.status === 'recorded' || r.status === 'in_progress') ??
@@ -5468,6 +5443,7 @@ async function evaluateOpeningGateForServerInTx(params: {
   viewerAccess: ViewerCddAccess;
   tenantCfg?: TenantConfiguration;
   organisations?: readonly Organisation[];
+  lockRows?: boolean;
 }): Promise<{
   readonly evaluation: OpeningGateEvaluation;
   readonly resolveCddOutcomeForOpening: () => OpeningGateCddOutcomeStatus;
@@ -5483,6 +5459,7 @@ async function evaluateOpeningGateForServerInTx(params: {
     viewerAccess,
     tenantCfg,
     organisations,
+    lockRows = true,
   } = params;
   const registerRepo = getRegisterRepository();
   const matterRepo = getMatterRepository();
@@ -5495,7 +5472,7 @@ async function evaluateOpeningGateForServerInTx(params: {
           ctx,
           matter.id,
           'high_risk_opening',
-          { forUpdate: true },
+          { forUpdate: lockRows },
         )
       : []
   ).filter(isSystemCreatedHroRecord);
@@ -5510,15 +5487,16 @@ async function evaluateOpeningGateForServerInTx(params: {
     tenantCfg,
     people,
     organisations,
+    lockRows,
   });
   const [rawOverrides, fundsEval] = await Promise.all([
     hasPersistedMatterId
       ? matterRepo.listOpeningGateOverridesForMatterInTx(tx, ctx, matter.id, {
           activeOnly: true,
-          forUpdate: true,
+          forUpdate: lockRows,
         })
       : Promise.resolve([]),
-    evaluateMatterFundsOnAccountInTx(tx, ctx, matter, { lockRows: true }),
+    evaluateMatterFundsOnAccountInTx(tx, ctx, matter, { lockRows }),
   ]);
 
   const gateConfig = resolveWorkTypeOpeningGate(workTypesConfig, {
@@ -8129,29 +8107,33 @@ export async function saveMatterRecord(
         governanceWarnings: [],
         appliedTransformations: [],
       };
-  const gateResult =
-    !isDraftSave && !existingHasOpened && !isPmsImport
-      ? await runMatterOpeningGate({
-          store,
-          matter,
-          isNewMatter: !existing,
-          extensionCtx,
-          tenantCfg: effectiveTenantCfg,
-          effectiveCostsConfig,
-          costsHookInput,
-          now,
-        })
-      : null;
+  const preTxActorPermSet = resolvePersonPermissionSet(actingUser, {
+    allPeople: allPeopleWithPending, teams, tokenRoles: extensionCtx.actorRoles, tokenRolesActorId: actingUser.id,
+    config: { rbac: matterRbacConfig }, context: extensionCtx, mfaVerified: opts.mfaVerified ?? extensionCtx.mfaVerified,
+  });
+  const gateResult = !isDraftSave && !existingHasOpened && !isPmsImport
+    ? await runMatterOpeningGate({
+        store, matter, isNewMatter: !existing, extensionCtx, tenantCfg: effectiveTenantCfg, effectiveCostsConfig,
+        hasRestrictedMatterAccess: preTxActorPermSet.permissions.has('matter:restricted:access'), costsHookInput, now,
+      })
+    : null;
 
-  const shouldEnforceOpeningGate =
-    !existingHasOpened &&
-    (willOpen || opts.saveMode === 'submit_referred') &&
-    !isPmsImport;
+  const shouldEnforceOpeningGate = !existingHasOpened && (willOpen || opts.saveMode === 'submit_referred') && !isPmsImport;
   if (shouldEnforceOpeningGate && gateResult && !gateResult.allowProceed) {
-    return {
-      matter: null,
-      errors: gateResult.errors,
-    };
+    const { keyDates: keyDateError, ...nonKeyDateErrors } = gateResult.errors;
+    if (Object.keys(nonKeyDateErrors).length > 0) return { matter: null, errors: nonKeyDateErrors };
+    if (willOpen && keyDateError) {
+      const preTxWorkTypesConfig = store.workTypesConfig ?? resolveEffectiveWorkTypesConfig(tenantCfg, store.workTypeConfigsOverride ?? null);
+      const preTxViewerCddAccess = buildViewerCddAccessFromPermSet(actingUser, preTxActorPermSet, teams, matterRbacConfig);
+      const preTxStage1 = await matterRepo.withTenantReadTransaction(extensionCtx, (readTx) =>
+        evaluateOpeningGateForServerInTx({
+          tx: readTx, ctx: extensionCtx, matter, workTypesConfig: preTxWorkTypesConfig, values: store.values,
+          people: allPeopleWithPending, todayYmd: preTxTodayIso, viewerAccess: preTxViewerCddAccess, tenantCfg,
+          organisations: allOrganisationsWithPending, lockRows: false,
+        }),
+      );
+      if (preTxStage1.evaluation.canOpen) return { matter: null, errors: { keyDates: keyDateError } };
+    }
   }
 
   // S1-05 / B37 (R744, R944; ADR 0040 amended 2 Dec 2026): Pre-validate closure preconditions and
@@ -8469,8 +8451,12 @@ export async function saveMatterRecord(
           matter.matterStatusId = prospectiveStatus;
           matter.recordStatusId = prospectiveStatus;
           matter.openedAt = null;
-          savedWarnings = [...gateEval.blockingReasons];
+          savedWarnings = Array.from(new Set([...gateEval.blockingReasons, ...(gateResult?.errors.keyDates ? [gateResult.errors.keyDates] : [])]));
         } else {
+          await assertRequiredKeyDatesForActiveSave({
+            ctx: extensionCtx, matter, isNewMatter: !existing,
+            hasRestrictedMatterAccess: saveActorPermSet.permissions.has('matter:restricted:access'), tenantConfig: effectiveTenantCfg,
+          });
           openedViaGateInTx = true;
           if (!matter.openedAt?.trim()) {
             matter.openedAt = inTxTenantTodayIso;
@@ -9008,6 +8994,9 @@ export async function saveMatterRecord(
           openingGate: OPENING_GATE_INCONSISTENT_USER_MESSAGE,
         },
       };
+    }
+    if ((err as { code?: string })?.code === OPENING_GATE_KEY_DATES_ROLLBACK_CODE) {
+      return { matter: null, errors: { keyDates: (err as Error).message } };
     }
     const barrierErr = mapConflictBarrierError(err);
     if (barrierErr) return { matter: null, ...barrierErr };
@@ -10047,12 +10036,9 @@ export async function updateMatterConflictRecord(
             organisations,
           });
           const gateEval = gateResultTx.evaluation;
+          const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx: conflictCtx, matter: freshMatter, isNewMatter: false, hasRestrictedMatterAccess: conflictViewerCddAccess.hasRestrictedMatterAccess, tenantConfig: tenantCfgForConflict });
           const hasPassedOpeningGate = Boolean(
-            freshMatter.matterNumber !== 'DRAFT' &&
-              !freshMatter.matterNumber.startsWith('DRAFT') &&
-              !freshWasDraft &&
-              freshConflictGateResult?.allowProceed &&
-              gateEval.canOpen,
+            freshMatter.matterNumber !== 'DRAFT' && !freshMatter.matterNumber.startsWith('DRAFT') && !freshWasDraft && freshConflictGateResult?.allowProceed && gateEval.canOpen && inTxKdGate.canOpen,
           );
           freshMatter.fieldValues = {
             ...(freshMatter.fieldValues ?? {}),
@@ -10108,6 +10094,7 @@ export async function updateMatterConflictRecord(
               new Set([
                 ...Object.values(freshConflictGateResult?.errors ?? {}),
                 ...gateEval.blockingReasons,
+                ...(inTxKdGate.errorMessage ? [inTxKdGate.errorMessage] : []),
               ]),
             );
             if (combinedReasons.length > 0) {
@@ -10531,6 +10518,7 @@ export async function signOffMatterCostsRecord(
     extensionCtx,
     tenantCfg: effectiveTenantCfg,
     effectiveCostsConfig,
+    hasRestrictedMatterAccess: signOffViewerCddAccess.hasRestrictedMatterAccess,
     costsHookInput: hookInput,
     now,
   });
@@ -10734,7 +10722,8 @@ export async function signOffMatterCostsRecord(
             organisations,
           });
           const gateEval = gateResultTx.evaluation;
-          if (gateResult.allowProceed && gateEval.canOpen) {
+          const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx: extensionCtx, matter: freshMatter, isNewMatter: false, hasRestrictedMatterAccess: signOffViewerCddAccess.hasRestrictedMatterAccess, tenantConfig: effectiveTenantCfg });
+          if (gateResult.allowProceed && gateEval.canOpen && inTxKdGate.canOpen) {
             const activeStatusId = requireActiveChoiceValueId(
               inTxDbValues,
               'matter_status',
@@ -10781,6 +10770,7 @@ export async function signOffMatterCostsRecord(
               new Set([
                 ...Object.values(gateResult.errors),
                 ...gateEval.blockingReasons,
+                ...(inTxKdGate.errorMessage ? [inTxKdGate.errorMessage] : []),
               ]),
             );
             warnings.push(
@@ -27182,6 +27172,7 @@ export async function recordKeyDateNotApplicableRecord(
         notApplicableList: existingNaList,
         teams,
         people,
+        rbacOptions,
         audit: stagedAudit,
         nextAuditId: () => `AU-PENDING-${++pendingIdx}`,
       });
@@ -31223,6 +31214,7 @@ export async function transitionRegisterRecordService(
             extensionCtx: ctx,
             tenantCfg: effectiveTenantCfg,
             effectiveCostsConfig,
+            hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'),
             costsHookInput: {
               matterId: preMatter.id,
               workBasis: resolvedCosts.workBasis,
@@ -31607,10 +31599,11 @@ export async function transitionRegisterRecordService(
               organisations: preComplianceHroContext?.organisations,
             });
             const gateEval = gateResultTx.evaluation;
+            const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx, matter: lockedMatter, isNewMatter: false, hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'), tenantConfig: tenantCfg });
             const preGateOk = preComplianceHroContext
               ? preComplianceHroContext.preGateResult.allowProceed
               : true;
-            if (preGateOk && gateEval.canOpen) {
+            if (preGateOk && gateEval.canOpen && inTxKdGate.canOpen) {
               const activeStatusId = requireActiveChoiceValueId(
                 inTxDbValues,
                 'matter_status',
@@ -37784,6 +37777,7 @@ export async function getMatterOpeningGateStateRecord(
       highRiskRecord: OpeningGateHighRiskRecordView | null;
       canOverridePermission: boolean;
       canEditMatter: boolean;
+      missingRequiredKeyDateTypes: ReadonlyArray<{ readonly id: string; readonly label: string }>;
     }
   | RegisterServiceDenialOrError
 > {
@@ -37941,6 +37935,8 @@ export async function getMatterOpeningGateStateRecord(
         }
       : null;
 
+    const kdGateState = await evaluateRequiredKeyDatesForMatter({ ctx, matter, isNewMatter: false, hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'), tenantConfig: tenantCfg });
+
     return {
       ok: true,
       evaluation,
@@ -37950,6 +37946,7 @@ export async function getMatterOpeningGateStateRecord(
         'matter:opening_gate:override',
       ),
       canEditMatter: permSet.permissions.has('matter:edit'),
+      missingRequiredKeyDateTypes: kdGateState.missingKeyDateTypes,
     };
   } catch (err) {
     return mapRegisterErrorToDenial(err);
@@ -38103,6 +38100,7 @@ export async function openProspectiveMatterRecord(
       extensionCtx: ctx,
       tenantCfg: effectiveTenantCfg,
       effectiveCostsConfig,
+      hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'),
       costsHookInput: {
         matterId: matter.id,
         workBasis: resolvedCosts.workBasis,
@@ -38196,8 +38194,9 @@ export async function openProspectiveMatterRecord(
         organisations: scoped.organisations,
       });
       const gateEval = gateResultTx.evaluation;
+      const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx, matter: lockedMatter, isNewMatter: false, hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'), tenantConfig: tenantCfg });
 
-      if (!preGate.allowProceed || !gateEval.canOpen) {
+      if (!preGate.allowProceed || !gateEval.canOpen || !inTxKdGate.canOpen) {
         lockedMatter.fieldValues = {
           ...(lockedMatter.fieldValues ?? {}),
           matterCostsGovernance: preGate.governance,
@@ -38212,9 +38211,15 @@ export async function openProspectiveMatterRecord(
         await putMatterWithInTxRestrictions(ctx, lockedMatter, {
           expectedRowVersion: preLockRowVersion,
         });
+        const mergedErrors: Record<string, string> = {
+          ...preGate.errors,
+          ...(!inTxKdGate.canOpen && inTxKdGate.errorMessage
+            ? { keyDates: inTxKdGate.errorMessage }
+            : {}),
+        };
         const reasons = Array.from(
           new Set([
-            ...Object.values(preGate.errors),
+            ...Object.values(mergedErrors),
             ...gateEval.blockingReasons,
           ]),
         );
@@ -38227,8 +38232,8 @@ export async function openProspectiveMatterRecord(
           message: msg,
           error: msg,
           openingGate: gateEval,
-          ...(Object.keys(preGate.errors).length > 0
-            ? { errors: preGate.errors }
+          ...(Object.keys(mergedErrors).length > 0
+            ? { errors: mergedErrors }
             : {}),
         };
       }

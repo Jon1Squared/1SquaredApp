@@ -29,6 +29,11 @@ import {
   syncKeyDateToOutlookCalendar,
   type GraphCalendarAdapter,
 } from '@/domain/keyDateCalendarSync';
+import { evaluateMatterKeyDateOpeningGate } from '@/domain/keyDates';
+import {
+  formatMissingRequiredKeyDatesMessage,
+  createOpeningGateKeyDatesRollbackError,
+} from '@/domain/openingGate';
 import type {
   KeyDate,
   KeyDateCalendarSync,
@@ -577,4 +582,81 @@ export async function syncKeyDateCalendarsForMatterIds(
     })),
     ...(options?.adapter ? { adapter: options.adapter } : {}),
   });
+}
+
+export async function evaluateRequiredKeyDatesForMatter(params: {
+  readonly ctx: TenantContext;
+  readonly matter: Pick<Matter, 'id' | 'matterTypeId' | 'practiceAreaId'>;
+  readonly isNewMatter?: boolean;
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly tenantConfig?: TenantConfiguration;
+}): Promise<{
+  readonly enabled: boolean;
+  readonly canOpen: boolean;
+  readonly missingKeyDateTypes: ReadonlyArray<{ readonly id: string; readonly label: string }>;
+  readonly errorMessage: string | null;
+}> {
+  const { ctx, matter, isNewMatter = false, hasRestrictedMatterAccess = false, tenantConfig } = params;
+  const kdConfig = await getKeyDatesConfig({ ctx, tenantConfig });
+  if (!kdConfig.enabled) {
+    return {
+      enabled: false,
+      canOpen: true,
+      missingKeyDateTypes: [],
+      errorMessage: null,
+    };
+  }
+  const keyDateRepo = getKeyDateRepository();
+  const hasPersistedMatterId = Boolean(!isNewMatter && matter.id && matter.id !== 'M-PENDING');
+  const matterKds = hasPersistedMatterId
+    ? await keyDateRepo.listKeyDatesForMatter(ctx, matter.id, ctx.actorId, {
+        hasRestrictedMatterAccess,
+      })
+    : [];
+  const matterNas = hasPersistedMatterId
+    ? await keyDateRepo.listNotApplicableForMatter(ctx, matter.id, ctx.actorId, {
+        hasRestrictedMatterAccess,
+      })
+    : [];
+  const targetMatterTypeId = matter.matterTypeId || matter.practiceAreaId;
+  const openGate = evaluateMatterKeyDateOpeningGate(
+    kdConfig,
+    targetMatterTypeId,
+    matterKds,
+    matterNas,
+  );
+  const missingKeyDateTypes = openGate.missingKeyDateTypes.map((t) => ({
+    id: t.id,
+    label: t.label,
+  }));
+  return {
+    enabled: true,
+    canOpen: openGate.canOpen,
+    missingKeyDateTypes,
+    errorMessage: openGate.canOpen
+      ? null
+      : formatMissingRequiredKeyDatesMessage(
+          missingKeyDateTypes.map((t) => t.label),
+          { isNewMatter: Boolean(isNewMatter) },
+        ),
+  };
+}
+
+export async function assertRequiredKeyDatesForActiveSave(params: {
+  readonly ctx: TenantContext;
+  readonly matter: Pick<Matter, 'id' | 'matterTypeId' | 'practiceAreaId'>;
+  readonly isNewMatter: boolean;
+  readonly hasRestrictedMatterAccess: boolean;
+  readonly tenantConfig?: TenantConfiguration;
+}): Promise<void> {
+  const res = await evaluateRequiredKeyDatesForMatter(params);
+  if (!res.canOpen) {
+    throw createOpeningGateKeyDatesRollbackError(
+      res.errorMessage ??
+        formatMissingRequiredKeyDatesMessage(
+          res.missingKeyDateTypes.map((t) => t.label),
+          { isNewMatter: params.isNewMatter },
+        ),
+    );
+  }
 }

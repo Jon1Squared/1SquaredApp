@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo, useState, useTransition } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   acknowledgeKeyDateReminderAction,
   createOrProposeKeyDateAction,
@@ -48,6 +49,8 @@ export interface KeyDatesPanelProps {
   canVerifyByKeyDateId?: Record<string, { allowed: boolean; reason?: string }>;
   teams: Team[];
   employees: Person[];
+  onKeyDateCreated?: (keyDate: KeyDate) => void;
+  onNotApplicableRecorded?: (record: KeyDateNotApplicable) => void;
 }
 
 export function KeyDatesPanel({
@@ -63,7 +66,10 @@ export function KeyDatesPanel({
   canVerifyByKeyDateId,
   teams,
   employees,
+  onKeyDateCreated,
+  onNotApplicableRecorded,
 }: KeyDatesPanelProps) {
+  const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [feedback, setFeedback] = useState<{
     kind: 'ok' | 'err';
@@ -364,13 +370,22 @@ export function KeyDatesPanel({
         setUseOverride(false);
         setOverrideDate('');
         setOverrideReason('');
+        if (res.keyDate) {
+          onKeyDateCreated?.(res.keyDate);
+        }
+        router.refresh();
       }
     });
   }
 
+  const naTypeLabel = naTypeId
+    ? (keyDateTypes.find((t) => t.id === naTypeId)?.label ?? naTypeId)
+    : '';
+
   return (
     <div
       className="card"
+      data-testid="key-dates-panel"
       style={{
         marginTop: 16,
         padding: 18,
@@ -410,6 +425,7 @@ export function KeyDatesPanel({
             <button
               type="button"
               className="btn btn-primary"
+              data-testid="add-key-date-btn"
               style={{ fontSize: 12, padding: '6px 12px' }}
               onClick={() => setShowAddForm((v) => !v)}
             >
@@ -438,6 +454,7 @@ export function KeyDatesPanel({
       {/* Matter Opening Gate & Closure Block Status Banners */}
       {matter && openingGate && !openingGate.canOpen && (
         <div
+          data-testid="key-dates-opening-gate-banner"
           style={{
             padding: '10px 12px',
             marginBottom: 12,
@@ -455,6 +472,7 @@ export function KeyDatesPanel({
               {canEdit && (
                 <button
                   type="button"
+                  data-testid={`mark-kd-na-${m.id}-btn`}
                   style={{
                     marginLeft: 6,
                     fontSize: 11,
@@ -531,11 +549,12 @@ export function KeyDatesPanel({
           }}
         >
           <h4 style={{ margin: '0 0 8px', fontSize: 13 }}>
-            Record &ldquo;{naTypeId}&rdquo; as Not Applicable
+            Record &ldquo;{naTypeLabel}&rdquo; as Not Applicable
           </h4>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <input
               type="text"
+              data-testid="kd-na-reason-input"
               placeholder="Audited reason why this required key date does not apply..."
               value={naReason}
               onChange={(e) => setNaReason(e.target.value)}
@@ -544,6 +563,7 @@ export function KeyDatesPanel({
             <button
               type="button"
               className="btn btn-primary"
+              data-testid="kd-na-save-btn"
               disabled={isPending || !naReason.trim()}
               style={{ fontSize: 12, padding: '6px 10px' }}
               onClick={() => {
@@ -558,9 +578,13 @@ export function KeyDatesPanel({
                   } else {
                     setFeedback({
                       kind: 'ok',
-                      text: `Recorded "${naTypeId}" as not applicable.`,
+                      text: `Recorded "${naTypeLabel}" as not applicable.`,
                     });
                     setNaTypeId(null);
+                    if ('record' in res && res.record) {
+                      onNotApplicableRecorded?.(res.record);
+                    }
+                    router.refresh();
                   }
                 });
               }}

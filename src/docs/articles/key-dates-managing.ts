@@ -6,9 +6,9 @@ export const keyDatesManagingArticle: DocArticle = {
   section: 'key-dates-limitation',
   summary:
     'How to record manual or calculated key dates on matters and enquiries, supersede confirmed dates with a reason, resolve dates, and satisfy matter opening and closure gates.',
-  updated: '2026-11-03',
+  updated: '2026-12-03',
   body: `
-Key dates can be captured on both **Enquiries** (in the right-hand sidebar of an enquiry) and **Matters** (under the **Tasks & Dates** tab). When an enquiry converts into a matter, all active key dates are automatically carried across with \`source: 'carried_from_enquiry'\`.
+Key dates can be captured on **Enquiries** (in the right-hand sidebar of an enquiry) and on **Matters** — both directly on a saved draft matter page and under the **Tasks & Dates** tab once the matter is awaiting opening or open. When an enquiry converts into a matter, all active key dates are automatically carried across.
 
 ## Adding a key date
 
@@ -44,13 +44,9 @@ Resolving a key date automatically closes its linked reminder task and updates o
 
 ## Matter opening gate and recording "Not applicable"
 
-A matter type can specify \`requiredKeyDateTypeIds\` (for example, requiring a primary limitation date before a litigation or employment matter can transition from *Pre-open* to *Open*).
+A matter type or practice area can require specific key dates before a matter opens (for example, requiring a primary limitation date before a Dispute Resolution or Employment matter can move to **Open**).
 
-Until every required key date type is either:
-- recorded as a key date on the matter, or
-- explicitly marked **Not applicable** with a mandatory reason (` + '`keydate-not-applicable`' + ` in the audit log),
-
-the matter cannot be opened.
+Required key dates can be added, or explicitly marked **Not applicable** with a mandatory reason, directly from the matter page while the matter is a draft or awaiting opening in **Prospective**. They are enforced when the matter moves to **Open** — submitting a matter that will remain in **Prospective** while other opening checks are completed is never blocked by missing key dates, and the opening checklist lists any missing key-date types before you click **Open matter**.
 
 ## Matter closure gate
 

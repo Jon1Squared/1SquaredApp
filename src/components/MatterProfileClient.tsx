@@ -483,6 +483,12 @@ export function MatterProfileClient({
     string | undefined
   >(undefined);
   const registersSectionRef = useRef<HTMLElement | null>(null);
+  const missingRequiredKeyDates =
+    openingGateState?.missingRequiredKeyDateTypes ?? [];
+  const isGateReadyToOpen = Boolean(
+    openingGateState?.evaluation.canOpen &&
+      missingRequiredKeyDates.length === 0,
+  );
   const registersWorkspaceRef = useRef<{
     openCreatePanel: (preferredTypeKey?: string) => void;
   } | null>(null);
@@ -1808,7 +1814,7 @@ export function MatterProfileClient({
                     label={
                       !openingGateState.isProspective
                         ? 'Opened'
-                        : openingGateState.evaluation.canOpen
+                        : isGateReadyToOpen
                           ? 'Ready to open'
                           : openingGateState.highRiskRecord?.status === 'pending_partner'
                             ? 'Pending Partner approval'
@@ -1817,7 +1823,7 @@ export function MatterProfileClient({
                               : 'Blocked'
                     }
                     tone={
-                      !openingGateState.isProspective || openingGateState.evaluation.canOpen
+                      !openingGateState.isProspective || isGateReadyToOpen
                         ? 'positive'
                         : 'warning'
                     }
@@ -1986,6 +1992,34 @@ export function MatterProfileClient({
                         </li>
                       );
                     })}
+
+                  {openingGateState.isProspective && missingRequiredKeyDates.length > 0 ? (
+                    <li
+                      className="worklist-row"
+                      data-testid="opening-required-key-dates-row"
+                    >
+                      <div className="worklist-main">
+                        <div className="worklist-title">
+                          <StatusPill label="Blocked" tone="alert" />{' '}
+                          <span>Required key dates</span>
+                        </div>
+                        <div className="worklist-meta">
+                          Missing:{' '}
+                          {missingRequiredKeyDates.map((t) => t.label).join(', ')}. Add the key date or record it as not applicable before opening.
+                        </div>
+                      </div>
+                      <div className="worklist-right" style={{ display: 'flex', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn btn--secondary btn--sm"
+                          data-testid="go-to-key-dates-tab-btn"
+                          onClick={() => setTab('tasks')}
+                        >
+                          Manage key dates
+                        </button>
+                      </div>
+                    </li>
+                  ) : null}
 
                   {openingGateState.evaluation.requiresHighRiskApproval ||
                   openingGateState.highRiskRecord ? (

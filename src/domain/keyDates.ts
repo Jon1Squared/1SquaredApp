@@ -1875,6 +1875,7 @@ export function recordKeyDateNotApplicable(params: {
   notApplicableList: KeyDateNotApplicable[];
   teams?: readonly Team[];
   people?: readonly Person[];
+  rbacOptions?: ResolvePersonPermissionsOptions;
   audit: AuditEntry[];
   nextAuditId: () => string;
 }): KeyDateNotApplicable {
@@ -1889,11 +1890,12 @@ export function recordKeyDateNotApplicable(params: {
     notApplicableList,
     teams = [],
     people = [],
+    rbacOptions,
     audit,
     nextAuditId,
   } = params;
 
-  if (!hasKeyDatePermission(actor, 'keydate:edit', { config, allPeople: people, teams })) {
+  if (!hasKeyDatePermission(actor, 'keydate:edit', { config, allPeople: people, teams, rbac: rbacOptions })) {
     throw new Error('KEY_DATE_PERMISSION_ERROR: You need "keydate:edit" to record a key date type as not applicable.');
   }
 
