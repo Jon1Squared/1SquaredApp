@@ -4,6 +4,7 @@ import {
   TenantMatterRepository,
   TenantMigrationRunner,
   TenantPostgresPoolManager,
+  TenantRegisterRepository,
   loadAndValidateTenantConfig,
   resolveTenantFromVerifiedToken,
 } from '../src/index';
@@ -24,6 +25,8 @@ import {
   recordKeyDateNotApplicableRecord,
   resetAllDemoData,
   saveMatterRecord,
+  signOffMatterCostsRecord,
+  transitionRegisterRecordService,
   updateMatterConflictRecord,
 } from '@/server/services';
 import {
@@ -36,6 +39,41 @@ import {
   testTenantCtx,
 } from '@/server/testSupport/auditTestSupport';
 import { testDataResetContext } from '@/test/testTenantContexts';
+
+const BASE_LOW_RISK_ANSWERS: Record<string, string> = {
+  inScopeMlr: 'Yes, in scope',
+  instructionMakesSense: 'Yes',
+  moveMoneyWithoutTransaction: 'No',
+  clientRelationshipStatus: 'Existing, CDD current',
+  clientDealingMethod: 'Met in person',
+  complexOwnershipStructure: 'No',
+  thirdPartyInstructions: 'No',
+  highRiskJurisdictionLink: 'No',
+  crossBorderFundsOrAssets: 'No',
+  holdClientMoney: 'No',
+  matterFundingSource: 'The client',
+  sourceOfFundsUnderstood: 'Yes',
+  unusualPaymentRequests: 'No',
+  regularTeamWork: 'Yes',
+  capacityAndSupervision: 'Yes',
+  imminentDeadlines: 'No',
+  feeBasis: 'Fixed fee',
+  moneyOnAccountRequested: 'Yes',
+  valueOrExposure: 'Within normal range',
+  limitationOfLiabilityProposed: 'No',
+  reputationOrEthicalConcerns: 'No',
+  sensitiveSectorOrMedia: 'No',
+  specialCategoryDataOrConfidentiality: 'No',
+};
+
+const HIGH_RISK_ANSWERS: Record<string, string> = {
+  ...BASE_LOW_RISK_ANSWERS,
+  highRiskJurisdictionLink: 'Yes',
+};
+
+const HIGH_RISK_FOLLOW_UPS: Record<string, string> = {
+  highRiskJurisdictionLink: 'Simulated high-risk jurisdiction factor for B39 R955 test.',
+};
 
 function makeConflictRecord(
   actorId: string,
@@ -884,4 +922,322 @@ describe('B39: Required key dates on draft and prospective matters', () => {
       await poolManager.closeAllPools();
     }
   }, 45_000);
+
+  it('7. R955: High-risk Stage 2 Risk & Compliance approval keeps Dispute Resolution matter Prospective while Limitation date is missing, then Open matter opens it', async () => {
+    const store = loadCommittedSeedStore();
+    const activeStatusId = store.values.find(
+      (v) => v.listKey === 'matter_status' && v.systemKey === 'active',
+    )!.id;
+    const prospectiveStatusId = store.values.find(
+      (v) => v.listKey === 'matter_status' && v.systemKey === 'prospective',
+    )!.id;
+
+    const saveRes = await runAsTestActor(
+      'P-000002',
+      () =>
+        saveMatterRecord(
+          {
+            title: 'B39 R955 High-Risk DR Compliance Approval Matter',
+            clientId: 'O-000001',
+            practiceAreaId: 'work_type.dispute_resolution',
+            workTypeSubcategoryId:
+              'work_type.dispute_resolution_pre_action_correspondence',
+            matterTypeId: 'matter_type.litigation',
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+            parties: [],
+            feeEstimateGbp: 10_000,
+            agreedFeeCapGbp: 10_000,
+            conflictCheckRecord: makeConflictRecord('P-000002', 'Dafydd Evans', 'Cleared'),
+            riskAssessment: {
+              answers: HIGH_RISK_ANSWERS,
+              followUps: HIGH_RISK_FOLLOW_UPS,
+            },
+          },
+          { byId: 'P-000002', saveMode: 'submit_cleared' },
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(saveRes.errors).toBeUndefined();
+    const matter = saveRes.matter!;
+    expect(matter.matterStatusId).toBe(prospectiveStatusId);
+    expect(matter.openedAt).toBeNull();
+
+    for (const key of ['cdd_complete', 'engagement_signed', 'funds_on_account'] as const) {
+      const ovrRes = await runAsTestActor(
+        'P-000001',
+        () =>
+          overrideMatterOpeningPreconditionRecord(
+            {
+              matterId: matter.id,
+              preconditionKey: key,
+              reason: `Partner override for ${key} in B39 R955 HRO test.`,
+            },
+            'P-000001',
+          ),
+        { roles: ['partner'], mfaVerified: true },
+      );
+      expect(!isActionDenied(ovrRes) && ovrRes.ok).toBe(true);
+    }
+
+    const regRepo = new TenantRegisterRepository();
+    const hroRecords = await regRepo.listVisibleRegisterRecords(
+      testTenantCtx('P-000004'),
+      'P-000004',
+      {
+        includeRestricted: true,
+        registerTypeKey: 'high_risk_opening',
+        matterId: matter.id,
+      },
+    );
+    const activeHro = hroRecords.find((r) => r.status === 'pending_partner');
+    expect(activeHro).toBeDefined();
+
+    const step1 = await runAsTestActor(
+      'P-000038',
+      () =>
+        transitionRegisterRecordService(
+          {
+            recordId: activeHro!.id,
+            transitionKey: 'partner_approve',
+            comment: 'Independent Stage 1 partner approval for B39 R955.',
+          },
+          'P-000038',
+        ),
+      { roles: ['managing_partner', 'partner'], mfaVerified: false },
+    );
+    expect(step1.ok).toBe(true);
+    if (step1.ok) {
+      expect(step1.record.status).toBe('pending_compliance');
+    }
+
+    const step2 = await runAsTestActor(
+      'P-000003',
+      () =>
+        transitionRegisterRecordService(
+          {
+            recordId: activeHro!.id,
+            transitionKey: 'compliance_approve',
+            comment: 'Independent Stage 2 Risk & Compliance approval for B39 R955.',
+          },
+          'P-000003',
+        ),
+      { roles: ['risk_compliance'], mfaVerified: false },
+    );
+    expect(step2.ok).toBe(true);
+    if (step2.ok) {
+      expect(step2.record.status).toBe('approved');
+    }
+
+    // Matter must stay Prospective with no opening date because Limitation date is missing
+    const afterComplianceMatter = await getMatterRepository().getMatterById<Matter>(
+      testTenantCtx('P-000001'),
+      matter.id,
+    );
+    expect(afterComplianceMatter?.matterStatusId).toBe(prospectiveStatusId);
+    expect(afterComplianceMatter?.openedAt).toBeNull();
+    expect(
+      (afterComplianceMatter?.fieldValues?.['matterOpeningGate'] as
+        | { allowProceed?: boolean }
+        | undefined)?.allowProceed,
+    ).toBe(false);
+
+    const gateAfterCompliance = await runAsTestActor(
+      'P-000002',
+      () => getMatterOpeningGateStateRecord(matter.id, 'P-000002'),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(!isActionDenied(gateAfterCompliance) && gateAfterCompliance.ok).toBe(true);
+    if (!isActionDenied(gateAfterCompliance) && gateAfterCompliance.ok) {
+      expect(gateAfterCompliance.isProspective).toBe(true);
+      expect(gateAfterCompliance.evaluation.canOpen).toBe(true);
+      expect(gateAfterCompliance.missingRequiredKeyDateTypes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'limitation', label: 'Limitation date' }),
+        ]),
+      );
+    }
+
+    const blockedOpen = await runAsTestActor(
+      'P-000001',
+      () => openProspectiveMatterRecord(matter.id, 'P-000001'),
+      { roles: ['partner'], mfaVerified: false },
+    );
+    expect(!isActionDenied(blockedOpen) && !blockedOpen.ok).toBe(true);
+    if (!isActionDenied(blockedOpen) && !blockedOpen.ok) {
+      expect(blockedOpen.code).toBe('MATTER_OPENING_GATE_BLOCKED');
+      expect(blockedOpen.errors?.keyDates).toMatch(/Limitation date/i);
+    }
+
+    const addKdRes = await runAsTestActor(
+      'P-000002',
+      () =>
+        createOrProposeKeyDateRecord(
+          {
+            matterId: matter.id,
+            keyDateTypeId: 'limitation',
+            title: 'Limitation date',
+            dueDate: '2028-06-15',
+            source: 'manual',
+            responsiblePersonIds: ['P-000002'],
+          },
+          'P-000002',
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(addKdRes.ok).toBe(true);
+
+    const openedRes = await runAsTestActor(
+      'P-000001',
+      () => openProspectiveMatterRecord(matter.id, 'P-000001'),
+      { roles: ['partner'], mfaVerified: false },
+    );
+    expect(!isActionDenied(openedRes) && openedRes.ok).toBe(true);
+    if (!isActionDenied(openedRes) && openedRes.ok) {
+      expect(openedRes.matter.matterStatusId).toBe(activeStatusId);
+      expect(openedRes.matter.openedAt).toBeTruthy();
+    }
+  });
+
+  it('8. R955: Partner costs sign-off keeps Dispute Resolution matter Prospective while Limitation date is missing, then Open matter opens it', async () => {
+    const store = loadCommittedSeedStore();
+    const activeStatusId = store.values.find(
+      (v) => v.listKey === 'matter_status' && v.systemKey === 'active',
+    )!.id;
+    const prospectiveStatusId = store.values.find(
+      (v) => v.listKey === 'matter_status' && v.systemKey === 'prospective',
+    )!.id;
+
+    const saveRes = await runAsTestActor(
+      'P-000002',
+      () =>
+        saveMatterRecord(
+          {
+            title: 'B39 R955 Costs Sign-Off DR Matter',
+            clientId: 'O-000001',
+            practiceAreaId: 'work_type.dispute_resolution',
+            workTypeSubcategoryId:
+              'work_type.dispute_resolution_pre_action_correspondence',
+            matterTypeId: 'matter_type.litigation',
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+            parties: [],
+            feeEstimateGbp: 10_000,
+            agreedFeeCapGbp: 10_000,
+            conflictCheckRecord: makeConflictRecord('P-000002', 'Dafydd Evans', 'Cleared'),
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { byId: 'P-000002', saveMode: 'submit_cleared' },
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(saveRes.errors).toBeUndefined();
+    const matter = saveRes.matter!;
+    expect(matter.matterStatusId).toBe(prospectiveStatusId);
+
+    for (const key of ['engagement_signed', 'funds_on_account'] as const) {
+      const ovrRes = await runAsTestActor(
+        'P-000001',
+        () =>
+          overrideMatterOpeningPreconditionRecord(
+            {
+              matterId: matter.id,
+              preconditionKey: key,
+              reason: `Partner override for ${key} in B39 R955 costs sign-off test.`,
+            },
+            'P-000001',
+          ),
+        { roles: ['partner'], mfaVerified: true },
+      );
+      expect(!isActionDenied(ovrRes) && ovrRes.ok).toBe(true);
+    }
+
+    // Raise fee estimate above the £25,000 partner costs-governance threshold on the Prospective matter
+    const reloaded = await getMatterRepository().getMatterById<Matter>(
+      testTenantCtx('P-000001'),
+      matter.id,
+    );
+    const raisedRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        saveMatterRecord(
+          {
+            ...reloaded!,
+            feeEstimateGbp: 30_000,
+            agreedFeeCapGbp: 30_000,
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { id: matter.id, byId: 'P-000001', saveMode: 'draft' },
+        ),
+      { roles: ['partner'], mfaVerified: false },
+    );
+    expect(raisedRes.errors).toBeUndefined();
+    expect(raisedRes.matter?.matterStatusId).toBe(prospectiveStatusId);
+
+    // Partner signs off costs -> all non-key-date Stage 1 checks pass, yet missing Limitation date keeps it Prospective
+    const signOffRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        signOffMatterCostsRecord(
+          matter.id,
+          'P-000001',
+          'Partner costs sign-off recorded in B39 R955 test.',
+        ),
+      { roles: ['partner'], mfaVerified: false },
+    );
+    expect(signOffRes.errors).toBeUndefined();
+    expect(signOffRes.matter).not.toBeNull();
+    expect(signOffRes.matter!.matterStatusId).toBe(prospectiveStatusId);
+    expect(signOffRes.matter!.openedAt).toBeNull();
+    expect((signOffRes.warnings ?? []).join(' ')).toMatch(/Limitation date/i);
+
+    const gateAfterSignOff = await runAsTestActor(
+      'P-000002',
+      () => getMatterOpeningGateStateRecord(matter.id, 'P-000002'),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(!isActionDenied(gateAfterSignOff) && gateAfterSignOff.ok).toBe(true);
+    if (!isActionDenied(gateAfterSignOff) && gateAfterSignOff.ok) {
+      expect(gateAfterSignOff.isProspective).toBe(true);
+      expect(gateAfterSignOff.evaluation.canOpen).toBe(true);
+      expect(gateAfterSignOff.missingRequiredKeyDateTypes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'limitation', label: 'Limitation date' }),
+        ]),
+      );
+    }
+
+    const addKdRes = await runAsTestActor(
+      'P-000002',
+      () =>
+        createOrProposeKeyDateRecord(
+          {
+            matterId: matter.id,
+            keyDateTypeId: 'limitation',
+            title: 'Limitation date',
+            dueDate: '2028-06-15',
+            source: 'manual',
+            responsiblePersonIds: ['P-000002'],
+          },
+          'P-000002',
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(addKdRes.ok).toBe(true);
+
+    const openedRes = await runAsTestActor(
+      'P-000001',
+      () => openProspectiveMatterRecord(matter.id, 'P-000001'),
+      { roles: ['partner'], mfaVerified: false },
+    );
+    expect(!isActionDenied(openedRes) && openedRes.ok).toBe(true);
+    if (!isActionDenied(openedRes) && openedRes.ok) {
+      expect(openedRes.matter.matterStatusId).toBe(activeStatusId);
+      expect(openedRes.matter.openedAt).toBeTruthy();
+    }
+  });
 });
