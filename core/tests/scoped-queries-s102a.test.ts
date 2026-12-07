@@ -1593,10 +1593,15 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
     };
     const normalizeEnqHits = (res: ReturnType<typeof runEnquiryConflictSearch>) =>
       res.allConflicts
-        .map((h) =>
-          JSON.stringify({
+        .map((h) => {
+          if (h.recordId.startsWith('restricted-')) {
+            expect(h.recordId).toMatch(/^restricted-[0-9a-f]{32}$/);
+          }
+          return JSON.stringify({
             recordType: h.recordType,
-            recordId: h.recordId,
+            recordId: h.recordId.startsWith('restricted-')
+              ? 'restricted-opaque'
+              : h.recordId,
             name: h.name,
             recordLabel: h.recordLabel,
             reason: h.reason,
@@ -1605,8 +1610,8 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
             severity: h.severity,
             strength: h.strength,
             blocking: h.blocking,
-          }),
-        )
+          });
+        })
         .sort();
 
     for (const [viewerId, expectedEnq] of [
