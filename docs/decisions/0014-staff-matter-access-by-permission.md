@@ -3,6 +3,7 @@
 - **Date:** 2026-11-01
 - **Status:** Accepted (2026-11-20)
 - **Supersedes:** Staff-matter access aspects of [ADR-0004](./0004-document-permissions-and-finance-view.md)
+- **Amended:** Amended by [ADR 0044](./0044-information-barriers.md) (ethical walls)
 
 > **Implementation notes (2026-11-20):** When `matter.restrictedAccessUserIds` is non-empty, it is decisive for non-oversight users across both TypeScript `canAccessMatter` and PostgreSQL repository visibility predicates (`TASK_VISIBLE_SQL_PREDICATE`, `SIGN_OFF_VISIBLE_SQL_PREDICATE`, `ENQUIRY_VISIBLE_SQL_PREDICATE`, `QUOTE_VISIBLE_SQL_PREDICATE`, `REGISTER_RECORD_VISIBLE_SQL_PREDICATE`, `TenantMatterRepository`, `TenantKeyDateRepository`, `TenantSearchRepository`, `R546`/`R570`); empty-allow-list staff/ethical-wall matters fall back to named participants only (`B12`).
 
@@ -35,6 +36,8 @@ A user may access a restricted matter if and only if **at least one** of the fol
    - `matter.leadFeeEarnerId`
    - `matter.originatingSolicitorId`
    - `matter.teamMemberIds` (an explicit member of the matter's team array).
+
+> **Amendment ([ADR 0044](./0044-information-barriers.md), ethical walls / information barriers):** Neither the `matter:restricted:access` oversight bypass (item 1) nor the empty-allow-list named-participant fallback (item 3) applies to active information barriers (ethical walls). For any target protected by an active barrier, access is governed strictly by the active barrier's allow-list and explicit deny always wins.
 
 *(Note: `computeStaffMatterStatus` seeds `restrictedAccessUserIds` with named matter participants plus `teamMemberIds` when marking a staff matter, and ethical-wall configuration sets the matter's explicit participant allow-list; oversight role holders are never stored in `restrictedAccessUserIds`.)*
 

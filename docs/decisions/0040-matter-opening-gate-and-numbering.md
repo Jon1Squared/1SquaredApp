@@ -3,6 +3,7 @@
 - **Date:** 2026-11-24
 - **Status:** Accepted (owner, 24 Nov 2026)
 - **Amended 26 Nov 2026 (R810/R811, owner-confirmed):** Gate-cleared openings now go to `active` on every path. They previously went to `cmi_incomplete` on `saveMatterRecord` and `openProspectiveMatterRecord`. When the gate opens a matter, it also records the client due diligence outcome on the matter (`Verified`, `Overridden` or `Not required`).
+- **Amended 2 Dec 2026 (B37 / R944, owner-confirmed):** Permanent matter numbers are allocated on first non-draft submission after pre-transaction validation and closure pre-checks pass and before opening the write transaction; a save rejected inside the transaction only because of a concurrent change may use up a matter number (see §4 allocation timing).
 - **Roadmap:** Stage 1 decisions `S1-D6`, `S1-D7`, `S1-D8`, `S1-D10`; Work Package 2 slice `S1-05` ([stage-1-plan.md](../roadmap/stage-1-plan.md)); backlog items `4` and `B6`
 - **Builds on:** [ADR 0014](./0014-staff-matter-access-by-permission.md) (restricted matters), [ADR 0022](./0022-key-dates-and-limitation-module.md) (key dates opening gate), [ADR 0025](./0025-permission-enforcement-pattern.md) (permission enforcement), [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases & repositories), [ADR 0032](./0032-registers-engine.md) (registers engine), [ADR 0034](./0034-fee-arrangements-and-caps.md) (work-type config overrides), [ADR 0039](./0039-registers-engine-extensions-cdd-high-risk.md) (high-risk opening & CDD registers)
 
