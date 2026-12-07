@@ -6,7 +6,7 @@ export const engagementLettersArticle: DocArticle = {
   section: 'documents-dms',
   summary:
     'How to send Client Care letters with PDFs attached, review queued emails and attachments in Administration, manage automatic reminders, upload signed copies to unlock the opening gate, and send Non-Engagement letters.',
-  updated: '2026-11-27',
+  updated: '2026-12-07',
   body: `
 This guide explains how **Client Care & engagement letters**, automated follow-up reminders, signed-copy uploads, **Non-Engagement letters**, and **Administration → Email Outbox** work across matters and enquiries.
 
@@ -24,10 +24,10 @@ On any **Prospective** or **Active** matter (**Overview** tab), the **Client Car
 
 ## 2. Reviewing queued and sent emails in Email Outbox
 
-Administrators with multi-factor authentication verified can open **Administration → Email Outbox** to inspect queued, sent, and blocked outbound emails across the firm:
+Anyone with access to **Administration** — by default **System Administrators, Managing Partners and Partners** — once they have verified multi-factor authentication can open **Administration → Email Outbox** to inspect queued, sent, and blocked outbound emails across the firm:
 
 - **Safe demonstration mode:** When outbound email delivery is paused on an environment (such as a demonstration deployment without an active sending mailbox), sent letters are still generated cleanly as PDFs and remain visible here in **Pending** status so reviewers can confirm recipient addresses, wording, and attached files without sending external email.
-- **Strict matter and enquiry visibility:** Administrators only see emails linked to matters, quotes, and enquiries they are permitted to access. Restricted or ethically walled matters hidden from that administrator never appear in Email Outbox lists, message inspections, or attachment downloads.
+- **Strict matter and enquiry visibility:** Users opening Email Outbox only see emails linked to matters, quotes, and enquiries they are permitted to access. Restricted or ethically walled matters hidden from that user never appear in Email Outbox lists, message inspections, or attachment downloads.
 - **Audit trail:** Opening a message with **Inspect** and downloading an attached PDF each write an entry to the firm’s audit log without changing the message’s delivery state.
 - **Configuration summary:** Below the Email Outbox table, a read-only **Engagement & automated chasing settings** summary shows your firm’s active reminder timing and whether standard Client Care and Non-Engagement wording is configured.
 
@@ -41,8 +41,8 @@ If your firm has turned on engagement reminders, sending a Client Care letter st
 
 - **When follow-up needs an owner:** If no fee earner or partner permitted to access the matter is available to receive the escalation task, the panel displays **Follow-up needs an owner**. Add an authorised fee earner or partner to the matter and choose **Retry follow-up** to create the escalation task, or choose **Stop chasing** if reminders are no longer required.
 - **When follow-up stops after repeated errors:** If automated sending or task creation fails repeatedly across separate days, reminders pause and the panel displays **Follow-up stopped after repeated errors**. Once the underlying issue is fixed, choose **Retry follow-up** to clear the error count and resume the schedule, or send a fresh Client Care letter.
-- **Automatic stop:** Uploading and recording a signed engagement copy, or closing, archiving, or deleting the matter, stops active reminders automatically.
-- **Manual stop:** While reminders remain active or awaiting an owner, authorised users can click **Stop chasing** on the **Client Care & engagement letter** panel to halt further reminders at any time.
+- **Automatic stop:** Uploading and recording a signed engagement copy, or closing, archiving, or deleting the matter, stops active reminders immediately and cancels any follow-up reminder email already queued for sending.
+- **Manual stop:** While reminders remain active or awaiting an owner, authorised users can click **Stop chasing** on the **Client Care & engagement letter** panel to halt further reminders immediately and cancel any queued follow-up email.
 - **Re-sending starts a fresh schedule:** Sending a fresh Client Care letter later starts a clean reminder cycle for the new dispatch without colliding with earlier stopped reminders.
 
 ## 4. Uploading a signed copy to unlock the opening gate
