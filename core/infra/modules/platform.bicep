@@ -178,6 +178,7 @@ var logAnalyticsName = take('law-${resourceSuffix}', 63)
 var appInsightsName = take('appi-${resourceSuffix}', 60)
 var runtimeIdentityName = take('id-runtime-${resourceSuffix}', 60)
 var migrateIdentityName = take('id-migrate-${resourceSuffix}', 60)
+var pdfConverterIdentityName = take('id-pdf-${resourceSuffix}', 60)
 // Globally unique: keeps the full uniqueString hash so a second hosted region or a long
 // slug never collides with another deployment's vault (R428).
 var platformKeyVaultName = 'kvp${take(sanitizedPlatformSlug, 8)}${uniqueString(resourceGroup().id, platformSlug, environment)}'
@@ -402,6 +403,12 @@ resource migrateIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-
   tags: platformTags
 }
 
+resource pdfConverterIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = {
+  name: pdfConverterIdentityName
+  location: location
+  tags: platformTags
+}
+
 resource runtimeAcrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(containerRegistry.id, runtimeIdentity.id, '7f951dda-4ed3-4680-a7ca-43fe172d538d')
   scope: containerRegistry
@@ -418,6 +425,16 @@ resource migrateAcrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01'
   properties: {
     roleDefinitionId: acrPullRoleDefinitionId
     principalId: migrateIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource pdfConverterAcrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(containerRegistry.id, pdfConverterIdentity.id, '7f951dda-4ed3-4680-a7ca-43fe172d538d')
+  scope: containerRegistry
+  properties: {
+    roleDefinitionId: acrPullRoleDefinitionId
+    principalId: pdfConverterIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
 }
@@ -965,7 +982,7 @@ resource pdfConverterContainerApp 'Microsoft.App/containerApps@2025-07-01' = if 
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {
-      '${runtimeIdentity.id}': {}
+      '${pdfConverterIdentity.id}': {}
     }
   }
   properties: {
@@ -982,7 +999,7 @@ resource pdfConverterContainerApp 'Microsoft.App/containerApps@2025-07-01' = if 
       registries: [
         {
           server: acrLoginServer
-          identity: runtimeIdentity.id
+          identity: pdfConverterIdentity.id
         }
       ]
     }
@@ -1049,7 +1066,7 @@ resource pdfConverterContainerApp 'Microsoft.App/containerApps@2025-07-01' = if 
     }
   }
   dependsOn: [
-    runtimeAcrPullRole
+    pdfConverterAcrPullRole
   ]
 }
 
@@ -1955,6 +1972,10 @@ output migrateIdentityId string = migrateIdentity.id
 output migrateIdentityName string = migrateIdentity.name
 output migrateIdentityPrincipalId string = migrateIdentity.properties.principalId
 output migrateIdentityClientId string = migrateIdentity.properties.clientId
+output pdfConverterIdentityId string = pdfConverterIdentity.id
+output pdfConverterIdentityName string = pdfConverterIdentity.name
+output pdfConverterIdentityPrincipalId string = pdfConverterIdentity.properties.principalId
+output pdfConverterIdentityClientId string = pdfConverterIdentity.properties.clientId
 output platformKeyVaultName string = platformKeyVault.name
 output platformKeyVaultUri string = platformKeyVault.properties.vaultUri
 output applicationInsightsName string = appInsights.name

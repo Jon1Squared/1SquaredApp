@@ -663,4 +663,54 @@ describe('S0-13: Azure Container Apps & PostgreSQL Bicep infrastructure contract
       );
     }
   });
+
+  it('R982: gives ca-pdf a dedicated user-assigned managed identity with AcrPull only and zero runtimeIdentity references', () => {
+    expect(platformNoComments).toContain('resource pdfConverterIdentity');
+    expect(platformNoComments).toContain('resource pdfConverterAcrPullRole');
+
+    const pdfBlock = platformNoComments.slice(
+      platformNoComments.indexOf('resource pdfConverterContainerApp'),
+      platformNoComments.indexOf('resource webContainerApp'),
+    );
+    expect(pdfBlock).not.toContain('runtimeIdentity');
+    expect(pdfBlock).not.toContain('runtimeAcrPullRole');
+    expect(pdfBlock).toContain("'${pdfConverterIdentity.id}': {}");
+    expect(pdfBlock).toContain('identity: pdfConverterIdentity.id');
+    expect(pdfBlock).toContain('pdfConverterAcrPullRole');
+
+    const acrRoleBlock = platformNoComments.slice(
+      platformNoComments.indexOf('resource pdfConverterAcrPullRole'),
+      platformNoComments.indexOf('resource platformKeyVault'),
+    );
+    expect(acrRoleBlock).toContain('scope: containerRegistry');
+    expect(acrRoleBlock).toContain('roleDefinitionId: acrPullRoleDefinitionId');
+    expect(acrRoleBlock).toContain('principalId: pdfConverterIdentity.properties.principalId');
+
+    const roleAssignments = Array.from(
+      platformNoComments.matchAll(
+        /resource\s+\w+\s+'Microsoft\.Authorization\/roleAssignments@[^']+'[\s\S]*?^\}/gm,
+      ),
+    )
+      .map((m) => m[0])
+      .filter((block) => block.includes('pdfConverterIdentity'));
+    expect(roleAssignments).toHaveLength(1);
+    expect(roleAssignments[0]).toContain('resource pdfConverterAcrPullRole');
+    expect(roleAssignments[0]).toContain('acrPullRoleDefinitionId');
+
+    const pgAdminBlock = platformNoComments.slice(
+      platformNoComments.indexOf('module sharedPostgresEntraAdmin'),
+      platformNoComments.indexOf('}', platformNoComments.indexOf('module sharedPostgresEntraAdmin')) + 1,
+    );
+    expect(pgAdminBlock).not.toContain('pdfConverterIdentity');
+    const kvSection = platformNoComments.slice(
+      platformNoComments.indexOf('resource platformKeyVault'),
+      platformNoComments.indexOf('resource sharedPostgresServer'),
+    );
+    expect(kvSection).not.toContain('pdfConverterIdentity');
+    const storageAndAppInsightsSection = platformNoComments.slice(
+      platformNoComments.indexOf('resource platformStorageAccount'),
+      platformNoComments.indexOf('resource pdfConverterContainerApp'),
+    );
+    expect(storageAndAppInsightsSection).not.toContain('pdfConverterIdentity');
+  });
 });
