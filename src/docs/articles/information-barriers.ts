@@ -63,7 +63,7 @@ Saving the conflict decision creates or updates the active matter barrier at the
 
 ## 6. Conflict checks, duplicate checks, and merging protected records
 
-- **Redacted matches for excluded staff:** If a colleague who is excluded from a protected person or organisation runs a duplicate check that matches that client, 1Squared displays **"Possible duplicate: restricted record, refer to Risk & Compliance"**; on a conflict check, the match is likewise withheld and referred to Risk without revealing the protected client's name, address, email address, phone number, or record link. Excluded colleagues cannot dismiss the warning or merge the record.
+- **Redacted matches for excluded staff:** If a colleague who is excluded from a protected person or organisation runs a duplicate check that matches that client, 1Squared displays **"Possible duplicate: restricted record, refer to Risk & Compliance"**; on a conflict check, 1Squared still finds the match and shows it only as **Restricted client: refer to Risk** (or **Restricted matter: refer to Risk** or **Restricted enquiry: refer to Risk**), without revealing names, references, dates, contact details, or record links. Excluded colleagues cannot dismiss the warning or merge the record.
 - **Merging protected clients or contacts:** Merging duplicate people or organisations that are subject to an active information barrier (whether as the duplicate or the surviving record) requires barrier-management authority and verified MFA, and transfers active barrier targets cleanly onto the surviving record.
 
 ## 7. Lifting an information barrier

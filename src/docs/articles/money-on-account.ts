@@ -69,7 +69,7 @@ Work types configured by your firm to require cleared funds upfront (such as **R
 
 ## 5. Client account bank details and safeguards
 
-Your firm’s Money on Account settings — including whether the feature is turned on, the payment reference prefix, and your masked client account bank details — are set in the firm’s configuration and shown read-only. A screen to edit client account bank details in the app is planned.
+Your firm’s Money on Account settings — including whether the feature is turned on, the payment reference prefix, and your masked client account bank details — are set in the firm’s configuration and shown read-only at the bottom of **Administration → Email Outbox**. A screen to edit client account bank details in the app is planned.
 
 - **Live protection:** Demonstration placeholder bank details are automatically rejected in live client deployments so clients can never be sent invalid test bank details.
 `.trim(),
