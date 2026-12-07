@@ -159,12 +159,12 @@ describe('S0-13b: Core Application Insights / OpenTelemetry telemetry emitter & 
       recorder,
     });
 
+    expect(exceptionEntry.errorName).toBe('Error');
     expect(exceptionEntry.errorCode).toBe('AUTH_TOKEN_REJECTED');
-    expect(exceptionEntry.errorMessage).toBe(
-      'Auth failed for [REDACTED_EMAIL] using [REDACTED_TOKEN]',
-    );
-    expect(exceptionEntry.errorMessage).not.toContain('notalawfirm.example');
-    expect(exceptionEntry.errorMessage).not.toContain('eyJ');
+    expect('errorMessage' in exceptionEntry).toBe(false);
+    expect(JSON.stringify(exceptionEntry)).not.toContain('Auth failed');
+    expect(JSON.stringify(exceptionEntry)).not.toContain('notalawfirm.example');
+    expect(JSON.stringify(exceptionEntry)).not.toContain('eyJ');
     expect(exceptionEntry.properties).toEqual({
       provider: 'entra_oidc',
     });

@@ -9870,9 +9870,9 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
     expect(entriesB).toHaveLength(1);
     expect(entriesB[0]?.tenantId).toBe('fictional-chambers-uk');
     expect(entriesB[0]?.correlationId).toBe('corr-tel-iso-b');
-    expect(entriesB[0]?.errorMessage).toBe(
-      'Validation failed for [REDACTED_EMAIL]',
-    );
+    expect(entriesB[0]?.errorName).toBe('Error');
+    expect('errorMessage' in (entriesB[0] ?? {})).toBe(false);
+    expect(JSON.stringify(entriesB)).not.toContain('Validation failed');
     expect(JSON.stringify(entriesB)).not.toContain('fictionalchambers.co.uk');
     expect(JSON.stringify(entriesB)).not.toContain('Bernard Sterling');
   });

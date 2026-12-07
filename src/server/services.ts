@@ -19631,18 +19631,19 @@ export async function updateTenantRbacConfig(
         haveBarrierPermissionHoldersChanged(currentRbac, nextRbac) &&
         !(actorPerms.permissions.has('barrier:manage') && options.mfaVerified === true)
       ) {
-        writeAudit(null, {
-          recordType: 'system',
-          recordId: 'TENANT-RBAC-CONFIG',
-          action: 'rbac-barrier-change-denied',
-          field: 'Tenant RBAC & Entra ID Identity Mapping',
-          oldValue: null,
-          newValue: null,
-          reason: 'Refused barrier-permission RBAC configuration change without barrier:manage and verified MFA.',
-          byId,
-          at: nowIso,
-        });
-        await flushStagedAuditEntries(ctx);
+        await appendTenantAuditEntries(ctx, [
+          {
+            recordType: 'system',
+            recordId: 'TENANT-RBAC-CONFIG',
+            action: 'rbac-barrier-change-denied',
+            field: 'Tenant RBAC & Entra ID Identity Mapping',
+            oldValue: null,
+            newValue: null,
+            reason: 'Refused barrier-permission RBAC configuration change without barrier:manage and verified MFA.',
+            byId,
+            at: nowIso,
+          },
+        ]);
         return { ok: false, code: 'FORBIDDEN', error: 'FORBIDDEN: Only a user holding barrier:manage with verified MFA can change who holds barrier:view or barrier:manage.' };
       }
       const expectedRowVersion =
