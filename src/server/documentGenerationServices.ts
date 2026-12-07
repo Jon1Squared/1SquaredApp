@@ -2177,89 +2177,86 @@ export async function deleteGeneratedDocumentService(
     await getInitializedDocGenContext(userId, session);
   const actor = buildDocumentActorFromPerson(user, ctx);
 
-  const existingDoc = await repo.getDocumentById(ctx, documentId);
-  const existingLinks = existingDoc
-    ? await repo.listLinksForDocument(ctx, existingDoc.id)
-    : [];
-  const referencedMatterIds = Array.from(
-    new Set([
-      ...(existingDoc?.primaryMatterId ? [existingDoc.primaryMatterId] : []),
-      ...existingLinks
-        .filter((l) => l.entityType === 'matter')
-        .map((l) => l.entityId),
-    ]),
-  );
-  const referencedMatters =
-    referencedMatterIds.length > 0
-      ? await getMatterRepository().listMattersByIds<Matter>(
-          ctx,
-          referencedMatterIds,
-          { includeRestricted: true },
-        )
-      : [];
-  const untypedDelClients = Array.from(
-    new Set(
-      [existingDoc?.primaryClientId, existingDoc?.recipientPartyId]
-        .map((x) => x?.trim())
-        .filter(Boolean) as string[],
-    ),
-  );
-  const delPersonIds = Array.from(
-    new Set([
-      ...untypedDelClients,
-      ...existingLinks
-        .filter((l) => l.entityType === 'person')
-        .map((l) => l.entityId),
-    ]),
-  );
-  const delOrgIds = Array.from(
-    new Set([
-      ...untypedDelClients,
-      ...existingLinks
-        .filter((l) => l.entityType === 'organisation')
-        .map((l) => l.entityId),
-    ]),
-  );
-  const deleteBarrierContext = await hydrateViewerBarrierContextForRecords(
+  // R968: All DB reads (FOR UPDATE + barriers), soft-delete write, and audit entry run inside ONE TX before storage deletion post-commit.
+  return deleteGeneratedDocument({
     ctx,
-    actor.id,
-    {
-      matters: referencedMatters,
-      documents: existingDoc ? [existingDoc] : [],
-      documentLinks: existingLinks,
-      matterIds: referencedMatterIds,
-      documentIds: [documentId],
-      personIds: delPersonIds,
-      organisationIds: delOrgIds,
+    repo,
+    storage,
+    actor,
+    config,
+    documentId,
+    resolveAccessAndBarriersInTx: async (_tx, existingDoc, existingLinks) => {
+      const referencedMatterIds = Array.from(
+        new Set([
+          ...(existingDoc.primaryMatterId ? [existingDoc.primaryMatterId] : []),
+          ...existingLinks
+            .filter((l) => l.entityType === 'matter')
+            .map((l) => l.entityId),
+        ]),
+      );
+      const referencedMatters =
+        referencedMatterIds.length > 0
+          ? await getMatterRepository().listMattersByIds<Matter>(
+              ctx,
+              referencedMatterIds,
+              { includeRestricted: true },
+            )
+          : [];
+      const untypedDelClients = Array.from(
+        new Set(
+          [existingDoc.primaryClientId, existingDoc.recipientPartyId]
+            .map((x) => x?.trim())
+            .filter(Boolean) as string[],
+        ),
+      );
+      const delPersonIds = Array.from(
+        new Set([
+          ...untypedDelClients,
+          ...existingLinks
+            .filter((l) => l.entityType === 'person')
+            .map((l) => l.entityId),
+        ]),
+      );
+      const delOrgIds = Array.from(
+        new Set([
+          ...untypedDelClients,
+          ...existingLinks
+            .filter((l) => l.entityType === 'organisation')
+            .map((l) => l.entityId),
+        ]),
+      );
+      const barrierContext = await hydrateViewerBarrierContextForRecords(
+        ctx,
+        actor.id,
+        {
+          matters: referencedMatters,
+          documents: [existingDoc],
+          documentLinks: [...existingLinks],
+          matterIds: referencedMatterIds,
+          documentIds: [existingDoc.id],
+          personIds: delPersonIds,
+          organisationIds: delOrgIds,
+        },
+      );
+      return {
+        barrierContext,
+        resolveMatterSubject: (matterId) => {
+          const m = referencedMatters.find((x) => x.id === matterId);
+          return m ? toMatterAccessSubject(m) : null;
+        },
+      };
     },
-  );
-
-  return repo.withTenantTransaction(ctx, async () => {
-    const deleted = await deleteGeneratedDocument({
-      ctx,
-      repo,
-      storage,
-      actor,
-      config,
-      documentId,
-      barrierContext: deleteBarrierContext,
-      resolveMatterSubject: (matterId) => {
-        const m = referencedMatters.find((x) => x.id === matterId);
-        return m ? toMatterAccessSubject(m) : null;
-      },
-    });
-
-    await appendDocGenAuditInTransaction(ctx, {
-      recordType: deleted.primaryMatterId ? 'matter' : 'organisation',
-      recordId: deleted.primaryMatterId ?? deleted.primaryClientId ?? deleted.id,
-      action: 'delete',
-      field: 'Generated Document Deleted',
-      oldValue: deleted.fileName,
-      newValue: 'Deleted',
-      byId: user.id,
-    });
-
-    return deleted;
+    onBeforeCommitInTx: async (_tx, deleted) => {
+      await appendDocGenAuditInTransaction(ctx, {
+        recordType: deleted.primaryMatterId ? 'matter' : 'organisation',
+        recordId: deleted.primaryMatterId ?? deleted.primaryClientId ?? deleted.id,
+        action: 'delete',
+        field: 'Generated Document Deleted',
+        oldValue: deleted.fileName,
+        newValue: 'Deleted',
+        byId: user.id,
+      });
+    },
   });
 }
 

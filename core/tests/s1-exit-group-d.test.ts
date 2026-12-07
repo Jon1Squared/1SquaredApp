@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
+  TenantDocumentRepository,
+  TenantMatterRepository,
   TenantMigrationRunner,
   TenantPartyRepository,
   type TenantContext,
 } from '@platform/core';
+import { TenantAuditRepository } from '../src/tenancy/auditRepository';
 import { createDocumentStorageProvider } from '../src/tenancy/blobStorage';
 import { isNestedTxDiagnosticsEnabled } from '../src/tenancy/diagnostics';
 import { setGlobalTenantPostgresPoolManagerForTesting } from '../src/tenancy/postgresPoolManager';
@@ -19,6 +22,8 @@ import {
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import {
+  deleteGeneratedDocumentService,
+  getDocumentStorage,
   resolveTenantBlobSigningKey,
   resolveTenantContextForStoreUser,
 } from '@/server/documentGenerationServices';
@@ -232,5 +237,219 @@ describe('Stage 1 exit review — Group D (tenancy, runtime safety & transaction
     expect(() => setGlobalTenantPostgresPoolManagerForTesting(null)).toThrow(/SECURITY_ERROR/);
 
     expect(isNestedTxDiagnosticsEnabled()).toBe(false);
+  });
+
+  it('R968: deleting a generated document commits soft-delete + audit atomically BEFORE removing the blob and rolls back cleanly on audit failure', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const docRepo = new TenantDocumentRepository();
+    const matterRepo = new TenantMatterRepository();
+    const auditRepo = new TenantAuditRepository();
+
+    await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+    await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+
+    const alphaMatter = (await matterRepo.listAllMattersUnfiltered<{
+      id: string;
+      isStaffMatter?: boolean;
+      responsiblePartnerId?: string;
+    }>(ctxAlpha)).find((m) => !m.isStaffMatter)!;
+    const bravoMatter = (await matterRepo.listAllMattersUnfiltered<{
+      id: string;
+      isStaffMatter?: boolean;
+    }>(ctxBravo)).find((m) => !m.isStaffMatter)!;
+
+    const nowIso = '2026-12-07T10:00:00.000Z';
+    const seedTplAndDoc = async (
+      ctx: TenantContext,
+      storage: ReturnType<typeof getDocumentStorage>,
+      prefix: string,
+      matterId: string,
+    ) => {
+      const tplId = `TPL-R968-${prefix}`;
+      const verId = `TPLV-R968-${prefix}-1`;
+      const docId = `DOC-R968-${prefix}`;
+      await docRepo.putTemplate(ctx, {
+        id: tplId,
+        tenantId: ctx.tenantId,
+        code: `R968_${prefix}`,
+        name: `R968 Template ${prefix}`,
+        description: '',
+        category: 'General',
+        tags: [],
+        outputDocumentType: 'letter',
+        filenamePattern: '{{matter.reference}}',
+        availabilityRules: { sourceContexts: ['matter'] },
+        activeVersionId: verId,
+        status: 'Active',
+        createdByUserId: 'P-000001',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const bytes = new TextEncoder().encode(`R968-DOC-${prefix}`);
+      const storedBlob = await storage.putObject(ctx, {
+        category: 'documents',
+        objectId: docId,
+        fileName: `${docId}.docx`,
+        contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes,
+      });
+      await docRepo.putTemplateVersion(ctx, {
+        id: verId,
+        tenantId: ctx.tenantId,
+        templateId: tplId,
+        versionNumber: 1,
+        engine: 'basic-merge',
+        status: 'Active',
+        storageProvider: storedBlob.storageProvider,
+        blobKey: storedBlob.blobKey,
+        fileName: `${docId}.docx`,
+        fileSha256: storedBlob.sha256,
+        fileSizeBytes: storedBlob.sizeBytes,
+        scanStatus: 'clean',
+        extractedPlaceholders: [],
+        fieldMappings: {},
+        promptedFields: [],
+        createdByUserId: 'P-000001',
+        createdAt: nowIso,
+      });
+      await docRepo.putDocument(ctx, {
+        id: docId,
+        tenantId: ctx.tenantId,
+        title: `Doc ${docId}`,
+        fileName: `${docId}.docx`,
+        documentType: 'letter',
+        outputFormat: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        fileSizeBytes: storedBlob.sizeBytes,
+        fileSha256: storedBlob.sha256,
+        templateId: tplId,
+        templateName: `R968 Template ${prefix}`,
+        templateVersionId: verId,
+        templateVersionNumber: 1,
+        storageProvider: storedBlob.storageProvider,
+        storageKey: storedBlob.blobKey,
+        generatedByUserId: 'P-000001',
+        generatedByName: 'Patrick Partner',
+        generatedAt: nowIso,
+        primaryMatterId: matterId,
+        isDeleted: false,
+      });
+      return { docId, blobKey: storedBlob.blobKey, bytes };
+    };
+
+    const storageBravo = getDocumentStorage(cfgBravo as never);
+    const docB = await seedTplAndDoc(ctxBravo, storageBravo, 'B', bravoMatter.id);
+    const storageAlpha = getDocumentStorage(cfgAlpha as never);
+    const docA = await seedTplAndDoc(ctxAlpha, storageAlpha, 'A', alphaMatter.id);
+    const alphaSession = makeEntraSession('P-000001', tenantAlpha, ['partner', 'admin']);
+    const bravoSession = makeEntraSession('P-000001', tenantBravo, ['partner', 'admin']);
+
+    try {
+      // 1. Forced audit write failure must roll back soft-delete AND keep the physical blob intact
+      const auditSpy = vi
+        .spyOn(TenantAuditRepository.prototype, 'appendAuditEntries')
+        .mockRejectedValueOnce(new Error('FORCED_AUDIT_WRITE_FAILURE'));
+
+      await expect(
+        deleteGeneratedDocumentService(docA.docId, 'P-000001', alphaSession),
+      ).rejects.toThrow(/FORCED_AUDIT_WRITE_FAILURE/);
+      auditSpy.mockRestore();
+
+      const liveAfterFailure = await docRepo.getDocumentById(ctxAlpha, docA.docId, {
+        includeRestricted: true,
+      });
+      expect(liveAfterFailure?.isDeleted).toBe(false);
+      const blobAfterFailure = await storageAlpha.getObjectBytes(ctxAlpha, {
+        blobKey: docA.blobKey,
+      });
+      expect(Buffer.from(blobAfterFailure).equals(Buffer.from(docA.bytes))).toBe(true);
+
+      // 2. Two-tenant isolation: cross-tenant document ID and forged tenant claim both fail without touching Bravo's doc/blob
+      await expect(
+        deleteGeneratedDocumentService(docB.docId, 'P-000001', alphaSession),
+      ).rejects.toThrow(/DOCUMENT_NOT_FOUND/);
+      await expect(
+        deleteGeneratedDocumentService(docA.docId, 'P-000001', bravoSession),
+      ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+      expect(
+        (await docRepo.getDocumentById(ctxBravo, docB.docId, { includeRestricted: true }))
+          ?.isDeleted,
+      ).toBe(false);
+      expect(
+        Buffer.from(await storageBravo.getObjectBytes(ctxBravo, { blobKey: docB.blobKey })).equals(
+          Buffer.from(docB.bytes),
+        ),
+      ).toBe(true);
+
+      // 3. Normal delete commits soft-delete + audit AND removes the blob only after commit
+      const deletedDoc = await deleteGeneratedDocumentService(docA.docId, 'P-000001', alphaSession);
+      expect(deletedDoc.isDeleted).toBe(true);
+      const dbAfterDelete = await docRepo.getDocumentById(ctxAlpha, docA.docId, {
+        includeRestricted: true,
+      });
+      expect(dbAfterDelete?.isDeleted).toBe(true);
+      const auditsAfterDelete = await auditRepo.listAuditEntriesForRecord(
+        ctxAlpha,
+        'matter',
+        alphaMatter.id,
+      );
+      expect(
+        auditsAfterDelete.some(
+          (a) =>
+            a.action === 'update' &&
+            a.field === 'Generated Document Deleted' &&
+            a.newValue === 'Deleted',
+        ),
+      ).toBe(true);
+      await expect(
+        storageAlpha.getObjectBytes(ctxAlpha, { blobKey: docA.blobKey }),
+      ).rejects.toThrow();
+    } finally {
+      await storageAlpha.deleteObject(ctxAlpha, { blobKey: docA.blobKey }).catch(() => undefined);
+      await storageBravo.deleteObject(ctxBravo, { blobKey: docB.blobKey }).catch(() => undefined);
+      await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+      await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+    }
   });
 });

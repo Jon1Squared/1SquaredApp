@@ -729,6 +729,44 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     );
   }
 
+  public async getDocumentByIdForUpdateInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    documentId: string,
+    options?: DocumentBarrierReadOptions,
+  ): Promise<GeneratedDocumentRecord | null> {
+    const includeRestricted = options?.includeRestricted === true;
+    const viewerId = options?.viewerId?.trim() ?? ctx.actorId?.trim() ?? '';
+    const res = await tx.query<DbDocumentRow>(
+      `SELECT d.* FROM documents d WHERE d.id = $1 AND d.tenant_id = $2 FOR UPDATE`,
+      [documentId, ctx.tenantId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    this.assertRowTenant(ctx, row.tenant_id, 'GeneratedDocumentRecord');
+    if (!includeRestricted) {
+      const visParams: unknown[] = [documentId, ctx.tenantId, viewerId];
+      const hasRestrictedBool = typeof options?.hasRestrictedMatterAccess === 'boolean';
+      if (hasRestrictedBool) {
+        visParams.push(options.hasRestrictedMatterAccess);
+      }
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'document',
+        tenantParamIndex: 2,
+        viewerParamIndex: 3,
+        hasRestrictedAccessExpr: hasRestrictedBool ? visParams.length : 'FALSE',
+        includeStaffMatterCheck: hasRestrictedBool,
+      });
+      const visSql = buildCteDocumentVisibleSql('d');
+      const visRes = await tx.query<{ id: string }>(
+        `${ctePrefix}SELECT d.id FROM documents d WHERE d.id = $1 AND d.tenant_id = $2 AND ${visSql}`,
+        visParams,
+      );
+      if (visRes.rows.length === 0) return null;
+    }
+    return mapDocumentRow(row);
+  }
+
   public async getDocumentById(
     ctx: TenantContext,
     documentId: string,
@@ -967,6 +1005,23 @@ export class TenantDocumentRepository extends TenantScopedRepository {
         this.assertRowTenant(ctx, r.tenant_id, 'DocumentLinkRecord');
         return mapDocumentLinkRow(r);
       });
+    });
+  }
+
+  public async listLinksForDocumentInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    documentId: string,
+  ): Promise<DocumentLinkRecord[]> {
+    const cleanId = documentId?.trim();
+    if (!cleanId) return [];
+    const res = await tx.query<DbDocumentLinkRow>(
+      'SELECT * FROM document_links WHERE tenant_id = $1 AND document_id = $2 ORDER BY created_at ASC',
+      [ctx.tenantId, cleanId],
+    );
+    return res.rows.map((r) => {
+      this.assertRowTenant(ctx, r.tenant_id, 'DocumentLinkRecord');
+      return mapDocumentLinkRow(r);
     });
   }
 
