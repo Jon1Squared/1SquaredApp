@@ -1,25 +1,29 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  compileMatterFolderPermissions,
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
+  type DocumentAccessConfig,
   type TenantContext,
 } from '@platform/core';
+import { TenantCatalogueRepository } from '../src/tenancy/catalogueRepository';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
 import { saveEnquiryAction, saveMatterAction } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
 import { isReadyForRetentionAnonymisation } from '@/domain/enquiries';
-import type { Enquiry, Matter, Person } from '@/domain/types';
+import type { ChoiceValue, Enquiry, Matter, OrgStructureCatalogue, Person } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
+import { buildMatterRoutingSubject } from '@/server/documentStoreServices';
 import { setTestEntraSessionOverride } from '@/server/entraAuth';
 import { closeEnquiryRecord } from '@/server/services';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
@@ -519,5 +523,236 @@ describe('Stage 1 exit review — Group C (server validation & minor units)', ()
         { saveMode: 'draft' },
       ),
     ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+  });
+
+  it('R980: buildMatterRoutingSubject uses systemKey metadata so open statuses with "completed" keep write access while systemKey "closed" becomes read-only', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const catalogueRepo = new TenantCatalogueRepository();
+    await catalogueRepo.putChoiceValues(ctxAlpha, [
+      {
+        id: 'matter_status.exchange_completed_open',
+        listKey: 'matter_status',
+        label: 'Exchange Completed (Live Post-Completion)',
+        sortOrder: 50,
+        active: true,
+        systemKey: 'active',
+      },
+      {
+        id: 'matter_status.custom_finished_stage',
+        listKey: 'matter_status',
+        label: 'Settled & Finalised',
+        sortOrder: 60,
+        active: true,
+        systemKey: 'closed',
+      },
+    ]);
+
+    const alphaStatuses = await catalogueRepo.listChoiceValuesForList<ChoiceValue>(
+      ctxAlpha,
+      'matter_status',
+    );
+    const bravoStatuses = await catalogueRepo.listChoiceValuesForList<ChoiceValue>(
+      ctxBravo,
+      'matter_status',
+    );
+    expect(bravoStatuses.some((s) => s.id === 'matter_status.exchange_completed_open')).toBe(false);
+    expect(bravoStatuses.some((s) => s.id === 'matter_status.custom_finished_stage')).toBe(false);
+
+    const orgStructure: OrgStructureCatalogue = {
+      legalEntities: [],
+      offices: [],
+      divisions: [],
+      departments: [
+        {
+          id: 'DEPT-PROP',
+          code: 'PROP',
+          name: 'Property',
+          active: true,
+          sortOrder: 1,
+        },
+      ],
+      teamsOrPracticeGroups: [
+        {
+          id: 'TEAM-RES',
+          code: 'RES',
+          name: 'Residential Property',
+          parentDepartmentId: 'DEPT-PROP',
+          active: true,
+        },
+      ],
+      costCentres: [],
+      profitCentres: [],
+    };
+    const alphaStoreView = { orgStructure, values: alphaStatuses };
+    const bravoStoreView = { orgStructure, values: bravoStatuses };
+    const testPeople: Person[] = seed.people.map((p) =>
+      p.id === 'P-000001' || p.id === 'P-000002'
+        ? {
+            ...p,
+            isEmployee: true,
+            employment: {
+              ...p.employment,
+              departmentId: 'DEPT-PROP',
+              teamOrPracticeGroupId: 'TEAM-RES',
+            },
+          }
+        : p,
+    );
+
+    const accessConfig: DocumentAccessConfig = {
+      uniqueScopeWarningThreshold: 4000,
+      autoRemediateDrift: false,
+      departmentEntraGroups: { 'DEPT-PROP': 'grp-dept-prop' },
+      teamEntraGroups: { 'TEAM-RES': 'grp-team-res' },
+      defaultPolicy: {
+        libraryRoot: [
+          { groupId: 'grp-dms-admins', level: 'manage', description: 'DMS Admins' },
+        ],
+        owningDepartment: 'read',
+        owningTeam: 'edit',
+        otherDepartments: 'none',
+        matterTeamOutsider: 'edit',
+        restrictedMatter: {
+          allowedUserLevel: 'edit',
+          groups: [],
+        },
+        closedMatter: 'read',
+      },
+    };
+    const resolveUser = (userId: string) => ({
+      entraObjectId: `oid-${userId}`,
+      upn: `${userId}@example.invalid`,
+      displayName: userId,
+    });
+
+    const baseMatter: Matter = {
+      ...seed.matters[0]!,
+      owningDepartmentId: 'DEPT-PROP',
+      owningTeamId: 'TEAM-RES',
+      responsiblePartnerId: 'P-000001',
+      supervisingPartnerId: 'P-000001',
+      leadFeeEarnerId: 'P-000002',
+      teamMemberIds: ['P-000001', 'P-000002'],
+      isRestrictedMatter: false,
+      restrictedAccessUserIds: [],
+      closedAt: null,
+    };
+
+    // 1. Open status whose ID happens to contain "completed" MUST keep write access
+    const openCompletedSubject = buildMatterRoutingSubject(
+      { ...baseMatter, matterStatusId: 'matter_status.exchange_completed_open' },
+      alphaStoreView,
+      testPeople,
+      seed.organisations,
+      [],
+    );
+    expect(openCompletedSubject.isClosed).toBe(false);
+
+    const openStandardPlan = compileMatterFolderPermissions({
+      accessConfig,
+      storeId: 'alpha-sp-primary',
+      subject: openCompletedSubject,
+      resolveUserEntraObjectId: resolveUser,
+    });
+    expect(openStandardPlan.inherit).toBe(true);
+    expect(openStandardPlan.reason).toBe('inherited_standard');
+
+    // Also verify broken-inheritance open plan keeps team 'edit' grant
+    const openOutsiderSubject = buildMatterRoutingSubject(
+      {
+        ...baseMatter,
+        matterStatusId: 'matter_status.exchange_completed_open',
+        teamMemberIds: ['P-000001', 'P-000002', 'P-000009'],
+      },
+      alphaStoreView,
+      testPeople,
+      seed.organisations,
+      [],
+    );
+    expect(openOutsiderSubject.isClosed).toBe(false);
+    const openOutsiderPlan = compileMatterFolderPermissions({
+      accessConfig,
+      storeId: 'alpha-sp-primary',
+      subject: openOutsiderSubject,
+      resolveUserEntraObjectId: resolveUser,
+    });
+    expect(openOutsiderPlan.reason).toBe('matter_team_outsiders');
+    expect(
+      openOutsiderPlan.grants.find((g) => g.principal.entraObjectId === 'grp-team-res')?.level,
+    ).toBe('edit');
+
+    // 2. Closed status with systemKey='closed' and an ID containing no "closed/completed/archived" MUST become read-only
+    const closedCustomSubject = buildMatterRoutingSubject(
+      { ...baseMatter, matterStatusId: 'matter_status.custom_finished_stage' },
+      alphaStoreView,
+      testPeople,
+      seed.organisations,
+      [],
+    );
+    expect(closedCustomSubject.isClosed).toBe(true);
+
+    const closedPlan = compileMatterFolderPermissions({
+      accessConfig,
+      storeId: 'alpha-sp-primary',
+      subject: closedCustomSubject,
+      resolveUserEntraObjectId: resolveUser,
+    });
+    expect(closedPlan.inherit).toBe(false);
+    expect(closedPlan.reason).toBe('closed_matter_readonly');
+    expect(
+      closedPlan.grants.find((g) => g.principal.entraObjectId === 'grp-team-res')?.level,
+    ).toBe('read');
+    expect(closedPlan.grants.some((g) => g.level === 'edit')).toBe(false);
+
+    // 3. Tenant Bravo's isolated catalogue does not inherit Alpha's custom closed status definition
+    const bravoSubjectForAlphaStatus = buildMatterRoutingSubject(
+      { ...baseMatter, matterStatusId: 'matter_status.custom_finished_stage' },
+      bravoStoreView,
+      testPeople,
+      seed.organisations,
+      [],
+    );
+    expect(bravoSubjectForAlphaStatus.isClosed).toBe(false);
   });
 });
