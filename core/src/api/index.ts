@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.7.0';
+export const CORE_API_VERSION = '2.8.0';
 
 import type {
   FeeArrangementCapEntry,
