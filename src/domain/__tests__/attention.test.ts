@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { MinorUnits } from '@platform/core-api';
 import { attentionList } from '../attention';
 import type { ChoiceValue, Matter } from '../types';
+import { createSeedStore } from '@/seed/seedStoreBuilder';
 import type { PmsMatterFinancials } from '@/pms/types';
 
 const p = (n: number): MinorUnits => n as MinorUnits;
+
+const SEED = createSeedStore(new Date('2026-10-01T09:00:00.000Z'));
+const BASE_MATTER = SEED.matters[0]!;
 
 const ACTIVE_RECORD_STATUS: ChoiceValue = {
   id: 'record_status.active',
@@ -17,26 +21,20 @@ const ACTIVE_RECORD_STATUS: ChoiceValue = {
 
 function makeMatter(id: string): Matter {
   return {
+    ...BASE_MATTER,
     id,
-    recordType: 'matter',
     matterNumber: `MAT-${id}`,
     title: `Matter ${id}`,
-    clientId: 'O-000001',
-    practiceAreaId: 'work_type.corporate_and_commercial',
-    workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
     matterStatusId: 'matter_status.active',
     recordStatusId: 'record_status.active',
     responsiblePartnerId: 'P-000001',
     supervisingPartnerId: 'P-000001',
     leadFeeEarnerId: 'P-000002',
     teamMemberIds: ['P-000001', 'P-000002'],
-    isRestrictedMatter: false,
+    isStaffMatter: false,
     restrictedAccessUserIds: [],
-    createdAt: '2026-10-01T09:00:00.000Z',
-    updatedAt: '2026-10-01T09:00:00.000Z',
-    createdById: 'P-000001',
-    updatedById: 'P-000001',
-    rowVersion: 1,
+    hasEthicalWall: false,
+    mergedIntoId: null,
   };
 }
 

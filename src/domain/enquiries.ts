@@ -3704,7 +3704,7 @@ export function resolveValidatedEnquiryReceivedAt(params: {
     return { receivedAt: existing?.receivedAt || nowIso, error: 'Received date and time cannot be in the future.' };
   }
   const cutoff = addMonths(new Date(nowMs), -Math.max(1, retentionMonths));
-  if (isBefore(new Date(parsedMs), cutoff)) {
+  if (isBefore(new Date(parsedMs).toISOString(), cutoff)) {
     return {
       receivedAt: existing?.receivedAt || nowIso,
       error: 'Received date and time cannot be earlier than the enquiry retention period.',

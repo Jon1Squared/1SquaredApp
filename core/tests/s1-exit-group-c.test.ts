@@ -162,7 +162,7 @@ describe('Stage 1 exit review — Group C (server validation & minor units)', ()
         byId: actor.id,
         method: 'Phone' as const,
         outcome: 'Spoke' as const,
-        summary: 'Forged contact entry',
+        note: 'Forged contact entry',
       },
     ];
 
@@ -608,8 +608,10 @@ describe('Stage 1 exit review — Group C (server validation & minor units)', ()
           id: 'DEPT-PROP',
           code: 'PROP',
           name: 'Property',
+          parentDivisionId: '',
+          defaultCostCentreId: 'CC-PROP',
+          defaultProfitCentreId: 'PC-PROP',
           active: true,
-          sortOrder: 1,
         },
       ],
       teamsOrPracticeGroups: [
@@ -627,7 +629,7 @@ describe('Stage 1 exit review — Group C (server validation & minor units)', ()
     const alphaStoreView = { orgStructure, values: alphaStatuses };
     const bravoStoreView = { orgStructure, values: bravoStatuses };
     const testPeople: Person[] = seed.people.map((p) =>
-      p.id === 'P-000001' || p.id === 'P-000002'
+      (p.id === 'P-000001' || p.id === 'P-000002') && p.employment
         ? {
             ...p,
             isEmployee: true,
@@ -674,7 +676,7 @@ describe('Stage 1 exit review — Group C (server validation & minor units)', ()
       supervisingPartnerId: 'P-000001',
       leadFeeEarnerId: 'P-000002',
       teamMemberIds: ['P-000001', 'P-000002'],
-      isRestrictedMatter: false,
+      isStaffMatter: false,
       restrictedAccessUserIds: [],
       closedAt: null,
     };
