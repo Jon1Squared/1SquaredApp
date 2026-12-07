@@ -2215,4 +2215,695 @@ describe('S0-15: firm audit log on PostgreSQL (R405, R406, R413, R418)', () => {
       await resetAllDemoData('P-000001', testDataResetContext());
     }
   });
+
+  it('R960: firm and per-record audit logs fail closed for barriered, staff-matter, missing, cross-tenant register records and linked quote/register evidence artifacts while preserving normal CDD visibility', async () => {
+    const {
+      CORE_TENANT_MIGRATIONS,
+      TenantAuditRepository,
+      TenantEvidenceArtifactRepository,
+      TenantInformationBarrierRepository,
+      TenantIntakeQuoteRepository,
+      TenantMatterRepository,
+      TenantMigrationRunner,
+      TenantPartyRepository,
+      TenantRegisterRepository,
+      getGlobalTenantPostgresPoolManager,
+      loadAndValidateTenantConfig,
+      resolveTenantFromVerifiedToken,
+    } = await import('@platform/core');
+    const { provisionPostgresClusterRolesAndDatabases } = await import(
+      '../src/tenancy/postgresAdminBootstrap'
+    );
+    const notALawFirmBaseConfig = (
+      await import('../../client-not-a-law-firm/config/base.json')
+    ).default;
+    const { importFirmStoreModulesToPostgres } = await import(
+      '../../src/server/storePostgresImport'
+    );
+    const {
+      listAuditEntriesForRecord,
+      listFirmAuditEntriesPage,
+      resolveDefaultServiceTenantContext,
+    } = await import('../../src/server/services');
+    const { getActiveTenantConfiguration } = await import(
+      '../../src/platform/tenantRuntime'
+    );
+    const { runWithActiveActorSession } = await import(
+      '../../src/server/rbacRuntime'
+    );
+    const { verifySignedEntraSessionCookie } = await import(
+      '../../src/server/entraAuth'
+    );
+
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const makeCtx = (tenantId: string, sub = 'P-000001') =>
+      resolveTenantFromVerifiedToken({
+        verifiedToken: {
+          __verifiedByOidcMiddleware: true,
+          sub,
+          name: `Actor ${sub}`,
+          email: `${sub.toLowerCase()}@${tenantId}.example`,
+          tenantId,
+          roles: ['admin', 'partner', 'risk_compliance'],
+          mfaVerified: true,
+        },
+        correlationId: `corr-r960-${tenantId}-${sub}`,
+        environment: 'test',
+        hostingMode: 'multi_tenant',
+      });
+
+    const ctxAlpha = makeCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
+    await runner.applyUp(ctxBravo, CORE_TENANT_MIGRATIONS);
+
+    const alphaRaw = {
+      ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+      tenantId: tenantAlpha,
+      hostingMode: 'multi_tenant',
+    };
+    const bravoRaw = {
+      ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+      tenantId: tenantBravo,
+      hostingMode: 'multi_tenant',
+    };
+    const alphaCfg = loadAndValidateTenantConfig(
+      alphaRaw,
+      { tenantId: tenantAlpha, environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const bravoCfg = loadAndValidateTenantConfig(
+      bravoRaw,
+      { tenantId: tenantBravo, environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const originalConfig = getActiveTenantConfiguration();
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'), {
+      includeSyntheticEntraOids: true,
+    });
+    setActiveTenantConfigForTesting(alphaRaw, {});
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: alphaCfg as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: bravoCfg as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const runWithActor = async <T>(
+      tenantId: string,
+      personId: string,
+      roles: readonly string[],
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+      const cookie = createSignedEntraSessionCookie({
+        personId,
+        tenantId,
+        oid: `00000000-0000-4000-8000-${personId.replace(/\D/g, '').padStart(12, '0')}`,
+        tid: `tid-${tenantId}`,
+        sub: personId,
+        email: `${personId.toLowerCase()}@${tenantId}.example`,
+        displayName: `Actor ${personId}`,
+        entraRoles: [...roles],
+        mappedRoles: [...roles],
+        entraGroups: [],
+        mfaVerified: true,
+        amr: ['pwd', 'mfa'],
+        authenticatedAt: nowIso,
+        expiresAt,
+      });
+      const verifiedSession = verifySignedEntraSessionCookie(cookie)!;
+      setTestEntraSessionOverride(verifiedSession);
+      try {
+        return await runWithActiveActorSession(
+          {
+            personId,
+            tenantId,
+            tokenRoles: [...roles],
+            expiresAtMs: Date.parse(expiresAt),
+            verifiedSession,
+          },
+          fn,
+        );
+      } finally {
+        setTestEntraSessionOverride(undefined);
+      }
+    };
+
+    const barrierRepo = new TenantInformationBarrierRepository();
+    try {
+      const partyRepo = new TenantPartyRepository();
+      const matterRepo = new TenantMatterRepository();
+      const registerRepo = new TenantRegisterRepository();
+      const intakeRepo = new TenantIntakeQuoteRepository();
+      const evidenceRepo = new TenantEvidenceArtifactRepository();
+      const auditRepo = new TenantAuditRepository();
+
+      const pureAdmin = {
+        ...structuredClone(seed.people.find((p) => p.id === 'P-000004')!),
+        id: 'P-PURE-ADMIN-R960',
+        firstName: 'Pure',
+        surname: 'AdminR960',
+        roles: ['admin'],
+        appRole: 'admin' as const,
+        employeeRoleId: 'employee_role.system_administrator',
+        entraObjectId: '00000000-0000-4000-8000-990000009601',
+        emails: [
+          {
+            id: 'em-pure-admin-r960',
+            typeId: 'email_type.work',
+            address: 'pure.admin.r960@tenant-alpha.example',
+            isPrimary: true,
+            active: true,
+          },
+        ],
+        permissionOverrides: undefined,
+      };
+      await partyRepo.putPerson(ctxAlpha, pureAdmin);
+
+      const nonRestrictedAdmin = {
+        ...structuredClone(pureAdmin),
+        id: 'P-NON-RESTR-ADMIN-R960',
+        firstName: 'Scoped',
+        surname: 'AdminR960',
+        entraObjectId: '00000000-0000-4000-8000-990000009602',
+        emails: [
+          {
+            id: 'em-non-restr-admin-r960',
+            typeId: 'email_type.work',
+            address: 'scoped.admin.r960@tenant-alpha.example',
+            isPrimary: true,
+            active: true,
+          },
+        ],
+        permissionOverrides: {
+          grant: [],
+          revoke: ['matter:restricted:access', 'matter:view_restricted'] as never[],
+          reason: 'R960 non-listed admin without restricted matter oversight',
+        },
+      };
+      await partyRepo.putPerson(ctxAlpha, nonRestrictedAdmin);
+
+      const baseOrg = structuredClone(seed.organisations[0]!);
+      const baseMatter = structuredClone(
+        seed.matters.find((m) => !m.isStaffMatter && !m.hasEthicalWall)!,
+      );
+      const baseQuote = structuredClone(seed.quotes[0]!);
+
+      await partyRepo.putOrganisation(ctxAlpha, {
+        ...baseOrg,
+        id: 'O-R960-OPEN',
+        legalName: 'Alpha Open Client Ltd R960',
+        mergedIntoId: null,
+      });
+
+      const barrieredMatter = {
+        ...baseMatter,
+        id: 'M-R960-BARRIER',
+        matterNumber: 'MAT-R960-WALL',
+        title: 'Alpha Secret Barriered Matter R960',
+        clientId: 'O-R960-OPEN',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        teamMemberIds: ['P-000001'],
+        hasEthicalWall: true,
+        isStaffMatter: false,
+        restrictedAccessUserIds: ['P-000001'],
+      };
+      const staffMatter = {
+        ...baseMatter,
+        id: 'M-R960-STAFF',
+        matterNumber: 'MAT-R960-STAFF',
+        title: 'Alpha Confidential Staff Matter R960',
+        clientId: 'O-R960-OPEN',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        teamMemberIds: ['P-000001'],
+        hasEthicalWall: false,
+        isStaffMatter: true,
+        restrictedAccessUserIds: ['P-000001'],
+      };
+      const openMatter = {
+        ...baseMatter,
+        id: 'M-R960-OPEN',
+        matterNumber: 'MAT-R960-OPEN',
+        title: 'Alpha Standard Open Matter R960',
+        clientId: 'O-R960-OPEN',
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        teamMemberIds: ['P-000001', pureAdmin.id],
+        hasEthicalWall: false,
+        isStaffMatter: false,
+        restrictedAccessUserIds: [],
+      };
+      await matterRepo.putMatter(ctxAlpha, barrieredMatter, {
+        expectedRowVersion: null,
+      });
+      await matterRepo.putMatter(ctxAlpha, staffMatter, {
+        expectedRowVersion: null,
+        sqlRestrictedAccessUserIds: ['P-000001'],
+      });
+      await matterRepo.putMatter(ctxAlpha, openMatter, {
+        expectedRowVersion: null,
+      });
+
+      const bravoMatter = {
+        ...baseMatter,
+        id: 'M-R960-BRAVO-OPEN',
+        matterNumber: 'MAT-R960-BRV',
+        title: 'Bravo Open Matter R960',
+        responsiblePartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        teamMemberIds: ['P-000001'],
+        hasEthicalWall: false,
+        isStaffMatter: false,
+        restrictedAccessUserIds: [],
+      };
+      await matterRepo.putMatter(ctxBravo, bravoMatter, {
+        expectedRowVersion: null,
+      });
+
+      await barrierRepo.withTenantTransaction(ctxAlpha, (tx) =>
+        barrierRepo.createBarrierInTx(tx, ctxAlpha, {
+          name: 'R960 Register Audit Barrier',
+          reason: 'Shield barriered matter register and linked evidence audit rows',
+          sourceKind: 'manual',
+          createdByPersonId: 'P-000003',
+          approvedByPersonId: 'P-000001',
+          targets: [{ targetType: 'matter', targetId: barrieredMatter.id }],
+          principals: [{ personId: 'P-000001', effect: 'allow' }],
+        }),
+      );
+
+      const atIso = '2026-11-20T12:00:00.000Z';
+      const mkReg = (
+        tenantId: string,
+        id: string,
+        registerTypeKey: string,
+        title: string,
+        matterId: string | null,
+        organisationId: string | null = null,
+      ) => ({
+        id,
+        tenantId,
+        registerTypeKey,
+        reference: `REF-${id}`,
+        title,
+        status: 'active',
+        matterId,
+        enquiryId: null,
+        personId: null,
+        organisationId,
+        ownerId: 'P-000001',
+        assignedApproverId: null,
+        decidedById: null,
+        decidedAt: null,
+        dueAt: null,
+        reviewAt: null,
+        reminderScheduleDays: null,
+        fieldValues: {},
+        rowVersion: 1,
+        createdById: 'P-000001',
+        createdAt: atIso,
+        updatedById: 'P-000001',
+        updatedAt: atIso,
+      });
+
+      await registerRepo.putRegisterRecords(ctxAlpha, [
+        mkReg(
+          tenantAlpha,
+          'REG-R960-BARRIER',
+          'undertaking',
+          'Secret Barriered Undertaking R960',
+          barrieredMatter.id,
+        ),
+        mkReg(
+          tenantAlpha,
+          'REG-R960-STAFF',
+          'undertaking',
+          'Secret Staff Matter Undertaking R960',
+          staffMatter.id,
+        ),
+        mkReg(
+          tenantAlpha,
+          'REG-R960-OPEN-CDD',
+          'cdd',
+          'Open Client CDD Record R960',
+          openMatter.id,
+          'O-R960-OPEN',
+        ),
+      ]);
+      await registerRepo.putRegisterRecords(ctxBravo, [
+        mkReg(
+          tenantBravo,
+          'REG-R960-BRAVO-ONLY',
+          'undertaking',
+          'Bravo Exclusive Undertaking R960',
+          bravoMatter.id,
+        ),
+      ]);
+
+      await intakeRepo.putQuote(ctxAlpha, {
+        ...(baseQuote as unknown as Record<string, unknown>),
+        id: 'QT-R960-BARRIER',
+        reference: 'QT-2026-R960W',
+        status: 'Accepted',
+        convertedMatterId: barrieredMatter.id,
+        linkedPersonId: null,
+        linkedOrganisationId: null,
+        linkedEnquiryId: null,
+      } as never);
+
+      await evidenceRepo.createArtifact(ctxAlpha, {
+        id: 'EV-R960-QUOTE',
+        blobKey: 'r960/quote-ev.pdf',
+        subjectType: 'quote',
+        subjectId: 'QT-R960-BARRIER',
+        purpose: 'moa_receipt',
+        fileName: 'r960-quote-secret.pdf',
+        contentType: 'application/pdf',
+        byteSize: 64,
+        sha256: 'a'.repeat(64),
+        scanStatus: 'clean',
+        uploadedByPersonId: 'P-000001',
+        uploadedAt: atIso,
+      });
+      await evidenceRepo.createArtifact(ctxAlpha, {
+        id: 'EV-R960-REG',
+        blobKey: 'r960/reg-ev.pdf',
+        subjectType: 'register',
+        subjectId: 'REG-R960-BARRIER',
+        purpose: 'cdd',
+        fileName: 'r960-reg-secret.pdf',
+        contentType: 'application/pdf',
+        byteSize: 64,
+        sha256: 'b'.repeat(64),
+        scanStatus: 'clean',
+        uploadedByPersonId: 'P-000001',
+        uploadedAt: atIso,
+      });
+
+      const auditTs = new Date().toISOString();
+      await auditRepo.appendAuditEntries(ctxAlpha, [
+        {
+          recordType: 'register_record',
+          recordId: 'REG-R960-BARRIER',
+          action: 'update',
+          field: 'R960-BARRIER-REG-MARKER',
+          oldValue: null,
+          newValue: 'Secret transition comment on barriered register',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+        {
+          recordType: 'register_record',
+          recordId: 'REG-R960-STAFF',
+          action: 'update',
+          field: 'R960-STAFF-REG-MARKER',
+          oldValue: null,
+          newValue: 'Secret transition comment on staff register',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+        {
+          recordType: 'register_record',
+          recordId: 'REG-R960-OPEN-CDD',
+          action: 'update',
+          field: 'R960-OPEN-CDD-MARKER',
+          oldValue: null,
+          newValue: 'Open CDD status updated',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+        {
+          recordType: 'register_record',
+          recordId: 'REG-R960-MISSING-DELETED',
+          action: 'update',
+          field: 'R960-MISSING-REG-MARKER',
+          oldValue: null,
+          newValue: 'Deleted register title leak',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+        {
+          recordType: 'register_record',
+          recordId: 'REG-R960-BRAVO-ONLY',
+          action: 'update',
+          field: 'R960-CROSS-TENANT-REG-MARKER',
+          oldValue: null,
+          newValue: 'Tampered Tenant B register reference',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+        {
+          recordType: 'evidence_artifact',
+          recordId: 'EV-R960-QUOTE',
+          action: 'create',
+          field: 'R960-EV-QUOTE-MARKER',
+          oldValue: null,
+          newValue: 'Secret quote evidence file',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+        {
+          recordType: 'evidence_artifact',
+          recordId: 'EV-R960-REG',
+          action: 'create',
+          field: 'R960-EV-REG-MARKER',
+          oldValue: null,
+          newValue: 'Secret register evidence file',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+        {
+          recordType: 'evidence_artifact',
+          recordId: 'EV-R960-MISSING',
+          action: 'create',
+          field: 'R960-EV-MISSING-MARKER',
+          oldValue: null,
+          newValue: 'Deleted evidence file',
+          byId: 'P-000001',
+          at: auditTs,
+        },
+      ]);
+      await auditRepo.appendAuditEntry(ctxBravo, {
+        recordType: 'register_record',
+        recordId: 'REG-R960-BRAVO-ONLY',
+        action: 'create',
+        field: 'R960-BRAVO-REAL-MARKER',
+        oldValue: null,
+        newValue: 'Bravo Confidential Undertaking R960',
+        byId: 'P-000001',
+        at: auditTs,
+      });
+
+      // Unlisted pureAdmin in Tenant Alpha: (a) barriered reg hidden, open CDD visible,
+      // (c) missing reg & missing evidence hidden, (d) Tenant B reg hidden, linked quote/register evidence hidden
+      const adminPage = await runWithActor(
+        tenantAlpha,
+        pureAdmin.id,
+        ['admin'],
+        () =>
+          listFirmAuditEntriesPage(pureAdmin.id, {
+            limit: 150,
+            tokenRoles: ['admin'],
+          }),
+      );
+      const adminFields = new Set(adminPage.entries.map((e) => e.field));
+      expect(adminFields.has('R960-BARRIER-REG-MARKER')).toBe(false);
+      expect(adminFields.has('R960-MISSING-REG-MARKER')).toBe(false);
+      expect(adminFields.has('R960-CROSS-TENANT-REG-MARKER')).toBe(false);
+      expect(adminFields.has('R960-EV-QUOTE-MARKER')).toBe(false);
+      expect(adminFields.has('R960-EV-REG-MARKER')).toBe(false);
+      expect(adminFields.has('R960-EV-MISSING-MARKER')).toBe(false);
+      expect(adminFields.has('R960-BRAVO-REAL-MARKER')).toBe(false);
+      expect(adminFields.has('R960-OPEN-CDD-MARKER')).toBe(true);
+
+      // (b) Non-listed admin without restricted-matter oversight hides staff-matter register rows
+      // on both the firm audit page and per-record audit while keeping open CDD visible
+      const nonRestrPage = await runWithActor(
+        tenantAlpha,
+        nonRestrictedAdmin.id,
+        ['admin'],
+        () =>
+          listFirmAuditEntriesPage(nonRestrictedAdmin.id, {
+            limit: 150,
+            tokenRoles: ['admin'],
+          }),
+      );
+      const nonRestrFields = new Set(nonRestrPage.entries.map((e) => e.field));
+      expect(nonRestrFields.has('R960-BARRIER-REG-MARKER')).toBe(false);
+      expect(nonRestrFields.has('R960-STAFF-REG-MARKER')).toBe(false);
+      expect(nonRestrFields.has('R960-OPEN-CDD-MARKER')).toBe(true);
+      expect(
+        await runWithActor(
+          tenantAlpha,
+          nonRestrictedAdmin.id,
+          ['admin'],
+          () =>
+            listAuditEntriesForRecord(
+              'register_record' as never,
+              'REG-R960-STAFF',
+              nonRestrictedAdmin.id,
+              { tokenRoles: ['admin'] },
+            ),
+        ),
+      ).toEqual([]);
+
+      for (const hiddenTarget of [
+        ['register_record', 'REG-R960-BARRIER'],
+        ['register_record', 'REG-R960-MISSING-DELETED'],
+        ['register_record', 'REG-R960-BRAVO-ONLY'],
+        ['evidence_artifact', 'EV-R960-QUOTE'],
+        ['evidence_artifact', 'EV-R960-REG'],
+        ['evidence_artifact', 'EV-R960-MISSING'],
+      ] as const) {
+        const perRec = await runWithActor(
+          tenantAlpha,
+          pureAdmin.id,
+          ['admin'],
+          () =>
+            listAuditEntriesForRecord(
+              hiddenTarget[0] as never,
+              hiddenTarget[1],
+              pureAdmin.id,
+              { tokenRoles: ['admin'] },
+            ),
+        );
+        expect(perRec).toEqual([]);
+      }
+
+      const openCddPerRec = await runWithActor(
+        tenantAlpha,
+        pureAdmin.id,
+        ['admin'],
+        () =>
+          listAuditEntriesForRecord(
+            'register_record' as never,
+            'REG-R960-OPEN-CDD',
+            pureAdmin.id,
+            { tokenRoles: ['admin'] },
+          ),
+      );
+      expect(openCddPerRec.some((e) => e.field === 'R960-OPEN-CDD-MARKER')).toBe(
+        true,
+      );
+
+      // Positive control: allow-listed principal P-000001 sees (a), (b), and linked evidence, while (c) & (d) still fail closed
+      const p1Page = await runWithActor(
+        tenantAlpha,
+        'P-000001',
+        ['admin', 'partner'],
+        () =>
+          listFirmAuditEntriesPage('P-000001', {
+            limit: 150,
+            tokenRoles: ['admin', 'partner'],
+          }),
+      );
+      const p1Fields = new Set(p1Page.entries.map((e) => e.field));
+      expect(p1Fields.has('R960-BARRIER-REG-MARKER')).toBe(true);
+      expect(p1Fields.has('R960-STAFF-REG-MARKER')).toBe(true);
+      expect(p1Fields.has('R960-OPEN-CDD-MARKER')).toBe(true);
+      expect(p1Fields.has('R960-EV-QUOTE-MARKER')).toBe(true);
+      expect(p1Fields.has('R960-EV-REG-MARKER')).toBe(true);
+      expect(p1Fields.has('R960-MISSING-REG-MARKER')).toBe(false);
+      expect(p1Fields.has('R960-CROSS-TENANT-REG-MARKER')).toBe(false);
+      expect(p1Fields.has('R960-EV-MISSING-MARKER')).toBe(false);
+      expect(p1Fields.has('R960-BRAVO-REAL-MARKER')).toBe(false);
+
+      expect(
+        (
+          await runWithActor(
+            tenantAlpha,
+            'P-000001',
+            ['admin', 'partner'],
+            () =>
+              listAuditEntriesForRecord(
+                'register_record' as never,
+                'REG-R960-BARRIER',
+                'P-000001',
+                { tokenRoles: ['admin', 'partner'] },
+              ),
+          )
+        ).some((e) => e.field === 'R960-BARRIER-REG-MARKER'),
+      ).toBe(true);
+      expect(
+        await runWithActor(
+          tenantAlpha,
+          'P-000001',
+          ['admin', 'partner'],
+          () =>
+            listAuditEntriesForRecord(
+              'register_record' as never,
+              'REG-R960-BRAVO-ONLY',
+              'P-000001',
+              { tokenRoles: ['admin', 'partner'] },
+            ),
+        ),
+      ).toEqual([]);
+
+      // Tenant Bravo sees only its own REG-R960-BRAVO-ONLY row
+      setActiveTenantConfigForTesting(bravoRaw, {});
+      const bravoPage = await runWithActor(
+        tenantBravo,
+        'P-000001',
+        ['admin', 'partner'],
+        () =>
+          listFirmAuditEntriesPage('P-000001', {
+            limit: 150,
+            tokenRoles: ['admin', 'partner'],
+          }),
+      );
+      expect(
+        bravoPage.entries.some((e) => e.field === 'R960-BRAVO-REAL-MARKER'),
+      ).toBe(true);
+      expect(
+        bravoPage.entries.some((e) => e.field === 'R960-BARRIER-REG-MARKER'),
+      ).toBe(false);
+
+      // Forged tenant claim rejects with TENANCY_FORGERY_DETECTED and exposes zero audit entries
+      setActiveTenantConfigForTesting(alphaRaw, {});
+      const forgedPage = await runWithActor(
+        tenantBravo,
+        'P-000001',
+        ['admin', 'partner'],
+        () => {
+          expect(() =>
+            resolveDefaultServiceTenantContext(null, 'P-000001'),
+          ).toThrow(/TENANCY_FORGERY_DETECTED/);
+          return listFirmAuditEntriesPage('P-000001', {
+            limit: 50,
+            tokenRoles: ['admin', 'partner'],
+          });
+        },
+      );
+      expect(forgedPage).toMatchObject({ ok: false, entries: [] });
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      setActiveTenantConfigForTesting(originalConfig as unknown as Record<string, unknown>);
+      await barrierRepo.clearTenantData(ctxAlpha).catch(() => undefined);
+      await getGlobalTenantPostgresPoolManager().closeAllPools();
+    }
+  });
 });

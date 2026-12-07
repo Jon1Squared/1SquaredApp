@@ -80,7 +80,6 @@ import {
   getActiveTenantConfiguration,
   getAuditRepository,
   getChasingRepository,
-  getEvidenceArtifactRepository,
   getHrAndRbacRepository,
   getInformationBarrierRepository,
   getIntakeCheckRepository,
@@ -91,7 +90,6 @@ import {
   getOutboxRepository,
   getPartyRepository,
   getRateOverrideRepository,
-  getRegisterRepository,
   getTaskWorkflowRepository,
 } from '@/platform/tenantRuntime';
 import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
@@ -110,8 +108,11 @@ import {
   resolvePersonPermissionSet,
 } from './rbacRuntime';
 import {
+  type AuditRecordLinks,
+  findHiddenQuoteAndEnquiryIdsForAudit,
   loadEffectiveTenantRbacConfig,
   loadStaffPeople,
+  resolveAuditRegisterAndEvidenceLinks,
   resolveDefaultServiceTenantContext,
 } from './serviceSupport';
 
@@ -3786,11 +3787,9 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
   const teamsOutboxIds = uniqIds('teams_activity_outbox');
   const intakeCheckIds = uniqIds('intake_check');
 
-  const registerRepo = getRegisterRepository();
   const chasingRepo = getChasingRepository();
   const moaRepo = getMoneyOnAccountRepository();
   const rateRepo = getRateOverrideRepository();
-  const evidenceRepo = getEvidenceArtifactRepository();
   const outboxRepo = getOutboxRepository();
   const intakeCheckRepo = getIntakeCheckRepository();
   const docRepo = new TenantDocumentRepository();
@@ -3806,12 +3805,11 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
   const [
     visibleDocsForAudit,
     clientOverrideRecs,
-    registerRecs,
+    regEvidenceLinks,
     chaseRecs,
     moaReqRecs,
     moaRecRecs,
     overrideRecs,
-    evidenceRecs,
     outboxRecs,
     teamsOutboxRecs,
     intakeCheckRecs,
@@ -3825,14 +3823,18 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     Promise.all(
       clientOverrideIds.map((id) => rateRepo.getClientRateOverrideById(ctx, id)),
     ),
-    Promise.all(registerIds.map((id) => registerRepo.getRegisterRecordById(ctx, id))),
+    resolveAuditRegisterAndEvidenceLinks(
+      ctx,
+      registerIds,
+      evidenceIds,
+      buildAuditRowKey,
+    ),
     Promise.all(chaseIds.map((id) => chasingRepo.getChaseById(ctx, id))),
     Promise.all(moaReqIds.map((id) => moaRepo.getRequestById(ctx, id))),
     Promise.all(moaRecIds.map((id) => moaRepo.getReceiptById(ctx, id))),
     Promise.all(
       overrideIds.map((id) => rateRepo.getMatterRateOverrideById(ctx, id)),
     ),
-    Promise.all(evidenceIds.map((id) => evidenceRepo.getArtifactById(ctx, id))),
     Promise.all(
       Array.from(neededOutboxIds).map((id) =>
         outboxRepo.getOutboxRecordById(ctx, id),
@@ -3843,6 +3845,9 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       intakeCheckIds.map((id) => intakeCheckRepo.getCheckById(ctx, id)),
     ),
   ]);
+  for (const hk of regEvidenceLinks.hiddenKeys) {
+    hiddenKeys.add(hk);
+  }
   const visibleDocIdSet = new Set(visibleDocsForAudit.map((d) => d.id));
   for (const dId of docAuditIds) {
     if (!visibleDocIdSet.has(dId)) {
@@ -3867,15 +3872,7 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     if (r?.id) outboxById.set(r.id, r);
   }
 
-  type RecordLinks = {
-    key: string;
-    matterIds: string[];
-    enquiryIds: string[];
-    quoteIds: string[];
-    personIds: string[];
-    organisationIds: string[];
-  };
-  const evaluated: RecordLinks[] = [];
+  const evaluated: AuditRecordLinks[] = [...regEvidenceLinks.evaluated];
 
   personAuditIds.forEach((id) => {
     evaluated.push({
@@ -3909,18 +3906,6 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       personIds: ov?.clientType === 'person' && ov.clientId ? [ov.clientId] : [],
       organisationIds:
         ov?.clientType === 'organisation' && ov.clientId ? [ov.clientId] : [],
-    });
-  });
-
-  registerIds.forEach((id, idx) => {
-    const rec = registerRecs[idx];
-    evaluated.push({
-      key: buildAuditRowKey('register_record', id),
-      matterIds: rec?.matterId ? [rec.matterId] : [],
-      enquiryIds: rec?.enquiryId ? [rec.enquiryId] : [],
-      quoteIds: [],
-      personIds: rec?.personId ? [rec.personId] : [],
-      organisationIds: rec?.organisationId ? [rec.organisationId] : [],
     });
   });
 
@@ -3980,19 +3965,6 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       quoteIds: [],
       personIds: [],
       organisationIds: [],
-    });
-  });
-
-  evidenceIds.forEach((id, idx) => {
-    const art = evidenceRecs[idx];
-    evaluated.push({
-      key: buildAuditRowKey('evidence_artifact', id),
-      matterIds: art?.subjectType === 'matter' && art.subjectId ? [art.subjectId] : [],
-      enquiryIds: art?.subjectType === 'enquiry' && art.subjectId ? [art.subjectId] : [],
-      quoteIds: [],
-      personIds: art?.subjectType === 'person' && art.subjectId ? [art.subjectId] : [],
-      organisationIds:
-        art?.subjectType === 'organisation' && art.subjectId ? [art.subjectId] : [],
     });
   });
 
@@ -4109,33 +4081,17 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
       : null;
   const matterById = new Map(loadedMatters.map((m) => [m.id, m]));
 
-  const intakeRepo = getIntakeQuoteRepository();
-  const extraHiddenQuoteIds = new Set(hiddenQuoteIds);
-  const extraHiddenEnquiryIds = new Set(hiddenEnquiryIds);
-  for (const e of evaluated) {
-    for (const qId of e.quoteIds) {
-      if (!extraHiddenQuoteIds.has(qId)) {
-        const qHidden = await intakeRepo.isQuoteHiddenFromViewer(
-          ctx,
-          qId,
-          viewer.id,
-          { hasRestrictedMatterAccess: hasRestrictedAccess },
-        );
-        if (qHidden) extraHiddenQuoteIds.add(qId);
-      }
-    }
-    for (const enqId of e.enquiryIds) {
-      if (!extraHiddenEnquiryIds.has(enqId)) {
-        const eHidden = await intakeRepo.isEnquiryHiddenFromViewer(
-          ctx,
-          enqId,
-          viewer.id,
-          { hasRestrictedMatterAccess: hasRestrictedAccess },
-        );
-        if (eHidden) extraHiddenEnquiryIds.add(enqId);
-      }
-    }
-  }
+  const {
+    hiddenQuoteIds: extraHiddenQuoteIds,
+    hiddenEnquiryIds: extraHiddenEnquiryIds,
+  } = await findHiddenQuoteAndEnquiryIdsForAudit(
+    ctx,
+    evaluated,
+    viewer.id,
+    hasRestrictedAccess,
+    hiddenQuoteIds,
+    hiddenEnquiryIds,
+  );
 
   for (const e of evaluated) {
     const blockedByMatter = e.matterIds.some((mId) => {

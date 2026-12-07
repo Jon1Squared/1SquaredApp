@@ -8,9 +8,12 @@ import 'server-only';
 import {
   getActiveTenantConfiguration,
   getCatalogueRepository,
+  getEvidenceArtifactRepository,
   getHrAndRbacRepository,
+  getIntakeQuoteRepository,
   getPartyRepository,
   getPmsRepository,
+  getRegisterRepository,
   resolveCurrentTenantContext,
   resolveVerifiedTenantConfiguration,
 } from '@/platform/tenantRuntime';
@@ -577,4 +580,169 @@ export function mapRegisterErrorToDenial(err: unknown): RegisterServiceDenialOrE
     'INTERNAL_ERROR',
     'The requested register operation could not be completed.',
   );
+}
+
+export interface AuditRecordLinks {
+  key: string;
+  matterIds: string[];
+  enquiryIds: string[];
+  quoteIds: string[];
+  personIds: string[];
+  organisationIds: string[];
+}
+
+export async function resolveAuditRegisterAndEvidenceLinks(
+  ctx: TenantContext,
+  registerIds: readonly string[],
+  evidenceIds: readonly string[],
+  buildKey: (recordType: string, recordId: string) => string,
+): Promise<{
+  evaluated: AuditRecordLinks[];
+  hiddenKeys: string[];
+}> {
+  const registerRepo = getRegisterRepository();
+  const evidenceRepo = getEvidenceArtifactRepository();
+  const loadRegisterUnrestricted = (id: string) =>
+    registerRepo.getRegisterRecordById(ctx, id, {
+      // Reason: Evaluate register record matter, enquiry, person, and organisation links fail-closed for audit rows without bypassing barriers while keeping CDD permission checks separate.
+      includeRestricted: true,
+    });
+
+  const [registerRecs, evidenceRecs] = await Promise.all([
+    Promise.all(registerIds.map((id) => loadRegisterUnrestricted(id))),
+    Promise.all(evidenceIds.map((id) => evidenceRepo.getArtifactById(ctx, id))),
+  ]);
+
+  const regById = new Map<
+    string,
+    Awaited<ReturnType<typeof loadRegisterUnrestricted>>
+  >();
+  registerIds.forEach((id, idx) => {
+    regById.set(id, registerRecs[idx] ?? null);
+  });
+
+  const extraRegisterIds = Array.from(
+    new Set(
+      evidenceRecs
+        .filter(
+          (a): a is NonNullable<typeof a> =>
+            Boolean(a && a.subjectType === 'register' && a.subjectId),
+        )
+        .map((a) => a.subjectId)
+        .filter((id) => !regById.has(id)),
+    ),
+  );
+  if (extraRegisterIds.length > 0) {
+    const extraRegs = await Promise.all(
+      extraRegisterIds.map((id) => loadRegisterUnrestricted(id)),
+    );
+    extraRegisterIds.forEach((id, idx) => {
+      regById.set(id, extraRegs[idx] ?? null);
+    });
+  }
+
+  const evaluated: AuditRecordLinks[] = [];
+  const hiddenKeys: string[] = [];
+
+  for (const id of registerIds) {
+    const rec = regById.get(id);
+    if (!rec) {
+      hiddenKeys.push(buildKey('register_record', id));
+      continue;
+    }
+    evaluated.push({
+      key: buildKey('register_record', id),
+      matterIds: rec.matterId ? [rec.matterId] : [],
+      enquiryIds: rec.enquiryId ? [rec.enquiryId] : [],
+      quoteIds: [],
+      personIds: rec.personId ? [rec.personId] : [],
+      organisationIds: rec.organisationId ? [rec.organisationId] : [],
+    });
+  }
+
+  evidenceIds.forEach((id, idx) => {
+    const art = evidenceRecs[idx];
+    const rowKey = buildKey('evidence_artifact', id);
+    if (!art || !art.subjectId) {
+      hiddenKeys.push(rowKey);
+      return;
+    }
+    if (art.subjectType === 'register') {
+      const reg = regById.get(art.subjectId);
+      if (!reg) {
+        hiddenKeys.push(rowKey);
+        return;
+      }
+      evaluated.push({
+        key: rowKey,
+        matterIds: reg.matterId ? [reg.matterId] : [],
+        enquiryIds: reg.enquiryId ? [reg.enquiryId] : [],
+        quoteIds: [],
+        personIds: reg.personId ? [reg.personId] : [],
+        organisationIds: reg.organisationId ? [reg.organisationId] : [],
+      });
+      return;
+    }
+    evaluated.push({
+      key: rowKey,
+      matterIds: art.subjectType === 'matter' ? [art.subjectId] : [],
+      enquiryIds: art.subjectType === 'enquiry' ? [art.subjectId] : [],
+      quoteIds: art.subjectType === 'quote' ? [art.subjectId] : [],
+      personIds: art.subjectType === 'person' ? [art.subjectId] : [],
+      organisationIds: art.subjectType === 'organisation' ? [art.subjectId] : [],
+    });
+  });
+
+  return { evaluated, hiddenKeys };
+}
+
+export async function findHiddenQuoteAndEnquiryIdsForAudit(
+  ctx: TenantContext,
+  evaluated: readonly AuditRecordLinks[],
+  viewerId: string,
+  hasRestrictedMatterAccess: boolean,
+  baseHiddenQuoteIds: ReadonlySet<string>,
+  baseHiddenEnquiryIds: ReadonlySet<string>,
+): Promise<{
+  hiddenQuoteIds: Set<string>;
+  hiddenEnquiryIds: Set<string>;
+}> {
+  const hiddenQuoteIds = new Set(baseHiddenQuoteIds);
+  const hiddenEnquiryIds = new Set(baseHiddenEnquiryIds);
+  const neededQuoteIds = Array.from(
+    new Set(
+      evaluated.flatMap((e) => e.quoteIds).filter((id) => id && !hiddenQuoteIds.has(id)),
+    ),
+  );
+  const neededEnquiryIds = Array.from(
+    new Set(
+      evaluated
+        .flatMap((e) => e.enquiryIds)
+        .filter((id) => id && !hiddenEnquiryIds.has(id)),
+    ),
+  );
+  const intakeRepo = getIntakeQuoteRepository();
+  const [visibleQuotes, visibleEnquiries] = await Promise.all([
+    neededQuoteIds.length > 0
+      ? intakeRepo.listQuotesByIds<{ id: string }>(ctx, neededQuoteIds, {
+          viewerId,
+          hasRestrictedMatterAccess,
+        })
+      : Promise.resolve([]),
+    neededEnquiryIds.length > 0
+      ? intakeRepo.listEnquiriesByIds<{ id: string }>(ctx, neededEnquiryIds, {
+          viewerId,
+          hasRestrictedMatterAccess,
+        })
+      : Promise.resolve([]),
+  ]);
+  const visibleQuoteSet = new Set(visibleQuotes.map((q) => q.id));
+  const visibleEnqSet = new Set(visibleEnquiries.map((e) => e.id));
+  for (const qId of neededQuoteIds) {
+    if (!visibleQuoteSet.has(qId)) hiddenQuoteIds.add(qId);
+  }
+  for (const enqId of neededEnquiryIds) {
+    if (!visibleEnqSet.has(enqId)) hiddenEnquiryIds.add(enqId);
+  }
+  return { hiddenQuoteIds, hiddenEnquiryIds };
 }

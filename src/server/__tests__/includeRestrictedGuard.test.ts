@@ -37,10 +37,11 @@ const MAX_INCLUDE_RESTRICTED_BY_FILE: Readonly<Record<string, IncludeRestrictedC
   'src/server/moneyOnAccountServices.ts': { max: 7, maxUncommented: 7 },
   'src/server/pageLoaders.ts': { max: 2, maxUncommented: 0 },
   'src/server/services.ts': { max: 119, maxUncommented: 112 },
+  'src/server/serviceSupport.ts': { max: 1, maxUncommented: 0 },
   'src/server/storePostgresImport.ts': { max: 2, maxUncommented: 0 },
 };
 
-const EXACT_TOTAL_INCLUDE_RESTRICTED = 200;
+const EXACT_TOTAL_INCLUDE_RESTRICTED = 201;
 
 export interface PassThroughSpec {
   readonly file: string;
