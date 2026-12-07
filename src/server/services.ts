@@ -16089,7 +16089,10 @@ export async function assignEnquiryRecord(
     await flushStagedAuditEntries(enqCtx);
   });
 
-  return { enquiry: enq };
+  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
+    hasRestrictedMatterAccess: hasRestrictedAccess,
+  });
+  return { enquiry: sanitizedEnq };
   });
 }
 
@@ -16194,8 +16197,11 @@ export async function logEnquiryContactRecord(
   const hasSpoken = enq.contactLog.some((c) => c.outcome === 'Spoke');
   const failedCount = hasSpoken ? 0 : enq.contactLog.filter((c) => c.outcome !== 'Spoke').length;
 
+  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
+    hasRestrictedMatterAccess: hasRestrictedAccess,
+  });
   return {
-    enquiry: enq,
+    enquiry: sanitizedEnq,
     suggestNoResponse: isEnquiryOpen(enq) && failedCount >= threshold,
   };
   });
@@ -16346,7 +16352,10 @@ export async function sendEnquiryEmailRecord(
     }
   }
 
-  return { enquiry: enq };
+  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
+    hasRestrictedMatterAccess: hasRestrictedAccess,
+  });
+  return { enquiry: sanitizedEnq };
   });
 }
 
@@ -16625,7 +16634,10 @@ export async function closeEnquiryRecord(
   if (nonEngagementTask) {
     await drainNotificationOutboxesBestEffort(enqCtx, undefined, byId);
   }
-  return { enquiry: enq, nonEngagementTask };
+  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
+    hasRestrictedMatterAccess: hasRestrictedAccess,
+  });
+  return { enquiry: sanitizedEnq, nonEngagementTask };
   });
 }
 
@@ -16704,7 +16716,10 @@ export async function reopenEnquiryRecord(
     await flushStagedAuditEntries(enqCtx);
   });
 
-  return { enquiry: enq };
+  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
+    hasRestrictedMatterAccess: hasRestrictedAccess,
+  });
+  return { enquiry: sanitizedEnq };
   });
 }
 

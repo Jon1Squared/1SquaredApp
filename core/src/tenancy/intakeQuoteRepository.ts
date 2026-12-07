@@ -931,6 +931,142 @@ export const ENQUIRY_VISIBLE_SQL_PREDICATE = buildEnquiryVisibleSqlPredicate(2);
 
 export const QUOTE_VISIBLE_SQL_PREDICATE = buildQuoteVisibleSqlPredicate(2);
 
+export interface HiddenConflictSnapshotTargets {
+  readonly hiddenMatterIds: ReadonlySet<string>;
+  readonly hiddenPersonIds?: ReadonlySet<string>;
+  readonly hiddenOrganisationIds?: ReadonlySet<string>;
+}
+
+/**
+ * Redacts or drops restricted matter, person, and organisation hits from a stored
+ * enquiry `conflictSnapshot` for a specific viewer (`R972`, `R991`, `R994`), and
+ * re-randomises + collapses any legacy `restricted-*` tokens per `(category, queryTerm)`.
+ */
+export function sanitizeConflictSnapshotForViewer<
+  TSnapshot extends TenantEnquiryConflictSnapshotRecord = TenantEnquiryConflictSnapshotRecord,
+>(
+  snapshot: TSnapshot | null | undefined,
+  hiddenTargets: HiddenConflictSnapshotTargets,
+): TSnapshot | null | undefined {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return snapshot;
+  }
+  const hiddenMatterIds = hiddenTargets.hiddenMatterIds;
+  const hiddenPersonIds = hiddenTargets.hiddenPersonIds;
+  const hiddenOrgIds = hiddenTargets.hiddenOrganisationIds;
+  const conflicts = Array.isArray(snapshot.conflicts) ? snapshot.conflicts : [];
+  const severityRank: Record<'high' | 'medium' | 'low', number> = {
+    high: 3,
+    medium: 2,
+    low: 1,
+  };
+  const restrictedByKey = new Map<string, TenantEnquiryConflictSnapshotHitRecord>();
+  const nextConflicts: TenantEnquiryConflictSnapshotHitRecord[] = [];
+  let modified = false;
+
+  for (const c of conflicts) {
+    if (!c || typeof c !== 'object') continue;
+    if (c.recordType === 'matter' && hiddenMatterIds.has(c.recordId)) {
+      modified = true;
+      continue;
+    }
+    if (c.recordType === 'person' && hiddenPersonIds?.has(c.recordId)) {
+      modified = true;
+      continue;
+    }
+    if (c.recordType === 'organisation' && hiddenOrgIds?.has(c.recordId)) {
+      modified = true;
+      continue;
+    }
+    if (typeof c.recordId === 'string' && c.recordId.startsWith('restricted-')) {
+      modified = true;
+      const labelLower = String(c.recordLabel || c.name || '').toLowerCase();
+      const category = labelLower.includes('client')
+        ? 'client'
+        : labelLower.includes('enquiry')
+          ? 'enquiry'
+          : 'matter';
+      const collapseKey = `${category}::${String(c.queryTerm ?? '').trim().toLowerCase()}`;
+      const existing = restrictedByKey.get(collapseKey);
+      if (!existing) {
+        const freshHit: TenantEnquiryConflictSnapshotHitRecord = {
+          ...c,
+          recordId: `restricted-${randomBytes(16).toString('hex')}`,
+          href: '',
+          matchedFields: c.matchedFields?.length ? [c.matchedFields[0]!] : [],
+        };
+        restrictedByKey.set(collapseKey, freshHit);
+        nextConflicts.push(freshHit);
+      } else {
+        const nextSev = c.severity ?? 'medium';
+        const prevSev = existing.severity ?? 'medium';
+        if (
+          severityRank[nextSev] > severityRank[prevSev] ||
+          (severityRank[nextSev] === severityRank[prevSev] && c.strength > existing.strength)
+        ) {
+          existing.severity = nextSev;
+          existing.reason = c.reason;
+          existing.matchedFields = c.matchedFields?.length ? [c.matchedFields[0]!] : [];
+        }
+        if (c.strength > existing.strength) {
+          existing.strength = c.strength;
+        }
+        if (c.blocking) {
+          existing.blocking = true;
+        }
+      }
+      continue;
+    }
+    nextConflicts.push(c);
+  }
+
+  let nextKnownPeople = snapshot.knownPeople;
+  if (Array.isArray(snapshot.knownPeople) && hiddenPersonIds?.size) {
+    const filteredPeople = snapshot.knownPeople.filter(
+      (kp) => !hiddenPersonIds.has(kp.id),
+    );
+    if (filteredPeople.length !== snapshot.knownPeople.length) {
+      nextKnownPeople = filteredPeople;
+      modified = true;
+    }
+  }
+
+  let nextKnownOrgs = snapshot.knownOrganisations;
+  if (Array.isArray(snapshot.knownOrganisations) && hiddenOrgIds?.size) {
+    const filteredOrgs = snapshot.knownOrganisations.filter(
+      (ko) => !hiddenOrgIds.has(ko.id),
+    );
+    if (filteredOrgs.length !== snapshot.knownOrganisations.length) {
+      nextKnownOrgs = filteredOrgs;
+      modified = true;
+    }
+  }
+
+  if (!modified) {
+    return snapshot;
+  }
+
+  let highestSeverity: 'high' | 'medium' | 'low' | 'none' = 'none';
+  for (const hit of nextConflicts) {
+    const sev = hit.severity ?? 'low';
+    if (
+      highestSeverity === 'none' ||
+      severityRank[sev] > severityRank[highestSeverity]
+    ) {
+      highestSeverity = sev;
+    }
+  }
+
+  return {
+    ...snapshot,
+    matchCount: nextConflicts.length,
+    ...(snapshot.highestSeverity !== undefined ? { highestSeverity } : {}),
+    conflicts: nextConflicts,
+    ...(nextKnownPeople !== undefined ? { knownPeople: nextKnownPeople } : {}),
+    ...(nextKnownOrgs !== undefined ? { knownOrganisations: nextKnownOrgs } : {}),
+  };
+}
+
 export class TenantIntakeQuoteRepository extends TenantScopedRepository {
   private readonly auditRepo: TenantAuditRepository;
 
@@ -1003,6 +1139,64 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     return { hiddenPersonIds, hiddenOrganisationIds };
   }
 
+  public async listHiddenConflictSnapshotTargets(
+    ctx: TenantContext,
+    viewerId: string,
+    options?: { hasRestrictedMatterAccess?: boolean },
+  ): Promise<HiddenConflictSnapshotTargets> {
+    const cleanViewerId = viewerId.trim() || '__none__';
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const hiddenMatterIds = await this.listHiddenRestrictedMatterIdsInTx(
+        tx,
+        ctx,
+        cleanViewerId,
+        Boolean(options?.hasRestrictedMatterAccess),
+      );
+      const hiddenClientIds = await this.listHiddenRestrictedClientIdsInTx(
+        tx,
+        ctx,
+        cleanViewerId,
+      );
+      return {
+        hiddenMatterIds,
+        hiddenPersonIds: hiddenClientIds.hiddenPersonIds,
+        hiddenOrganisationIds: hiddenClientIds.hiddenOrganisationIds,
+      };
+    });
+  }
+
+  public async sanitizeEnquiryForViewer<
+    T extends { conflictSnapshot?: TenantEnquiryConflictSnapshotRecord | null },
+  >(
+    ctx: TenantContext,
+    enquiry: T,
+    viewerId: string,
+    options?: { hasRestrictedMatterAccess?: boolean },
+  ): Promise<T> {
+    const snap = enquiry.conflictSnapshot;
+    if (
+      !snap ||
+      (!snap.conflicts?.length &&
+        !snap.knownPeople?.length &&
+        !snap.knownOrganisations?.length)
+    ) {
+      return enquiry;
+    }
+    const hiddenTargets = await this.listHiddenConflictSnapshotTargets(
+      ctx,
+      viewerId,
+      options,
+    );
+    const nextSnapshot = sanitizeConflictSnapshotForViewer(snap, hiddenTargets);
+    if (nextSnapshot === snap) {
+      return enquiry;
+    }
+    return {
+      ...enquiry,
+      conflictSnapshot: nextSnapshot,
+    };
+  }
+
   private sanitizeEnquiryConflictSnapshotForViewer(
     enquiry: TenantEnquiryRecord,
     hiddenMatterIds: ReadonlySet<string>,
@@ -1011,86 +1205,26 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       readonly hiddenOrganisationIds: ReadonlySet<string>;
     },
   ): TenantEnquiryRecord {
-    const conflicts = enquiry.conflictSnapshot?.conflicts;
-    if (!conflicts?.length) {
+    const snap = enquiry.conflictSnapshot;
+    if (
+      !snap ||
+      (!snap.conflicts?.length &&
+        !snap.knownPeople?.length &&
+        !snap.knownOrganisations?.length)
+    ) {
       return enquiry;
     }
-    const hiddenPersonIds = hiddenClientIds?.hiddenPersonIds;
-    const hiddenOrgIds = hiddenClientIds?.hiddenOrganisationIds;
-    const severityRank: Record<'high' | 'medium' | 'low', number> = {
-      high: 3,
-      medium: 2,
-      low: 1,
-    };
-    const restrictedByKey = new Map<string, TenantEnquiryConflictSnapshotHitRecord>();
-    const nextConflicts: TenantEnquiryConflictSnapshotHitRecord[] = [];
-    let modified = false;
-
-    for (const c of conflicts) {
-      if (c.recordType === 'matter' && hiddenMatterIds.has(c.recordId)) {
-        modified = true;
-        continue;
-      }
-      if (c.recordType === 'person' && hiddenPersonIds?.has(c.recordId)) {
-        modified = true;
-        continue;
-      }
-      if (c.recordType === 'organisation' && hiddenOrgIds?.has(c.recordId)) {
-        modified = true;
-        continue;
-      }
-      if (c.recordId.startsWith('restricted-')) {
-        modified = true;
-        const labelLower = String(c.recordLabel || c.name || '').toLowerCase();
-        const category = labelLower.includes('client')
-          ? 'client'
-          : labelLower.includes('enquiry')
-            ? 'enquiry'
-            : 'matter';
-        const collapseKey = `${category}::${String(c.queryTerm ?? '').trim().toLowerCase()}`;
-        const existing = restrictedByKey.get(collapseKey);
-        if (!existing) {
-          const freshHit: TenantEnquiryConflictSnapshotHitRecord = {
-            ...c,
-            recordId: `restricted-${randomBytes(16).toString('hex')}`,
-            href: '',
-            matchedFields: c.matchedFields?.length ? [c.matchedFields[0]!] : [],
-          };
-          restrictedByKey.set(collapseKey, freshHit);
-          nextConflicts.push(freshHit);
-        } else {
-          const nextSev = c.severity ?? 'medium';
-          const prevSev = existing.severity ?? 'medium';
-          if (
-            severityRank[nextSev] > severityRank[prevSev] ||
-            (severityRank[nextSev] === severityRank[prevSev] && c.strength > existing.strength)
-          ) {
-            existing.severity = nextSev;
-            existing.reason = c.reason;
-            existing.matchedFields = c.matchedFields?.length ? [c.matchedFields[0]!] : [];
-          }
-          if (c.strength > existing.strength) {
-            existing.strength = c.strength;
-          }
-          if (c.blocking) {
-            existing.blocking = true;
-          }
-        }
-        continue;
-      }
-      nextConflicts.push(c);
-    }
-
-    if (!modified) {
+    const nextSnapshot = sanitizeConflictSnapshotForViewer(snap, {
+      hiddenMatterIds,
+      hiddenPersonIds: hiddenClientIds?.hiddenPersonIds,
+      hiddenOrganisationIds: hiddenClientIds?.hiddenOrganisationIds,
+    });
+    if (nextSnapshot === snap) {
       return enquiry;
     }
     return {
       ...enquiry,
-      conflictSnapshot: {
-        ...enquiry.conflictSnapshot!,
-        matchCount: nextConflicts.length,
-        conflicts: nextConflicts,
-      },
+      conflictSnapshot: nextSnapshot,
     };
   }
 
@@ -3020,18 +3154,21 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       let quotes: TQuote[] = [];
 
       if (pageEnqIds.length > 0) {
-        const [enqRowsRes, hiddenMatterIds] = await Promise.all([
-          tx.query<EnquiryRow>(
-            `SELECT * FROM public.enquiries WHERE tenant_id = $1 AND id = ANY($2::text[])`,
-            [ctx.tenantId, pageEnqIds],
-          ),
-          this.listHiddenRestrictedMatterIdsInTx(
-            tx,
-            ctx,
-            viewerId,
-            hasRestrictedMatterAccess,
-          ),
-        ]);
+        const enqRowsRes = await tx.query<EnquiryRow>(
+          `SELECT * FROM public.enquiries WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+          [ctx.tenantId, pageEnqIds],
+        );
+        const hiddenMatterIds = await this.listHiddenRestrictedMatterIdsInTx(
+          tx,
+          ctx,
+          viewerId,
+          hasRestrictedMatterAccess,
+        );
+        const hiddenClientIds = await this.listHiddenRestrictedClientIdsInTx(
+          tx,
+          ctx,
+          viewerId,
+        );
         const byId = new Map<string, TEnquiry>();
         for (const row of enqRowsRes.rows) {
           this.assertRowTenant(
@@ -3043,6 +3180,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
           const clean = this.sanitizeEnquiryConflictSnapshotForViewer(
             mapped,
             hiddenMatterIds,
+            hiddenClientIds,
           ) as unknown as TEnquiry;
           byId.set(row.id, clean);
         }
@@ -3362,13 +3500,23 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
             viewerId,
             hasRestrictedMatterAccess,
           );
+      const hiddenClientIds = includeRestricted
+        ? {
+            hiddenPersonIds: new Set<string>(),
+            hiddenOrganisationIds: new Set<string>(),
+          }
+        : await this.listHiddenRestrictedClientIdsInTx(tx, ctx, viewerId);
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'enquiries.listEnquiriesByIds');
         const mapped = mapRowToEnquiry(row);
         return (
           includeRestricted
             ? mapped
-            : this.sanitizeEnquiryConflictSnapshotForViewer(mapped, hiddenMatterIds)
+            : this.sanitizeEnquiryConflictSnapshotForViewer(
+                mapped,
+                hiddenMatterIds,
+                hiddenClientIds,
+              )
         ) as unknown as T;
       });
     });
@@ -3600,14 +3748,21 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
          LIMIT $${limitIdx}`,
         sqlParams,
       );
+      const candidateViewerId = params.viewerId ?? ctx.actorId;
       const hiddenMatterIds = params.includeAll
         ? new Set<string>()
         : await this.listHiddenRestrictedMatterIdsInTx(
             tx,
             ctx,
-            params.viewerId ?? ctx.actorId,
+            candidateViewerId,
             Boolean(params.hasRestrictedMatterAccess),
           );
+      const hiddenClientIds = params.includeAll
+        ? {
+            hiddenPersonIds: new Set<string>(),
+            hiddenOrganisationIds: new Set<string>(),
+          }
+        : await this.listHiddenRestrictedClientIdsInTx(tx, ctx, candidateViewerId);
       return res.rows.map((row) => {
         this.assertRowTenant(
           ctx,
@@ -3618,7 +3773,11 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         return (
           params.includeAll
             ? mapped
-            : this.sanitizeEnquiryConflictSnapshotForViewer(mapped, hiddenMatterIds)
+            : this.sanitizeEnquiryConflictSnapshotForViewer(
+                mapped,
+                hiddenMatterIds,
+                hiddenClientIds,
+              )
         ) as unknown as T;
       });
     });
