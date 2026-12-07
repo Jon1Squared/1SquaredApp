@@ -4055,7 +4055,9 @@ export class TenantPartyRepository extends TenantScopedRepository {
         ...extraOverrideMergeAudit,
       ];
       if (combinedAuditEntries.length > 0) {
-        const auditRepo = new TenantAuditRepository();
+        const auditRepo = new TenantAuditRepository({
+          poolManager: this.explicitPoolManager,
+        });
         await auditRepo.appendAuditEntries(ctx, combinedAuditEntries);
       }
       return { repointedDocumentsCount };
