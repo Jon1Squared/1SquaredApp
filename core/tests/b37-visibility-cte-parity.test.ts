@@ -2771,6 +2771,133 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
         false,
       );
     }
+
+    // R975: Direct inline predicates against a staff matter with an empty allow-list must fail closed on SQL NULL viewer
+    const seedEnqRow = (await iqRepo.listAllEnquiriesUnfiltered<Enquiry>(ctxA))[0]!;
+    const staffNoAllowEnqId = await iqRepo.allocateNextEnquiryId(ctxA);
+    await iqRepo.putEnquiry(ctxA, {
+      ...seedEnqRow,
+      id: staffNoAllowEnqId,
+      reference: staffNoAllowEnqId,
+      status: 'New',
+      firstName: `${PARITY_TOKEN} R975`,
+      lastName: 'StaffNoAllowEnq',
+      linkedPersonId: null,
+      linkedOrganisationId: null,
+      convertedMatterId: staffNoAllowListMatterId,
+      createdById: 'P-000001',
+      takenById: 'P-000001',
+    });
+
+    const staffNoAllowDocId = 'DOC-B37-PAR-STAFF-NOALLOW-R975';
+    await docRepo.putDocument(ctxA, {
+      id: staffNoAllowDocId,
+      tenantId: ctxA.tenantId,
+      title: `${PARITY_TOKEN} R975 Staff NoAllow Doc`,
+      fileName: 'r975-staff-noallow.docx',
+      documentType: 'letter',
+      outputFormat: 'docx',
+      mimeType:
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      fileSizeBytes: 128,
+      fileSha256: 'sha-r975-staff-noallow',
+      templateId: 'TPL-B37-PAR',
+      templateName: 'B37 Parity Template',
+      templateVersionId: 'TPLV-B37-PAR',
+      templateVersionNumber: 1,
+      storageProvider: 'local-fs',
+      storageKey: `b37-parity/${staffNoAllowDocId}`,
+      generatedByUserId: 'P-000001',
+      generatedAt: '2026-12-01T10:00:00.000Z',
+      isDeleted: false,
+      primaryMatterId: staffNoAllowListMatterId,
+    });
+
+    const staffNoAllowRegId = await regRepo.allocateNextRecordId(ctxA, {
+      idPrefix: 'REG',
+      padDigits: 6,
+    });
+    await regRepo.createRegisterRecord(ctxA, {
+      id: staffNoAllowRegId,
+      registerTypeKey: 'undertaking',
+      reference: `R-${staffNoAllowRegId}`,
+      title: `${PARITY_TOKEN} R975 Staff NoAllow Reg`,
+      status: 'recorded',
+      matterId: staffNoAllowListMatterId,
+      enquiryId: null,
+      personId: null,
+      organisationId: null,
+      fieldValues: {},
+      createdById: 'P-000001',
+    });
+
+    const inlineMatterHiddenSql = `
+      SELECT m.id FROM public.matters m
+       WHERE m.tenant_id = $1 AND m.id = $3
+         AND (${buildMatterHiddenFromViewerSql('m', 2, 'FALSE')}) IS TRUE
+    `;
+    const inlineEnqSql = `
+      SELECT e.id FROM public.enquiries e
+       WHERE e.tenant_id = $1 AND e.id = ANY($3::text[])
+         AND ${buildEnquiryVisibleSqlPredicate(2, 'FALSE', 'e')}
+    `;
+    const inlineDocSql = `
+      SELECT d.id FROM public.documents d
+       WHERE d.tenant_id = $1 AND d.id = ANY($3::text[])
+         AND ${buildDocumentVisibleSql('d', 2, 'FALSE')}
+    `;
+    const inlineRegSql = `
+      SELECT r.id FROM public.register_records r
+       WHERE r.tenant_id = $1 AND r.id = ANY($3::text[])
+         AND ${buildRegisterRecordVisibleSqlPredicate(2, 'FALSE', 'r')}
+    `;
+    const inlineQuoteSql = `
+      SELECT q.id FROM public.quotes q
+       WHERE q.tenant_id = $1 AND q.id = ANY($3::text[])
+         AND ${buildQuoteVisibleSqlPredicate(2, 'FALSE', 'q')}
+    `;
+
+    for (const v of [null, ''] as const) {
+      expect(
+        await queryIds(inlineMatterHiddenSql, [
+          ctxA.tenantId,
+          v,
+          staffNoAllowListMatterId,
+        ]),
+      ).toEqual([staffNoAllowListMatterId]);
+
+      const visEnqs = await queryIds(inlineEnqSql, [
+        ctxA.tenantId,
+        v,
+        [staffNoAllowEnqId, openEnqId],
+      ]);
+      expect(visEnqs).not.toContain(staffNoAllowEnqId);
+      expect(visEnqs).toContain(openEnqId);
+
+      const visDocs = await queryIds(inlineDocSql, [
+        ctxA.tenantId,
+        v,
+        [staffNoAllowDocId, openDocId],
+      ]);
+      expect(visDocs).not.toContain(staffNoAllowDocId);
+      expect(visDocs).toContain(openDocId);
+
+      const visRegs = await queryIds(inlineRegSql, [
+        ctxA.tenantId,
+        v,
+        [staffNoAllowRegId, regOpenId],
+      ]);
+      expect(visRegs).not.toContain(staffNoAllowRegId);
+      expect(visRegs).toContain(regOpenId);
+
+      const visQuotes = await queryIds(inlineQuoteSql, [
+        ctxA.tenantId,
+        v,
+        [staffQuoteId, openQuoteId],
+      ]);
+      expect(visQuotes).not.toContain(staffQuoteId);
+      expect(visQuotes).toContain(openQuoteId);
+    }
   });
 
   it('9. Rule 9 two-tenant isolation: Tenant B rows never appear for Tenant A across list, search, outbox, and tampered *ById calls', async () => {
