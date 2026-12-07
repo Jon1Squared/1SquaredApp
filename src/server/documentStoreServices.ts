@@ -283,6 +283,16 @@ export async function buildTenantContextForUser(
       | VerifiedEntraSessionPayload
       | undefined);
 
+  const isSystemActor = trimmedId.startsWith('system:');
+  const isUnitTestEnv = process.env.NODE_ENV === 'test';
+  if (!verifiedSession && !isSystemActor && !isUnitTestEnv) {
+    const err = new Error(
+      `UNAUTHENTICATED: Verified Entra ID session is required for employee "${trimmedId}".`,
+    ) as Error & { code: DocumentStoreErrorCode };
+    err.code = 'reauthentication_required';
+    throw err;
+  }
+
   const prelimCtx = verifiedSession
     ? resolveCurrentTenantContext(
         createVerifiedSessionActorFromEntraSession(verifiedSession, {

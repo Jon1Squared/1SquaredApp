@@ -388,6 +388,15 @@ export async function resolveTenantContextForStoreUser(
     getTestEntraSessionOverride() ??
     undefined;
 
+  const normalizedUserId = typeof userId === 'string' ? userId.trim() : '';
+  const isSystemActor = normalizedUserId.startsWith('system:');
+  const isUnitTestEnv = process.env.NODE_ENV === 'test';
+  if (!verifiedSession && !isSystemActor && !isUnitTestEnv) {
+    throw new Error(
+      `UNAUTHENTICATED: Verified Entra ID session is required for user "${normalizedUserId || 'anonymous'}".`,
+    );
+  }
+
   const tenantCfg = getActiveTenantConfiguration();
   const prelimCtx = verifiedSession
     ? resolveCurrentTenantContext(
