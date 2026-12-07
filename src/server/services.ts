@@ -15708,15 +15708,10 @@ export async function saveEnquiryRecord(
         : existing?.nextActionDate ?? firstContactDueAt.slice(0, 10),
     conflictStatus: conflictSnapshot.conflictStatus,
     conflictSnapshot,
-    closeReasonId:
-      input.closeReasonId !== undefined ? input.closeReasonId : existing?.closeReasonId ?? null,
-    closeNotes: input.closeNotes !== undefined ? input.closeNotes : existing?.closeNotes,
-    referredToOrganisationId:
-      input.referredToOrganisationId !== undefined
-        ? input.referredToOrganisationId
-        : existing?.referredToOrganisationId ?? null,
-    referredToName:
-      input.referredToName !== undefined ? input.referredToName : existing?.referredToName,
+    closeReasonId: existing?.closeReasonId ?? null,
+    closeNotes: existing?.closeNotes,
+    referredToOrganisationId: existing?.referredToOrganisationId ?? null,
+    referredToName: existing?.referredToName,
     convertedMatterId: existing?.convertedMatterId ?? null,
     contactLog: existing?.contactLog ?? [],
     customFields: cfValidation.values,

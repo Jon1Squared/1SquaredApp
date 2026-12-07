@@ -3681,6 +3681,8 @@ export function resolveInitialRoutedEnquiryStatus(
   return defaultStatus;
 }
 
+const MAX_RECEIVED_AT_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
 export function resolveValidatedEnquiryReceivedAt(params: {
   readonly existing: Pick<Enquiry, 'status' | 'receivedAt'> | null | undefined;
   readonly inputReceivedAt: string | undefined;
@@ -3700,8 +3702,20 @@ export function resolveValidatedEnquiryReceivedAt(params: {
   if (Number.isNaN(parsedMs)) {
     return { receivedAt: existing?.receivedAt || nowIso, error: 'Received date and time must be a valid date.' };
   }
-  if (parsedMs > nowMs) {
+  if (existing?.receivedAt) {
+    const existingMs = Date.parse(existing.receivedAt);
+    if (
+      clean === existing.receivedAt ||
+      (!Number.isNaN(existingMs) && parsedMs === existingMs)
+    ) {
+      return { receivedAt: existing.receivedAt };
+    }
+  }
+  if (parsedMs > nowMs + MAX_RECEIVED_AT_FUTURE_SKEW_MS) {
     return { receivedAt: existing?.receivedAt || nowIso, error: 'Received date and time cannot be in the future.' };
+  }
+  if (parsedMs > nowMs) {
+    return { receivedAt: new Date(nowMs).toISOString() };
   }
   const cutoff = addMonths(new Date(nowMs), -Math.max(1, retentionMonths));
   if (isBefore(new Date(parsedMs).toISOString(), cutoff)) {

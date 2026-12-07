@@ -3,10 +3,10 @@ import {
   compileMatterFolderPermissions,
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
-  TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
+  TenantPartyRepository,
   type DocumentAccessConfig,
   type TenantContext,
 } from '@platform/core';
@@ -16,8 +16,18 @@ import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
 import { saveEnquiryAction, saveMatterAction } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
-import { isReadyForRetentionAnonymisation } from '@/domain/enquiries';
-import type { ChoiceValue, Enquiry, Matter, OrgStructureCatalogue, Person } from '@/domain/types';
+import {
+  isReadyForRetentionAnonymisation,
+  resolveValidatedEnquiryReceivedAt,
+} from '@/domain/enquiries';
+import type {
+  ChoiceValue,
+  Enquiry,
+  Matter,
+  Organisation,
+  OrgStructureCatalogue,
+  Person,
+} from '@/domain/types';
 import {
   getActiveTenantConfiguration,
   setActiveTenantConfigForTesting,
@@ -756,5 +766,526 @@ describe('Stage 1 exit review — Group C (server validation & minor units)', ()
       [],
     );
     expect(bravoSubjectForAlphaStatus.isClosed).toBe(false);
+  });
+
+  it('R995: saveEnquiryAction keeps closeReasonId, closeNotes, referredToOrganisationId, and referredToName server-owned on create and update (including Tenant B org IDs)', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const partyRepo = new TenantPartyRepository();
+    const intakeRepo = new TenantIntakeQuoteRepository();
+    const bravoSeedOrg = structuredClone(seed.organisations[0]!) as Organisation;
+    const bravoOrg: Organisation = {
+      ...bravoSeedOrg,
+      id: 'O-BRAVO-ONLY-R995',
+      legalName: 'Bravo Exclusive Referral LLP R995',
+    };
+    await partyRepo.putOrganisation(ctxBravo, bravoOrg);
+
+    const actor = seed.people.find((p) => p.id === 'P-000002')!;
+    const closeReasonId =
+      seed.values.find((v) => v.listKey === 'enquiry_close_reason' && v.active)?.id ??
+      'enquiry_close_reason.withdrawn';
+
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantAlpha,
+      roles: ['fee_earner'],
+      mfaVerified: false,
+    });
+
+    const basePayload = {
+      firstName: 'Nadia',
+      lastName: 'ClosureOwnerR995',
+      email: 'nadia.r995@invented.example',
+      phone: '029 2018 0995',
+      channelId: 'enquiry_channel.phone',
+      practiceAreaId: 'work_type.corporate_and_commercial',
+      summary: 'Commercial referral R995',
+      notes: 'Initial notes R995.',
+      urgencyId: 'enquiry_urgency.standard',
+      privacyNoticeGiven: true,
+    };
+
+    // 1. On create, tampered closure/referral fields (including Tenant B org ID) are cleared to server defaults
+    const createdRes = await saveEnquiryAction({
+      ...basePayload,
+      closeReasonId,
+      closeNotes: 'Forged create closeNotes',
+      referredToOrganisationId: bravoOrg.id,
+      referredToName: 'Forged Referral Firm',
+    });
+    expect(isActionDenied(createdRes)).toBe(false);
+    if (isActionDenied(createdRes) || !createdRes.enquiry) throw new Error('Create failed');
+    const created = createdRes.enquiry;
+    expect(created.closeReasonId).toBeNull();
+    expect(created.closeNotes ?? '').toBe('');
+    expect(created.referredToOrganisationId).toBeNull();
+    expect(created.referredToName ?? '').toBe('');
+
+    // 2. On update of open enquiry, tampered closure/referral fields remain null/unchanged
+    const openUpdateRes = await saveEnquiryAction(
+      {
+        ...basePayload,
+        notes: 'Updated open notes R995',
+        closeReasonId,
+        closeNotes: 'Forged update closeNotes',
+        referredToOrganisationId: bravoOrg.id,
+        referredToName: 'Forged Referral Firm',
+      },
+      { id: created.id },
+    );
+    expect(isActionDenied(openUpdateRes)).toBe(false);
+    if (isActionDenied(openUpdateRes) || !openUpdateRes.enquiry) throw new Error('Open update failed');
+    expect(openUpdateRes.enquiry.closeReasonId).toBeNull();
+    expect(openUpdateRes.enquiry.closeNotes ?? '').toBe('');
+    expect(openUpdateRes.enquiry.referredToOrganisationId).toBeNull();
+    expect(openUpdateRes.enquiry.referredToName ?? '').toBe('');
+
+    // 3. Close normally with real values, then attempt to overwrite them via saveEnquiryAction -> preserved
+    const realReferredOrg = seed.organisations[0]!;
+    const closeRes = await closeEnquiryRecord(
+      created.id,
+      {
+        targetStatus: 'Referred out',
+        closeReasonId,
+        closeNotes: 'Authoritative close note',
+        referredToOrganisationId: realReferredOrg.id,
+        referredToName: realReferredOrg.legalName,
+      },
+      actor.id,
+    );
+    expect(closeRes.error).toBeUndefined();
+
+    const closedUpdateRes = await saveEnquiryAction(
+      {
+        ...basePayload,
+        status: 'Referred out',
+        notes: 'Updated note while closed',
+        closeReasonId: 'enquiry_close_reason.tampered',
+        closeNotes: 'Tampered overwrite note',
+        referredToOrganisationId: bravoOrg.id,
+        referredToName: 'Tampered Referral Name',
+      },
+      { id: created.id },
+    );
+    expect(isActionDenied(closedUpdateRes)).toBe(false);
+    const reloaded = (await intakeRepo.getEnquiryById<Enquiry>(ctxAlpha, created.id, {
+      includeRestricted: true,
+    }))!;
+    expect(reloaded.closeReasonId).toBe(closeReasonId);
+    expect(reloaded.closeNotes).toBe('Authoritative close note');
+    expect(reloaded.referredToOrganisationId).toBe(realReferredOrg.id);
+    expect(reloaded.referredToName).toBe(realReferredOrg.legalName);
+
+    // 4. Two-tenant isolation, tampered Bravo enquiry ID, and forged claim
+    const bravoEnq = (await intakeRepo.listAllEnquiriesUnfiltered<Enquiry>(ctxBravo))[0]!;
+    const tamperedBravoEnq = await saveEnquiryAction(
+      { ...basePayload, closeNotes: 'Cross-tenant write' },
+      { id: 'ENQ-BRAVO-TAMPER-R995' },
+    );
+    expect(isActionDenied(tamperedBravoEnq)).toBe(true);
+    expect((await intakeRepo.getEnquiryById(ctxBravo, created.id, { includeRestricted: true }))).toBeNull();
+    expect(bravoEnq.referredToOrganisationId ?? null).not.toBe(created.id);
+
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantBravo,
+      roles: ['fee_earner'],
+      mfaVerified: false,
+    });
+    await expect(saveEnquiryAction(basePayload)).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+  });
+
+  it('R996: receivedAt allows up to 5 minutes future skew (clamped to server now), refuses +10 minutes, allows unchanged old draft date, and refuses changed pre-retention date', async () => {
+    const fixedNow = '2026-12-07T12:00:00.000Z';
+    const plus5Min = '2026-12-07T12:05:00.000Z';
+    const plus5Min1Ms = '2026-12-07T12:05:00.001Z';
+    expect(
+      resolveValidatedEnquiryReceivedAt({
+        existing: null,
+        inputReceivedAt: plus5Min,
+        nowIso: fixedNow,
+        retentionMonths: 12,
+      }),
+    ).toEqual({ receivedAt: fixedNow });
+    expect(
+      resolveValidatedEnquiryReceivedAt({
+        existing: null,
+        inputReceivedAt: plus5Min1Ms,
+        nowIso: fixedNow,
+        retentionMonths: 12,
+      }).error,
+    ).toBe('Received date and time cannot be in the future.');
+
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const intakeRepo = new TenantIntakeQuoteRepository();
+    const actor = seed.people.find((p) => p.id === 'P-000002')!;
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantAlpha,
+      roles: ['fee_earner'],
+      mfaVerified: false,
+    });
+
+    const basePayload = {
+      firstName: 'Owen',
+      lastName: 'ClockSkewR996',
+      email: 'owen.r996@invented.example',
+      phone: '029 2018 0996',
+      channelId: 'enquiry_channel.phone',
+      practiceAreaId: 'work_type.corporate_and_commercial',
+      summary: 'Clock skew enquiry R996',
+      notes: 'Draft notes R996',
+      urgencyId: 'enquiry_urgency.standard',
+      privacyNoticeGiven: true,
+    };
+
+    // 1. now + 2 minutes is accepted and stored as server now (not +2 minutes in the future)
+    const beforeMs = Date.now();
+    const plus2MinIso = new Date(beforeMs + 2 * 60_000).toISOString();
+    const skew2Res = await saveEnquiryAction({
+      ...basePayload,
+      receivedAt: plus2MinIso,
+    });
+    const afterMs = Date.now();
+    expect(isActionDenied(skew2Res)).toBe(false);
+    if (isActionDenied(skew2Res) || !skew2Res.enquiry) throw new Error('Skew +2m failed');
+    const savedMs = Date.parse(skew2Res.enquiry.receivedAt);
+    expect(savedMs).toBeGreaterThanOrEqual(beforeMs - 1000);
+    expect(savedMs).toBeLessThanOrEqual(afterMs + 1000);
+    expect(savedMs).not.toBe(Date.parse(plus2MinIso));
+
+    // 2. now + 10 minutes is refused
+    const plus10MinIso = new Date(Date.now() + 10 * 60_000).toISOString();
+    const skew10Res = await saveEnquiryAction({
+      ...basePayload,
+      receivedAt: plus10MinIso,
+    });
+    expect(isActionDenied(skew10Res)).toBe(false);
+    if (!isActionDenied(skew10Res)) {
+      expect(skew10Res.errors?.receivedAt).toMatch(/future/i);
+      expect(skew10Res.enquiry).toBeUndefined();
+    }
+
+    // 3. Seed an old draft with receivedAt older than retention; saving with unchanged receivedAt succeeds
+    const baseEnq = structuredClone(seed.enquiries[0]!) as Enquiry;
+    const oldDraftDate = '2020-01-15T10:00:00.000Z';
+    const oldDraft: Enquiry = {
+      ...baseEnq,
+      id: 'ENQ-R996-OLD-DRAFT',
+      reference: 'ENQ-2026-R996',
+      status: 'Draft',
+      receivedAt: oldDraftDate,
+      takenById: actor.id,
+      createdById: actor.id,
+      assignedToId: null,
+      assignedTeamId: null,
+      convertedMatterId: null,
+      linkedPersonId: null,
+      linkedOrganisationId: null,
+      referrerPersonId: null,
+    };
+    await intakeRepo.putEnquiry(ctxAlpha, oldDraft);
+
+    const unchangedOldSave = await saveEnquiryAction(
+      {
+        ...basePayload,
+        notes: 'Saved again without changing old receivedAt',
+        receivedAt: oldDraftDate,
+      },
+      { id: oldDraft.id, asDraft: true },
+    );
+    expect(isActionDenied(unchangedOldSave)).toBe(false);
+    if (isActionDenied(unchangedOldSave) || !unchangedOldSave.enquiry) {
+      throw new Error('Unchanged old draft save failed');
+    }
+    expect(unchangedOldSave.enquiry.receivedAt).toBe(oldDraftDate);
+    expect(unchangedOldSave.enquiry.notes).toBe('Saved again without changing old receivedAt');
+
+    // 4. Changing that old draft's receivedAt to another pre-retention date is refused
+    const changedOldRes = await saveEnquiryAction(
+      {
+        ...basePayload,
+        receivedAt: '2020-02-01T10:00:00.000Z',
+      },
+      { id: oldDraft.id, asDraft: true },
+    );
+    expect(isActionDenied(changedOldRes)).toBe(false);
+    if (!isActionDenied(changedOldRes)) {
+      expect(changedOldRes.errors?.receivedAt).toMatch(/retention period/i);
+      expect(changedOldRes.enquiry).toBeUndefined();
+    }
+    expect(
+      (await intakeRepo.getEnquiryById<Enquiry>(ctxAlpha, oldDraft.id, { includeRestricted: true }))
+        ?.receivedAt,
+    ).toBe(oldDraftDate);
+
+    // 5. Two-tenant isolation, tampered Bravo draft ID, and forged tenant claim
+    expect(
+      await intakeRepo.getEnquiryById(ctxBravo, oldDraft.id, { includeRestricted: true }),
+    ).toBeNull();
+    const tamperedDraft = await saveEnquiryAction(
+      { ...basePayload, receivedAt: oldDraftDate },
+      { id: 'ENQ-BRAVO-ONLY-R996', asDraft: true },
+    );
+    expect(isActionDenied(tamperedDraft)).toBe(true);
+
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantBravo,
+      roles: ['fee_earner'],
+      mfaVerified: false,
+    });
+    await expect(saveEnquiryAction(basePayload, { asDraft: true })).rejects.toThrow(
+      /TENANCY_FORGERY_DETECTED/,
+    );
+  });
+
+  it('R997: unchanged engagementLetterStatus outside allow-list (e.g. "Not started") saves unrelated fields cleanly while changing it to "Bogus" is refused', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const matterRepo = new TenantMatterRepository();
+    const actor = seed.people.find((p) => p.id === 'P-000001')!;
+    const baseSeedMatter = structuredClone(
+      seed.matters.find((m) => !m.isStaffMatter && !m.hasEthicalWall)!,
+    ) as Matter;
+    const legacyNotStartedMatter = await matterRepo.putMatter(ctxAlpha, {
+      ...baseSeedMatter,
+      id: 'M-R997-NOT-STARTED',
+      matterNumber: 'MAT-R997-001',
+      title: 'R997 Legacy Not Started Matter',
+      workTypeSubcategoryId:
+        baseSeedMatter.workTypeSubcategoryId ||
+        'work_type.corporate_and_commercial_commercial_contracts',
+      engagementLetterStatus: 'Not started',
+      engagementLetterSignedAt: null,
+    });
+    const bravoOnlyMatter = await matterRepo.putMatter(ctxBravo, {
+      ...baseSeedMatter,
+      id: 'M-R997-BRAVO-ONLY',
+      matterNumber: 'MAT-R997-BRV',
+      workTypeSubcategoryId:
+        baseSeedMatter.workTypeSubcategoryId ||
+        'work_type.corporate_and_commercial_commercial_contracts',
+      engagementLetterStatus: 'Not started',
+    });
+
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantAlpha,
+      roles: ['partner'],
+      mfaVerified: true,
+    });
+
+    // 1. Re-sending unchanged 'Not started' while updating an unrelated field (title) succeeds
+    const saveUnchanged = await saveMatterAction(
+      {
+        title: 'R997 Updated Title While Status Unchanged',
+        clientId: legacyNotStartedMatter.clientId,
+        practiceAreaId: legacyNotStartedMatter.practiceAreaId,
+        workTypeSubcategoryId: legacyNotStartedMatter.workTypeSubcategoryId!,
+        engagementLetterStatus: 'Not started',
+      },
+      {
+        id: legacyNotStartedMatter.id,
+        expectedRowVersion: legacyNotStartedMatter.rowVersion,
+      },
+    );
+    expect(isActionDenied(saveUnchanged)).toBe(false);
+    if (isActionDenied(saveUnchanged) || !saveUnchanged.matter) {
+      throw new Error(
+        `Expected save with unchanged Not started status to succeed: ${JSON.stringify(saveUnchanged)}`,
+      );
+    }
+    expect(saveUnchanged.errors).toBeUndefined();
+    expect(saveUnchanged.matter.engagementLetterStatus).toBe('Not started');
+    expect(saveUnchanged.matter.title).toBe('R997 Updated Title While Status Unchanged');
+
+    // 2. Changing it to 'Bogus' is refused and leaves DB at 'Not started'
+    const saveBogus = await saveMatterAction(
+      {
+        title: 'Should Not Persist Title R997',
+        clientId: legacyNotStartedMatter.clientId,
+        practiceAreaId: legacyNotStartedMatter.practiceAreaId,
+        workTypeSubcategoryId: legacyNotStartedMatter.workTypeSubcategoryId!,
+        engagementLetterStatus: 'Bogus',
+      },
+      {
+        id: legacyNotStartedMatter.id,
+        expectedRowVersion: saveUnchanged.matter.rowVersion,
+      },
+    );
+    expect(isActionDenied(saveBogus)).toBe(false);
+    if (isActionDenied(saveBogus)) throw new Error('Expected validation error');
+    expect(saveBogus.matter).toBeNull();
+    expect(saveBogus.errors?.engagementLetterStatus).toBeTruthy();
+    const reloaded = await matterRepo.getMatterById<Matter>(ctxAlpha, legacyNotStartedMatter.id, {
+      includeRestricted: true,
+    });
+    expect(reloaded?.engagementLetterStatus).toBe('Not started');
+    expect(reloaded?.title).toBe('R997 Updated Title While Status Unchanged');
+
+    // 3. Two-tenant isolation, tampered Bravo matter ID, and forged claim
+    const tampered = await saveMatterAction(
+      {
+        title: 'Tampered',
+        clientId: 'O-000001',
+        practiceAreaId: 'work_type.corporate_and_commercial',
+        workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+        engagementLetterStatus: 'Not started',
+      },
+      {
+        id: bravoOnlyMatter.id,
+        expectedRowVersion: bravoOnlyMatter.rowVersion,
+      },
+    );
+    expect(isActionDenied(tampered)).toBe(false);
+    if (!isActionDenied(tampered)) {
+      expect(tampered.matter).toBeNull();
+      expect(tampered.errors?.access).toMatch(/not found/i);
+    }
+
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantBravo,
+      roles: ['partner'],
+      mfaVerified: true,
+    });
+    await expect(
+      saveMatterAction(
+        {
+          title: legacyNotStartedMatter.title,
+          clientId: legacyNotStartedMatter.clientId,
+          practiceAreaId: legacyNotStartedMatter.practiceAreaId,
+          workTypeSubcategoryId: legacyNotStartedMatter.workTypeSubcategoryId!,
+          engagementLetterStatus: 'Not started',
+        },
+        {
+          id: legacyNotStartedMatter.id,
+          expectedRowVersion: reloaded!.rowVersion,
+        },
+      ),
+    ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
   });
 });

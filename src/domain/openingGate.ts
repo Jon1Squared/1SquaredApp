@@ -46,10 +46,10 @@ export function validateNonPmsEngagementLetterStatusInput(
   existingStatus: string | undefined,
 ): string | null {
   if (inputStatus === undefined) return null;
+  if (existingStatus !== undefined && inputStatus === existingStatus) {
+    return null;
+  }
   if (isEngagementLetterSignedStatus(inputStatus)) {
-    if (existingStatus && inputStatus === existingStatus) {
-      return null;
-    }
     return 'Engagement letter cannot be marked as signed directly on matter save. Use "Mark engagement signed" instead.';
   }
   if (
