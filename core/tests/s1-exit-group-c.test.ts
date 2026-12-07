@@ -11,7 +11,7 @@ import {
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
-import { saveEnquiryAction } from '@/app/actions';
+import { saveEnquiryAction, saveMatterAction } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
 import { isReadyForRetentionAnonymisation } from '@/domain/enquiries';
 import type { Enquiry, Matter, Person } from '@/domain/types';
@@ -312,5 +312,212 @@ describe('Stage 1 exit review — Group C (server validation & minor units)', ()
     await expect(saveEnquiryAction(basePayload)).rejects.toThrow(
       /TENANCY_FORGERY_DETECTED/,
     );
+  });
+
+  it('R979: saveMatterRecord validates non-PMS engagementLetterStatus against the exact allow-list, rejecting variants like signed, SENT, and Bogus', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const matterRepo = new TenantMatterRepository();
+    const actor = seed.people.find((p) => p.id === 'P-000001')!;
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantAlpha,
+      roles: ['partner'],
+      mfaVerified: true,
+    });
+
+    const baseMatterInput = {
+      title: 'R979 Engagement Status Validation Matter',
+      clientId: 'O-000001',
+      practiceAreaId: 'work_type.corporate_and_commercial',
+      workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+    };
+
+    for (const badStatus of ['signed', 'SENT', 'Bogus', 'Signed', 'Signed & returned']) {
+      const badRes = await saveMatterAction(
+        {
+          ...baseMatterInput,
+          engagementLetterStatus: badStatus,
+        },
+        { saveMode: 'draft' },
+      );
+      expect(isActionDenied(badRes), badStatus).toBe(false);
+      if (isActionDenied(badRes)) throw new Error('Expected validation error, not ActionDenied');
+      expect(badRes.matter, badStatus).toBeNull();
+      expect(badRes.errors?.engagementLetterStatus, badStatus).toBeTruthy();
+    }
+
+    // Valid exact allow-list values succeed (e.g., '' -> Drafting -> Drafted -> Sent -> Sent to client)
+    const emptyStatusSave = await saveMatterAction(
+      {
+        ...baseMatterInput,
+        engagementLetterStatus: '',
+      },
+      { saveMode: 'draft' },
+    );
+    expect(isActionDenied(emptyStatusSave)).toBe(false);
+    if (isActionDenied(emptyStatusSave)) throw new Error('Expected save success');
+    expect(emptyStatusSave.errors).toBeUndefined();
+    expect(emptyStatusSave.matter?.engagementLetterStatus).toBe('');
+
+    const matterId = emptyStatusSave.matter!.id;
+    let currentRowVersion = emptyStatusSave.matter!.rowVersion;
+    for (const validStatus of ['Drafting', 'Drafted', 'Sent', 'Sent to client']) {
+      const okSave = await saveMatterAction(
+        {
+          ...baseMatterInput,
+          engagementLetterStatus: validStatus,
+        },
+        { id: matterId, saveMode: 'draft', expectedRowVersion: currentRowVersion },
+      );
+      expect(isActionDenied(okSave), validStatus).toBe(false);
+      if (isActionDenied(okSave)) throw new Error('Expected save success');
+      expect(okSave.errors, validStatus).toBeUndefined();
+      expect(okSave.matter?.engagementLetterStatus, validStatus).toBe(validStatus);
+      currentRowVersion = okSave.matter!.rowVersion;
+
+      // Once at Drafted/Sent, lowercase/bogus variants still error and do NOT mutate DB
+      const nestedBad = await saveMatterAction(
+        {
+          ...baseMatterInput,
+          engagementLetterStatus: 'signed',
+        },
+        { id: matterId, saveMode: 'draft', expectedRowVersion: currentRowVersion },
+      );
+      expect(isActionDenied(nestedBad)).toBe(false);
+      if (isActionDenied(nestedBad)) throw new Error('Expected validation error');
+      expect(nestedBad.errors?.engagementLetterStatus).toBeTruthy();
+      expect(
+        (await matterRepo.getMatterById<Matter>(ctxAlpha, matterId, { includeRestricted: true }))
+          ?.engagementLetterStatus,
+      ).toBe(validStatus);
+    }
+
+    // Existing server-signed matter preserves exact 'Signed' on save, but rejects 'signed' (lowercase)
+    const existingSigned = (await matterRepo.getMatterById<Matter>(ctxAlpha, matterId, {
+      includeRestricted: true,
+    }))!;
+    const bumpedSigned = await matterRepo.putMatter(
+      ctxAlpha,
+      {
+        ...existingSigned,
+        engagementLetterStatus: 'Signed',
+        engagementLetterSignedAt: '2026-11-20T10:00:00.000Z',
+      },
+      { expectedRowVersion: existingSigned.rowVersion },
+    );
+    currentRowVersion = bumpedSigned.rowVersion;
+
+    const preserveSigned = await saveMatterAction(
+      {
+        ...baseMatterInput,
+        engagementLetterStatus: 'Signed',
+      },
+      { id: matterId, saveMode: 'draft', expectedRowVersion: currentRowVersion },
+    );
+    expect(isActionDenied(preserveSigned)).toBe(false);
+    if (isActionDenied(preserveSigned)) throw new Error('Expected save success');
+    expect(preserveSigned.errors).toBeUndefined();
+    expect(preserveSigned.matter?.engagementLetterStatus).toBe('Signed');
+    currentRowVersion = preserveSigned.matter!.rowVersion;
+
+    const badCaseSigned = await saveMatterAction(
+      {
+        ...baseMatterInput,
+        engagementLetterStatus: 'signed',
+      },
+      { id: matterId, saveMode: 'draft', expectedRowVersion: currentRowVersion },
+    );
+    expect(isActionDenied(badCaseSigned)).toBe(false);
+    if (isActionDenied(badCaseSigned)) throw new Error('Expected validation error');
+    expect(badCaseSigned.errors?.engagementLetterStatus).toBeTruthy();
+
+    // Two-tenant isolation: Tenant Bravo has no Alpha matter, cross-tenant matter ID rejects, & forged tenant claim throws
+    const bravoSeedMatter = (await matterRepo.listAllMattersUnfiltered<Matter>(ctxBravo))[0]!;
+    const bravoOnlyMatter = await matterRepo.putMatter(ctxBravo, {
+      ...bravoSeedMatter,
+      id: 'M-BRAVO-ONLY-R979',
+      matterNumber: 'BRAVO-R979-001',
+      engagementLetterStatus: 'Drafting',
+    });
+    expect(await matterRepo.getMatterById(ctxBravo, matterId, { includeRestricted: true })).toBeNull();
+    expect(
+      await matterRepo.getMatterById(ctxAlpha, bravoOnlyMatter.id, { includeRestricted: true }),
+    ).toBeNull();
+    const tamperedCrossTenant = await saveMatterAction(
+      {
+        ...baseMatterInput,
+        engagementLetterStatus: 'Sent',
+      },
+      {
+        id: bravoOnlyMatter.id,
+        saveMode: 'draft',
+        expectedRowVersion: bravoOnlyMatter.rowVersion,
+      },
+    );
+    expect(isActionDenied(tamperedCrossTenant)).toBe(false);
+    if (isActionDenied(tamperedCrossTenant)) throw new Error('Expected not-found save error');
+    expect(tamperedCrossTenant.matter).toBeNull();
+    expect(tamperedCrossTenant.errors?.access).toMatch(/not found/i);
+    expect(
+      (
+        await matterRepo.getMatterById<Matter>(ctxBravo, bravoOnlyMatter.id, {
+          includeRestricted: true,
+        })
+      )?.engagementLetterStatus,
+    ).toBe('Drafting');
+
+    setSessionForActor({
+      personId: actor.id,
+      tenantId: tenantBravo,
+      roles: ['partner'],
+      mfaVerified: true,
+    });
+    await expect(
+      saveMatterAction(
+        { ...baseMatterInput, engagementLetterStatus: 'Drafting' },
+        { saveMode: 'draft' },
+      ),
+    ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
   });
 });

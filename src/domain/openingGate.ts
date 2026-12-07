@@ -33,6 +33,57 @@ export const ENGAGEMENT_SIGNED_STATUSES = [
 
 export type EngagementSignedStatus = (typeof ENGAGEMENT_SIGNED_STATUSES)[number];
 
+export const NON_PMS_ALLOWED_ENGAGEMENT_LETTER_STATUSES = [
+  '',
+  'Drafting',
+  'Drafted',
+  'Sent',
+  'Sent to client',
+] as const;
+
+export function validateNonPmsEngagementLetterStatusInput(
+  inputStatus: string | undefined,
+  existingStatus: string | undefined,
+): string | null {
+  if (inputStatus === undefined) return null;
+  if (isEngagementLetterSignedStatus(inputStatus)) {
+    if (existingStatus && inputStatus === existingStatus) {
+      return null;
+    }
+    return 'Engagement letter cannot be marked as signed directly on matter save. Use "Mark engagement signed" instead.';
+  }
+  if (
+    !(NON_PMS_ALLOWED_ENGAGEMENT_LETTER_STATUSES as readonly string[]).includes(
+      inputStatus,
+    )
+  ) {
+    return 'Engagement letter status must be Drafting, Drafted, Sent, or Sent to client.';
+  }
+  if (
+    existingStatus &&
+    getEngagementStatusRank(inputStatus) < getEngagementStatusRank(existingStatus)
+  ) {
+    return 'Engagement letter status cannot move backwards once progressed.';
+  }
+  return null;
+}
+
+export function resolveNonPmsEngagementLetterStatus(
+  inputStatus: string | undefined,
+  existingStatus: string | undefined,
+): string {
+  if (inputStatus === undefined) {
+    return existingStatus ?? 'Drafting';
+  }
+  if (
+    validateNonPmsEngagementLetterStatusInput(inputStatus, existingStatus) !==
+    null
+  ) {
+    return existingStatus ?? 'Drafting';
+  }
+  return inputStatus;
+}
+
 export function getEngagementLetterStatusRank(
   status: string | null | undefined,
 ): 0 | 1 | 2 | 3 {

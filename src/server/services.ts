@@ -319,7 +319,9 @@ import {
   OPENING_GATE_KEY_DATES_ROLLBACK_CODE,
   OPENING_GATE_OVERRIDE_ERROR_CODES,
   resolveMatterRiskSystemKey,
+  resolveNonPmsEngagementLetterStatus,
   resolveOpeningGateCddOutcome,
+  validateNonPmsEngagementLetterStatusInput,
   type OpeningGateCddOutcomeStatus,
   type OpeningGateEvaluation,
   type OpeningGateHighRiskRecordView,
@@ -455,7 +457,6 @@ import {
   hasActiveTenantTransaction,
   INVALID_PARENT_ORGANISATION_CODE,
   isActorActiveParticipantOnMatterRecord,
-  isEngagementStatusRegression,
   isValidEmailAddress,
   loadActiveTenantRegistry,
   ManualIdentityVerificationProvider,
@@ -6544,25 +6545,12 @@ export async function saveMatterRecord(
     if (!input.practiceAreaId) errors.practiceAreaId = 'Practice area is required.';
     if (!input.workTypeSubcategoryId) errors.workTypeSubcategoryId = 'Work type subcategory is required.';
   }
-  if (
-    opts.source !== 'pms_import' &&
-    input.engagementLetterStatus !== undefined &&
-    isEngagementLetterSignedStatus(input.engagementLetterStatus) &&
-    !(existing && isEngagementLetterSignedStatus(existing.engagementLetterStatus))
-  ) {
-    errors.engagementLetterStatus =
-      'Engagement letter cannot be marked as signed directly on matter save. Use "Mark engagement signed" instead.';
-  } else if (
-    opts.source !== 'pms_import' &&
-    existing &&
-    input.engagementLetterStatus !== undefined &&
-    isEngagementStatusRegression(
-      existing.engagementLetterStatus,
+  if (opts.source !== 'pms_import') {
+    const engErr = validateNonPmsEngagementLetterStatusInput(
       input.engagementLetterStatus,
-    )
-  ) {
-    errors.engagementLetterStatus =
-      'Engagement letter status cannot move backwards once progressed.';
+      existing?.engagementLetterStatus,
+    );
+    if (engErr) errors.engagementLetterStatus = engErr;
   }
   const retainerError = validateRetainerMoniesOnAccountInput(
     input.retainerMoniesOnAccountGbp,
@@ -7765,18 +7753,9 @@ export async function saveMatterRecord(
     amlCompletedAt: existing?.amlCompletedAt ?? null,
     sourceOfFundsVerified: existing?.sourceOfFundsVerified ?? 'In progress',
     sourceOfWealthVerified: existing?.sourceOfWealthVerified ?? 'N/A',
-    engagementLetterStatus:
-      !isPmsImport &&
-      input.engagementLetterStatus !== undefined &&
-      ((isEngagementLetterSignedStatus(input.engagementLetterStatus) &&
-        !(existing && isEngagementLetterSignedStatus(existing.engagementLetterStatus))) ||
-        (existing &&
-          isEngagementStatusRegression(
-            existing.engagementLetterStatus,
-            input.engagementLetterStatus,
-          )))
-        ? existing?.engagementLetterStatus ?? 'Drafting'
-        : input.engagementLetterStatus ?? existing?.engagementLetterStatus ?? 'Drafting',
+    engagementLetterStatus: isPmsImport
+      ? input.engagementLetterStatus ?? existing?.engagementLetterStatus ?? 'Drafting'
+      : resolveNonPmsEngagementLetterStatus(input.engagementLetterStatus, existing?.engagementLetterStatus),
     engagementLetterSentAt: isPmsImport
       ? input.engagementLetterSentAt !== undefined
         ? input.engagementLetterSentAt
