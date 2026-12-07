@@ -312,3 +312,22 @@ export function buildRecordVisibility(
     hiddenQuoteIds,
   };
 }
+
+/**
+ * Excludes other users' personal `Draft` enquiries prior to conflict matching (`R974`),
+ * while retaining barriered enquiries so conflict checks still detect them as redacted hits (`D8`).
+ */
+export function excludeOtherUsersDraftEnquiries<
+  T extends {
+    readonly status: string;
+    readonly createdById?: string | null;
+    readonly takenById?: string | null;
+  },
+>(enquiries: readonly T[], actorId: string): T[] {
+  return enquiries.filter(
+    (e) =>
+      e.status !== 'Draft' ||
+      e.createdById === actorId ||
+      e.takenById === actorId,
+  );
+}

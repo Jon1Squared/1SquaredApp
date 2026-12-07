@@ -16,6 +16,7 @@
  *    `tenant_quote_id_seq`, `tenant_record_sequences`, and `quote_reference_sequences` without `setval` (`R460`).
  */
 
+import { randomBytes } from 'node:crypto';
 import type {
   FeeCapLevel,
   FirmAuditEntryInput as AppendTenantAuditEntryInput,
@@ -1010,44 +1011,85 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       readonly hiddenOrganisationIds: ReadonlySet<string>;
     },
   ): TenantEnquiryRecord {
-    const hiddenPersonIds = hiddenClientIds?.hiddenPersonIds;
-    const hiddenOrgIds = hiddenClientIds?.hiddenOrganisationIds;
-    if (
-      !enquiry.conflictSnapshot?.conflicts?.length ||
-      (hiddenMatterIds.size === 0 &&
-        (!hiddenPersonIds || hiddenPersonIds.size === 0) &&
-        (!hiddenOrgIds || hiddenOrgIds.size === 0))
-    ) {
+    const conflicts = enquiry.conflictSnapshot?.conflicts;
+    if (!conflicts?.length) {
       return enquiry;
     }
-    const filteredConflicts = enquiry.conflictSnapshot.conflicts.filter(
-      (c: { recordType?: string; recordId: string }) => {
-        if (c.recordType === 'matter' && hiddenMatterIds.has(c.recordId)) {
-          return false;
+    const hiddenPersonIds = hiddenClientIds?.hiddenPersonIds;
+    const hiddenOrgIds = hiddenClientIds?.hiddenOrganisationIds;
+    const severityRank: Record<'high' | 'medium' | 'low', number> = {
+      high: 3,
+      medium: 2,
+      low: 1,
+    };
+    const restrictedByKey = new Map<string, TenantEnquiryConflictSnapshotHitRecord>();
+    const nextConflicts: TenantEnquiryConflictSnapshotHitRecord[] = [];
+    let modified = false;
+
+    for (const c of conflicts) {
+      if (c.recordType === 'matter' && hiddenMatterIds.has(c.recordId)) {
+        modified = true;
+        continue;
+      }
+      if (c.recordType === 'person' && hiddenPersonIds?.has(c.recordId)) {
+        modified = true;
+        continue;
+      }
+      if (c.recordType === 'organisation' && hiddenOrgIds?.has(c.recordId)) {
+        modified = true;
+        continue;
+      }
+      if (c.recordId.startsWith('restricted-')) {
+        modified = true;
+        const labelLower = String(c.recordLabel || c.name || '').toLowerCase();
+        const category = labelLower.includes('client')
+          ? 'client'
+          : labelLower.includes('enquiry')
+            ? 'enquiry'
+            : 'matter';
+        const collapseKey = `${category}::${String(c.queryTerm ?? '').trim().toLowerCase()}`;
+        const existing = restrictedByKey.get(collapseKey);
+        if (!existing) {
+          const freshHit: TenantEnquiryConflictSnapshotHitRecord = {
+            ...c,
+            recordId: `restricted-${randomBytes(16).toString('hex')}`,
+            href: '',
+            matchedFields: c.matchedFields?.length ? [c.matchedFields[0]!] : [],
+          };
+          restrictedByKey.set(collapseKey, freshHit);
+          nextConflicts.push(freshHit);
+        } else {
+          const nextSev = c.severity ?? 'medium';
+          const prevSev = existing.severity ?? 'medium';
+          if (
+            severityRank[nextSev] > severityRank[prevSev] ||
+            (severityRank[nextSev] === severityRank[prevSev] && c.strength > existing.strength)
+          ) {
+            existing.severity = nextSev;
+            existing.reason = c.reason;
+            existing.matchedFields = c.matchedFields?.length ? [c.matchedFields[0]!] : [];
+          }
+          if (c.strength > existing.strength) {
+            existing.strength = c.strength;
+          }
+          if (c.blocking) {
+            existing.blocking = true;
+          }
         }
-        if (
-          c.recordType === 'person' &&
-          hiddenPersonIds?.has(c.recordId)
-        ) {
-          return false;
-        }
-        if (
-          c.recordType === 'organisation' &&
-          hiddenOrgIds?.has(c.recordId)
-        ) {
-          return false;
-        }
-        return true;
-      },
-    );
-    if (filteredConflicts.length === enquiry.conflictSnapshot.conflicts.length) {
+        continue;
+      }
+      nextConflicts.push(c);
+    }
+
+    if (!modified) {
       return enquiry;
     }
     return {
       ...enquiry,
       conflictSnapshot: {
-        ...enquiry.conflictSnapshot,
-        conflicts: filteredConflicts,
+        ...enquiry.conflictSnapshot!,
+        matchCount: nextConflicts.length,
+        conflicts: nextConflicts,
       },
     };
   }

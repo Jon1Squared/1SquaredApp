@@ -626,7 +626,11 @@ export {
 } from './financeServices';
 import { loadScopedConflictSearchGraphForParity } from './conflictSearchGraphServices';
 export { loadScopedConflictSearchGraphForParity };
-import { buildRecordVisibility, EMPTY_HIDDEN_KEY_DATE_IDS } from './visibility';
+import {
+  buildRecordVisibility,
+  EMPTY_HIDDEN_KEY_DATE_IDS,
+  excludeOtherUsersDraftEnquiries,
+} from './visibility';
 import type {
   Address,
   AnyRecord,
@@ -15506,7 +15510,7 @@ export async function saveEnquiryRecord(
     {
       recordedAt: now,
       recordedById: opts.byId,
-      enquiries: conflictGraph.enquiries.filter((e) => conflictGraph.canViewEnquiry(e)),
+      enquiries: excludeOtherUsersDraftEnquiries(conflictGraph.enquiries, opts.byId),
       excludeEnquiryId: existing?.id ?? null,
       links: conflictGraph.links,
       canViewMatter: conflictGraph.canViewMatter,
@@ -16896,7 +16900,7 @@ export async function prepareEnquiryConversion(
     organisations,
     matters,
     store.values,
-    enquiries.filter((e) => canViewEnquiry(e)),
+    excludeOtherUsersDraftEnquiries(enquiries, byId),
     enq.id,
     links,
     canViewMatter,
@@ -24458,7 +24462,7 @@ export async function prepareQuoteConversionRecord(
     organisations,
     matters,
     store.values,
-    enquiries.filter((e) => graph.canViewEnquiry(e)),
+    excludeOtherUsersDraftEnquiries(enquiries, byId),
     quote.linkedEnquiryId ?? null,
     links,
     graph.canViewMatter,
@@ -36578,8 +36582,9 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
     const finalGraphOrgs = excludeId
       ? graphOrgs.filter((o) => o.id !== excludeId)
       : graphOrgs;
-    const visibleEnquiriesForConflict = graph.enquiries.filter((e) =>
-      graph.canViewEnquiry(e),
+    const visibleEnquiriesForConflict = excludeOtherUsersDraftEnquiries(
+      graph.enquiries,
+      actor.id,
     );
 
     const searchRes = runEnquiryConflictSearch(

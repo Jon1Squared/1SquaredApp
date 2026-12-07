@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BARRIER_CONCURRENCY_CONFLICT_CODE,
@@ -58,7 +59,6 @@ import {
 import { runMigrateJobSweep } from '../../scripts/run-job';
 import { isActionDenied } from '@/domain/actionResult';
 import {
-  redactRecordId,
   reconcileServerConflictMatches,
   searchMatterConflicts,
 } from '@/domain/matterConflicts';
@@ -2724,10 +2724,16 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
           },
           'P-000002',
         );
+        const legacyHiddenHash = crypto
+          .createHash('sha256')
+          .update(`${ctx.tenantId}:${hiddenExistingMatterId}`)
+          .digest('hex')
+          .slice(0, 16);
         const hiddenMatch = feSearch.matches.find(
           (m) =>
-            m.matchedRecordId === redactRecordId(ctx.tenantId, hiddenExistingMatterId) ||
-            (m.restricted && m.matterNumber !== hiddenExistingMatterNumber),
+            Boolean(m.restricted) &&
+            m.matchedRecordId !== legacyHiddenHash &&
+            m.matterNumber !== hiddenExistingMatterNumber,
         );
         expect(hiddenMatch).toBeDefined();
         expect(hiddenMatch?.restricted).toBe(true);

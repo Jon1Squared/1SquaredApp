@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
   TenantInformationBarrierRepository,
+  TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
   TenantPartyRepository,
@@ -13,7 +15,8 @@ import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgr
 import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
 import { runMatterConflictSearchAction } from '@/app/actions';
-import type { Matter, Organisation } from '@/domain/types';
+import { isActionDenied } from '@/domain/actionResult';
+import type { Enquiry, Matter, Organisation, Person } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
   setActiveTenantConfigForTesting,
@@ -21,6 +24,7 @@ import {
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { setTestEntraSessionOverride } from '@/server/entraAuth';
 import {
+  previewIntakeDuplicatesAndConflictsRecord,
   resolveDefaultServiceTenantContext,
   runMatterConflictSearchRecord,
 } from '@/server/services';
@@ -477,5 +481,445 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
         parties: benignParties,
       }),
     ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+  });
+
+  it('R972 & R974: per-run opaque conflict tokens differ across previews and collapse per category+term, stored snapshots re-redact on read, barriered enquiries yield one redacted hit, other Drafts are excluded, and Tenant B stays isolated', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const outsideFeeEarner = seed.people.find(
+      (p) =>
+        p.isEmployee &&
+        p.id !== 'P-000001' &&
+        p.employeeRoleId === 'employee_role.fee_earner' &&
+        !(p.roles ?? []).some((r) =>
+          ['partner', 'managing_partner', 'admin', 'risk_compliance'].includes(r),
+        ),
+    )!;
+    expect(outsideFeeEarner).toBeDefined();
+
+    const partyRepo = new TenantPartyRepository();
+    const matterRepo = new TenantMatterRepository();
+    const intakeRepo = new TenantIntakeQuoteRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    const basePerson = structuredClone(seed.people.find((p) => !p.isEmployee)!) as Person;
+    const baseMatter = structuredClone(
+      seed.matters.find((m) => !m.isStaffMatter && !m.hasEthicalWall)!,
+    ) as Matter;
+    const baseEnq = structuredClone(seed.enquiries[0]!) as Enquiry;
+
+    const pBlocked1: Person = {
+      ...basePerson,
+      id: 'P-R972-1',
+      firstName: 'Jordan',
+      surname: 'BlackthornR972',
+      preferredName: '',
+      isEmployee: false,
+      emails: [],
+      phones: [],
+      addresses: [],
+      notDuplicateOf: [],
+      possibleMatchIds: [],
+    };
+    const pBlocked2: Person = {
+      ...basePerson,
+      id: 'P-R972-2',
+      firstName: 'Jordan',
+      surname: 'BlackthornR972',
+      preferredName: '',
+      isEmployee: false,
+      emails: [
+        {
+          id: 'em-r972-2',
+          address: 'jordan2.r972@invented.example',
+          typeId: 'email_type.personal',
+          isPrimary: true,
+        },
+      ],
+      phones: [],
+      addresses: [],
+      notDuplicateOf: [],
+      possibleMatchIds: [],
+    };
+    await partyRepo.putPerson(ctxAlpha, pBlocked1);
+    await partyRepo.putPerson(ctxAlpha, pBlocked2);
+
+    const barrieredEnquiryMatter: Matter = {
+      ...baseMatter,
+      id: 'M-R974-ENQ-WALL',
+      matterNumber: 'MAT-R974-WALL',
+      title: 'Alpha Confidential Source Matter R974',
+      responsiblePartnerId: 'P-000001',
+      leadFeeEarnerId: 'P-000001',
+      teamMemberIds: ['P-000001'],
+      hasEthicalWall: true,
+      restrictedAccessUserIds: ['P-000001'],
+      parties: [],
+      sourceEnquiryId: 'ENQ-R974-BARRIER',
+    };
+    await matterRepo.putMatter(ctxAlpha, barrieredEnquiryMatter, {
+      expectedRowVersion: null,
+    });
+
+    const barrieredEnquiry: Enquiry = {
+      ...baseEnq,
+      id: 'ENQ-R974-BARRIER',
+      reference: 'ENQ-2026-R974WALL',
+      receivedAt: '2026-10-08T11:30:00.000Z',
+      createdAt: '2026-10-08T11:30:00.000Z',
+      createdById: 'P-000001',
+      takenById: 'P-000001',
+      status: 'Converted',
+      convertedMatterId: barrieredEnquiryMatter.id,
+      firstName: 'HiddenEnqCallerR974',
+      lastName: 'ConfidentialSurnameR974',
+      callingOnBehalfOf: 'HiddenEnqOrgR974',
+      linkedPersonId: null,
+      linkedOrganisationId: null,
+      otherPartiesNamed: 'TargetX R974Counterparty',
+    };
+    const otherUsersDraftEnq: Enquiry = {
+      ...baseEnq,
+      id: 'ENQ-R974-OTHER-DRAFT',
+      reference: 'ENQ-2026-DRAFT974',
+      receivedAt: '2026-11-10T09:00:00.000Z',
+      createdAt: '2026-11-10T09:00:00.000Z',
+      createdById: 'P-000001',
+      takenById: 'P-000001',
+      status: 'Draft',
+      firstName: 'DraftCallerHiddenR974',
+      lastName: 'PersonY',
+      callingOnBehalfOf: '',
+      linkedPersonId: null,
+      linkedOrganisationId: null,
+      otherPartiesNamed: 'TargetY OtherUserDraftPartyR974',
+    };
+    const ownDraftEnq: Enquiry = {
+      ...baseEnq,
+      id: 'ENQ-R974-OWN-DRAFT',
+      reference: 'ENQ-2026-OWNDRAFT',
+      receivedAt: '2026-11-11T09:00:00.000Z',
+      createdAt: '2026-11-11T09:00:00.000Z',
+      createdById: outsideFeeEarner.id,
+      takenById: outsideFeeEarner.id,
+      status: 'Draft',
+      firstName: 'OwnDraftCallerR974',
+      lastName: 'VisibleDraft',
+      callingOnBehalfOf: '',
+      linkedPersonId: null,
+      linkedOrganisationId: null,
+      otherPartiesNamed: 'OwnDraftCounterpartyR974',
+    };
+    const legacySnapshotHitHash1 = `restricted-${crypto
+      .createHash('sha256')
+      .update(`${tenantAlpha}:person:${pBlocked1.id}`)
+      .digest('hex')
+      .slice(0, 16)}`;
+    const legacySnapshotHitHash2 = `restricted-${crypto
+      .createHash('sha256')
+      .update(`${tenantAlpha}:person:${pBlocked2.id}`)
+      .digest('hex')
+      .slice(0, 16)}`;
+    const enqWithLegacySnapshot: Enquiry = {
+      ...baseEnq,
+      id: 'ENQ-R972-LEGACY-SNAP',
+      reference: 'ENQ-2026-LEGACY972',
+      createdById: outsideFeeEarner.id,
+      takenById: outsideFeeEarner.id,
+      status: 'Assigned',
+      firstName: 'Snapshot',
+      lastName: 'Owner',
+      otherPartiesNamed: 'UnrelatedLegacyParty972',
+      conflictSnapshot: {
+        recordedAt: '2026-11-01T10:00:00.000Z',
+        recordedById: outsideFeeEarner.id,
+        searchedInput: {
+          firstName: 'Snapshot',
+          lastName: 'Owner',
+          callingOnBehalfOf: '',
+          otherPartiesNamed: 'BlackthornR972',
+          email: '',
+          phone: '',
+          postcode: '',
+          addressLine1: '',
+          addressLine2: '',
+        },
+        matchCount: 2,
+        highestSeverity: 'high',
+        conflictStatus: 'Possible conflict',
+        conflicts: [
+          {
+            recordId: legacySnapshotHitHash1,
+            recordType: 'matter',
+            name: 'Restricted client',
+            recordLabel: 'Restricted client',
+            queryTerm: 'BlackthornR972',
+            href: '',
+            reason: 'Other party "BlackthornR972" matches a restricted client',
+            matchedFields: ['other parties'],
+            severity: 'high',
+            strength: 5,
+            blocking: true,
+          },
+          {
+            recordId: legacySnapshotHitHash2,
+            recordType: 'matter',
+            name: 'Restricted client',
+            recordLabel: 'Restricted client',
+            queryTerm: 'BlackthornR972',
+            href: '',
+            reason: 'Other party "BlackthornR972" matches a restricted client',
+            matchedFields: ['other parties'],
+            severity: 'high',
+            strength: 5,
+            blocking: true,
+          },
+        ],
+        knownPeople: [],
+        knownOrganisations: [],
+      },
+    };
+    await intakeRepo.putEnquiry(ctxAlpha, barrieredEnquiry);
+    await intakeRepo.putEnquiry(ctxAlpha, otherUsersDraftEnq);
+    await intakeRepo.putEnquiry(ctxAlpha, ownDraftEnq);
+    await intakeRepo.putEnquiry(ctxAlpha, enqWithLegacySnapshot);
+
+    // Seed Tenant B records that must never leak into Tenant A previews
+    const bravoOnlyPerson: Person = {
+      ...basePerson,
+      id: 'P-R972-BRAVO-ONLY',
+      firstName: 'SecretBravo',
+      surname: 'BravoExclusiveCounterpartyR972',
+      preferredName: '',
+      isEmployee: false,
+      emails: [],
+      phones: [],
+      addresses: [],
+      notDuplicateOf: [],
+      possibleMatchIds: [],
+    };
+    const bravoBarrieredEnq: Enquiry = {
+      ...baseEnq,
+      id: 'ENQ-R974-BRAVO-SECRET',
+      reference: 'ENQ-2026-BRV974',
+      createdById: 'P-000001',
+      takenById: 'P-000001',
+      status: 'Assigned',
+      firstName: 'BravoSecretEnquirer',
+      lastName: 'BravoSurname',
+      callingOnBehalfOf: 'BravoExclusiveOrgR974',
+      otherPartiesNamed: 'TargetX R974Counterparty, BravoOnlyOtherPartyR974',
+    };
+    await partyRepo.putPerson(ctxBravo, bravoOnlyPerson);
+    await intakeRepo.putEnquiry(ctxBravo, bravoBarrieredEnq);
+
+    await barrierRepo.withTenantTransaction(ctxAlpha, async (tx) => {
+      await barrierRepo.createBarrierInTx(tx, ctxAlpha, {
+        name: 'R972 Restricted Clients',
+        reason: 'Block outside fee earner on both people',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000001',
+        approvedByPersonId: 'P-000001',
+        targets: [
+          { targetType: 'person', targetId: pBlocked1.id },
+          { targetType: 'person', targetId: pBlocked2.id },
+        ],
+        principals: [{ personId: 'P-000001', effect: 'allow' }],
+      });
+      await barrierRepo.createBarrierInTx(tx, ctxAlpha, {
+        name: 'R974 Restricted Enquiry via Matter Barrier',
+        reason: 'Hide barriered enquiry details while allowing redacted hit',
+        sourceKind: 'manual',
+        createdByPersonId: 'P-000001',
+        approvedByPersonId: 'P-000001',
+        targets: [{ targetType: 'matter', targetId: barrieredEnquiryMatter.id }],
+        principals: [{ personId: 'P-000001', effect: 'allow' }],
+      });
+    });
+
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    setSessionForActor({
+      personId: outsideFeeEarner.id,
+      tenantId: tenantAlpha,
+      roles: ['fee_earner'],
+      mfaVerified: false,
+    });
+
+    // R972(1) Two barriered people matching one term collapse to ONE hit, and two runs give different 32-hex IDs != legacy SHA-256
+    const previewRun1 = await previewIntakeDuplicatesAndConflictsRecord(
+      {
+        kind: 'quick_enquiry',
+        firstName: 'Probe',
+        lastName: 'Viewer',
+        otherPartiesNamed: 'Jordan BlackthornR972',
+        includeConflicts: true,
+      },
+      outsideFeeEarner.id,
+    );
+    const previewRun2 = await previewIntakeDuplicatesAndConflictsRecord(
+      {
+        kind: 'quick_enquiry',
+        firstName: 'Probe',
+        lastName: 'Viewer',
+        otherPartiesNamed: 'Jordan BlackthornR972',
+        includeConflicts: true,
+      },
+      outsideFeeEarner.id,
+    );
+    if (isActionDenied(previewRun1)) throw new Error(previewRun1.error);
+    if (isActionDenied(previewRun2)) throw new Error(previewRun2.error);
+    expect(previewRun1.possibleConflicts).toHaveLength(1);
+    expect(previewRun2.possibleConflicts).toHaveLength(1);
+    const tok1 = previewRun1.possibleConflicts[0]!.recordId;
+    const tok2 = previewRun2.possibleConflicts[0]!.recordId;
+    expect(tok1).toMatch(/^restricted-[0-9a-f]{32}$/);
+    expect(tok2).toMatch(/^restricted-[0-9a-f]{32}$/);
+    expect(tok1).not.toBe(tok2);
+    expect(tok1).not.toBe(legacySnapshotHitHash1);
+    expect(tok1).not.toBe(legacySnapshotHitHash2);
+    expect(tok2).not.toBe(legacySnapshotHitHash1);
+    expect(tok2).not.toBe(legacySnapshotHitHash2);
+    expect(JSON.stringify(previewRun1.possibleConflicts)).not.toContain('P-R972-1');
+    expect(JSON.stringify(previewRun1.possibleConflicts)).not.toContain('P-R972-2');
+
+    // R972(2) Legacy conflictSnapshot in DB is re-redacted on read (fresh tokens per read) and collapsed to 1
+    const viewerAlphaCtx = makeTenantCtx(
+      tenantAlpha,
+      outsideFeeEarner.id,
+      ['fee_earner'],
+      false,
+    );
+    const snapRead1 = await intakeRepo.getEnquiryById<Enquiry>(
+      viewerAlphaCtx,
+      enqWithLegacySnapshot.id,
+      { viewerId: outsideFeeEarner.id },
+    );
+    const snapRead2 = await intakeRepo.getEnquiryById<Enquiry>(
+      viewerAlphaCtx,
+      enqWithLegacySnapshot.id,
+      { viewerId: outsideFeeEarner.id },
+    );
+    expect(snapRead1?.conflictSnapshot?.conflicts).toHaveLength(1);
+    expect(snapRead2?.conflictSnapshot?.conflicts).toHaveLength(1);
+    expect(snapRead1?.conflictSnapshot?.matchCount).toBe(1);
+    const readTok1 = snapRead1!.conflictSnapshot!.conflicts[0]!.recordId;
+    const readTok2 = snapRead2!.conflictSnapshot!.conflicts[0]!.recordId;
+    expect(readTok1).toMatch(/^restricted-[0-9a-f]{32}$/);
+    expect(readTok2).toMatch(/^restricted-[0-9a-f]{32}$/);
+    expect(readTok1).not.toBe(readTok2);
+    expect(readTok1).not.toBe(legacySnapshotHitHash1);
+    expect(readTok1).not.toBe(legacySnapshotHitHash2);
+
+    // R974(1) Other party named ONLY on barriered non-Draft enquiry yields exactly 1 redacted hit with zero name, ref, or date
+    const barrierEnqPreview = await previewIntakeDuplicatesAndConflictsRecord(
+      {
+        kind: 'quick_enquiry',
+        firstName: 'Probe',
+        lastName: 'Viewer',
+        otherPartiesNamed: 'TargetX R974Counterparty',
+        includeConflicts: true,
+      },
+      outsideFeeEarner.id,
+    );
+    if (isActionDenied(barrierEnqPreview)) throw new Error(barrierEnqPreview.error);
+    expect(barrierEnqPreview.possibleConflicts).toHaveLength(1);
+    const enqHit = barrierEnqPreview.possibleConflicts[0]!;
+    expect(enqHit.recordId).toMatch(/^restricted-[0-9a-f]{32}$/);
+    expect(enqHit.name).toBe('Restricted enquiry');
+    expect(enqHit.recordLabel).toBe('Restricted enquiry');
+    expect(enqHit.href).toBe('');
+    const serializedEnqPreview = JSON.stringify(barrierEnqPreview);
+    expect(serializedEnqPreview).not.toContain(barrieredEnquiry.firstName);
+    expect(serializedEnqPreview).not.toContain(barrieredEnquiry.lastName);
+    expect(serializedEnqPreview).not.toContain(barrieredEnquiry.callingOnBehalfOf);
+    expect(serializedEnqPreview).not.toContain(barrieredEnquiry.reference);
+    expect(serializedEnqPreview).not.toContain('2026-10-08');
+    expect(serializedEnqPreview).not.toContain(barrieredEnquiry.id);
+    expect(serializedEnqPreview).not.toContain(bravoBarrieredEnq.reference);
+
+    // R974(2) Other user's personal Draft enquiry is completely excluded (neither visible nor redacted)
+    const otherDraftPreview = await previewIntakeDuplicatesAndConflictsRecord(
+      {
+        kind: 'quick_enquiry',
+        firstName: 'Probe',
+        lastName: 'Viewer',
+        otherPartiesNamed: 'TargetY OtherUserDraftPartyR974',
+        includeConflicts: true,
+      },
+      outsideFeeEarner.id,
+    );
+    if (isActionDenied(otherDraftPreview)) throw new Error(otherDraftPreview.error);
+    expect(otherDraftPreview.possibleConflicts).toHaveLength(0);
+
+    // R974(3) Viewer's own Draft enquiry remains searchable
+    const ownDraftPreview = await previewIntakeDuplicatesAndConflictsRecord(
+      {
+        kind: 'quick_enquiry',
+        firstName: 'Probe',
+        lastName: 'Viewer',
+        otherPartiesNamed: 'OwnDraftCounterpartyR974',
+        includeConflicts: true,
+      },
+      outsideFeeEarner.id,
+    );
+    if (isActionDenied(ownDraftPreview)) throw new Error(ownDraftPreview.error);
+    expect(
+      ownDraftPreview.possibleConflicts.some((h) => h.recordId === ownDraftEnq.id),
+    ).toBe(true);
+
+    // R972 & R974 Two-tenant isolation: Tenant B person & enquiry never appear for Tenant A
+    const bravoProbePreview = await previewIntakeDuplicatesAndConflictsRecord(
+      {
+        kind: 'quick_enquiry',
+        firstName: 'Probe',
+        lastName: 'Viewer',
+        otherPartiesNamed: 'BravoExclusiveCounterpartyR972, BravoOnlyOtherPartyR974',
+        includeConflicts: true,
+      },
+      outsideFeeEarner.id,
+    );
+    if (isActionDenied(bravoProbePreview)) throw new Error(bravoProbePreview.error);
+    expect(bravoProbePreview.possibleConflicts).toHaveLength(0);
+    expect(bravoProbePreview.duplicatePeople).toHaveLength(0);
   });
 });

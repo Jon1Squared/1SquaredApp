@@ -17,7 +17,10 @@ import {
   resolveLabel,
   resolveListValueId,
 } from './lists';
-import { CONFLICT_SEARCHED_SOURCES, redactRecordId } from './matterConflicts';
+import {
+  CONFLICT_SEARCHED_SOURCES,
+  generateOpaqueRestrictedRecordId,
+} from './matterConflicts';
 import { getRelationshipAlignment } from './matterParties';
 import { personDisplayName } from './names';
 import {
@@ -478,20 +481,36 @@ function upsertConflictHit(
     });
     return;
   }
-  if (!existing.reasons.includes(hit.reason)) {
-    existing.reasons.push(hit.reason);
-  }
-  if (!existing.matchedFields.includes(hit.matchedField)) {
-    existing.matchedFields.push(hit.matchedField);
-  }
   if (SEVERITY_ORDER[hit.severity] > SEVERITY_ORDER[existing.severity]) {
     existing.severity = hit.severity;
+    if (hit.recordId.startsWith('restricted-')) {
+      existing.reason = hit.reason;
+      existing.reasons = [hit.reason];
+      existing.matchedFields = [hit.matchedField];
+    }
+  } else if (
+    hit.recordId.startsWith('restricted-') &&
+    SEVERITY_ORDER[hit.severity] === SEVERITY_ORDER[existing.severity] &&
+    hit.strength > existing.strength
+  ) {
+    existing.reason = hit.reason;
+    existing.reasons = [hit.reason];
+    existing.matchedFields = [hit.matchedField];
   }
   if (hit.strength > existing.strength) {
     existing.strength = hit.strength;
   }
   if (hit.blocking) {
     existing.blocking = true;
+  }
+  if (hit.recordId.startsWith('restricted-')) {
+    return;
+  }
+  if (!existing.reasons.includes(hit.reason)) {
+    existing.reasons.push(hit.reason);
+  }
+  if (!existing.matchedFields.includes(hit.matchedField)) {
+    existing.matchedFields.push(hit.matchedField);
   }
   existing.reason = existing.reasons.join(' · ');
 }
@@ -646,6 +665,60 @@ export function runEnquiryConflictSearch(
     }
     return rawCanViewPerson(p);
   };
+  const restrictedTokenByKey = new Map<string, string>();
+  const getRestrictedRecordId = (
+    category: 'matter' | 'client' | 'enquiry',
+    queryTerm: string,
+  ): string => {
+    const key = `${category}::${queryTerm.trim().toLowerCase()}`;
+    let token = restrictedTokenByKey.get(key);
+    if (!token) {
+      token = generateOpaqueRestrictedRecordId();
+      restrictedTokenByKey.set(key, token);
+    }
+    return token;
+  };
+  const restrictedCategoryForPerson = (p: Person): 'client' | 'enquiry' => {
+    if (!realPersonById.has(p.id) && p.createdFromEnquiryId && p.id === p.createdFromEnquiryId) {
+      const sourceEnq = sourceEnquiryById.get(p.id);
+      if (sourceEnq && !canViewEnquiry(sourceEnq)) {
+        return 'enquiry';
+      }
+    }
+    return 'client';
+  };
+  const emitRestrictedHit = (
+    targetMap: Map<string, ConflictHit>,
+    category: 'matter' | 'client' | 'enquiry',
+    queryTerm: string,
+    reason: string,
+    matchedField: string,
+    severity: ConflictSeverity = 'high',
+    strength = 5,
+    blocking = true,
+  ) => {
+    const label =
+      category === 'client'
+        ? 'Restricted client'
+        : category === 'enquiry'
+          ? 'Restricted enquiry'
+          : 'Restricted matter';
+    const hitData = {
+      recordId: getRestrictedRecordId(category, queryTerm),
+      recordType: 'matter' as const,
+      name: label,
+      recordLabel: label,
+      queryTerm,
+      href: '',
+      reason,
+      matchedField,
+      severity,
+      strength,
+      blocking,
+    };
+    upsertConflictHit(targetMap, hitData);
+    upsertConflictHit(combinedMap, hitData);
+  };
 
   const combinedPeople = mergePeopleWithEnquiries(
     people,
@@ -774,22 +847,16 @@ export function runEnquiryConflictSearch(
       if (!exact && !fuzzy) continue;
 
       if (!canViewOrganisation(org)) {
-        const redactedId = `restricted-${redactRecordId(tenantId, `org:${org.id}`)}`;
-        const hitData = {
-          recordId: redactedId,
-          recordType: 'matter' as const,
-          name: 'Restricted client',
-          recordLabel: 'Restricted client',
-          queryTerm: otherName,
-          href: '',
-          reason: `Other party "${otherName}" matches a restricted client`,
-          matchedField: fuzzy ? `other parties (${loose})` : emailHit ? 'other parties (email)' : 'other parties',
-          severity: fuzzy ? ('medium' as const) : ('high' as const),
-          strength: fuzzy ? 2 : 5,
-          blocking: !fuzzy,
-        };
-        upsertConflictHit(otherPartyMap, hitData);
-        upsertConflictHit(combinedMap, hitData);
+        emitRestrictedHit(
+          otherPartyMap,
+          'client',
+          otherName,
+          `Other party "${otherName}" matches a restricted client`,
+          fuzzy ? `other parties (${loose})` : emailHit ? 'other parties (email)' : 'other parties',
+          fuzzy ? 'medium' : 'high',
+          fuzzy ? 2 : 5,
+          !fuzzy,
+        );
         continue;
       }
 
@@ -836,22 +903,19 @@ export function runEnquiryConflictSearch(
       if (!exact && !fuzzy) continue;
 
       if (!canViewPerson(p)) {
-        const redactedId = `restricted-${redactRecordId(tenantId, `person:${p.id}`)}`;
-        const hitData = {
-          recordId: redactedId,
-          recordType: 'matter' as const,
-          name: 'Restricted client',
-          recordLabel: 'Restricted client',
-          queryTerm: otherName,
-          href: '',
-          reason: `Other party "${otherName}" matches a restricted client`,
-          matchedField: fuzzy ? `other parties (${loose})` : emailHit ? 'other parties (email)' : 'other parties',
-          severity: fuzzy ? ('medium' as const) : ('high' as const),
-          strength: fuzzy ? 2 : 5,
-          blocking: !fuzzy,
-        };
-        upsertConflictHit(otherPartyMap, hitData);
-        upsertConflictHit(combinedMap, hitData);
+        const category = restrictedCategoryForPerson(p);
+        emitRestrictedHit(
+          otherPartyMap,
+          category,
+          otherName,
+          category === 'enquiry'
+            ? `Other party "${otherName}" matches a restricted enquiry`
+            : `Other party "${otherName}" matches a restricted client`,
+          fuzzy ? `other parties (${loose})` : emailHit ? 'other parties (email)' : 'other parties',
+          fuzzy ? 'medium' : 'high',
+          fuzzy ? 2 : 5,
+          !fuzzy,
+        );
         continue;
       }
 
@@ -924,24 +988,24 @@ export function runEnquiryConflictSearch(
       if (!exact && !fuzzy) continue;
       const queryLabel = callerFullRaw || callerCandidateNames[0] || pName;
       if (!canViewPerson(p)) {
-        const redactedId = `restricted-${redactRecordId(tenantId, `person:${p.id}`)}`;
-        const hitData = {
-          recordId: redactedId,
-          recordType: 'matter' as const,
-          name: 'Restricted client',
-          recordLabel: 'Restricted client',
-          queryTerm: queryLabel,
-          href: '',
-          reason: fuzzy
-            ? `Caller "${queryLabel}" ${looseVerb(loose)} a restricted client. Check if this is the same person`
-            : `Caller "${queryLabel}" matches a restricted client`,
-          matchedField: fuzzy ? `caller name (${loose})` : 'caller name',
-          severity: fuzzy ? ('medium' as const) : ('high' as const),
-          strength: fuzzy ? 2 : 5,
-          blocking: !fuzzy,
-        };
-        upsertConflictHit(clientAgainstPartyMap, hitData);
-        upsertConflictHit(combinedMap, hitData);
+        const category = restrictedCategoryForPerson(p);
+        const safeQueryLabel = callerFullRaw || callerCandidateNames[0] || 'restricted';
+        emitRestrictedHit(
+          clientAgainstPartyMap,
+          category,
+          safeQueryLabel,
+          category === 'enquiry'
+            ? fuzzy
+              ? `Caller "${safeQueryLabel}" ${looseVerb(loose)} a party on a restricted enquiry`
+              : `Caller "${safeQueryLabel}" matches a restricted enquiry`
+            : fuzzy
+              ? `Caller "${safeQueryLabel}" ${looseVerb(loose)} a restricted client. Check if this is the same person`
+              : `Caller "${safeQueryLabel}" matches a restricted client`,
+          fuzzy ? `caller name (${loose})` : 'caller name',
+          fuzzy ? 'medium' : 'high',
+          fuzzy ? 2 : 5,
+          !fuzzy,
+        );
         continue;
       }
       const hitData = {
@@ -990,24 +1054,19 @@ export function runEnquiryConflictSearch(
       if (!exact && !fuzzy) continue;
       const queryLabel = behalfRaw || behalfCandidateNames[0] || org.legalName;
       if (!canViewOrganisation(org)) {
-        const redactedId = `restricted-${redactRecordId(tenantId, `org:${org.id}`)}`;
-        const hitData = {
-          recordId: redactedId,
-          recordType: 'matter' as const,
-          name: 'Restricted client',
-          recordLabel: 'Restricted client',
-          queryTerm: queryLabel,
-          href: '',
-          reason: fuzzy
-            ? `Organisation "${queryLabel}" ${looseVerb(loose)} a restricted client. Check if this is the same organisation`
-            : `Organisation "${queryLabel}" matches a restricted client`,
-          matchedField: fuzzy ? `organisation (${loose})` : 'organisation',
-          severity: fuzzy ? ('medium' as const) : ('high' as const),
-          strength: fuzzy ? 2 : 5,
-          blocking: !fuzzy,
-        };
-        upsertConflictHit(clientAgainstPartyMap, hitData);
-        upsertConflictHit(combinedMap, hitData);
+        const safeQueryLabel = behalfRaw || behalfCandidateNames[0] || 'restricted';
+        emitRestrictedHit(
+          clientAgainstPartyMap,
+          'client',
+          safeQueryLabel,
+          fuzzy
+            ? `Organisation "${safeQueryLabel}" ${looseVerb(loose)} a restricted client. Check if this is the same organisation`
+            : `Organisation "${safeQueryLabel}" matches a restricted client`,
+          fuzzy ? `organisation (${loose})` : 'organisation',
+          fuzzy ? 'medium' : 'high',
+          fuzzy ? 2 : 5,
+          !fuzzy,
+        );
         continue;
       }
       const hitData = {
@@ -1048,24 +1107,24 @@ export function runEnquiryConflictSearch(
       if (!exact && !fuzzy) continue;
       const queryLabel = behalfRaw || behalfCandidateNames[0] || pName;
       if (!canViewPerson(p)) {
-        const redactedId = `restricted-${redactRecordId(tenantId, `person:${p.id}`)}`;
-        const hitData = {
-          recordId: redactedId,
-          recordType: 'matter' as const,
-          name: 'Restricted client',
-          recordLabel: 'Restricted client',
-          queryTerm: queryLabel,
-          href: '',
-          reason: fuzzy
-            ? `"${queryLabel}" ${looseVerb(loose)} a restricted client. Check if this is the same person`
-            : `"${queryLabel}" matches a restricted client`,
-          matchedField: fuzzy ? `organisation (${loose})` : 'organisation',
-          severity: fuzzy ? ('medium' as const) : ('high' as const),
-          strength: fuzzy ? 2 : 5,
-          blocking: !fuzzy,
-        };
-        upsertConflictHit(clientAgainstPartyMap, hitData);
-        upsertConflictHit(combinedMap, hitData);
+        const category = restrictedCategoryForPerson(p);
+        const safeQueryLabel = behalfRaw || behalfCandidateNames[0] || 'restricted';
+        emitRestrictedHit(
+          clientAgainstPartyMap,
+          category,
+          safeQueryLabel,
+          category === 'enquiry'
+            ? fuzzy
+              ? `"${safeQueryLabel}" ${looseVerb(loose)} a party on a restricted enquiry`
+              : `"${safeQueryLabel}" matches a restricted enquiry`
+            : fuzzy
+              ? `"${safeQueryLabel}" ${looseVerb(loose)} a restricted client. Check if this is the same person`
+              : `"${safeQueryLabel}" matches a restricted client`,
+          fuzzy ? `organisation (${loose})` : 'organisation',
+          fuzzy ? 'medium' : 'high',
+          fuzzy ? 2 : 5,
+          !fuzzy,
+        );
         continue;
       }
       const hitData = {
@@ -1118,22 +1177,16 @@ export function runEnquiryConflictSearch(
       for (const [hit, field] of fields) {
         if (!hit) continue;
         if (!canViewPerson(p)) {
-          const redactedId = `restricted-${redactRecordId(tenantId, `person:${p.id}`)}`;
-          const hitData = {
-            recordId: redactedId,
-            recordType: 'matter' as const,
-            name: 'Restricted client',
-            recordLabel: 'Restricted client',
-            queryTerm: field === 'email' ? matchedPersonEmail! : String(input.phone ?? ''),
-            href: '',
-            reason: `Caller's ${field} matches a restricted client`,
-            matchedField: field,
-            severity: 'high' as const,
-            strength: 5,
-            blocking: true,
-          };
-          upsertConflictHit(clientAgainstPartyMap, hitData);
-          upsertConflictHit(combinedMap, hitData);
+          const category = restrictedCategoryForPerson(p);
+          emitRestrictedHit(
+            clientAgainstPartyMap,
+            category,
+            field === 'email' ? matchedPersonEmail! : String(input.phone ?? ''),
+            category === 'enquiry'
+              ? `Caller's ${field} matches a restricted enquiry`
+              : `Caller's ${field} matches a restricted client`,
+            field,
+          );
           continue;
         }
         const hitData = {
@@ -1175,25 +1228,18 @@ export function runEnquiryConflictSearch(
       for (const [hit, field, severity] of fields) {
         if (!hit) continue;
         if (!canViewOrganisation(org)) {
-          const redactedId = `restricted-${redactRecordId(tenantId, `org:${org.id}`)}`;
-          const hitData = {
-            recordId: redactedId,
-            recordType: 'matter' as const,
-            name: 'Restricted client',
-            recordLabel: 'Restricted client',
-            queryTerm: field === 'phone' ? String(input.phone ?? '') : matchedOrgEmail || primaryCallerEmail,
-            href: '',
-            reason:
-              field === 'email domain'
-                ? 'Caller\'s email domain belongs to a restricted client'
-                : `Caller's ${field} matches a restricted client`,
-            matchedField: field,
+          emitRestrictedHit(
+            clientAgainstPartyMap,
+            'client',
+            field === 'phone' ? String(input.phone ?? '') : matchedOrgEmail || primaryCallerEmail,
+            field === 'email domain'
+              ? 'Caller\'s email domain belongs to a restricted client'
+              : `Caller's ${field} matches a restricted client`,
+            field,
             severity,
-            strength: severity === 'high' ? 5 : 2,
-            blocking: severity === 'high',
-          };
-          upsertConflictHit(clientAgainstPartyMap, hitData);
-          upsertConflictHit(combinedMap, hitData);
+            severity === 'high' ? 5 : 2,
+            severity === 'high',
+          );
           continue;
         }
         const hitData = {
@@ -1228,22 +1274,19 @@ export function runEnquiryConflictSearch(
       if (!isOppositePartyPerson(p, values)) continue;
       if (!p.addresses.some((a) => addressesMatch(callerAddress, a))) continue;
       if (!canViewPerson(p)) {
-        const redactedId = `restricted-${redactRecordId(tenantId, `person:${p.id}`)}`;
-        const hitData = {
-          recordId: redactedId,
-          recordType: 'matter' as const,
-          name: 'Restricted client',
-          recordLabel: 'Restricted client',
-          queryTerm: `${callerAddress.line1 ?? ''} ${callerAddress.postcode ?? ''}`.trim(),
-          href: '',
-          reason: 'Caller\'s address is the same as a restricted client',
-          matchedField: 'address',
-          severity: 'medium' as const,
-          strength: 3,
-          blocking: false,
-        };
-        upsertConflictHit(clientAgainstPartyMap, hitData);
-        upsertConflictHit(combinedMap, hitData);
+        const category = restrictedCategoryForPerson(p);
+        emitRestrictedHit(
+          clientAgainstPartyMap,
+          category,
+          `${callerAddress.line1 ?? ''} ${callerAddress.postcode ?? ''}`.trim(),
+          category === 'enquiry'
+            ? "Caller's address is the same as a restricted enquiry"
+            : "Caller's address is the same as a restricted client",
+          'address',
+          'medium',
+          3,
+          false,
+        );
         continue;
       }
       const pName = personDisplayName(p);
@@ -1272,22 +1315,16 @@ export function runEnquiryConflictSearch(
       );
       if (!theirs.some((a) => addressesMatch(callerAddress, a))) continue;
       if (!canViewOrganisation(org)) {
-        const redactedId = `restricted-${redactRecordId(tenantId, `org:${org.id}`)}`;
-        const hitData = {
-          recordId: redactedId,
-          recordType: 'matter' as const,
-          name: 'Restricted client',
-          recordLabel: 'Restricted client',
-          queryTerm: `${callerAddress.line1 ?? ''} ${callerAddress.postcode ?? ''}`.trim(),
-          href: '',
-          reason: 'Caller\'s address is the same as a restricted client',
-          matchedField: 'address',
-          severity: 'medium' as const,
-          strength: 3,
-          blocking: false,
-        };
-        upsertConflictHit(clientAgainstPartyMap, hitData);
-        upsertConflictHit(combinedMap, hitData);
+        emitRestrictedHit(
+          clientAgainstPartyMap,
+          'client',
+          `${callerAddress.line1 ?? ''} ${callerAddress.postcode ?? ''}`.trim(),
+          "Caller's address is the same as a restricted client",
+          'address',
+          'medium',
+          3,
+          false,
+        );
         continue;
       }
       const hitData = {
@@ -1435,67 +1472,12 @@ export function runEnquiryConflictSearch(
     return null;
   };
 
-  const emitRestrictedClientHit = (
-    targetMap: Map<string, ConflictHit>,
-    clientHitId: string,
-    queryTerm: string,
-    reason: string,
-    matchedField: string,
-    severity: ConflictSeverity = 'high',
-    strength = 5,
-    blocking = true,
-  ) => {
-    const hitData = {
-      recordId: clientHitId,
-      recordType: 'matter' as const,
-      name: 'Restricted client',
-      recordLabel: 'Restricted client',
-      queryTerm,
-      href: '',
-      reason,
-      matchedField,
-      severity,
-      strength,
-      blocking,
-    };
-    upsertConflictHit(targetMap, hitData);
-    upsertConflictHit(combinedMap, hitData);
-  };
-
-  const emitRestrictedMatterHit = (
-    targetMap: Map<string, ConflictHit>,
-    matterHitId: string,
-    queryTerm: string,
-    reason: string,
-    matchedField: string,
-    severity: ConflictSeverity = 'high',
-    strength = 5,
-    blocking = true,
-  ) => {
-    const hitData = {
-      recordId: matterHitId,
-      recordType: 'matter' as const,
-      name: 'Restricted matter',
-      recordLabel: 'Restricted matter',
-      queryTerm,
-      href: '',
-      reason,
-      matchedField,
-      severity,
-      strength,
-      blocking,
-    };
-    upsertConflictHit(targetMap, hitData);
-    upsertConflictHit(combinedMap, hitData);
-  };
-
   for (const m of matters) {
     const restricted = isRestrictedMatter(m);
     const matterDisplayLabel = restricted
       ? 'Restricted matter'
       : `${m.matterNumber} — ${m.title}`;
     const matterHref = restricted ? '' : `/matters/${m.id}`;
-    const matterHitId = restricted ? `restricted-${redactRecordId(tenantId, m.id)}` : m.id;
     const allMatterClientIds = Array.from(
       new Set([m.clientId, ...(m.additionalClientIds ?? [])].filter(Boolean)),
     );
@@ -1524,9 +1506,9 @@ export function runEnquiryConflictSearch(
         clientTargets.emails.some((e) => callerEmailSet.has(e));
 
       if (restricted && callerMatchesClient) {
-        emitRestrictedMatterHit(
+        emitRestrictedHit(
           clientAgainstPartyMap,
-          matterHitId,
+          'matter',
           behalfRaw || callerFullRaw || 'restricted',
           'Prospective client matches a participant on a restricted matter',
           behalfRaw ? 'organisation' : 'caller name',
@@ -1553,9 +1535,9 @@ export function runEnquiryConflictSearch(
         if (!exact && !loose) continue;
 
         if (restricted) {
-          emitRestrictedMatterHit(
+          emitRestrictedHit(
             otherPartyMap,
-            matterHitId,
+            'matter',
             otherName,
             `Other party "${otherName}" matches a participant on a restricted matter`,
             loose ? `other parties (${loose})` : 'other parties',
@@ -1571,9 +1553,9 @@ export function runEnquiryConflictSearch(
             ? Boolean(orgById.get(cid) && !canViewOrganisation(orgById.get(cid)!))
             : Boolean(personById.get(cid) && !canViewPerson(personById.get(cid)!));
         if (cClientBlocked) {
-          emitRestrictedClientHit(
+          emitRestrictedHit(
             otherPartyMap,
-            `restricted-${redactRecordId(tenantId, `${clientTargets.kind === 'organisation' ? 'org' : 'person'}:${cid}`)}`,
+            'client',
             otherName,
             `Other party "${otherName}" matches a restricted client`,
             loose ? `other parties (${loose})` : 'matter client',
@@ -1623,7 +1605,7 @@ export function runEnquiryConflictSearch(
         ? linkedPerson.id
         : linkedOrg
           ? linkedOrg.id
-          : matterHitId;
+          : m.id;
       const partyHitRecordType: 'person' | 'organisation' | 'matter' = linkedPerson
         ? 'person'
         : linkedOrg
@@ -1664,9 +1646,9 @@ export function runEnquiryConflictSearch(
 
       if (matchesCaller || callerLoose) {
         if (restricted) {
-          emitRestrictedMatterHit(
+          emitRestrictedHit(
             clientAgainstPartyMap,
-            matterHitId,
+            'matter',
             behalfRaw || callerFullRaw || 'restricted',
             matchesCaller
               ? 'Prospective client matches a party on a restricted matter'
@@ -1681,9 +1663,9 @@ export function runEnquiryConflictSearch(
             Boolean(matchesCaller),
           );
         } else if ((linkedPerson && !canViewPerson(linkedPerson)) || (linkedOrg && !canViewOrganisation(linkedOrg))) {
-          emitRestrictedClientHit(
+          emitRestrictedHit(
             clientAgainstPartyMap,
-            `restricted-${redactRecordId(tenantId, linkedPerson ? `person:${linkedPerson.id}` : `org:${linkedOrg!.id}`)}`,
+            'client',
             behalfRaw || callerFullRaw || 'restricted',
             matchesCaller
               ? 'Prospective client matches a restricted client'
@@ -1749,9 +1731,9 @@ export function runEnquiryConflictSearch(
         if (!matchesOther) continue;
 
         if (restricted) {
-          emitRestrictedMatterHit(
+          emitRestrictedHit(
             otherPartyMap,
-            matterHitId,
+            'matter',
             otherName,
             `Other party "${otherName}" is recorded on a restricted matter`,
             'other parties',
@@ -1759,9 +1741,9 @@ export function runEnquiryConflictSearch(
           continue;
         }
         if ((linkedPerson && !canViewPerson(linkedPerson)) || (linkedOrg && !canViewOrganisation(linkedOrg))) {
-          emitRestrictedClientHit(
+          emitRestrictedHit(
             otherPartyMap,
-            `restricted-${redactRecordId(tenantId, linkedPerson ? `person:${linkedPerson.id}` : `org:${linkedOrg!.id}`)}`,
+            'client',
             otherName,
             `Other party "${otherName}" matches a restricted client`,
             'other parties',
@@ -1835,10 +1817,6 @@ export function runEnquiryConflictSearch(
             (contactOrg && !canViewOrganisation(contactOrg))),
       );
       const hitRestricted = restricted || contactBlocked;
-      const redactedLabel = contactBlocked ? 'Restricted client' : 'Restricted matter';
-      const redactedId = restricted
-        ? matterHitId
-        : `restricted-${redactRecordId(tenantId, contactOrg ? `org:${slot.id}` : `person:${slot.id}`)}`;
 
       for (const otherName of rawOther) {
         const otherEmail = isValidEmailFormat(otherName) ? normaliseEmail(otherName) : '';
@@ -1856,34 +1834,37 @@ export function runEnquiryConflictSearch(
               ),
             );
         if (!exact && !loose) continue;
-        const severity: ConflictSeverity = hitRestricted ? 'high' : exact ? 'high' : 'medium';
+        if (hitRestricted) {
+          emitRestrictedHit(
+            otherPartyMap,
+            contactBlocked ? 'client' : 'matter',
+            otherName,
+            contactBlocked
+              ? `Other party "${otherName}" matches a restricted client`
+              : `Other party "${otherName}" matches ${slot.slotLabel} on a restricted matter`,
+            slot.slotLabel,
+          );
+          continue;
+        }
+        const severity: ConflictSeverity = exact ? 'high' : 'medium';
         const hitData = {
-          recordId: hitRestricted ? redactedId : slot.id,
-          recordType: (hitRestricted ? 'matter' : contactOrg ? 'organisation' : 'person') as
-            | 'matter'
+          recordId: slot.id,
+          recordType: (contactOrg ? 'organisation' : 'person') as
             | 'organisation'
             | 'person',
-          name: hitRestricted ? redactedLabel : contactName,
-          recordLabel: hitRestricted
-            ? redactedLabel
-            : `${contactName} (${slot.id})`,
+          name: contactName,
+          recordLabel: `${contactName} (${slot.id})`,
           queryTerm: otherName,
-          href: hitRestricted
-            ? ''
-            : contactOrg
-              ? `/organisations/${slot.id}`
-              : `/people/${slot.id}`,
-          reason: contactBlocked
-            ? `Other party "${otherName}" matches a restricted client`
-            : restricted
-              ? `Other party "${otherName}" matches ${slot.slotLabel} on a restricted matter`
-              : loose
-                ? `Other party "${otherName}" ${looseVerb(loose)} ${slot.slotLabel} ${contactName} on matter ${m.matterNumber}`
-                : `Other party "${otherName}" matches ${slot.slotLabel} ${contactName} on matter ${m.matterNumber}`,
+          href: contactOrg
+            ? `/organisations/${slot.id}`
+            : `/people/${slot.id}`,
+          reason: loose
+            ? `Other party "${otherName}" ${looseVerb(loose)} ${slot.slotLabel} ${contactName} on matter ${m.matterNumber}`
+            : `Other party "${otherName}" matches ${slot.slotLabel} ${contactName} on matter ${m.matterNumber}`,
           matchedField: slot.slotLabel,
           severity,
-          strength: hitRestricted || exact ? 5 : 2,
-          blocking: hitRestricted || Boolean(exact),
+          strength: exact ? 5 : 2,
+          blocking: Boolean(exact),
         };
         upsertConflictHit(otherPartyMap, hitData);
         upsertConflictHit(combinedMap, hitData);
@@ -1901,31 +1882,34 @@ export function runEnquiryConflictSearch(
           ) ||
           contactEmails.some((e) => callerEmailSet.has(e));
         if (callerMatchesContact) {
+          if (hitRestricted) {
+            emitRestrictedHit(
+              clientAgainstPartyMap,
+              contactBlocked ? 'client' : 'matter',
+              behalfRaw || callerFullRaw || 'restricted',
+              contactBlocked
+                ? 'Prospective client matches a restricted client'
+                : `Prospective client matches ${slot.slotLabel} on a restricted matter`,
+              slot.slotLabel,
+            );
+            continue;
+          }
           const hitData = {
-            recordId: hitRestricted ? redactedId : slot.id,
-            recordType: (hitRestricted ? 'matter' : contactOrg ? 'organisation' : 'person') as
-              | 'matter'
+            recordId: slot.id,
+            recordType: (contactOrg ? 'organisation' : 'person') as
               | 'organisation'
               | 'person',
-            name: hitRestricted ? redactedLabel : contactName,
-            recordLabel: hitRestricted
-              ? redactedLabel
-              : `${contactName} (${slot.id})`,
+            name: contactName,
+            recordLabel: `${contactName} (${slot.id})`,
             queryTerm: behalfRaw || callerFullRaw || contactName,
-            href: hitRestricted
-              ? ''
-              : contactOrg
-                ? `/organisations/${slot.id}`
-                : `/people/${slot.id}`,
-            reason: contactBlocked
-              ? 'Prospective client matches a restricted client'
-              : restricted
-                ? `Prospective client matches ${slot.slotLabel} on a restricted matter`
-                : `Prospective client matches ${slot.slotLabel} ${contactName} on matter ${m.matterNumber}`,
+            href: contactOrg
+              ? `/organisations/${slot.id}`
+              : `/people/${slot.id}`,
+            reason: `Prospective client matches ${slot.slotLabel} ${contactName} on matter ${m.matterNumber}`,
             matchedField: slot.slotLabel,
-            severity: hitRestricted ? ('high' as const) : ('medium' as const),
-            strength: hitRestricted ? 5 : 3,
-            blocking: hitRestricted,
+            severity: 'medium' as const,
+            strength: 3,
+            blocking: false,
           };
           upsertConflictHit(clientAgainstPartyMap, hitData);
           upsertConflictHit(combinedMap, hitData);
@@ -2038,32 +2022,29 @@ export function runEnquiryConflictSearch(
       oEmails.some((e) => callerEmailSet.has(e));
 
     if (!canViewPerson(linkPerson) || !canViewOrganisation(linkOrg)) {
-      const blockedKey = !canViewPerson(linkPerson) ? `person:${linkPerson.id}` : `org:${linkOrg.id}`;
-      const blockedId = `restricted-${redactRecordId(tenantId, `link:${blockedKey}`)}`;
       for (const otherName of matchedOtherForPerson) {
-        emitRestrictedClientHit(
+        emitRestrictedHit(
           otherPartyMap,
-          blockedId,
+          'client',
           otherName,
           `Other party "${otherName}" is linked to a restricted client`,
           linkMatchedField,
         );
       }
       for (const otherName of matchedOtherForOrg) {
-        emitRestrictedClientHit(
+        emitRestrictedHit(
           otherPartyMap,
-          blockedId,
+          'client',
           otherName,
           `Other party "${otherName}" is linked to a restricted client`,
           linkMatchedField,
         );
       }
       if (callerMatchesLinkPerson || callerMatchesLinkOrg) {
-        const queryLabel = behalfRaw || callerFullRaw || (callerMatchesLinkOrg ? oName : pName);
-        emitRestrictedClientHit(
+        emitRestrictedHit(
           clientAgainstPartyMap,
-          blockedId,
-          queryLabel,
+          'client',
+          behalfRaw || callerFullRaw || 'restricted',
           'Prospective client is linked to a restricted client',
           linkMatchedField,
         );
@@ -2083,10 +2064,10 @@ export function runEnquiryConflictSearch(
         isOpposite: orgIsOpposite,
         restrictedMatters,
       } = getOrgLinkStatus(linkOrg);
-      for (const rm of restrictedMatters) {
-        emitRestrictedMatterHit(
+      for (const _rm of restrictedMatters) {
+        emitRestrictedHit(
           otherPartyMap,
-          `restricted-${redactRecordId(tenantId, rm.id)}`,
+          'matter',
           otherName,
           `Other party "${otherName}" is linked to a participant on a restricted matter`,
           linkMatchedField,
@@ -2115,10 +2096,10 @@ export function runEnquiryConflictSearch(
         isOpposite: personIsOpposite,
         restrictedMatters,
       } = getPersonLinkStatus(linkPerson);
-      for (const rm of restrictedMatters) {
-        emitRestrictedMatterHit(
+      for (const _rm of restrictedMatters) {
+        emitRestrictedHit(
           otherPartyMap,
-          `restricted-${redactRecordId(tenantId, rm.id)}`,
+          'matter',
           otherName,
           `Other party "${otherName}" is linked to a participant on a restricted matter`,
           linkMatchedField,
@@ -2149,11 +2130,11 @@ export function runEnquiryConflictSearch(
         restrictedMatters,
       } = getOrgLinkStatus(linkOrg);
       const queryLabel = callerFullRaw || pName;
-      for (const rm of restrictedMatters) {
-        emitRestrictedMatterHit(
+      for (const _rm of restrictedMatters) {
+        emitRestrictedHit(
           clientAgainstPartyMap,
-          `restricted-${redactRecordId(tenantId, rm.id)}`,
-          queryLabel,
+          'matter',
+          callerFullRaw || 'restricted',
           'Prospective client is linked to a participant on a restricted matter',
           linkMatchedField,
         );
@@ -2183,11 +2164,11 @@ export function runEnquiryConflictSearch(
         restrictedMatters,
       } = getPersonLinkStatus(linkPerson);
       const queryLabel = behalfRaw || oName;
-      for (const rm of restrictedMatters) {
-        emitRestrictedMatterHit(
+      for (const _rm of restrictedMatters) {
+        emitRestrictedHit(
           clientAgainstPartyMap,
-          `restricted-${redactRecordId(tenantId, rm.id)}`,
-          queryLabel,
+          'matter',
+          behalfRaw || 'restricted',
           'Prospective client organisation is linked to a participant on a restricted matter',
           linkMatchedField,
         );
@@ -2235,22 +2216,20 @@ export function runEnquiryConflictSearch(
 
     for (const { org: relatedOrg, relation } of getCorporateGroupRelatives(org.id)) {
       if (!canViewOrganisation(org) || !canViewOrganisation(relatedOrg)) {
-        const blockedId = `restricted-${redactRecordId(tenantId, !canViewOrganisation(relatedOrg) ? `org:${relatedOrg.id}` : `org:${org.id}`)}`;
         for (const otherName of matchedOtherTerms) {
-          emitRestrictedClientHit(
+          emitRestrictedHit(
             otherPartyMap,
-            blockedId,
+            'client',
             otherName,
             `Other party "${otherName}" is in the corporate group of a restricted client`,
             'parent organisation',
           );
         }
         if (callerMatchesOrg) {
-          const queryLabel = behalfRaw || org.legalName;
-          emitRestrictedClientHit(
+          emitRestrictedHit(
             clientAgainstPartyMap,
-            blockedId,
-            queryLabel,
+            'client',
+            behalfRaw || 'restricted',
             'Prospective client is in the corporate group of a restricted client',
             'parent organisation',
           );
@@ -2265,10 +2244,10 @@ export function runEnquiryConflictSearch(
       } = getOrgLinkStatus(relatedOrg);
 
       for (const otherName of matchedOtherTerms) {
-        for (const rm of relRestrictedMatters) {
-          emitRestrictedMatterHit(
+        for (const _rm of relRestrictedMatters) {
+          emitRestrictedHit(
             otherPartyMap,
-            `restricted-${redactRecordId(tenantId, rm.id)}`,
+            'matter',
             otherName,
             `Other party "${otherName}" is in the corporate group of a participant on a restricted matter`,
             'parent organisation',
@@ -2294,11 +2273,11 @@ export function runEnquiryConflictSearch(
 
       if (callerMatchesOrg) {
         const queryLabel = behalfRaw || org.legalName;
-        for (const rm of relRestrictedMatters) {
-          emitRestrictedMatterHit(
+        for (const _rm of relRestrictedMatters) {
+          emitRestrictedHit(
             clientAgainstPartyMap,
-            `restricted-${redactRecordId(tenantId, rm.id)}`,
-            queryLabel,
+            'matter',
+            behalfRaw || 'restricted',
             'Prospective client is in the corporate group of a participant on a restricted matter',
             'parent organisation',
           );
@@ -2331,7 +2310,7 @@ export function runEnquiryConflictSearch(
       (enq.linkedPersonId && personById.get(enq.linkedPersonId) && !canViewPerson(personById.get(enq.linkedPersonId)!)) ||
       (enq.linkedOrganisationId && orgById.get(enq.linkedOrganisationId) && !canViewOrganisation(orgById.get(enq.linkedOrganisationId)!));
     const enqRestricted = Boolean(enqBlockedByEnquiry || enqBlockedByClient);
-    const enqRedactedId = `restricted-${redactRecordId(tenantId, `enq:${enq.id}`)}`;
+    const enqRestrictedCategory = enqBlockedByEnquiry ? 'enquiry' : 'client';
     const enqCallerName = enquiryDisplayName(enq, '').trim();
     const enqBehalf = (enq.callingOnBehalfOf ?? '').trim();
     const enqEmailNorm = isValidEmailFormat(enq.email) ? normaliseEmail(enq.email) : '';
@@ -2353,14 +2332,13 @@ export function runEnquiryConflictSearch(
           exact || !enqCallerName ? null : personNameLooseMatch(otherName, enqCallerName);
         if (exact || loose) {
           if (enqRestricted) {
-            const emitFn = enqBlockedByClient && !enqBlockedByEnquiry ? emitRestrictedClientHit : emitRestrictedMatterHit;
-            emitFn(
+            emitRestrictedHit(
               otherPartyMap,
-              enqRedactedId,
+              enqRestrictedCategory,
               otherName,
-              enqBlockedByClient && !enqBlockedByEnquiry
-                ? `Other party "${otherName}" matches a restricted client`
-                : `Other party "${otherName}" matches an enquirer on a restricted enquiry`,
+              enqBlockedByEnquiry
+                ? `Other party "${otherName}" matches a party on a restricted enquiry`
+                : `Other party "${otherName}" matches a restricted client`,
               loose ? `other parties (${loose})` : otherCallerEmailHit ? 'other parties (email)' : 'other parties',
               exact && enqIsOpen ? 'high' : 'medium',
               exact && enqIsOpen ? 5 : 3,
@@ -2400,14 +2378,13 @@ export function runEnquiryConflictSearch(
         const loose = exact ? null : organisationNameLooseMatch(otherName, enqBehalf);
         if (exact || loose) {
           if (enqRestricted) {
-            const emitFn = enqBlockedByClient && !enqBlockedByEnquiry ? emitRestrictedClientHit : emitRestrictedMatterHit;
-            emitFn(
+            emitRestrictedHit(
               otherPartyMap,
-              enqRedactedId,
+              enqRestrictedCategory,
               otherName,
-              enqBlockedByClient && !enqBlockedByEnquiry
-                ? `Other party "${otherName}" matches a restricted client`
-                : `Other party "${otherName}" matches an organisation on a restricted enquiry`,
+              enqBlockedByEnquiry
+                ? `Other party "${otherName}" matches an organisation on a restricted enquiry`
+                : `Other party "${otherName}" matches a restricted client`,
               loose ? `other parties (${loose})` : 'other parties',
               exact && enqIsOpen ? 'high' : 'medium',
               exact && enqIsOpen ? 5 : 3,
@@ -2447,14 +2424,13 @@ export function runEnquiryConflictSearch(
           (otherEmail && isValidEmailFormat(enqOther) && normaliseEmail(enqOther) === otherEmail)
         ) {
           if (enqRestricted) {
-            const emitFn = enqBlockedByClient && !enqBlockedByEnquiry ? emitRestrictedClientHit : emitRestrictedMatterHit;
-            emitFn(
+            emitRestrictedHit(
               otherPartyMap,
-              enqRedactedId,
+              enqRestrictedCategory,
               otherName,
-              enqBlockedByClient && !enqBlockedByEnquiry
-                ? `Other party "${otherName}" is linked to a restricted client`
-                : `Other party "${otherName}" is named on a restricted enquiry`,
+              enqBlockedByEnquiry
+                ? `Other party "${otherName}" is named on a restricted enquiry`
+                : `Other party "${otherName}" is linked to a restricted client`,
               'other parties',
               'medium',
               3,
@@ -2495,14 +2471,14 @@ export function runEnquiryConflictSearch(
         if (exact || loose) {
           const queryLabel = callerFullRaw || callerCandidateNames[0] || enqOther;
           if (enqRestricted) {
-            const emitFn = enqBlockedByClient && !enqBlockedByEnquiry ? emitRestrictedClientHit : emitRestrictedMatterHit;
-            emitFn(
+            const safeQueryLabel = callerFullRaw || callerCandidateNames[0] || 'restricted';
+            emitRestrictedHit(
               clientAgainstPartyMap,
-              enqRedactedId,
-              queryLabel,
-              enqBlockedByClient && !enqBlockedByEnquiry
-                ? 'Caller matches a party connected to a restricted client'
-                : `Caller "${queryLabel}" matches an other party on a restricted enquiry`,
+              enqRestrictedCategory,
+              safeQueryLabel,
+              enqBlockedByEnquiry
+                ? `Caller "${safeQueryLabel}" matches a party on a restricted enquiry`
+                : 'Caller matches a party connected to a restricted client',
               loose
                 ? `caller name (${loose})`
                 : callerEmailMatchesEnqOther
@@ -2553,14 +2529,14 @@ export function runEnquiryConflictSearch(
         if (exact || loose) {
           const queryLabel = behalfRaw || behalfCandidateNames[0] || enqOther;
           if (enqRestricted) {
-            const emitFn = enqBlockedByClient && !enqBlockedByEnquiry ? emitRestrictedClientHit : emitRestrictedMatterHit;
-            emitFn(
+            const safeQueryLabel = behalfRaw || behalfCandidateNames[0] || 'restricted';
+            emitRestrictedHit(
               clientAgainstPartyMap,
-              enqRedactedId,
-              queryLabel,
-              enqBlockedByClient && !enqBlockedByEnquiry
-                ? `"${queryLabel}" matches a party connected to a restricted client`
-                : `"${queryLabel}" matches an other party on a restricted enquiry`,
+              enqRestrictedCategory,
+              safeQueryLabel,
+              enqBlockedByEnquiry
+                ? `"${safeQueryLabel}" matches a party on a restricted enquiry`
+                : `"${safeQueryLabel}" matches a party connected to a restricted client`,
               loose ? `organisation (${loose})` : 'organisation',
               exact && enqIsOpen ? 'high' : 'medium',
               exact && enqIsOpen ? 5 : 2,

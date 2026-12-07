@@ -12,6 +12,7 @@
  * Invented fixtures only (`not-a-law-firm`, `tenant-alpha`, `tenant-bravo`, `P-0000NN`).
  */
 
+import crypto from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -41,7 +42,6 @@ import { isActionDenied } from '@/domain/actionResult';
 import {
   hasUnapprovedRestrictedMatches,
   reconcileServerConflictMatches,
-  redactRecordId,
   searchMatterConflicts,
 } from '@/domain/matterConflicts';
 import type { MicrosoftGraphCalendarAdapter } from '@/domain/keyDateCalendarSync';
@@ -4122,12 +4122,18 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     const matterHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted matter')!;
     const clientHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted client')!;
     const enquiryHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted enquiry')!;
-    expect(matterHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenMatter1.id}`));
-    expect(matterHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenMatter2.id}`));
-    expect(clientHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:person:${hiddenPerson1.id}`));
-    expect(clientHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:person:${hiddenPerson2.id}`));
-    expect(enquiryHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenEnquiry1.id}`));
-    expect(enquiryHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenEnquiry2.id}`));
+    const legacyHash = (recordId: string) =>
+      crypto
+        .createHash('sha256')
+        .update(`${tenantId}:${recordId}`)
+        .digest('hex')
+        .slice(0, 16);
+    expect(matterHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenMatter1.id}`));
+    expect(matterHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenMatter2.id}`));
+    expect(clientHit1.id).not.toContain(legacyHash(`${partyId}:person:${hiddenPerson1.id}`));
+    expect(clientHit1.id).not.toContain(legacyHash(`${partyId}:person:${hiddenPerson2.id}`));
+    expect(enquiryHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenEnquiry1.id}`));
+    expect(enquiryHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenEnquiry2.id}`));
 
     // Reconciling a persisted Risk-approved matter preserves approved IDs & decisions across fresh CSPRNG tokens
     const storedApproved = restricted1.map((m) => ({
