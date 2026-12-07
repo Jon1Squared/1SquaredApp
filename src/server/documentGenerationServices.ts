@@ -1588,29 +1588,26 @@ export async function importTemplatePackageService(
     maxTemplateSizeMb: config.documentGeneration.maxTemplateSizeMb,
   });
 
-  return repo.withTenantTransaction(ctx, async () => {
-    const result = await importTemplatePackage({
-      ctx,
-      repo,
-      storage,
-      engine,
-      catalogue,
-      actor,
-      config,
-      pkg,
-    });
-
-    await appendDocGenAuditInTransaction(ctx, {
-      recordType: 'matter',
-      recordId: result.template.id,
-      action: 'create',
-      field: `Template Package Imported as Draft (${result.template.code} v${result.version.versionNumber})`,
-      oldValue: null,
-      newValue: result.template.name,
-      byId: user.id,
-    });
-
-    return result;
+  return importTemplatePackage({
+    ctx,
+    repo,
+    storage,
+    engine,
+    catalogue,
+    actor,
+    config,
+    pkg,
+    onBeforeCommitInTx: async (_tx, result) => {
+      await appendDocGenAuditInTransaction(ctx, {
+        recordType: 'matter',
+        recordId: result.template.id,
+        action: 'create',
+        field: `Template Package Imported as Draft (${result.template.code} v${result.version.versionNumber})`,
+        oldValue: null,
+        newValue: result.template.name,
+        byId: user.id,
+      });
+    },
   });
 }
 

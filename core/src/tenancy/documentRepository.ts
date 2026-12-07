@@ -478,6 +478,36 @@ export class TenantDocumentRepository extends TenantScopedRepository {
     );
   }
 
+  public async resolveTemplateIdentityInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    lookup: { readonly templateId?: string; readonly code?: string },
+  ): Promise<{ readonly id: string; readonly code: string } | null> {
+    const cleanId = lookup.templateId?.trim();
+    const cleanCode = lookup.code?.trim();
+    if (cleanId) {
+      const res = await tx.query<{ id: string; code: string; tenant_id: string }>(
+        'SELECT id, code, tenant_id FROM document_templates WHERE id = $1 AND tenant_id = $2',
+        [cleanId, ctx.tenantId],
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      this.assertRowTenant(ctx, row.tenant_id, 'DocumentTemplateRecord');
+      return { id: row.id, code: row.code };
+    }
+    if (cleanCode) {
+      const res = await tx.query<{ id: string; code: string; tenant_id: string }>(
+        'SELECT id, code, tenant_id FROM document_templates WHERE tenant_id = $1 AND LOWER(code) = LOWER($2) LIMIT 1',
+        [ctx.tenantId, cleanCode],
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      this.assertRowTenant(ctx, row.tenant_id, 'DocumentTemplateRecord');
+      return { id: row.id, code: row.code };
+    }
+    return null;
+  }
+
   public async getTemplateByIdForUpdateInTx(
     tx: TenantSqlClient,
     ctx: TenantContext,

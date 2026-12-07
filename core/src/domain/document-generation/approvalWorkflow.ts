@@ -313,18 +313,52 @@ export async function createOrUploadDraftTemplateVersion(params: {
   try {
     return await repo.withTenantTransaction(ctx, async (tx) => {
       const nowIso = new Date().toISOString();
-      const lockKey = input.templateId?.trim() || input.code.trim().toLowerCase();
-      await repo.acquireTemplateUploadLockInTx(tx, ctx, lockKey);
+      const trimmedTemplateId = input.templateId?.trim();
+      const trimmedCode = input.code.trim();
+      const normalizedInputCode = trimmedCode.toLowerCase();
 
-      const existingTemplate = input.templateId
-        ? await repo.getTemplateByIdForUpdateInTx(tx, ctx, input.templateId)
-        : await repo.getTemplateByCodeForUpdateInTx(tx, ctx, input.code);
+      // R998: resolve candidate template identities unlocked first, acquire all advisory locks
+      // in a single canonical sorted order BEFORE any row FOR UPDATE lock so code-path imports
+      // and ID-path uploads cannot invert lock order (eliminates 40P01 deadlocks and create races).
+      const resolvedById = trimmedTemplateId
+        ? await repo.resolveTemplateIdentityInTx(tx, ctx, {
+            templateId: trimmedTemplateId,
+          })
+        : null;
+      const resolvedByCode = normalizedInputCode
+        ? await repo.resolveTemplateIdentityInTx(tx, ctx, {
+            code: trimmedCode,
+          })
+        : null;
 
-      if (input.templateId && !existingTemplate) {
+      const advisoryKeys = new Set<string>();
+      if (normalizedInputCode) {
+        advisoryKeys.add(`code:${normalizedInputCode}`);
+      }
+      if (trimmedTemplateId) {
+        advisoryKeys.add(`id:${trimmedTemplateId}`);
+      }
+      if (resolvedById) {
+        advisoryKeys.add(`id:${resolvedById.id}`);
+        advisoryKeys.add(`code:${resolvedById.code.trim().toLowerCase()}`);
+      }
+      if (resolvedByCode) {
+        advisoryKeys.add(`id:${resolvedByCode.id}`);
+        advisoryKeys.add(`code:${resolvedByCode.code.trim().toLowerCase()}`);
+      }
+      for (const lockKey of Array.from(advisoryKeys).sort()) {
+        await repo.acquireTemplateUploadLockInTx(tx, ctx, lockKey);
+      }
+
+      const existingTemplate = trimmedTemplateId
+        ? await repo.getTemplateByIdForUpdateInTx(tx, ctx, trimmedTemplateId)
+        : await repo.getTemplateByCodeForUpdateInTx(tx, ctx, trimmedCode);
+
+      if (trimmedTemplateId && !existingTemplate) {
         const existingByCode = await repo.getTemplateByCodeForUpdateInTx(
           tx,
           ctx,
-          input.code,
+          trimmedCode,
         );
         if (existingByCode) {
           throw new Error(
@@ -335,13 +369,8 @@ export async function createOrUploadDraftTemplateVersion(params: {
 
       const templateId =
         existingTemplate?.id ??
-        input.templateId ??
+        trimmedTemplateId ??
         `TPL-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
-
-      // Acquire lock on existing/target templateId as well if caller looked up by code or supplied templateId
-      if (existingTemplate && lockKey !== existingTemplate.id) {
-        await repo.acquireTemplateUploadLockInTx(tx, ctx, existingTemplate.id);
-      }
 
       const maxVer = await repo.getMaxTemplateVersionNumberInTx(
         tx,

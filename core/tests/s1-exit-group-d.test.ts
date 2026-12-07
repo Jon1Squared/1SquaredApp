@@ -8,6 +8,7 @@ import {
   TenantMatterRepository,
   TenantMigrationRunner,
   TenantPartyRepository,
+  type TemplatePackageManifest,
   type TenantContext,
 } from '@platform/core';
 import { TenantAuditRepository } from '../src/tenancy/auditRepository';
@@ -27,6 +28,7 @@ import type { Matter } from '@/domain/types';
 import {
   deleteGeneratedDocumentService,
   getDocumentStorage,
+  importTemplatePackageService,
   resolveTenantBlobSigningKey,
   resolveTenantContextForStoreUser,
   uploadTemplateDraftService,
@@ -689,6 +691,308 @@ describe('Stage 1 exit review — Group D (tenancy, runtime safety & transaction
       for (const key of uploadedBlobKeys) {
         await storageAlphaCleanup.deleteObject(ctxAlpha, { blobKey: key }).catch(() => undefined);
       }
+      await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+      await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+    }
+  });
+
+  it('R998: concurrent package import (by code) and UI upload (by ID) on the same template across 10 Promise.all rounds produce zero 40P01 deadlocks and consecutive versions with two-tenant isolation', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const docRepo = new TenantDocumentRepository();
+    await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+    await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+
+    const alphaSession = makeEntraSession('P-000001', tenantAlpha, ['partner', 'admin']);
+    const bravoSession = makeEntraSession('P-000001', tenantBravo, ['partner', 'admin']);
+
+    const bytesBase = buildValidDocxArchive({
+      paragraphs: [{ text: 'R998 Initial Template {{matter.title}}' }],
+    });
+    const bytesImport = buildValidDocxArchive({
+      paragraphs: [{ text: 'R998 Concurrent Import By Code {{matter.title}}' }],
+    });
+    const bytesUpload = buildValidDocxArchive({
+      paragraphs: [{ text: 'R998 Concurrent Upload By ID {{matter.title}}' }],
+    });
+    const sha256 = (b: Uint8Array) => crypto.createHash('sha256').update(b).digest('hex');
+
+    const uploadedBlobKeys: { ctx: TenantContext; storage: ReturnType<typeof getDocumentStorage>; key: string }[] = [];
+    try {
+      setActiveTenantConfigForTesting(cfgBravo as unknown as Record<string, unknown>);
+      const storageBravo = getDocumentStorage(cfgBravo as never);
+      const bravoInitial = await uploadTemplateDraftService(
+        {
+          templateId: 'TPL-R998-BRAVO',
+          code: 'R998_LOCK_ORDER',
+          name: 'Bravo Isolated R998',
+          description: 'Bravo isolated template',
+          category: 'General',
+          outputDocumentType: 'letter',
+          filenamePattern: '{{matter.reference}}',
+          availabilityRules: { sourceContexts: ['matter'] },
+          fileName: 'bravo-v1.docx',
+          docxBase64: Buffer.from(bytesBase).toString('base64'),
+        },
+        'P-000001',
+        bravoSession,
+      );
+      uploadedBlobKeys.push({ ctx: ctxBravo, storage: storageBravo, key: bravoInitial.version.blobKey });
+
+      setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+      const storageAlpha = getDocumentStorage(cfgAlpha as never);
+      const alphaInitial = await uploadTemplateDraftService(
+        {
+          templateId: 'TPL-R998-ALPHA',
+          code: 'R998_LOCK_ORDER',
+          name: 'Alpha Concurrent R998',
+          description: 'Alpha base template',
+          category: 'General',
+          outputDocumentType: 'letter',
+          filenamePattern: '{{matter.reference}}',
+          availabilityRules: { sourceContexts: ['matter'] },
+          fileName: 'alpha-v1.docx',
+          docxBase64: Buffer.from(bytesBase).toString('base64'),
+        },
+        'P-000001',
+        alphaSession,
+      );
+      uploadedBlobKeys.push({ ctx: ctxAlpha, storage: storageAlpha, key: alphaInitial.version.blobKey });
+      expect(alphaInitial.version.versionNumber).toBe(1);
+
+      const pkgByCode: TemplatePackageManifest = {
+        packageFormatVersion: '1.0',
+        exportedAt: '2026-12-07T10:00:00.000Z',
+        template: {
+          code: alphaInitial.template.code,
+          name: 'Alpha Concurrent R998',
+          description: 'Imported concurrently by code',
+          category: 'General',
+          tags: ['r998'],
+          outputDocumentType: 'letter',
+          filenamePattern: '{{matter.reference}}',
+          availabilityRules: { sourceContexts: ['matter'] },
+        },
+        version: {
+          engine: 'basic_merge',
+          fileName: 'import-by-code.docx',
+          fileSha256: sha256(bytesImport),
+          docxBase64: Buffer.from(bytesImport).toString('base64'),
+          fieldMappings: {},
+          promptedFields: [],
+          changeNote: 'Package import by code',
+        },
+      };
+
+      for (let round = 1; round <= 10; round++) {
+        const [imported, uploaded] = await Promise.all([
+          importTemplatePackageService(pkgByCode, 'P-000001', alphaSession),
+          uploadTemplateDraftService(
+            {
+              templateId: alphaInitial.template.id,
+              code: alphaInitial.template.code,
+              name: 'Alpha Concurrent R998',
+              description: `UI upload by ID round ${round}`,
+              category: 'General',
+              outputDocumentType: 'letter',
+              filenamePattern: '{{matter.reference}}',
+              availabilityRules: { sourceContexts: ['matter'] },
+              fileName: `ui-upload-${round}.docx`,
+              docxBase64: Buffer.from(bytesUpload).toString('base64'),
+            },
+            'P-000001',
+            alphaSession,
+          ),
+        ]);
+        uploadedBlobKeys.push(
+          { ctx: ctxAlpha, storage: storageAlpha, key: imported.version.blobKey },
+          { ctx: ctxAlpha, storage: storageAlpha, key: uploaded.version.blobKey },
+        );
+        expect(imported.template.id).toBe(alphaInitial.template.id);
+        expect(uploaded.template.id).toBe(alphaInitial.template.id);
+        const pair = [imported.version.versionNumber, uploaded.version.versionNumber].sort(
+          (a, b) => a - b,
+        );
+        expect(pair).toEqual([round * 2, round * 2 + 1]);
+      }
+
+      const alphaVersions = await docRepo.listVersionsForTemplate(ctxAlpha, alphaInitial.template.id);
+      expect(alphaVersions.map((v) => v.versionNumber).sort((a, b) => a - b)).toEqual(
+        Array.from({ length: 21 }, (_, idx) => idx + 1),
+      );
+      expect(
+        (await docRepo.listVersionsForTemplate(ctxBravo, bravoInitial.template.id)).map(
+          (v) => v.versionNumber,
+        ),
+      ).toEqual([1]);
+
+      // Tampered cross-tenant ID in Alpha and forged tenant session
+      await expect(
+        docRepo.getTemplateById(ctxAlpha, bravoInitial.template.id),
+      ).resolves.toBeNull();
+      await expect(
+        importTemplatePackageService(pkgByCode, 'P-000001', bravoSession),
+      ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+    } finally {
+      for (const item of uploadedBlobKeys) {
+        await item.storage.deleteObject(item.ctx, { blobKey: item.key }).catch(() => undefined);
+      }
+      await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+      await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+    }
+  });
+
+  it('R999: importTemplatePackageService writes audit inside upload transaction and deletes the draft-<uuid> blob cleanly when audit fails', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const docRepo = new TenantDocumentRepository();
+    await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+    await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+
+    const alphaSession = makeEntraSession('P-000001', tenantAlpha, ['partner', 'admin']);
+    const bravoSession = makeEntraSession('P-000001', tenantBravo, ['partner', 'admin']);
+
+    const bytesPkg = buildValidDocxArchive({
+      paragraphs: [{ text: 'R999 Package Import Rollback {{matter.title}}' }],
+    });
+    const sha256 = crypto.createHash('sha256').update(bytesPkg).digest('hex');
+
+    const pkg: TemplatePackageManifest = {
+      packageFormatVersion: '1.0',
+      exportedAt: '2026-12-07T10:00:00.000Z',
+      template: {
+        code: 'R999_PKG_ATOMIC',
+        name: 'R999 Atomic Import Template',
+        description: 'Tests rollback of version and blob on audit failure',
+        category: 'General',
+        tags: ['r999'],
+        outputDocumentType: 'letter',
+        filenamePattern: '{{matter.reference}}',
+        availabilityRules: { sourceContexts: ['matter'] },
+      },
+      version: {
+        engine: 'basic_merge',
+        fileName: 'r999-import.docx',
+        fileSha256: sha256,
+        docxBase64: Buffer.from(bytesPkg).toString('base64'),
+        fieldMappings: {},
+        promptedFields: [],
+        changeNote: 'Atomic import rollback test',
+      },
+    };
+
+    try {
+      const storageAlpha = getDocumentStorage(cfgAlpha as never);
+      const putSpy = vi.spyOn(storageAlpha, 'putObject');
+      const auditSpy = vi
+        .spyOn(TenantAuditRepository.prototype, 'appendAuditEntries')
+        .mockRejectedValueOnce(new Error('FORCED_R999_AUDIT_FAILURE'));
+
+      await expect(
+        importTemplatePackageService(pkg, 'P-000001', alphaSession),
+      ).rejects.toThrow(/FORCED_R999_AUDIT_FAILURE/);
+      auditSpy.mockRestore();
+
+      const putResult = await putSpy.mock.results[0]?.value;
+      putSpy.mockRestore();
+      expect(putResult?.blobKey).toBeTruthy();
+      expect(putResult.blobKey).toContain('draft-');
+
+      // Uploaded blob was deleted on rollback
+      await expect(
+        storageAlpha.getObjectBytes(ctxAlpha, { blobKey: putResult.blobKey }),
+      ).rejects.toThrow();
+
+      // Zero template/version rows left behind in Alpha or Bravo
+      expect(await docRepo.getTemplateByCode(ctxAlpha, 'R999_PKG_ATOMIC')).toBeNull();
+      expect(await docRepo.listTemplates(ctxAlpha)).toEqual([]);
+      expect(await docRepo.listTemplates(ctxBravo)).toEqual([]);
+
+      // Forged tenant session rejects
+      await expect(
+        importTemplatePackageService(pkg, 'P-000001', bravoSession),
+      ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+    } finally {
       await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
       await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
     }
