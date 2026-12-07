@@ -2658,7 +2658,12 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
       const origExpire = tenancyMod.TenantIntakeQuoteRepository.prototype.expireQuoteIfOverdue;
       const expireSpy = vi
         .spyOn(tenancyMod.TenantIntakeQuoteRepository.prototype, 'expireQuoteIfOverdue')
-        .mockImplementation(async function (this, ctxArg, quoteId, optsArg) {
+        .mockImplementation(async function (
+          this: TenantIntakeQuoteRepository,
+          ctxArg,
+          quoteId,
+          optsArg,
+        ) {
           seenHooks.push(quoteId);
           if (quoteId === 'QUO-R675-A-ACCEPT') {
             const existing = await independentIntakeRepo.getQuoteById<Record<string, unknown>>(

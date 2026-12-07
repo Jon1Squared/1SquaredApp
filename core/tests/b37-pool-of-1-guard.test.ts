@@ -1042,7 +1042,7 @@ describe('B37: Pool-of-1 connection starvation guard & CTE visibility parity', (
     const auditRepo = new TenantAuditRepository({ poolManager: explicitPool1 });
 
     try {
-      const allOrgs = await partyRepo.listAllOrganisations<{ id: string }>(ctx);
+      const allOrgs = await partyRepo.listAllOrganisations(ctx);
       expect(allOrgs.length).toBeGreaterThanOrEqual(2);
       const survivorOrgId = allOrgs[0]!.id;
       const mergedOrgId = allOrgs[1]!.id;

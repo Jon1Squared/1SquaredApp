@@ -402,60 +402,124 @@ export class TenantDocumentRepository extends TenantScopedRepository {
   // Templates
   // ============================================================================
 
+  public async acquireTemplateUploadLockInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    lockKey: string,
+  ): Promise<void> {
+    await tx.query(
+      'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+      [`doc_tpl:${ctx.tenantId}`, lockKey],
+    );
+  }
+
+  public async putTemplateInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    template: DocumentTemplateRecord,
+  ): Promise<DocumentTemplateRecord> {
+    this.assertRowTenant(ctx, template.tenantId, 'DocumentTemplateRecord');
+    const res = await tx.query<DbTemplateRow>(
+      `INSERT INTO document_templates (
+         id, tenant_id, code, name, description, category, tags,
+         output_document_type, filename_pattern, availability_rules,
+         active_version_id, status, created_by_user_id, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,$14,$15)
+       ON CONFLICT (id) DO UPDATE SET
+         code = EXCLUDED.code,
+         name = EXCLUDED.name,
+         description = EXCLUDED.description,
+         category = EXCLUDED.category,
+         tags = EXCLUDED.tags,
+         output_document_type = EXCLUDED.output_document_type,
+         filename_pattern = EXCLUDED.filename_pattern,
+         availability_rules = EXCLUDED.availability_rules,
+         active_version_id = EXCLUDED.active_version_id,
+         status = EXCLUDED.status,
+         updated_at = EXCLUDED.updated_at
+       WHERE document_templates.tenant_id = $2
+       RETURNING *`,
+      [
+        template.id,
+        ctx.tenantId,
+        template.code,
+        template.name,
+        template.description ?? '',
+        template.category ?? 'General',
+        JSON.stringify(template.tags ?? []),
+        template.outputDocumentType ?? 'letter',
+        template.filenamePattern ??
+          '{{matter.reference}} - {{template.name}}',
+        JSON.stringify(template.availabilityRules),
+        template.activeVersionId ?? null,
+        template.status,
+        template.createdByUserId,
+        template.createdAt,
+        template.updatedAt,
+      ],
+    );
+    const saved = res.rows[0];
+    if (!saved) {
+      throw new Error(
+        'TENANCY_ISOLATION_ERROR: Cross-tenant template ID collision rejected.',
+      );
+    }
+    this.assertRowTenant(ctx, saved.tenant_id, 'DocumentTemplateRecord');
+    return mapTemplateRow(saved);
+  }
+
   public async putTemplate(
     ctx: TenantContext,
     template: DocumentTemplateRecord,
   ): Promise<DocumentTemplateRecord> {
     this.assertRowTenant(ctx, template.tenantId, 'DocumentTemplateRecord');
-    return this.withTenantTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbTemplateRow>(
-        `INSERT INTO document_templates (
-           id, tenant_id, code, name, description, category, tags,
-           output_document_type, filename_pattern, availability_rules,
-           active_version_id, status, created_by_user_id, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,$14,$15)
-         ON CONFLICT (id) DO UPDATE SET
-           code = EXCLUDED.code,
-           name = EXCLUDED.name,
-           description = EXCLUDED.description,
-           category = EXCLUDED.category,
-           tags = EXCLUDED.tags,
-           output_document_type = EXCLUDED.output_document_type,
-           filename_pattern = EXCLUDED.filename_pattern,
-           availability_rules = EXCLUDED.availability_rules,
-           active_version_id = EXCLUDED.active_version_id,
-           status = EXCLUDED.status,
-           updated_at = EXCLUDED.updated_at
-         WHERE document_templates.tenant_id = $2
-         RETURNING *`,
-        [
-          template.id,
-          ctx.tenantId,
-          template.code,
-          template.name,
-          template.description ?? '',
-          template.category ?? 'General',
-          JSON.stringify(template.tags ?? []),
-          template.outputDocumentType ?? 'letter',
-          template.filenamePattern ??
-            '{{matter.reference}} - {{template.name}}',
-          JSON.stringify(template.availabilityRules),
-          template.activeVersionId ?? null,
-          template.status,
-          template.createdByUserId,
-          template.createdAt,
-          template.updatedAt,
-        ],
-      );
-      const saved = res.rows[0];
-      if (!saved) {
-        throw new Error(
-          'TENANCY_ISOLATION_ERROR: Cross-tenant template ID collision rejected.',
-        );
-      }
-      this.assertRowTenant(ctx, saved.tenant_id, 'DocumentTemplateRecord');
-      return mapTemplateRow(saved);
-    });
+    return this.withTenantTransaction(ctx, async (tx) =>
+      this.putTemplateInTx(tx, ctx, template),
+    );
+  }
+
+  public async getTemplateByIdForUpdateInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    templateId: string,
+  ): Promise<DocumentTemplateRecord | null> {
+    const res = await tx.query<DbTemplateRow>(
+      'SELECT * FROM document_templates WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      [templateId, ctx.tenantId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    this.assertRowTenant(ctx, row.tenant_id, 'DocumentTemplateRecord');
+    return mapTemplateRow(row);
+  }
+
+  public async getTemplateByCodeForUpdateInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    code: string,
+  ): Promise<DocumentTemplateRecord | null> {
+    const res = await tx.query<DbTemplateRow>(
+      'SELECT * FROM document_templates WHERE tenant_id = $1 AND LOWER(code) = LOWER($2) LIMIT 1 FOR UPDATE',
+      [ctx.tenantId, code],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    this.assertRowTenant(ctx, row.tenant_id, 'DocumentTemplateRecord');
+    return mapTemplateRow(row);
+  }
+
+  public async getMaxTemplateVersionNumberInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    templateId: string,
+  ): Promise<number> {
+    const res = await tx.query<{ max_ver: number }>(
+      `SELECT COALESCE(MAX(version_number), 0)::int AS max_ver
+       FROM document_template_versions
+       WHERE tenant_id = $1 AND template_id = $2`,
+      [ctx.tenantId, templateId],
+    );
+    return res.rows[0]?.max_ver ?? 0;
   }
 
   public async getTemplateById(
@@ -508,6 +572,59 @@ export class TenantDocumentRepository extends TenantScopedRepository {
   // ============================================================================
   // Template Versions
   // ============================================================================
+
+  public async insertTemplateVersionInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    version: DocumentTemplateVersionRecord,
+  ): Promise<DocumentTemplateVersionRecord> {
+    this.assertRowTenant(ctx, version.tenantId, 'DocumentTemplateVersionRecord');
+    const res = await tx.query<DbTemplateVersionRow>(
+      `INSERT INTO document_template_versions (
+         id, tenant_id, template_id, version_number, engine, status,
+         storage_provider, blob_key, file_name, file_sha256, file_size_bytes,
+         scan_status, extracted_placeholders, field_mappings, prompted_fields,
+         created_by_user_id, created_at, submitted_by_user_id, submitted_at,
+         reviewed_by_user_id, reviewed_at, rejection_reason, change_note
+       ) VALUES (
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb,
+         $16,$17,$18,$19,$20,$21,$22,$23
+       )
+       RETURNING *`,
+      [
+        version.id,
+        ctx.tenantId,
+        version.templateId,
+        version.versionNumber,
+        version.engine,
+        version.status,
+        version.storageProvider,
+        version.blobKey,
+        version.fileName,
+        version.fileSha256,
+        version.fileSizeBytes,
+        version.scanStatus,
+        JSON.stringify(version.extractedPlaceholders ?? []),
+        JSON.stringify(version.fieldMappings ?? {}),
+        JSON.stringify(version.promptedFields ?? []),
+        version.createdByUserId,
+        version.createdAt,
+        version.submittedByUserId ?? null,
+        version.submittedAt ?? null,
+        version.reviewedByUserId ?? null,
+        version.reviewedAt ?? null,
+        version.rejectionReason ?? null,
+        version.changeNote ?? null,
+      ],
+    );
+    const saved = res.rows[0]!;
+    this.assertRowTenant(
+      ctx,
+      saved.tenant_id,
+      'DocumentTemplateVersionRecord',
+    );
+    return mapTemplateVersionRow(saved);
+  }
 
   public async putTemplateVersion(
     ctx: TenantContext,

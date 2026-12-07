@@ -1296,47 +1296,41 @@ export async function uploadTemplateDraftService(
   const buf = Buffer.from(input.docxBase64, 'base64');
   const docxBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 
-  return repo.withTenantTransaction(ctx, async () => {
-    const result = await createOrUploadDraftTemplateVersion({
-      ctx,
-      repo,
-      storage,
-      engine,
-      catalogue,
-      actor,
-      config,
-      input: {
-        templateId: input.templateId,
-        code: input.code,
-        name: input.name,
-        description: input.description,
-        category: input.category,
-        tags: input.tags,
-        outputDocumentType: input.outputDocumentType,
-        filenamePattern: input.filenamePattern,
-        availabilityRules: input.availabilityRules,
-        fileName: input.fileName,
-        docxBytes,
-        fieldMappings: input.fieldMappings,
-        promptedFields: input.promptedFields,
-        changeNote: input.changeNote,
-      },
-    });
-
-    await appendDocGenAuditInTransaction(ctx, {
-      recordType: 'matter',
-      recordId: result.template.id,
-      action: 'create',
-      field: `Document Template Draft Uploaded (${result.template.code} v${result.version.versionNumber})`,
-      oldValue: null,
-      newValue: `${result.template.name} · ${result.version.extractedPlaceholders.length} placeholders (${result.version.extractedPlaceholders.length > 0 ? result.unmappedPlaceholders.length : 0} unmapped)`.replace(
-        `${result.version.extractedPlaceholders.length > 0 ? result.unmappedPlaceholders.length : 0} unmapped`,
-        `${result.unmappedPlaceholders.length} unmapped`,
-      ),
-      byId: user.id,
-    });
-
-    return result;
+  return createOrUploadDraftTemplateVersion({
+    ctx,
+    repo,
+    storage,
+    engine,
+    catalogue,
+    actor,
+    config,
+    input: {
+      templateId: input.templateId,
+      code: input.code,
+      name: input.name,
+      description: input.description,
+      category: input.category,
+      tags: input.tags,
+      outputDocumentType: input.outputDocumentType,
+      filenamePattern: input.filenamePattern,
+      availabilityRules: input.availabilityRules,
+      fileName: input.fileName,
+      docxBytes,
+      fieldMappings: input.fieldMappings,
+      promptedFields: input.promptedFields,
+      changeNote: input.changeNote,
+    },
+    onBeforeCommitInTx: async (_tx, result) => {
+      await appendDocGenAuditInTransaction(ctx, {
+        recordType: 'matter',
+        recordId: result.template.id,
+        action: 'create',
+        field: `Document Template Draft Uploaded (${result.template.code} v${result.version.versionNumber})`,
+        oldValue: null,
+        newValue: `${result.template.name} · ${result.version.extractedPlaceholders.length} placeholders (${result.unmappedPlaceholders.length} unmapped)`,
+        byId: user.id,
+      });
+    },
   });
 }
 

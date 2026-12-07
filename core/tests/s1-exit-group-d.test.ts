@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildValidDocxArchive,
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
   TenantDocumentRepository,
@@ -21,11 +23,13 @@ import {
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
+import type { Matter } from '@/domain/types';
 import {
   deleteGeneratedDocumentService,
   getDocumentStorage,
   resolveTenantBlobSigningKey,
   resolveTenantContextForStoreUser,
+  uploadTemplateDraftService,
 } from '@/server/documentGenerationServices';
 import { buildTenantContextForUser } from '@/server/documentStoreServices';
 import {
@@ -289,15 +293,12 @@ describe('Stage 1 exit review — Group D (tenancy, runtime safety & transaction
     await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
     await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
 
-    const alphaMatter = (await matterRepo.listAllMattersUnfiltered<{
-      id: string;
-      isStaffMatter?: boolean;
-      responsiblePartnerId?: string;
-    }>(ctxAlpha)).find((m) => !m.isStaffMatter)!;
-    const bravoMatter = (await matterRepo.listAllMattersUnfiltered<{
-      id: string;
-      isStaffMatter?: boolean;
-    }>(ctxBravo)).find((m) => !m.isStaffMatter)!;
+    const alphaMatter = (await matterRepo.listAllMattersUnfiltered<Matter>(ctxAlpha)).find(
+      (m) => !m.isStaffMatter,
+    )!;
+    const bravoMatter = (await matterRepo.listAllMattersUnfiltered<Matter>(ctxBravo)).find(
+      (m) => !m.isStaffMatter,
+    )!;
 
     const nowIso = '2026-12-07T10:00:00.000Z';
     const seedTplAndDoc = async (
@@ -448,6 +449,246 @@ describe('Stage 1 exit review — Group D (tenancy, runtime safety & transaction
     } finally {
       await storageAlpha.deleteObject(ctxAlpha, { blobKey: docA.blobKey }).catch(() => undefined);
       await storageBravo.deleteObject(ctxBravo, { blobKey: docB.blobKey }).catch(() => undefined);
+      await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+      await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+    }
+  });
+
+  it('R969: concurrent template uploads under Promise.all serialise into distinct versions with matching hashes, unique blobs, atomic audit, and rollback cleanup', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const docRepo = new TenantDocumentRepository();
+    await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
+    await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
+
+    const alphaSession = makeEntraSession('P-000001', tenantAlpha, ['partner', 'admin']);
+    const bravoSession = makeEntraSession('P-000001', tenantBravo, ['partner', 'admin']);
+
+    const bytesV1 = buildValidDocxArchive({
+      paragraphs: [{ text: 'R969 Base Version One {{matter.title}}' }],
+    });
+    const bytesV2 = buildValidDocxArchive({
+      paragraphs: [{ text: 'R969 Concurrent Upload Bravo-Zulu {{matter.title}}' }],
+    });
+    const bytesV3 = buildValidDocxArchive({
+      paragraphs: [{ text: 'R969 Concurrent Upload Charlie-Delta {{matter.title}} extra' }],
+    });
+    const sha256 = (b: Uint8Array) => crypto.createHash('sha256').update(b).digest('hex');
+    const expectedHashV2 = sha256(bytesV2);
+    const expectedHashV3 = sha256(bytesV3);
+    expect(expectedHashV2).not.toBe(expectedHashV3);
+
+    const uploadedBlobKeys: string[] = [];
+    try {
+      // Seed Bravo template independently (Bravo stays v1 only)
+      setActiveTenantConfigForTesting(cfgBravo as unknown as Record<string, unknown>);
+      const bravoInitial = await uploadTemplateDraftService(
+        {
+          templateId: 'TPL-R969-BRAVO-ONLY',
+          code: 'R969_SHARED_CODE',
+          name: 'Bravo Isolated Template',
+          description: 'Bravo template',
+          category: 'General',
+          outputDocumentType: 'letter',
+          filenamePattern: '{{matter.reference}}',
+          availabilityRules: { sourceContexts: ['matter'] },
+          fileName: 'bravo-v1.docx',
+          docxBase64: Buffer.from(bytesV1).toString('base64'),
+        },
+        'P-000001',
+        bravoSession,
+      );
+      expect(bravoInitial.version.versionNumber).toBe(1);
+
+      // Seed Alpha v1
+      setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+      const storageAlpha = getDocumentStorage(cfgAlpha as never);
+      const alphaInitial = await uploadTemplateDraftService(
+        {
+          templateId: 'TPL-R969-ALPHA',
+          code: 'R969_SHARED_CODE',
+          name: 'Alpha Race Template',
+          description: 'Alpha template',
+          category: 'General',
+          outputDocumentType: 'letter',
+          filenamePattern: '{{matter.reference}}',
+          availabilityRules: { sourceContexts: ['matter'] },
+          fileName: 'alpha-v1.docx',
+          docxBase64: Buffer.from(bytesV1).toString('base64'),
+        },
+        'P-000001',
+        alphaSession,
+      );
+      uploadedBlobKeys.push(alphaInitial.version.blobKey);
+      expect(alphaInitial.version.versionNumber).toBe(1);
+
+      // 1. Concurrent uploads to the SAME Alpha template via Promise.all must produce V2 & V3 with distinct blobs and exact hashes
+      const [concurrentA, concurrentB] = await Promise.all([
+        uploadTemplateDraftService(
+          {
+            templateId: alphaInitial.template.id,
+            code: alphaInitial.template.code,
+            name: 'Alpha Race Template',
+            description: 'Concurrent 2',
+            category: 'General',
+            outputDocumentType: 'letter',
+            filenamePattern: '{{matter.reference}}',
+            availabilityRules: { sourceContexts: ['matter'] },
+            fileName: 'concurrent-a.docx',
+            docxBase64: Buffer.from(bytesV2).toString('base64'),
+          },
+          'P-000001',
+          alphaSession,
+        ),
+        uploadTemplateDraftService(
+          {
+            templateId: alphaInitial.template.id,
+            code: alphaInitial.template.code,
+            name: 'Alpha Race Template',
+            description: 'Concurrent 3',
+            category: 'General',
+            outputDocumentType: 'letter',
+            filenamePattern: '{{matter.reference}}',
+            availabilityRules: { sourceContexts: ['matter'] },
+            fileName: 'concurrent-b.docx',
+            docxBase64: Buffer.from(bytesV3).toString('base64'),
+          },
+          'P-000001',
+          alphaSession,
+        ),
+      ]);
+      uploadedBlobKeys.push(concurrentA.version.blobKey, concurrentB.version.blobKey);
+
+      const versionNumbers = [
+        concurrentA.version.versionNumber,
+        concurrentB.version.versionNumber,
+      ].sort((x, y) => x - y);
+      expect(versionNumbers).toEqual([2, 3]);
+      expect(concurrentA.version.blobKey).not.toBe(concurrentB.version.blobKey);
+      expect(concurrentA.version.fileSha256).toBe(expectedHashV2);
+      expect(concurrentB.version.fileSha256).toBe(expectedHashV3);
+
+      const persistedVersions = await docRepo.listVersionsForTemplate(
+        ctxAlpha,
+        alphaInitial.template.id,
+      );
+      expect(persistedVersions.map((v) => v.versionNumber).sort((x, y) => x - y)).toEqual([1, 2, 3]);
+
+      const storedBytesA = await storageAlpha.getObjectBytes(ctxAlpha, {
+        blobKey: concurrentA.version.blobKey,
+      });
+      const storedBytesB = await storageAlpha.getObjectBytes(ctxAlpha, {
+        blobKey: concurrentB.version.blobKey,
+      });
+      expect(Buffer.from(storedBytesA).equals(Buffer.from(bytesV2))).toBe(true);
+      expect(Buffer.from(storedBytesB).equals(Buffer.from(bytesV3))).toBe(true);
+
+      // 2. Forced TX failure during upload must clean up the newly uploaded orphan blob & leave version count at 3
+      const putSpy = vi.spyOn(storageAlpha, 'putObject');
+      const auditSpy = vi
+        .spyOn(TenantAuditRepository.prototype, 'appendAuditEntries')
+        .mockRejectedValueOnce(new Error('FORCED_R969_AUDIT_FAILURE'));
+
+      await expect(
+        uploadTemplateDraftService(
+          {
+            templateId: alphaInitial.template.id,
+            code: alphaInitial.template.code,
+            name: 'Alpha Race Template',
+            description: 'Rollback check',
+            category: 'General',
+            outputDocumentType: 'letter',
+            filenamePattern: '{{matter.reference}}',
+            availabilityRules: { sourceContexts: ['matter'] },
+            fileName: 'rollback.docx',
+            docxBase64: Buffer.from(bytesV2).toString('base64'),
+          },
+          'P-000001',
+          alphaSession,
+        ),
+      ).rejects.toThrow(/FORCED_R969_AUDIT_FAILURE/);
+      auditSpy.mockRestore();
+
+      const putResult = await putSpy.mock.results[0]?.value;
+      putSpy.mockRestore();
+      expect(putResult?.blobKey).toBeTruthy();
+      await expect(
+        storageAlpha.getObjectBytes(ctxAlpha, { blobKey: putResult.blobKey }),
+      ).rejects.toThrow();
+      expect(
+        (await docRepo.listVersionsForTemplate(ctxAlpha, alphaInitial.template.id)).length,
+      ).toBe(3);
+
+      // 3. Two-tenant isolation: forged Bravo session on Alpha rejects, and Bravo template stays at v1
+      await expect(
+        uploadTemplateDraftService(
+          {
+            templateId: alphaInitial.template.id,
+            code: alphaInitial.template.code,
+            name: 'Forged Cross-Tenant Upload',
+            description: 'Forged',
+            category: 'General',
+            outputDocumentType: 'letter',
+            filenamePattern: '{{matter.reference}}',
+            availabilityRules: { sourceContexts: ['matter'] },
+            fileName: 'forged.docx',
+            docxBase64: Buffer.from(bytesV2).toString('base64'),
+          },
+          'P-000001',
+          bravoSession,
+        ),
+      ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+      expect(await docRepo.getTemplateById(ctxBravo, alphaInitial.template.id)).toBeNull();
+      expect(
+        (await docRepo.listVersionsForTemplate(ctxBravo, bravoInitial.template.id)).map(
+          (v) => v.versionNumber,
+        ),
+      ).toEqual([1]);
+    } finally {
+      const storageAlphaCleanup = getDocumentStorage(cfgAlpha as never);
+      for (const key of uploadedBlobKeys) {
+        await storageAlphaCleanup.deleteObject(ctxAlpha, { blobKey: key }).catch(() => undefined);
+      }
       await docRepo.offboardTenantData(ctxAlpha).catch(() => undefined);
       await docRepo.offboardTenantData(ctxBravo).catch(() => undefined);
     }
