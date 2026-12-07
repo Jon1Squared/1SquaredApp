@@ -18253,8 +18253,8 @@ export async function rerunAutomaticPmsMatching(
   await pmsRepo.withTenantTransaction(ctx, async () => {
     const [existingLinks, people, organisations, matters, pms] = await Promise.all([
       pmsRepo.listPmsLinks<PmsLink>(ctx),
-      getPartyRepository().listAllPeople<Person>(ctx),
-      getPartyRepository().listAllOrganisations<Organisation>(ctx),
+      getPartyRepository().listAllPeople<Person>(ctx, { includeRestricted: true }), // Reason: Automatic PMS matching must preserve links for barriered clients; returns totalLinks count only.
+      getPartyRepository().listAllOrganisations<Organisation>(ctx, { includeRestricted: true }), // Reason: Automatic PMS matching must preserve links for barriered clients; returns totalLinks count only.
       getMatterRepository().listAllMattersUnfiltered<Matter>(ctx),
       getTenantPmsSource(ctx),
     ]);

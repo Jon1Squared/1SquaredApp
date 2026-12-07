@@ -6,21 +6,28 @@ import {
   TenantMatterRepository,
   TenantMigrationRunner,
   TenantPartyRepository,
+  TenantPmsRepository,
   TenantTaskWorkflowRepository,
   type TenantContext,
 } from '@platform/core';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
+import { rerunAutomaticPmsMatchingAction } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
-import type { Matter, Organisation, Person, Task } from '@/domain/types';
+import type { Matter, Organisation, Person, PmsLink, Task } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { setTestEntraSessionOverride } from '@/server/entraAuth';
-import { reassignLeaverOwnedRecords } from '@/server/services';
+import { getPmsAdminSnapshot } from '@/server/financeServices';
+import {
+  getClientPmsViewBundle,
+  reassignLeaverOwnedRecords,
+  rerunAutomaticPmsMatching,
+} from '@/server/services';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 
 function makeTenantCtx(
@@ -136,7 +143,6 @@ describe('Stage 1 exit review — Group B (two-tenant PG16)', () => {
       id: 'P-LEAVER-R977-A',
       firstName: 'Llew',
       surname: 'LeaverAlphaR977',
-      activeEmployee: false,
       employment: {
         ...structuredClone(leaverTemplate.employment!),
         personId: 'P-LEAVER-R977-A',
@@ -160,7 +166,6 @@ describe('Stage 1 exit review — Group B (two-tenant PG16)', () => {
       ...structuredClone(seed.organisations[0]!),
       id: 'O-BARRED-R977-A',
       legalName: 'Secret Client Co R977 Ltd',
-      tradingName: 'Secret Client Co R977 Ltd',
       clientReference: 'SEC977',
     };
     await partyRepo.putOrganisation(ctxAlpha, barredOrg);
@@ -171,7 +176,6 @@ describe('Stage 1 exit review — Group B (two-tenant PG16)', () => {
       matterNumber: 'MAT-R977-SEC',
       title: 'Top Secret Barriered Matter R977',
       clientId: barredOrg.id,
-      clientType: 'organisation',
       additionalClientIds: [],
       responsiblePartnerId: 'P-000001',
       leadFeeEarnerId: 'P-000001',
@@ -321,5 +325,162 @@ describe('Stage 1 exit review — Group B (two-tenant PG16)', () => {
     await expect(
       reassignLeaverOwnedRecords(leaverAlpha.id, recipient.id, adminActor.id),
     ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+  });
+
+  it('R961: rerunAutomaticPmsMatching preserves automatic links for barriered clients when run by an excluded admin while keeping PMS figures hidden and Tenant B isolated', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const pmsRepo = new TenantPmsRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+
+    const adminActor = seed.people.find((p) => p.id === 'P-000004')!;
+    const rcActor = seed.people.find((p) => p.id === 'P-000003')!;
+
+    // Pick an automatic organisation PMS link (or automatic person link if present)
+    const linksBefore = await pmsRepo.listPmsLinks<PmsLink>(ctxAlpha);
+    const autoOrgLink = linksBefore.find(
+      (l) => l.entityType === 'organisation' && l.matchedBy === 'auto_company_number',
+    );
+    expect(autoOrgLink).toBeDefined();
+    const autoPersonLink = linksBefore.find(
+      (l) => l.entityType === 'person' && l.matchedBy === 'auto_email',
+    );
+
+    const bravoLinksBefore = await pmsRepo.listPmsLinks<PmsLink>(ctxBravo);
+
+    // Place an active client barrier on that organisation (and optional person) excluding adminActor
+    await barrierRepo.withTenantTransaction(ctxAlpha, (tx) =>
+      barrierRepo.createBarrierInTx(tx, ctxAlpha, {
+        name: 'R961 Barriered PMS Client',
+        reason: 'Exclude admin from PMS client while preserving auto PMS link on rematch',
+        sourceKind: 'manual',
+        approvedByPersonId: rcActor.id,
+        createdByPersonId: rcActor.id,
+        targets: [
+          { targetType: 'organisation', targetId: autoOrgLink!.onesquaredId },
+          ...(autoPersonLink
+            ? [{ targetType: 'person' as const, targetId: autoPersonLink.onesquaredId }]
+            : []),
+        ],
+        principals: [
+          { personId: 'P-000001', effect: 'allow' },
+          { personId: rcActor.id, effect: 'allow' },
+          { personId: adminActor.id, effect: 'deny' },
+        ],
+      }),
+    );
+
+    // Admin outside the barrier reruns automatic PMS matching
+    setSessionForActor({
+      personId: adminActor.id,
+      tenantId: tenantAlpha,
+      roles: ['admin', 'managing_partner'],
+      mfaVerified: true,
+    });
+    const rematchRes = await rerunAutomaticPmsMatchingAction();
+    expect(isActionDenied(rematchRes)).toBe(false);
+    expect(Object.keys(rematchRes)).toEqual(['totalLinks']);
+    if (!isActionDenied(rematchRes)) {
+      expect(rematchRes.totalLinks).toBeGreaterThanOrEqual(linksBefore.length);
+    }
+
+    // Verify automatic link(s) for the barriered client(s) were preserved
+    const linksAfter = await pmsRepo.listPmsLinks<PmsLink>(ctxAlpha);
+    const preservedOrgLink = linksAfter.find(
+      (l) =>
+        l.entityType === 'organisation' &&
+        l.onesquaredId === autoOrgLink!.onesquaredId &&
+        l.pmsCode === autoOrgLink!.pmsCode,
+    );
+    expect(preservedOrgLink).toBeDefined();
+    expect(preservedOrgLink?.matchedBy).toBe('auto_company_number');
+    if (autoPersonLink) {
+      const preservedPersonLink = linksAfter.find(
+        (l) =>
+          l.entityType === 'person' &&
+          l.onesquaredId === autoPersonLink.onesquaredId &&
+          l.pmsCode === autoPersonLink.pmsCode,
+      );
+      expect(preservedPersonLink).toBeDefined();
+      expect(preservedPersonLink?.matchedBy).toBe('auto_email');
+    }
+
+    // PMS figures and admin snapshot still hide the barriered client from adminActor
+    const adminFinanceCtx = makeTenantCtx(
+      tenantAlpha,
+      adminActor.id,
+      ['admin', 'managing_partner'],
+      true,
+    );
+    const clientBundle = await getClientPmsViewBundle(
+      'organisation',
+      autoOrgLink!.onesquaredId,
+      adminFinanceCtx,
+    );
+    expect(isActionDenied(clientBundle)).toBe(true);
+    const pmsAdminSnap = await getPmsAdminSnapshot(adminFinanceCtx);
+    expect(isActionDenied(pmsAdminSnap)).toBe(false);
+    if (!isActionDenied(pmsAdminSnap)) {
+      expect(
+        pmsAdminSnap.pmsClients.some((c) => c.client_code === autoOrgLink!.pmsCode),
+      ).toBe(false);
+      expect(
+        pmsAdminSnap.pmsLinks.some((l) => l.onesquaredId === autoOrgLink!.onesquaredId),
+      ).toBe(false);
+    }
+
+    // Two-tenant isolation: Tenant B PMS links untouched; forged tenant claim rejected
+    const bravoLinksAfter = await pmsRepo.listPmsLinks<PmsLink>(ctxBravo);
+    expect(bravoLinksAfter).toEqual(bravoLinksBefore);
+
+    setSessionForActor({
+      personId: adminActor.id,
+      tenantId: tenantBravo,
+      roles: ['admin', 'managing_partner'],
+      mfaVerified: true,
+    });
+    await expect(rerunAutomaticPmsMatching(adminActor.id)).rejects.toThrow(
+      /TENANCY_FORGERY_DETECTED/,
+    );
   });
 });
