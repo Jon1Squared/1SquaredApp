@@ -829,59 +829,40 @@ describe('Stage 1 exit review — Group E (R970 stopped chase cancels queued ema
         ),
     );
     const alphaChaseId = sentAlpha.chase!.id;
-    // Create two quotes on Bravo so bravoUniqueChaseId (CHS-000002) exists ONLY in Bravo's DB
-    await runWithTenantSession(
-      {
-        tenantId: env.tenantBravo,
-        personId: 'P-000002',
-        roles: ['fee_earner'],
-        mfaVerified: false,
-        rawConfig: env.bravoDisabledRaw,
-      },
-      () =>
-        saveQuoteAction(
-          {
-            clientType: 'prospect',
-            prospectName: 'R970 BravoFiller',
-            prospectEmail: 'filler-bravo@external-client.example',
-            practiceAreaId: 'work_type.corporate_and_commercial',
-            scope: 'Bravo filler',
-            feeBasis: 'Fixed fee',
-            feeAmountExVat: 900,
-            validUntil: '2027-06-30',
-            feeEarnerId: 'P-000002',
-            followUpAfterDays: 7,
-          },
-          { markAsSent: true, sendMode: 'email', idempotencyKey: 'r970-rb-bravo-0' },
-        ),
-    );
-    const sentBravo = await runWithTenantSession(
-      {
-        tenantId: env.tenantBravo,
-        personId: 'P-000002',
-        roles: ['fee_earner'],
-        mfaVerified: false,
-        rawConfig: env.bravoDisabledRaw,
-      },
-      () =>
-        saveQuoteAction(
-          {
-            clientType: 'prospect',
-            prospectName: 'R970 Bravo Route B',
-            prospectEmail: 'routeb-bravo@external-client.example',
-            practiceAreaId: 'work_type.corporate_and_commercial',
-            scope: 'Bravo untouched',
-            feeBasis: 'Fixed fee',
-            feeAmountExVat: 1200,
-            validUntil: '2027-06-30',
-            feeEarnerId: 'P-000002',
-            followUpAfterDays: 7,
-          },
-          { markAsSent: true, sendMode: 'email', idempotencyKey: 'r970-rb-bravo' },
-        ),
-    );
+    // Ensure Bravo's chase ID does not collide with Alpha's regardless of prior sequence high-water marks.
+    const createBravoQuote = (suffix: string) =>
+      runWithTenantSession(
+        {
+          tenantId: env.tenantBravo,
+          personId: 'P-000002',
+          roles: ['fee_earner'],
+          mfaVerified: false,
+          rawConfig: env.bravoDisabledRaw,
+        },
+        () =>
+          saveQuoteAction(
+            {
+              clientType: 'prospect',
+              prospectName: 'R970 Bravo Route B',
+              prospectEmail: 'routeb-bravo@external-client.example',
+              practiceAreaId: 'work_type.corporate_and_commercial',
+              scope: 'Bravo untouched',
+              feeBasis: 'Fixed fee',
+              feeAmountExVat: 1200,
+              validUntil: '2027-06-30',
+              feeEarnerId: 'P-000002',
+              followUpAfterDays: 7,
+            },
+            { markAsSent: true, sendMode: 'email', idempotencyKey: `r970-rb-bravo-${suffix}` },
+          ),
+      );
+    let sentBravo = await createBravoQuote('0');
+    for (let attempt = 1; attempt <= 3 && sentBravo.chase!.id === alphaChaseId; attempt++) {
+      sentBravo = await createBravoQuote(String(attempt));
+    }
     const bravoChaseId = sentBravo.chase!.id;
     expect(bravoChaseId).not.toBe(alphaChaseId);
+    expect(await chasingRepo.getChaseById(env.ctxAlpha, bravoChaseId)).toBeNull();
 
     // Drain initial quote dispatch first
     setActiveTenantConfigForTesting(env.alphaDisabledRaw, {});
