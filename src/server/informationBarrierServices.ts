@@ -5397,11 +5397,15 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     (bId) => `barrier-leaver-reassignment:${bId}:${params.fromLeaverId}:${params.toEmployeeId}`,
   );
   const existingReviewTasks =
-    await getTaskWorkflowRepository().listTasksByIdsOrIdempotencyKeys<Task>(ctx, {
+    await getTaskWorkflowRepository().listTasksByIdsOrIdempotencyKeysInTx<Task>(tx, ctx, {
       idempotencyKeys: candidateIdempKeys,
+      openOnly: true,
     });
   const existingIdempotencyKeys = new Set(
-    existingReviewTasks.map((t) => t.idempotencyKey).filter((k): k is string => Boolean(k)),
+    existingReviewTasks
+      .filter((t) => t.status !== 'Done' && t.status !== 'Cancelled')
+      .map((t) => t.idempotencyKey)
+      .filter((k): k is string => Boolean(k)),
   );
 
   let unassignedReviewCount = 0;
@@ -5412,6 +5416,7 @@ export async function createAllLeaverBarrierReviewTasksInTx(
   );
   for (const entry of orderedEntries) {
     const outcome = await createLeaverBarrierReviewTaskInTx(ctx, {
+      tx,
       barrier: entry.barrier,
       fromLeaverId: params.fromLeaverId,
       toEmployeeId: params.toEmployeeId,
@@ -5452,6 +5457,7 @@ export async function createAllLeaverBarrierReviewTasksInTx(
 export async function createLeaverBarrierReviewTaskInTx(
   ctx: TenantContext,
   params: {
+    readonly tx?: TenantSqlClient;
     readonly barrier: InformationBarrierRecord;
     readonly fromLeaverId: string;
     readonly toEmployeeId: string;
@@ -5484,12 +5490,28 @@ export async function createLeaverBarrierReviewTaskInTx(
   if (params.existingIdempotencyKeys) {
     if (params.existingIdempotencyKeys.has(idempotencyKey)) return 'skipped';
   } else {
-    const existingBarrierTasks = await taskRepo.listTasksLinkedToRecord<Task>(
-      ctx,
-      'information_barrier',
-      barrier.id,
-    );
-    if (existingBarrierTasks.some((bt) => bt.idempotencyKey === idempotencyKey)) {
+    const existingBarrierTasks = params.tx
+      ? await taskRepo.listTasksLinkedToRecordInTx<Task>(
+          params.tx,
+          ctx,
+          'information_barrier',
+          barrier.id,
+          { openOnly: true },
+        )
+      : await taskRepo.listTasksLinkedToRecord<Task>(
+          ctx,
+          'information_barrier',
+          barrier.id,
+          { openOnly: true },
+        );
+    if (
+      existingBarrierTasks.some(
+        (bt) =>
+          bt.idempotencyKey === idempotencyKey &&
+          bt.status !== 'Done' &&
+          bt.status !== 'Cancelled',
+      )
+    ) {
       return 'skipped';
     }
   }
