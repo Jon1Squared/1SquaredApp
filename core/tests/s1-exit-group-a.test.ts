@@ -4,13 +4,16 @@ import {
   getGlobalTenantPostgresPoolManager,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantHrAndRbacRepository,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
   TenantPartyRepository,
+  type RbacConfiguration,
   type TenantContext,
 } from '@platform/core';
+import { getDefaultTenantRbacConfig } from '@/server/rbacRuntime';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
@@ -27,6 +30,7 @@ import {
   previewIntakeDuplicatesAndConflictsRecord,
   resolveDefaultServiceTenantContext,
   runMatterConflictSearchRecord,
+  updateTenantRbacConfig,
 } from '@/server/services';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 
@@ -921,5 +925,255 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
     if (isActionDenied(bravoProbePreview)) throw new Error(bravoProbePreview.error);
     expect(bravoProbePreview.possibleConflicts).toHaveLength(0);
     expect(bravoProbePreview.duplicatePeople).toHaveLength(0);
+  });
+
+  it('R973 (D5): pure admin with MFA cannot alter barrier permission holders via roles, departmentGrants, relationshipGrants, or identityMapping and is audited without content; MFA barrier manager succeeds; non-barrier admin edits succeed', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const partyRepo = new TenantPartyRepository();
+    const hrRepo = new TenantHrAndRbacRepository();
+    const auditRepo = new TenantAuditRepository();
+
+    const baseEmp = structuredClone(seed.people.find((p) => p.id === 'P-000004')!) as Person;
+    const pureAdmin: Person = {
+      ...baseEmp,
+      id: 'P-PURE-ADMIN-R973',
+      firstName: 'Pure',
+      surname: 'AdminR973',
+      roles: ['admin'],
+      appRole: 'admin',
+      employeeRoleId: 'employee_role.system_administrator',
+      permissionOverrides: undefined,
+    };
+    const managingPartnerWithRbac: Person = {
+      ...baseEmp,
+      id: 'P-MP-RBAC-R973',
+      firstName: 'Managing',
+      surname: 'PartnerR973',
+      roles: ['managing_partner', 'admin'],
+      employeeRoleId: 'employee_role.partner',
+      permissionOverrides: undefined,
+    };
+    await partyRepo.putPerson(ctxAlpha, pureAdmin);
+    await partyRepo.putPerson(ctxAlpha, managingPartnerWithRbac);
+
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    const baseRbac = getDefaultTenantRbacConfig(tenantAlpha);
+
+    setSessionForActor({
+      personId: pureAdmin.id,
+      tenantId: tenantAlpha,
+      roles: ['admin'],
+      mfaVerified: true,
+    });
+
+    const vectors: Array<{ label: string; patch: Partial<RbacConfiguration>; secretMarker: string }> = [
+      {
+        label: 'roles.admin.permissions + barrier:manage',
+        secretMarker: 'SECRET-ROLE-VECTOR-R973',
+        patch: {
+          roles: {
+            ...baseRbac.roles,
+            admin: {
+              ...baseRbac.roles.admin,
+              label: 'SECRET-ROLE-VECTOR-R973',
+              permissions: [...baseRbac.roles.admin.permissions, 'barrier:manage'],
+            },
+          },
+        },
+      },
+      {
+        label: 'departmentGrants + barrier:view',
+        secretMarker: 'DEPT-SECRET-R973',
+        patch: {
+          departmentGrants: {
+            ...baseRbac.departmentGrants,
+            'DEPT-SECRET-R973': ['barrier:view'],
+          },
+        },
+      },
+      {
+        label: 'relationshipGrants + barrier:manage',
+        secretMarker: 'is_team_lead_of_any_team',
+        patch: {
+          relationshipGrants: [
+            ...baseRbac.relationshipGrants,
+            {
+              relationship: 'is_team_lead_of_any_team',
+              permissions: ['barrier:manage'],
+            },
+          ],
+        },
+      },
+      {
+        label: 'entraAppRoleToRoleKey 1Squared.Admin -> risk_compliance',
+        secretMarker: '1Squared.Admin',
+        patch: {
+          identityMapping: {
+            ...baseRbac.identityMapping,
+            entraAppRoleToRoleKey: {
+              ...baseRbac.identityMapping.entraAppRoleToRoleKey,
+              '1Squared.Admin': ['risk_compliance'],
+            },
+          },
+        },
+      },
+    ];
+
+    for (const v of vectors) {
+      const beforeOverride = await hrRepo.getRbacConfigOverride<RbacConfiguration>(ctxAlpha);
+      const beforeAudits = await auditRepo.listAuditEntriesForRecord(
+        ctxAlpha,
+        'system',
+        'TENANT-RBAC-CONFIG',
+        { limit: 200 },
+      );
+
+      const attempt = await updateTenantRbacConfig(v.patch, pureAdmin.id, {
+        mfaVerified: true,
+      });
+      expect(attempt.ok, v.label).toBe(false);
+      expect(attempt.code, v.label).toBe('FORBIDDEN');
+
+      expect(
+        await hrRepo.getRbacConfigOverride<RbacConfiguration>(ctxAlpha),
+        v.label,
+      ).toEqual(beforeOverride);
+
+      const afterAudits = await auditRepo.listAuditEntriesForRecord(
+        ctxAlpha,
+        'system',
+        'TENANT-RBAC-CONFIG',
+        { limit: 200 },
+      );
+      expect(afterAudits.length).toBe(beforeAudits.length + 1);
+      const refusalRow = afterAudits[0]!;
+      expect(refusalRow.action).toBe('rbac-barrier-change-denied');
+      expect(refusalRow.oldValue).toBeNull();
+      expect(refusalRow.newValue).toBeNull();
+      expect(refusalRow.byId).toBe(pureAdmin.id);
+      expect(JSON.stringify(refusalRow)).not.toContain(v.secretMarker);
+    }
+
+    // Admin with MFA CAN still make non-barrier RBAC changes
+    const nonBarrierRes = await updateTenantRbacConfig(
+      {
+        departmentGrants: {
+          ...baseRbac.departmentGrants,
+          'DEPT-HR': ['employee:view_core'],
+        },
+      },
+      pureAdmin.id,
+      { mfaVerified: true },
+    );
+    expect(nonBarrierRes.ok).toBe(true);
+    expect(nonBarrierRes.rbacConfig?.departmentGrants['DEPT-HR']).toEqual([
+      'employee:view_core',
+    ]);
+
+    // Managing partner holding rbac:manage_config WITHOUT MFA is refused
+    setSessionForActor({
+      personId: managingPartnerWithRbac.id,
+      tenantId: tenantAlpha,
+      roles: ['managing_partner', 'admin'],
+      mfaVerified: false,
+    });
+    const mpNoMfaRes = await updateTenantRbacConfig(
+      {
+        identityMapping: {
+          ...baseRbac.identityMapping,
+          entraAppRoleToRoleKey: {
+            ...baseRbac.identityMapping.entraAppRoleToRoleKey,
+            'Custom.BarrierReviewer': ['risk_compliance'],
+          },
+        },
+      },
+      managingPartnerWithRbac.id,
+      { mfaVerified: false },
+    );
+    expect(mpNoMfaRes.ok).toBe(false);
+
+    // Managing partner with MFA succeeds on barrier-affecting RBAC config
+    setSessionForActor({
+      personId: managingPartnerWithRbac.id,
+      tenantId: tenantAlpha,
+      roles: ['managing_partner', 'admin'],
+      mfaVerified: true,
+    });
+    const mpSuccessRes = await updateTenantRbacConfig(
+      {
+        identityMapping: {
+          ...baseRbac.identityMapping,
+          entraAppRoleToRoleKey: {
+            ...baseRbac.identityMapping.entraAppRoleToRoleKey,
+            'Custom.BarrierReviewer': ['risk_compliance'],
+          },
+        },
+      },
+      managingPartnerWithRbac.id,
+      { mfaVerified: true },
+    );
+    expect(mpSuccessRes.ok).toBe(true);
+    expect(
+      mpSuccessRes.rbacConfig?.identityMapping.entraAppRoleToRoleKey[
+        'Custom.BarrierReviewer'
+      ],
+    ).toEqual(['risk_compliance']);
+
+    // Tenant Bravo override remains untouched, and forged tenant claim rejects
+    expect(await hrRepo.getRbacConfigOverride(ctxBravo)).toBeNull();
+    setSessionForActor({
+      personId: managingPartnerWithRbac.id,
+      tenantId: tenantBravo,
+      roles: ['managing_partner', 'admin'],
+      mfaVerified: true,
+    });
+    await expect(
+      updateTenantRbacConfig(
+        { departmentGrants: { 'DEPT-HR': ['employee:view_core'] } },
+        managingPartnerWithRbac.id,
+        { mfaVerified: true },
+      ),
+    ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
   });
 });
