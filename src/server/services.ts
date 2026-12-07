@@ -9333,30 +9333,39 @@ export async function runMatterConflictSearchRecord(
     };
   }
   const matterRepo = getMatterRepository();
-  const [staffPeople, teams, currentMatterDirect, currentMatterBarrierCtx] =
+  const [staffPeople, teams, rbacConfig, currentMatterDirect] =
     await Promise.all([
       loadStaffPeople(ctx),
       getHrAndRbacRepository().listAllTeams<Team>(ctx),
+      loadEffectiveTenantRbacConfig(ctx),
       input.currentMatterId
         ? matterRepo.getMatterById<Matter>(ctx, input.currentMatterId, {
             includeRestricted: true,
           })
         : Promise.resolve<Matter | null>(null),
-      input.currentMatterId
-        ? hydrateViewerBarrierContext(ctx, byId, [input.currentMatterId])
-        : Promise.resolve<ViewerBarrierContext | null>(null),
     ]);
   const actingUser = staffPeople.find((p) => p.id === byId) ?? null;
+  const activeSessionForSearch = getActiveActorSession();
+  const effectiveTokenRoles =
+    actingUser && activeSessionForSearch?.personId === actingUser.id
+      ? activeSessionForSearch.tokenRoles
+      : undefined;
   if (
     !actingUser ||
     !actingUser.isEmployee ||
     (!hasPersonPermission(actingUser, 'matter:create', {
       allPeople: staffPeople,
       teams,
+      tokenRoles: effectiveTokenRoles,
+      tokenRolesActorId: byId,
+      config: { rbac: rbacConfig },
     }) &&
       !hasPersonPermission(actingUser, 'matter:edit', {
         allPeople: staffPeople,
         teams,
+        tokenRoles: effectiveTokenRoles,
+        tokenRolesActorId: byId,
+        config: { rbac: rbacConfig },
       }))
   ) {
     return {
@@ -9370,38 +9379,73 @@ export async function runMatterConflictSearchRecord(
   const actorHasRiskView = hasPersonPermission(actingUser, 'risk:view', {
     allPeople: staffPeople,
     teams,
+    tokenRoles: effectiveTokenRoles,
+    tokenRolesActorId: byId,
+    config: { rbac: rbacConfig },
   });
   const searchSignals = extractConflictSignalsFromParties(input.parties ?? [], {
     excludeEnquiryId: input.sourceEnquiryId,
   });
-  const graph = await loadFullConflictSearchGraph(
-    ctx,
-    searchSignals,
-    byId,
-    staffPeople,
-    teams,
-  );
-  const matters = dedupeById([
-    ...graph.matters,
-    ...(currentMatterDirect ? [currentMatterDirect] : []),
+  const [graph, currentMatterBarrierCtx] = await Promise.all([
+    loadFullConflictSearchGraph(
+      ctx,
+      searchSignals,
+      byId,
+      staffPeople,
+      teams,
+      rbacConfig,
+    ),
+    currentMatterDirect
+      ? hydrateViewerBarrierContextForRecords(ctx, byId, {
+          matters: [currentMatterDirect],
+        })
+      : Promise.resolve<ViewerBarrierContext | null>(null),
   ]);
   const { people, organisations, links, enquiries, canViewMatter, canViewEnquiry } =
     graph;
+  const canAccessCurrentMatter = Boolean(
+    currentMatterDirect &&
+      currentMatterBarrierCtx &&
+      canPersonAccessMatter(
+        currentMatterDirect,
+        byId,
+        actingUser,
+        {
+          allPeople: people,
+          teams,
+          tokenRoles: effectiveTokenRoles,
+          tokenRolesActorId: byId,
+          config: { rbac: rbacConfig },
+        },
+        currentMatterBarrierCtx,
+      ),
+  );
+  // R971: Never disclose, mutate, or exclude an inaccessible currentMatterId; treat it like a missing ID.
+  const matters = canAccessCurrentMatter && currentMatterDirect
+    ? dedupeById([...graph.matters, currentMatterDirect])
+    : graph.matters;
   const nowIso = new Date().toISOString();
   const actorDisplayName = personDisplayName(actingUser);
   const canViewMatterForSearch = (m: Matter): boolean =>
-    currentMatterDirect && m.id === currentMatterDirect.id && currentMatterBarrierCtx
+    canAccessCurrentMatter && currentMatterDirect && m.id === currentMatterDirect.id && currentMatterBarrierCtx
       ? canPersonAccessMatter(
           m,
           byId,
           actingUser,
-          { allPeople: people, teams },
+          {
+            allPeople: people,
+            teams,
+            tokenRoles: effectiveTokenRoles,
+            tokenRolesActorId: byId,
+            config: { rbac: rbacConfig },
+          },
           currentMatterBarrierCtx,
         )
       : canViewMatter(m);
   const matches = searchMatterConflicts(
     {
       ...input,
+      currentMatterId: canAccessCurrentMatter ? input.currentMatterId : undefined,
       canReviewConditions: actorHasRiskView,
       reviewerUserId: actorHasRiskView ? byId : null,
       reviewerDisplayName: actorHasRiskView ? actorDisplayName : null,
@@ -9434,23 +9478,19 @@ export async function runMatterConflictSearchRecord(
     ).length,
     searchedSources: [...CONFLICT_SEARCHED_SOURCES],
   };
-  let savedMatter = currentMatterDirect;
+  let savedMatter = canAccessCurrentMatter ? currentMatterDirect : null;
   const hasSavedMatter = Boolean(savedMatter);
   let matterUpdated = false;
   let auditWritten = false;
   if (
     savedMatter &&
-    currentMatterBarrierCtx &&
-    canPersonAccessMatter(
-      savedMatter,
-      byId,
-      actingUser,
-      { allPeople: people, teams },
-      currentMatterBarrierCtx,
-    ) &&
+    canAccessCurrentMatter &&
     hasPersonPermission(actingUser, 'matter:edit', {
       allPeople: people,
       teams,
+      tokenRoles: effectiveTokenRoles,
+      tokenRolesActorId: byId,
+      config: { rbac: rbacConfig },
     }) &&
     savedMatter.conflictCheckRecord
   ) {
