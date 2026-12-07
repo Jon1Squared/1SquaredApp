@@ -33,6 +33,10 @@ import {
   listAuditEntriesForRecord,
   listFirmAuditEntriesPage,
 } from '@/server/informationBarrierServices';
+import {
+  updateEmployeeRolesAndSupports,
+  updatePersonPermissionOverrides,
+} from '@/server/services';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 
 function makeTenantCtx(
@@ -820,5 +824,307 @@ describe('Stage 1 exit review — Group H (barrier leaks & RBAC D5)', () => {
         hostingMode: 'multi_tenant',
       }),
     ).toThrow(/TENANCY_FORGERY_DETECTED/);
+  });
+
+  it('R992 (D5): pure admin with MFA cannot add or remove barrier roles or grant/revoke barrier permissions by override (refused & audited); MFA barrier manager succeeds; non-barrier role changes succeed; Tenant B isolated', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const partyRepo = new TenantPartyRepository();
+    const auditRepo = new TenantAuditRepository();
+
+    const baseEmp = structuredClone(seed.people.find((p) => p.id === 'P-000004')!) as Person;
+    const pureAdmin: Person = {
+      ...baseEmp,
+      id: 'P-ADMIN-R992',
+      firstName: 'Pure',
+      surname: 'AdminR992',
+      roles: ['admin'],
+      appRole: 'admin',
+      employeeRoleId: 'employee_role.system_administrator',
+      permissionOverrides: undefined,
+    };
+    const mfaBarrierManager: Person = {
+      ...baseEmp,
+      id: 'P-BARRIER-MGR-R992',
+      firstName: 'Chief',
+      surname: 'BarrierMgrR992',
+      roles: ['managing_partner', 'admin'],
+      appRole: 'admin',
+      employeeRoleId: 'employee_role.partner',
+      permissionOverrides: undefined,
+    };
+    const colleague: Person = {
+      ...baseEmp,
+      id: 'P-COLLEAGUE-R992',
+      firstName: 'Ordinary',
+      surname: 'FeeEarnerR992',
+      roles: ['fee_earner'],
+      appRole: 'fee_earner',
+      employeeRoleId: 'employee_role.fee_earner',
+      permissionOverrides: undefined,
+    };
+    const existingBarrierHolder: Person = {
+      ...baseEmp,
+      id: 'P-RISK-HOLDER-R992',
+      firstName: 'Existing',
+      surname: 'RiskHolderR992',
+      roles: ['risk_compliance', 'fee_earner'],
+      appRole: 'fee_earner',
+      employeeRoleId: 'employee_role.risk_and_compliance',
+      permissionOverrides: undefined,
+    };
+    const bravoOnlyPerson: Person = {
+      ...baseEmp,
+      id: 'P-BRAVO-ONLY-R992',
+      firstName: 'Bravo',
+      surname: 'IsolatedR992',
+      roles: ['risk_compliance'],
+      appRole: 'fee_earner',
+      employeeRoleId: 'employee_role.risk_and_compliance',
+      permissionOverrides: undefined,
+    };
+
+    await Promise.all([
+      partyRepo.putPerson(ctxAlpha, pureAdmin),
+      partyRepo.putPerson(ctxAlpha, mfaBarrierManager),
+      partyRepo.putPerson(ctxAlpha, colleague),
+      partyRepo.putPerson(ctxAlpha, existingBarrierHolder),
+      partyRepo.putPerson(ctxBravo, bravoOnlyPerson),
+    ]);
+
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    setSessionForActor({
+      personId: pureAdmin.id,
+      tenantId: tenantAlpha,
+      roles: ['admin'],
+      mfaVerified: true,
+    });
+
+    // 1a. Pure admin with MFA tries to add risk_compliance to colleague -> FORBIDDEN + content-free audit
+    const beforeColleagueAudits = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'person',
+      colleague.id,
+      { limit: 50 },
+    );
+    const addBarrierRoleAttempt = await updateEmployeeRolesAndSupports(
+      colleague.id,
+      { roles: ['fee_earner', 'risk_compliance'] },
+      pureAdmin.id,
+      { mfaVerified: true },
+    );
+    expect(addBarrierRoleAttempt.ok).toBe(false);
+    expect(addBarrierRoleAttempt.code).toBe('FORBIDDEN');
+    expect((await partyRepo.getPersonById<Person>(ctxAlpha, colleague.id))?.roles).toEqual([
+      'fee_earner',
+    ]);
+    const afterColleagueAudits = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'person',
+      colleague.id,
+      { limit: 50 },
+    );
+    expect(afterColleagueAudits.length).toBe(beforeColleagueAudits.length + 1);
+    expect(afterColleagueAudits[0]!.action).toBe('rbac-barrier-change-denied');
+    expect(afterColleagueAudits[0]!.oldValue).toBeNull();
+    expect(afterColleagueAudits[0]!.newValue).toBeNull();
+    expect(JSON.stringify(afterColleagueAudits[0]!)).not.toContain('risk_compliance');
+
+    // 1b. Pure admin with MFA tries to remove risk_compliance from existing holder -> FORBIDDEN + audited
+    const beforeHolderAudits = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'person',
+      existingBarrierHolder.id,
+      { limit: 50 },
+    );
+    const removeBarrierRoleAttempt = await updateEmployeeRolesAndSupports(
+      existingBarrierHolder.id,
+      { roles: ['fee_earner'] },
+      pureAdmin.id,
+      { mfaVerified: true },
+    );
+    expect(removeBarrierRoleAttempt.ok).toBe(false);
+    expect(removeBarrierRoleAttempt.code).toBe('FORBIDDEN');
+    expect(
+      (await partyRepo.getPersonById<Person>(ctxAlpha, existingBarrierHolder.id))?.roles,
+    ).toEqual(['risk_compliance', 'fee_earner']);
+    const afterRemoveRoleAudits = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'person',
+      existingBarrierHolder.id,
+      { limit: 50 },
+    );
+    expect(afterRemoveRoleAudits.length).toBe(beforeHolderAudits.length + 1);
+    expect(afterRemoveRoleAudits[0]!.action).toBe('rbac-barrier-change-denied');
+    expect(afterRemoveRoleAudits[0]!.oldValue).toBeNull();
+    expect(afterRemoveRoleAudits[0]!.newValue).toBeNull();
+
+    // 1c. Pure admin with MFA tries to revoke barrier:manage by override -> FORBIDDEN + audited
+    const revokeBarrierPermAttempt = await updatePersonPermissionOverrides(
+      existingBarrierHolder.id,
+      { grant: [], revoke: ['barrier:manage'], reason: 'Secret revoke reason R992' },
+      pureAdmin.id,
+      { mfaVerified: true },
+    );
+    expect(revokeBarrierPermAttempt.ok).toBe(false);
+    expect(revokeBarrierPermAttempt.code).toBe('FORBIDDEN');
+    expect(
+      (await partyRepo.getPersonById<Person>(ctxAlpha, existingBarrierHolder.id))
+        ?.permissionOverrides ?? null,
+    ).toBeNull();
+    const afterRevokeAudits = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'person',
+      existingBarrierHolder.id,
+      { limit: 50 },
+    );
+    expect(afterRevokeAudits.length).toBe(afterRemoveRoleAudits.length + 1);
+    expect(afterRevokeAudits[0]!.action).toBe('rbac-barrier-change-denied');
+    expect(afterRevokeAudits[0]!.oldValue).toBeNull();
+    expect(afterRevokeAudits[0]!.newValue).toBeNull();
+    expect(JSON.stringify(afterRevokeAudits[0]!)).not.toContain('Secret revoke reason R992');
+    expect(JSON.stringify(afterRevokeAudits[0]!)).not.toContain('revoke');
+
+    // 1c-bis. Pure admin with MFA tries to grant barrier:view by override -> FORBIDDEN + audited
+    const grantBarrierViewAttempt = await updatePersonPermissionOverrides(
+      colleague.id,
+      { grant: ['barrier:view'], revoke: [], reason: 'Secret grant reason R992' },
+      pureAdmin.id,
+      { mfaVerified: true },
+    );
+    expect(grantBarrierViewAttempt.ok).toBe(false);
+    expect(grantBarrierViewAttempt.code).toBe('FORBIDDEN');
+    const afterGrantAudits = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'person',
+      colleague.id,
+      { limit: 50 },
+    );
+    expect(afterGrantAudits[0]!.action).toBe('rbac-barrier-change-denied');
+    expect(afterGrantAudits[0]!.oldValue).toBeNull();
+    expect(afterGrantAudits[0]!.newValue).toBeNull();
+    expect(JSON.stringify(afterGrantAudits[0]!)).not.toContain('Secret grant reason R992');
+    expect(JSON.stringify(afterGrantAudits[0]!)).not.toContain('barrier:view');
+
+    // 1d. Pure admin with MFA CAN make a non-barrier role change
+    const nonBarrierRoleRes = await updateEmployeeRolesAndSupports(
+      colleague.id,
+      { roles: ['fee_earner', 'supervisor'] },
+      pureAdmin.id,
+      { mfaVerified: true },
+    );
+    expect(nonBarrierRoleRes.ok).toBe(true);
+    expect((await partyRepo.getPersonById<Person>(ctxAlpha, colleague.id))?.roles).toEqual([
+      'fee_earner',
+      'supervisor',
+    ]);
+
+    // 2. MFA barrier manager succeeds on adding risk_compliance, removing it, and revoking barrier:manage
+    setSessionForActor({
+      personId: mfaBarrierManager.id,
+      tenantId: tenantAlpha,
+      roles: ['managing_partner', 'admin'],
+      mfaVerified: true,
+    });
+    const mgrAddRes = await updateEmployeeRolesAndSupports(
+      colleague.id,
+      { roles: ['fee_earner', 'supervisor', 'risk_compliance'] },
+      mfaBarrierManager.id,
+      { mfaVerified: true },
+    );
+    expect(mgrAddRes.ok).toBe(true);
+    expect((await partyRepo.getPersonById<Person>(ctxAlpha, colleague.id))?.roles).toContain(
+      'risk_compliance',
+    );
+
+    const mgrRemoveRes = await updateEmployeeRolesAndSupports(
+      existingBarrierHolder.id,
+      { roles: ['fee_earner'] },
+      mfaBarrierManager.id,
+      { mfaVerified: true },
+    );
+    expect(mgrRemoveRes.ok).toBe(true);
+    expect(
+      (await partyRepo.getPersonById<Person>(ctxAlpha, existingBarrierHolder.id))?.roles,
+    ).toEqual(['fee_earner']);
+
+    const mgrRevokeRes = await updatePersonPermissionOverrides(
+      colleague.id,
+      { grant: [], revoke: ['barrier:manage'], reason: 'Segregation of duties' },
+      mfaBarrierManager.id,
+      { mfaVerified: true },
+    );
+    expect(mgrRevokeRes.ok).toBe(true);
+    expect(
+      (await partyRepo.getPersonById<Person>(ctxAlpha, colleague.id))?.permissionOverrides
+        ?.revoke,
+    ).toContain('barrier:manage');
+
+    // 3. Tenant B isolation + tampered Bravo person ID + forged tenant claim
+    const tamperedPersonAttempt = await updateEmployeeRolesAndSupports(
+      bravoOnlyPerson.id,
+      { roles: ['fee_earner'] },
+      mfaBarrierManager.id,
+      { mfaVerified: true },
+    );
+    expect(tamperedPersonAttempt.ok).toBe(false);
+    expect(
+      (await partyRepo.getPersonById<Person>(ctxBravo, bravoOnlyPerson.id))?.roles,
+    ).toEqual(['risk_compliance']);
+
+    setSessionForActor({
+      personId: mfaBarrierManager.id,
+      tenantId: tenantBravo,
+      roles: ['managing_partner', 'admin'],
+      mfaVerified: true,
+    });
+    await expect(
+      updatePersonPermissionOverrides(
+        colleague.id,
+        { grant: [], revoke: [] },
+        mfaBarrierManager.id,
+        { mfaVerified: true },
+      ),
+    ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
   });
 });

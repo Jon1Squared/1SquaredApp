@@ -54,10 +54,7 @@ function canonicalBarrierPermissionFingerprint(
     .filter((rk) => rolesWithPerm.has(rk))
     .sort();
 
-  const authorityMode =
-    appRoleMappings.length > 0 || groupMappings.length > 0
-      ? (config.identityMapping?.authorityMode ?? 'hybrid')
-      : '';
+  const authorityMode = config.identityMapping?.authorityMode ?? 'hybrid';
 
   return JSON.stringify({
     roles: Array.from(rolesWithPerm).sort(),
@@ -72,7 +69,7 @@ function canonicalBarrierPermissionFingerprint(
 
 /**
  * Returns true if any effective grant or Entra mapping path for `barrier:view` or
- * `barrier:manage` differs between `before` and `after` (`R973`, D5).
+ * `barrier:manage` differs between `before` and `after` (`R973`, `R993`, D5).
  */
 export function haveBarrierPermissionHoldersChanged(
   before: RbacConfiguration,
@@ -82,5 +79,68 @@ export function haveBarrierPermissionHoldersChanged(
     (perm) =>
       canonicalBarrierPermissionFingerprint(before, perm) !==
       canonicalBarrierPermissionFingerprint(after, perm),
+  );
+}
+
+/**
+ * Returns true if `roleKey`'s resolved definition in `rbacConfig.roles` carries
+ * either `barrier:view` or `barrier:manage` (`R992`, D5). Compares stable role keys
+ * and resolved permissions only, never display labels.
+ */
+export function doesRoleCarryBarrierPermission(
+  roleKey: string,
+  rbacConfig: RbacConfiguration,
+): boolean {
+  const roleDef = rbacConfig.roles?.[roleKey];
+  if (!roleDef?.permissions?.length) {
+    return false;
+  }
+  return BARRIER_PROTECTED_PERMISSIONS.some((perm) =>
+    roleDef.permissions.includes(perm),
+  );
+}
+
+/**
+ * Returns true if any role added or removed between `previousRoles` and `nextRoles`
+ * carries `barrier:view` or `barrier:manage` (`R992`, D5).
+ */
+export function doesRoleChangeAffectBarrierPermissions(params: {
+  readonly previousRoles: readonly string[];
+  readonly nextRoles: readonly string[];
+  readonly rbacConfig: RbacConfiguration;
+}): boolean {
+  const prev = new Set(params.previousRoles);
+  const next = new Set(params.nextRoles);
+  for (const rk of next) {
+    if (!prev.has(rk) && doesRoleCarryBarrierPermission(rk, params.rbacConfig)) {
+      return true;
+    }
+  }
+  for (const rk of prev) {
+    if (!next.has(rk) && doesRoleCarryBarrierPermission(rk, params.rbacConfig)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if any change to `grant` or `revoke` overrides adds or removes
+ * `barrier:view` or `barrier:manage` (`R992`, D5).
+ */
+export function doesOverrideChangeAffectBarrierPermissions(params: {
+  readonly previousGrant: readonly PermissionKey[];
+  readonly previousRevoke: readonly PermissionKey[];
+  readonly nextGrant: readonly PermissionKey[];
+  readonly nextRevoke: readonly PermissionKey[];
+}): boolean {
+  const prevGrant = new Set(params.previousGrant);
+  const nextGrant = new Set(params.nextGrant);
+  const prevRevoke = new Set(params.previousRevoke);
+  const nextRevoke = new Set(params.nextRevoke);
+  return BARRIER_PROTECTED_PERMISSIONS.some(
+    (perm) =>
+      prevGrant.has(perm) !== nextGrant.has(perm) ||
+      prevRevoke.has(perm) !== nextRevoke.has(perm),
   );
 }

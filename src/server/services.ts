@@ -500,6 +500,8 @@ import {
   validateRegistersConfig,
   validateRegisterTransitionExecution,
   validateWorkTypesConfig,
+  doesOverrideChangeAffectBarrierPermissions,
+  doesRoleChangeAffectBarrierPermissions,
   haveBarrierPermissionHoldersChanged,
   verifyEvidenceArtifacts,
   createZeroGlobalSearchCounts,
@@ -19106,6 +19108,52 @@ export async function updateEmployeeRolesAndSupports(
       validateUserOverrideOrRoleMutation({
         actorPermissions: actorPerms,
         targetPersonId: person.id,
+        rbacConfig,
+      });
+    } catch (err) {
+      const code = err instanceof AuthorisationError ? err.code : undefined;
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        code,
+        error: code ? `${code}: ${message}` : message,
+      };
+    }
+
+    if (
+      doesRoleChangeAffectBarrierPermissions({
+        previousRoles: Array.from(prevRoles),
+        nextRoles,
+        rbacConfig,
+      }) &&
+      !(actorPerms.permissions.has('barrier:manage') && options.mfaVerified === true)
+    ) {
+      await appendTenantAuditEntries(ctx, [
+        {
+          recordType: 'person',
+          recordId: person.id,
+          action: 'rbac-barrier-change-denied',
+          field: 'Roles & supported fee earners',
+          oldValue: null,
+          newValue: null,
+          reason:
+            'Refused barrier-permission role change without barrier:manage and verified MFA.',
+          byId,
+          at: new Date().toISOString(),
+        },
+      ]);
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        error:
+          'FORBIDDEN: Only a user holding barrier:manage with verified MFA can assign or remove roles carrying barrier:view or barrier:manage.',
+      };
+    }
+
+    try {
+      validateUserOverrideOrRoleMutation({
+        actorPermissions: actorPerms,
+        targetPersonId: person.id,
         addedRoleKeys,
         rbacConfig,
       });
@@ -19337,6 +19385,8 @@ export async function updatePersonPermissionOverrides(
     const cleanRevoke = Array.from(
       new Set((input.revoke ?? []).filter(isRegisteredPermissionKey)),
     );
+    const effectiveNextGrant = cleanGrant.filter(isUserAssignablePermissionKey);
+    const effectiveNextRevoke = cleanRevoke.filter((p) => !cleanGrant.includes(p));
     const prevGrant = new Set<PermissionKey>(
       target.permissionOverrides?.grant ?? [],
     );
@@ -19346,6 +19396,53 @@ export async function updatePersonPermissionOverrides(
         ...cleanGrant.filter(isJobOnlyPermissionKey),
       ]),
     );
+
+    try {
+      validateUserOverrideOrRoleMutation({
+        actorPermissions: actorPerms,
+        targetPersonId: target.id,
+        rbacConfig,
+      });
+    } catch (err) {
+      const code = err instanceof AuthorisationError ? err.code : undefined;
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        code,
+        error: code ? `${code}: ${message}` : message,
+      };
+    }
+
+    if (
+      doesOverrideChangeAffectBarrierPermissions({
+        previousGrant: target.permissionOverrides?.grant ?? [],
+        previousRevoke: target.permissionOverrides?.revoke ?? [],
+        nextGrant: effectiveNextGrant,
+        nextRevoke: effectiveNextRevoke,
+      }) &&
+      !(actorPerms.permissions.has('barrier:manage') && options.mfaVerified === true)
+    ) {
+      await appendTenantAuditEntries(ctx, [
+        {
+          recordType: 'person',
+          recordId: target.id,
+          action: 'rbac-barrier-change-denied',
+          field: 'Permission overrides & Entra ID binding',
+          oldValue: null,
+          newValue: null,
+          reason:
+            'Refused barrier-permission override change without barrier:manage and verified MFA.',
+          byId,
+          at: new Date().toISOString(),
+        },
+      ]);
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        error:
+          'FORBIDDEN: Only a user holding barrier:manage with verified MFA can grant or revoke barrier:view or barrier:manage.',
+      };
+    }
 
     try {
       validateUserOverrideOrRoleMutation({

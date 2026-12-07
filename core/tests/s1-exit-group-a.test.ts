@@ -1067,6 +1067,28 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
           },
         },
       },
+      {
+        label: 'R993: authorityMode switch to token_only even with empty barrier role mappings',
+        secretMarker: 'token_only',
+        patch: {
+          identityMapping: {
+            ...baseRbac.identityMapping,
+            authorityMode: 'token_only',
+            entraAppRoleToRoleKey: {},
+            entraGroupToRoleKey: {},
+          },
+        },
+      },
+      {
+        label: 'R993: authorityMode switch to store_only',
+        secretMarker: 'store_only',
+        patch: {
+          identityMapping: {
+            ...baseRbac.identityMapping,
+            authorityMode: 'store_only',
+          },
+        },
+      },
     ];
 
     for (const v of vectors) {
