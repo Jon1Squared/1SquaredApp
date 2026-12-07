@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
   createDirectMigrationClient,
+  emitTenantTelemetryEvent,
   emitTenantTelemetryException,
   getGlobalTenantPostgresPoolManager,
   PlatformTelemetryRecorder,
@@ -11,6 +12,11 @@ import {
   TenantPmsRepository,
   type TenantContext,
 } from '@platform/core';
+import {
+  emitTenancyTelemetryEvent,
+  registerTenancyTelemetryEmitter,
+  registerTenancyTelemetrySanitizer,
+} from '../src/tenancy/telemetryBridge';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 
 function makeTenantCtx(tenantId: string, correlationId: string): TenantContext {
@@ -207,4 +213,86 @@ describe('Stage 1 exit review — Group F (R965 telemetry free-text removal & R9
       await bravoDirect.end();
     }
   }, 45_000);
+
+  it('R1003 & R1004: telemetry drops non-matching free-text error.code values and fallback telemetryBridge serialises Error without message text', () => {
+    const recorder = new PlatformTelemetryRecorder();
+
+    // R1004: free-text or malformed error.code values are dropped while uppercase CODE matching ^[A-Z][A-Z0-9_]{2,63}$ is preserved
+    const freeTextCodeErr = Object.assign(new Error('Plain failure text for Jane Smith'), {
+      code: 'Matter ABC/123 for Jane Smith',
+    });
+    const lowercaseCodeErr = Object.assign(new Error('Another message'), {
+      code: 'not_uppercase_code',
+    });
+    const validCodeErr = Object.assign(new Error('Confidential text'), {
+      code: 'SAFE_TELEMETRY_CODE_1004',
+    });
+
+    const entryBad1 = emitTenantTelemetryException({
+      eventName: 'matter.save_failed',
+      tenantId: 'tenant-alpha',
+      correlationId: 'corr-r1004-1',
+      error: freeTextCodeErr,
+      properties: {
+        nestedFreeCode: freeTextCodeErr,
+        nestedLowerCode: lowercaseCodeErr,
+        nestedValid: validCodeErr,
+      },
+      recorder,
+    });
+
+    expect(entryBad1.errorName).toBe('Error');
+    expect(entryBad1.errorCode).toBeUndefined();
+    expect(entryBad1.properties).toEqual({
+      nestedFreeCode: { errorName: 'Error' },
+      nestedLowerCode: { errorName: 'Error' },
+      nestedValid: { errorName: 'Error', code: 'SAFE_TELEMETRY_CODE_1004' },
+    });
+    const json1004 = JSON.stringify(entryBad1);
+    expect(json1004).not.toContain('Jane Smith');
+    expect(json1004).not.toContain('ABC/123');
+    expect(json1004).not.toContain('not_uppercase_code');
+
+    // R1003: unregistered fallback bridge emits only errorName + validated code and never writes message text
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    registerTenancyTelemetryEmitter(undefined);
+    registerTenancyTelemetrySanitizer(undefined);
+    try {
+      const secretErr = Object.assign(new Error('Matter ABC/123 for Jane Smith'), {
+        code: 'Client Jane Smith secret code',
+      });
+      const safeFallbackErr = Object.assign(new TypeError('Hidden message detail'), {
+        code: 'FALLBACK_SAFE_1003',
+      });
+      emitTenancyTelemetryEvent({
+        eventName: 'tenancy.fallback.test',
+        tenantId: 'tenant-bravo',
+        correlationId: 'corr-r1003-fallback',
+        severity: 'error',
+        properties: {
+          err: secretErr,
+          safeErr: safeFallbackErr,
+        },
+      });
+    } finally {
+      registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
+      registerTenancyTelemetrySanitizer(sanitizeTelemetryProperties);
+    }
+
+    const fallbackLogs = errorSpy.mock.calls
+      .map((c) => String(c[0] ?? ''))
+      .filter((line) => line.includes('tenancy.fallback.test'));
+    expect(fallbackLogs).toHaveLength(1);
+    const parsedFallback = JSON.parse(fallbackLogs[0]!) as {
+      properties?: Record<string, unknown>;
+    };
+    expect(parsedFallback.properties).toEqual({
+      err: { errorName: 'Error' },
+      safeErr: { errorName: 'TypeError', code: 'FALLBACK_SAFE_1003' },
+    });
+    expect(fallbackLogs[0]).not.toContain('Matter ABC/123');
+    expect(fallbackLogs[0]).not.toContain('Jane Smith');
+    expect(fallbackLogs[0]).not.toContain('Hidden message detail');
+    expect(fallbackLogs[0]).not.toContain('"message"');
+  });
 });

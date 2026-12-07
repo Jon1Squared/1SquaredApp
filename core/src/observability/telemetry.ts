@@ -142,18 +142,20 @@ export function sanitizeTelemetryString(value: string): string {
     .replace(EMAIL_IN_TEXT_REGEX, '[REDACTED_EMAIL]');
 }
 
+export const TELEMETRY_SAFE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/;
+
 function extractSafeTelemetryErrorCode(error: unknown): string | undefined {
   const explicitCode =
     typeof (error as { code?: unknown })?.code === 'string'
       ? (error as { code: string }).code.trim()
       : '';
-  if (explicitCode) {
-    return sanitizeTelemetryString(explicitCode);
+  if (explicitCode && TELEMETRY_SAFE_ERROR_CODE_PATTERN.test(explicitCode)) {
+    return explicitCode;
   }
   if (error instanceof Error && typeof error.message === 'string') {
     const prefixMatch = /^\s*([A-Z][A-Z0-9_]{2,63})\s*:/.exec(error.message);
-    if (prefixMatch?.[1]) {
-      return sanitizeTelemetryString(prefixMatch[1]);
+    if (prefixMatch?.[1] && TELEMETRY_SAFE_ERROR_CODE_PATTERN.test(prefixMatch[1])) {
+      return prefixMatch[1];
     }
   }
   return undefined;
@@ -221,7 +223,6 @@ export interface RecordedTelemetryEntry {
   readonly timestamp: string;
   readonly properties: Readonly<Record<string, unknown>>;
   readonly errorName?: string;
-  readonly errorMessage?: string;
   readonly errorCode?: string;
 }
 
