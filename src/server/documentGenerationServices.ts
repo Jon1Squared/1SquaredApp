@@ -166,7 +166,7 @@ declare global {
 }
 
 function isTestEnv(): boolean {
-  return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  return process.env.NODE_ENV === 'test';
 }
 
 function isLiveBlobEnvironment(environment?: string): boolean {

@@ -6,6 +6,9 @@ import {
   TenantPartyRepository,
   type TenantContext,
 } from '@platform/core';
+import { createDocumentStorageProvider } from '../src/tenancy/blobStorage';
+import { isNestedTxDiagnosticsEnabled } from '../src/tenancy/diagnostics';
+import { setGlobalTenantPostgresPoolManagerForTesting } from '../src/tenancy/postgresPoolManager';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
@@ -15,7 +18,10 @@ import {
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
-import { resolveTenantContextForStoreUser } from '@/server/documentGenerationServices';
+import {
+  resolveTenantBlobSigningKey,
+  resolveTenantContextForStoreUser,
+} from '@/server/documentGenerationServices';
 import { buildTenantContextForUser } from '@/server/documentStoreServices';
 import {
   getTestEntraSessionOverride,
@@ -206,5 +212,25 @@ describe('Stage 1 exit review — Group D (tenancy, runtime safety & transaction
       buildTenantContextForUser('system:cron-worker', undefined, cfgAlpha as never),
     ).rejects.toThrow(/was not found/);
     expect(listPeopleSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('R963: VITEST alone with NODE_ENV=production never enables dev signing keys, pool override, or diagnostics', () => {
+    vi.stubEnv('VITEST', '1');
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('PLATFORM_ENVIRONMENT', 'dev');
+    vi.stubEnv('PLATFORM_BLOB_SIGNING_KEY', '');
+    vi.stubEnv('PLATFORM_DIAG_NESTED_TX', '1');
+
+    expect(() =>
+      createDocumentStorageProvider('local-fs', { environment: 'dev' } as never),
+    ).toThrow(/STORAGE_CONFIG_ERROR/);
+
+    expect(() => resolveTenantBlobSigningKey('not-a-law-firm', 'dev')).toThrow(
+      /STORAGE_CONFIG_ERROR/,
+    );
+
+    expect(() => setGlobalTenantPostgresPoolManagerForTesting(null)).toThrow(/SECURITY_ERROR/);
+
+    expect(isNestedTxDiagnosticsEnabled()).toBe(false);
   });
 });

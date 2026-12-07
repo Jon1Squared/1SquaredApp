@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_REQUIRED_SCHEMA_VERSION,
   createDirectMigrationClient,
@@ -2655,13 +2655,10 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
 
     try {
       const seenHooks: string[] = [];
-      const firstRun = await execManual(ctxAlpha, {
-        triggerSource: 'manual',
-        triggeredById: 'system:quote-expiry-worker-1',
-        defaultRunHourLocal: 0,
-        tenantConfig: alphaCfg,
-        statementTimeoutMs: 3000,
-        onBeforeExpireQuote: async (quoteId: string) => {
+      const origExpire = tenancyMod.TenantIntakeQuoteRepository.prototype.expireQuoteIfOverdue;
+      const expireSpy = vi
+        .spyOn(tenancyMod.TenantIntakeQuoteRepository.prototype, 'expireQuoteIfOverdue')
+        .mockImplementation(async function (this, ctxArg, quoteId, optsArg) {
           seenHooks.push(quoteId);
           if (quoteId === 'QUO-R675-A-ACCEPT') {
             const existing = await independentIntakeRepo.getQuoteById<Record<string, unknown>>(
@@ -2709,8 +2706,21 @@ describe('S1-02a B15: SQL-scoped repositories, Draft privacy, candidate parity, 
               updatedAt: '2026-11-23T10:00:00Z',
             } as never);
           }
-        },
-      });
+          return origExpire.call(this, ctxArg, quoteId, optsArg);
+        });
+
+      let firstRun: Awaited<ReturnType<typeof execManual>>;
+      try {
+        firstRun = await execManual(ctxAlpha, {
+          triggerSource: 'manual',
+          triggeredById: 'system:quote-expiry-worker-1',
+          defaultRunHourLocal: 0,
+          tenantConfig: alphaCfg,
+          statementTimeoutMs: 3000,
+        });
+      } finally {
+        expireSpy.mockRestore();
+      }
 
       expect(seenHooks).toContain('QUO-R675-A-ACCEPT');
       expect(seenHooks).toContain('QUO-R675-A-EXTEND');

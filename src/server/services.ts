@@ -34898,8 +34898,6 @@ export async function executeQuoteExpiryForTenant(
     statementTimeoutMs?: number;
     signal?: AbortSignal;
     tenantConfig?: TenantConfiguration;
-    /** Test-only hook invoked right before expiring each candidate quote (`R675`). */
-    onBeforeExpireQuote?: (quoteId: string) => Promise<void>;
   },
 ): Promise<ControlledJobRunOutcome<{ summary: QuoteExpiryJobSummary }>> {
   const tenantConfig = resolveVerifiedTenantConfiguration(ctx, options.tenantConfig);
@@ -34929,12 +34927,6 @@ export async function executeQuoteExpiryForTenant(
       let expiredCount = 0;
 
       for (const quote of candidates) {
-        if (
-          options.onBeforeExpireQuote &&
-          (process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST))
-        ) {
-          await options.onBeforeExpireQuote(quote.id);
-        }
         const expireResult = await intakeRepo.expireQuoteIfOverdue<Quote>(
           ctx,
           quote.id,

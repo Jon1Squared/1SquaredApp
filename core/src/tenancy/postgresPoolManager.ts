@@ -722,7 +722,7 @@ export function invalidateGlobalTenantSchemaReadiness(
 export function setGlobalTenantPostgresPoolManagerForTesting(
   poolManager: TenantPostgresPoolManager | null | undefined,
 ): TenantPostgresPoolManager | undefined {
-  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+  if (process.env.NODE_ENV !== 'test') {
     throw new Error(
       'SECURITY_ERROR: setGlobalTenantPostgresPoolManagerForTesting is only permitted in test mode.',
     );
