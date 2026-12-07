@@ -234,6 +234,8 @@ import {
   isEnquiryRouted,
   isReadyForRetentionAnonymisation,
   mergePeopleWithEnquiries,
+  resolveInitialRoutedEnquiryStatus,
+  resolveValidatedEnquiryReceivedAt,
   runEnquiryConflictSearch,
   validateEnquiryInput,
 } from '@/domain/enquiries';
@@ -15428,6 +15430,10 @@ export async function saveEnquiryRecord(
     store.values,
   );
 
+  const receivedAtRes = resolveValidatedEnquiryReceivedAt({
+    existing, inputReceivedAt: input.receivedAt, nowIso: now, retentionMonths: store.enquirySettings.retentionMonths,
+  });
+  if (receivedAtRes.error && asDraft) return { errors: { receivedAt: receivedAtRes.error } };
   if (!asDraft) {
     const isLegacyUnconfirmedRoutedEnquiry = Boolean(
       existing &&
@@ -15441,6 +15447,7 @@ export async function saveEnquiryRecord(
     const errors: Record<string, string> = {
       ...cfValidation.errors,
       ...validateEnquiryInput(mergedInput),
+      ...(receivedAtRes.error ? { receivedAt: receivedAtRes.error } : {}),
     };
     if (isLegacyUnconfirmedRoutedEnquiry) {
       delete errors.privacyNoticeGiven;
@@ -15531,7 +15538,7 @@ export async function saveEnquiryRecord(
 
   return intakeRepo.withTenantTransaction(enqCtx, async () => {
   const id = existing?.id ?? (await intakeRepo.allocateNextEnquiryId(enqCtx));
-  const receivedAt = input.receivedAt || existing?.receivedAt || now;
+  const receivedAt = receivedAtRes.receivedAt;
 
   if (asDraft) {
     const draftEnquiry: Enquiry = {
@@ -15574,7 +15581,7 @@ export async function saveEnquiryRecord(
       referredToOrganisationId: existing?.referredToOrganisationId ?? null,
       referredToName: existing?.referredToName,
       convertedMatterId: existing?.convertedMatterId ?? null,
-      contactLog: input.contactLog ?? existing?.contactLog ?? [],
+      contactLog: existing?.contactLog ?? [],
       customFields: cfValidation.values,
       anonymisedAt: existing?.anonymisedAt ?? null,
       createdById: existing?.createdById ?? opts.byId,
@@ -15679,9 +15686,7 @@ export async function saveEnquiryRecord(
     : existing?.assignedToId ?? null;
   const defaultStatus: EnquiryStatus = assignedToId ? 'Assigned' : 'New';
   const nextStatus: EnquiryStatus = isInitialRoute
-    ? input.status && input.status !== 'Draft'
-      ? input.status
-      : defaultStatus
+    ? resolveInitialRoutedEnquiryStatus(input.status, defaultStatus)
     : existing.status;
 
   const enquiry: Enquiry = {
@@ -15731,11 +15736,8 @@ export async function saveEnquiryRecord(
         : existing?.referredToOrganisationId ?? null,
     referredToName:
       input.referredToName !== undefined ? input.referredToName : existing?.referredToName,
-    convertedMatterId:
-      input.convertedMatterId !== undefined
-        ? input.convertedMatterId
-        : existing?.convertedMatterId ?? null,
-    contactLog: input.contactLog ?? existing?.contactLog ?? [],
+    convertedMatterId: existing?.convertedMatterId ?? null,
+    contactLog: existing?.contactLog ?? [],
     customFields: cfValidation.values,
     anonymisedAt: existing?.anonymisedAt ?? null,
     createdById: existing?.createdById ?? opts.byId,

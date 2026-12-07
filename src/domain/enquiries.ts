@@ -3671,3 +3671,45 @@ export function computeEnquiryDashboardMetrics(
   };
 }
 
+export function resolveInitialRoutedEnquiryStatus(
+  requestedStatus: EnquiryStatus | undefined,
+  defaultStatus: 'New' | 'Assigned',
+): 'New' | 'Assigned' {
+  if (requestedStatus === 'New' || requestedStatus === 'Assigned') {
+    return requestedStatus;
+  }
+  return defaultStatus;
+}
+
+export function resolveValidatedEnquiryReceivedAt(params: {
+  readonly existing: Pick<Enquiry, 'status' | 'receivedAt'> | null | undefined;
+  readonly inputReceivedAt: string | undefined;
+  readonly nowIso: string;
+  readonly retentionMonths: number;
+}): { readonly receivedAt: string; readonly error?: string } {
+  const { existing, inputReceivedAt, nowIso, retentionMonths } = params;
+  if (existing && existing.status !== 'Draft') {
+    return { receivedAt: existing.receivedAt };
+  }
+  const clean = typeof inputReceivedAt === 'string' ? inputReceivedAt.trim() : '';
+  if (!clean) {
+    return { receivedAt: existing?.receivedAt || nowIso };
+  }
+  const parsedMs = Date.parse(clean);
+  const nowMs = Date.parse(nowIso);
+  if (Number.isNaN(parsedMs)) {
+    return { receivedAt: existing?.receivedAt || nowIso, error: 'Received date and time must be a valid date.' };
+  }
+  if (parsedMs > nowMs) {
+    return { receivedAt: existing?.receivedAt || nowIso, error: 'Received date and time cannot be in the future.' };
+  }
+  const cutoff = addMonths(new Date(nowMs), -Math.max(1, retentionMonths));
+  if (isBefore(new Date(parsedMs), cutoff)) {
+    return {
+      receivedAt: existing?.receivedAt || nowIso,
+      error: 'Received date and time cannot be earlier than the enquiry retention period.',
+    };
+  }
+  return { receivedAt: new Date(parsedMs).toISOString() };
+}
+
