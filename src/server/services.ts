@@ -2974,7 +2974,7 @@ export async function savePersonRecord(
         });
       }
 
-      if (rawEmpInput?.payroll) {
+      if (rawEmpInput?.payroll !== undefined) {
         const oldPay = existing?.employment?.payroll;
         const newPay = nextEmployment?.payroll;
         if (JSON.stringify(oldPay ?? null) !== JSON.stringify(newPay ?? null)) {
@@ -2988,7 +2988,7 @@ export async function savePersonRecord(
               : null,
             newValue: newPay
               ? `NI: ${maskNationalInsuranceNumber(newPay.nationalInsuranceNumber || '')}, Bank: ${maskBankDetails(newPay.bankSortCode || '', newPay.bankAccountNumber || '').accountNumber}, Ref: ${newPay.externalPayrollReference || '—'}`
-              : null,
+              : 'Cleared',
             byId: opts.byId,
             at: now,
           });

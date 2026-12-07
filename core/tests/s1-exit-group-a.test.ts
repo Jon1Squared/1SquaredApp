@@ -19,17 +19,25 @@ import { loadAndValidateTenantConfig } from '../src/config-engine';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
 import { runMatterConflictSearchAction } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
-import type { Enquiry, Matter, Organisation, Person } from '@/domain/types';
+import type {
+  EmploymentRecord,
+  Enquiry,
+  Matter,
+  Organisation,
+  Person,
+} from '@/domain/types';
 import {
   getActiveTenantConfiguration,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { setTestEntraSessionOverride } from '@/server/entraAuth';
+import { setAuditAdapterFailureHookForTesting } from '@/server/testSupport/auditTestSupport';
 import {
   previewIntakeDuplicatesAndConflictsRecord,
   resolveDefaultServiceTenantContext,
   runMatterConflictSearchRecord,
+  savePersonRecord,
   updateTenantRbacConfig,
 } from '@/server/services';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
@@ -84,6 +92,7 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
   const originalConfig = getActiveTenantConfiguration();
 
   afterEach(async () => {
+    setAuditAdapterFailureHookForTesting(null);
     setTestEntraSessionOverride(null);
     setActiveTenantConfigForTesting(originalConfig as unknown as Record<string, unknown>);
     await getGlobalTenantPostgresPoolManager().closeAllPools();
@@ -1173,6 +1182,297 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
         { departmentGrants: { 'DEPT-HR': ['employee:view_core'] } },
         managingPartnerWithRbac.id,
         { mfaVerified: true },
+      ),
+    ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
+  });
+
+  it('R959: clearing employee payroll writes one update-payroll audit entry in the same transaction, refuses callers without employee:payroll, and isolates Tenant B', async () => {
+    const tenantAlpha = 'tenant-alpha';
+    const tenantBravo = 'tenant-bravo';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantAlpha, environment: 'test' },
+        { tenantId: tenantBravo, environment: 'test' },
+      ],
+    });
+    const ctxAlpha = makeTenantCtx(tenantAlpha, 'P-000001');
+    const ctxBravo = makeTenantCtx(tenantBravo, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha);
+    await runner.applyUp(ctxBravo);
+
+    const cfgAlpha = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+    const cfgBravo = loadAndValidateTenantConfig(
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { environment: 'test' },
+      'test',
+      'multi_tenant',
+    );
+
+    const seed = createSeedStore(new Date('2026-11-15T10:00:00.000Z'));
+    setActiveTenantConfigForTesting(cfgAlpha as unknown as Record<string, unknown>);
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxAlpha,
+      tenantConfig: cfgAlpha as never,
+      store: seed,
+      clearFirst: true,
+    });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxBravo,
+      tenantConfig: cfgBravo as never,
+      store: seed,
+      clearFirst: true,
+    });
+
+    const partyRepo = new TenantPartyRepository();
+    const hrRepo = new TenantHrAndRbacRepository();
+    const auditRepo = new TenantAuditRepository();
+
+    const adminActor = seed.people.find((p) => p.id === 'P-000004')!;
+    const hrManagerNoPayroll: Person = {
+      ...structuredClone(adminActor),
+      id: 'P-HR-NO-PAY-R959',
+      firstName: 'Hanna',
+      surname: 'NoPayrollR959',
+      roles: ['fee_earner'],
+      appRole: 'fee_earner',
+      permissionOverrides: {
+        grant: ['employee:view_core', 'employee:edit_core'],
+        revoke: ['employee:payroll'],
+      },
+    };
+    await partyRepo.putPerson(ctxAlpha, hrManagerNoPayroll);
+
+    const seedTarget = seed.people.find((p) => p.id === 'P-000002')!;
+    const payrollFixture: EmploymentRecord['payroll'] = {
+      externalPayrollReference: 'PAY-R959-01',
+      nationalInsuranceNumber: 'QQ123456C',
+      bankAccountName: 'Alice PayrollClearA',
+      bankSortCode: '20-00-00',
+      bankAccountNumber: '12345678',
+      starterDeclarationOrP45: 'A',
+      studentLoanPlan: 'None',
+      pensionAutoEnrolmentStatus: 'Enrolled',
+      pensionOptOutDate: null,
+    };
+    const targetAlpha: Person = {
+      ...structuredClone(seedTarget),
+      id: 'P-EMP-R959-A',
+      firstName: 'Alice',
+      surname: 'PayrollClearA',
+      employment: {
+        ...structuredClone(seedTarget.employment!),
+        personId: 'P-EMP-R959-A',
+        employeeNumber: 'EMP-R959-A',
+        feeEarner: seedTarget.employment!.feeEarner
+          ? { ...seedTarget.employment!.feeEarner, timekeeperCode: 'FER959A' }
+          : null,
+        payroll: payrollFixture,
+      },
+    };
+    const targetBravo: Person = {
+      ...structuredClone(seedTarget),
+      id: 'P-EMP-R959-B',
+      firstName: 'Boris',
+      surname: 'PayrollKeepB',
+      employment: {
+        ...structuredClone(seedTarget.employment!),
+        personId: 'P-EMP-R959-B',
+        employeeNumber: 'EMP-R959-B',
+        feeEarner: seedTarget.employment!.feeEarner
+          ? { ...seedTarget.employment!.feeEarner, timekeeperCode: 'FER959B' }
+          : null,
+        payroll: payrollFixture,
+      },
+    };
+    await partyRepo.putPerson(ctxAlpha, targetAlpha);
+    await partyRepo.putPerson(ctxBravo, targetBravo);
+
+    // 1. Caller WITHOUT employee:payroll sending payroll: null is refused
+    setSessionForActor({
+      personId: hrManagerNoPayroll.id,
+      tenantId: tenantAlpha,
+      roles: ['fee_earner'],
+      mfaVerified: true,
+    });
+    const deniedClear = await savePersonRecord(
+      {
+        firstName: targetAlpha.firstName,
+        surname: targetAlpha.surname,
+      },
+      {
+        id: targetAlpha.id,
+        byId: hrManagerNoPayroll.id,
+        employmentSubmitted: {
+          ...targetAlpha.employment!,
+          payroll: null,
+        },
+      },
+    );
+    expect(isActionDenied(deniedClear)).toBe(true);
+    if (isActionDenied(deniedClear)) {
+      expect(deniedClear.code).toBe('FORBIDDEN');
+    }
+    expect(await hrRepo.getPayrollRecordByPersonId(ctxAlpha, targetAlpha.id)).toMatchObject({
+      externalPayrollReference: 'PAY-R959-01',
+    });
+
+    // 2. Forced audit failure rolls back clearing payroll (same-transaction guarantee)
+    setSessionForActor({
+      personId: adminActor.id,
+      tenantId: tenantAlpha,
+      roles: ['admin', 'managing_partner'],
+      mfaVerified: true,
+    });
+    setAuditAdapterFailureHookForTesting(({ entries }) => {
+      if (entries.some((e) => e.action === 'update-payroll')) {
+        throw new Error('INJECTED_AUDIT_FAILURE_R959');
+      }
+    });
+    await expect(
+      savePersonRecord(
+        {
+          firstName: targetAlpha.firstName,
+          surname: targetAlpha.surname,
+        },
+        {
+          id: targetAlpha.id,
+          byId: adminActor.id,
+          mfaVerified: true,
+          employmentSubmitted: {
+            ...targetAlpha.employment!,
+            payroll: null,
+          },
+        },
+      ),
+    ).rejects.toThrow(/INJECTED_AUDIT_FAILURE_R959/);
+    setAuditAdapterFailureHookForTesting(null);
+    expect(await hrRepo.getPayrollRecordByPersonId(ctxAlpha, targetAlpha.id)).toMatchObject({
+      externalPayrollReference: 'PAY-R959-01',
+    });
+
+    // 3. Caller WITH employee:payroll clears payroll -> 1 update-payroll audit row with masked oldValue & 'Cleared'
+    const auditsBefore = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'employee_payroll',
+      targetAlpha.id,
+      { limit: 50 },
+    );
+    expect(auditsBefore).toHaveLength(0);
+
+    const clearedRes = await savePersonRecord(
+      {
+        firstName: targetAlpha.firstName,
+        surname: targetAlpha.surname,
+      },
+      {
+        id: targetAlpha.id,
+        byId: adminActor.id,
+        mfaVerified: true,
+        employmentSubmitted: {
+          ...targetAlpha.employment!,
+          payroll: null,
+        },
+      },
+    );
+    expect(isActionDenied(clearedRes)).toBe(false);
+    expect(clearedRes.errors).toBeUndefined();
+    expect(await hrRepo.getPayrollRecordByPersonId(ctxAlpha, targetAlpha.id)).toBeNull();
+    const reloadedAlpha = await partyRepo.getPersonById<Person>(ctxAlpha, targetAlpha.id);
+    expect(reloadedAlpha?.employment?.payroll ?? null).toBeNull();
+
+    const auditsAfter = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'employee_payroll',
+      targetAlpha.id,
+      { limit: 50 },
+    );
+    expect(auditsAfter).toHaveLength(1);
+    const clearEntry = auditsAfter[0]!;
+    expect(clearEntry.action).toBe('update-payroll');
+    expect(clearEntry.oldValue).toBeTruthy();
+    expect(clearEntry.oldValue).not.toContain('QQ123456C');
+    expect(clearEntry.oldValue).not.toContain('12345678');
+    expect(clearEntry.newValue).toBe('Cleared');
+    expect(clearEntry.byId).toBe(adminActor.id);
+
+    // 4. Saving payroll: null again when already cleared does not emit a duplicate audit row
+    const secondSave = await savePersonRecord(
+      {
+        firstName: targetAlpha.firstName,
+        surname: targetAlpha.surname,
+      },
+      {
+        id: targetAlpha.id,
+        byId: adminActor.id,
+        mfaVerified: true,
+        employmentSubmitted: {
+          ...reloadedAlpha!.employment!,
+          payroll: null,
+        },
+      },
+    );
+    expect(isActionDenied(secondSave)).toBe(false);
+    const auditsAfterSecond = await auditRepo.listAuditEntriesForRecord(
+      ctxAlpha,
+      'employee_payroll',
+      targetAlpha.id,
+      { limit: 50 },
+    );
+    expect(auditsAfterSecond).toHaveLength(1);
+
+    // 5. Two-tenant isolation: tampered Tenant B person ID & forged tenant claim rejected
+    const tamperedCrossTenant = await savePersonRecord(
+      {
+        firstName: targetBravo.firstName,
+        surname: targetBravo.surname,
+      },
+      {
+        id: targetBravo.id,
+        byId: adminActor.id,
+        mfaVerified: true,
+        employmentSubmitted: {
+          ...targetBravo.employment!,
+          payroll: null,
+        },
+      },
+    );
+    expect(isActionDenied(tamperedCrossTenant)).toBe(true);
+    expect(await hrRepo.getPayrollRecordByPersonId(ctxBravo, targetBravo.id)).toMatchObject({
+      externalPayrollReference: 'PAY-R959-01',
+    });
+    expect(
+      await auditRepo.listAuditEntriesForRecord(ctxBravo, 'employee_payroll', targetBravo.id, {
+        limit: 50,
+      }),
+    ).toHaveLength(0);
+
+    setSessionForActor({
+      personId: adminActor.id,
+      tenantId: tenantBravo,
+      roles: ['admin', 'managing_partner'],
+      mfaVerified: true,
+    });
+    await expect(
+      savePersonRecord(
+        {
+          firstName: targetAlpha.firstName,
+          surname: targetAlpha.surname,
+        },
+        {
+          id: targetAlpha.id,
+          byId: adminActor.id,
+          mfaVerified: true,
+          employmentSubmitted: {
+            ...targetAlpha.employment!,
+            payroll: null,
+          },
+        },
       ),
     ).rejects.toThrow(/TENANCY_FORGERY_DETECTED/);
   });
