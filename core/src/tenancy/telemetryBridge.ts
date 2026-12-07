@@ -131,10 +131,8 @@ const FALLBACK_TOKEN_IN_TEXT_REGEX =
 const FALLBACK_SAFE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/;
 
 function extractSafeFallbackTelemetryErrorCode(error: Error): string | undefined {
-  const explicitCode =
-    typeof (error as { code?: unknown }).code === 'string'
-      ? String((error as { code: string }).code).trim()
-      : '';
+  const rawCode = (error as { code?: unknown }).code;
+  const explicitCode = typeof rawCode === 'string' ? rawCode.trim() : '';
   if (explicitCode && FALLBACK_SAFE_ERROR_CODE_PATTERN.test(explicitCode)) {
     return explicitCode;
   }
