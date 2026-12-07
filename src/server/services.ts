@@ -64,6 +64,7 @@ import {
   type GuardedJobOptions,
 } from './authorize';
 import {
+  enforceBarrierPermissionMutationGate,
   escapeHtmlTextForEmail,
   loadEffectiveRbacConfigForMatterAccess,
   loadEffectiveTenantRbacConfig,
@@ -16086,10 +16087,7 @@ export async function assignEnquiryRecord(
     await flushStagedAuditEntries(enqCtx);
   });
 
-  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
-    hasRestrictedMatterAccess: hasRestrictedAccess,
-  });
-  return { enquiry: sanitizedEnq };
+  return { enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }) };
   });
 }
 
@@ -16194,11 +16192,8 @@ export async function logEnquiryContactRecord(
   const hasSpoken = enq.contactLog.some((c) => c.outcome === 'Spoke');
   const failedCount = hasSpoken ? 0 : enq.contactLog.filter((c) => c.outcome !== 'Spoke').length;
 
-  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
-    hasRestrictedMatterAccess: hasRestrictedAccess,
-  });
   return {
-    enquiry: sanitizedEnq,
+    enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }),
     suggestNoResponse: isEnquiryOpen(enq) && failedCount >= threshold,
   };
   });
@@ -16349,10 +16344,7 @@ export async function sendEnquiryEmailRecord(
     }
   }
 
-  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
-    hasRestrictedMatterAccess: hasRestrictedAccess,
-  });
-  return { enquiry: sanitizedEnq };
+  return { enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }) };
   });
 }
 
@@ -16631,10 +16623,10 @@ export async function closeEnquiryRecord(
   if (nonEngagementTask) {
     await drainNotificationOutboxesBestEffort(enqCtx, undefined, byId);
   }
-  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
-    hasRestrictedMatterAccess: hasRestrictedAccess,
-  });
-  return { enquiry: sanitizedEnq, nonEngagementTask };
+  return {
+    enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }),
+    nonEngagementTask,
+  };
   });
 }
 
@@ -16713,10 +16705,7 @@ export async function reopenEnquiryRecord(
     await flushStagedAuditEntries(enqCtx);
   });
 
-  const sanitizedEnq = await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, {
-    hasRestrictedMatterAccess: hasRestrictedAccess,
-  });
-  return { enquiry: sanitizedEnq };
+  return { enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }) };
   });
 }
 
@@ -19099,68 +19088,26 @@ export async function updateEmployeeRolesAndSupports(
         : Array.from(prevRoles);
     const addedRoleKeys = nextRoles.filter((rk) => !prevRoles.has(rk));
 
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: person.id,
-        rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
-
-    if (
-      doesRoleChangeAffectBarrierPermissions({
+    const gateDenied = await enforceBarrierPermissionMutationGate({
+      ctx,
+      actorPerms,
+      targetPersonId: person.id,
+      rbacConfig,
+      affectsBarrierPermissions: doesRoleChangeAffectBarrierPermissions({
         previousRoles: Array.from(prevRoles),
         nextRoles,
         rbacConfig,
-      }) &&
-      !(actorPerms.permissions.has('barrier:manage') && options.mfaVerified === true)
-    ) {
-      await appendTenantAuditEntries(ctx, [
-        {
-          recordType: 'person',
-          recordId: person.id,
-          action: 'rbac-barrier-change-denied',
-          field: 'Roles & supported fee earners',
-          oldValue: null,
-          newValue: null,
-          reason:
-            'Refused barrier-permission role change without barrier:manage and verified MFA.',
-          byId,
-          at: new Date().toISOString(),
-        },
-      ]);
-      return {
-        ok: false,
-        code: 'FORBIDDEN',
-        error:
-          'FORBIDDEN: Only a user holding barrier:manage with verified MFA can assign or remove roles carrying barrier:view or barrier:manage.',
-      };
-    }
-
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: person.id,
-        addedRoleKeys,
-        rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
+      }),
+      mfaVerified: options.mfaVerified === true,
+      field: 'Roles & supported fee earners',
+      auditReason:
+        'Refused barrier-permission role change without barrier:manage and verified MFA.',
+      errorMessage:
+        'FORBIDDEN: Only a user holding barrier:manage with verified MFA can assign or remove roles carrying barrier:view or barrier:manage.',
+      byId,
+      addedRoleKeys,
+    });
+    if (gateDenied) return gateDenied;
 
     const beforeJson = JSON.stringify({
       roles: person.roles ?? [],
@@ -19392,69 +19339,27 @@ export async function updatePersonPermissionOverrides(
       ]),
     );
 
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: target.id,
-        rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
-
-    if (
-      doesOverrideChangeAffectBarrierPermissions({
+    const gateDenied = await enforceBarrierPermissionMutationGate({
+      ctx,
+      actorPerms,
+      targetPersonId: target.id,
+      rbacConfig,
+      affectsBarrierPermissions: doesOverrideChangeAffectBarrierPermissions({
         previousGrant: target.permissionOverrides?.grant ?? [],
         previousRevoke: target.permissionOverrides?.revoke ?? [],
         nextGrant: effectiveNextGrant,
         nextRevoke: effectiveNextRevoke,
-      }) &&
-      !(actorPerms.permissions.has('barrier:manage') && options.mfaVerified === true)
-    ) {
-      await appendTenantAuditEntries(ctx, [
-        {
-          recordType: 'person',
-          recordId: target.id,
-          action: 'rbac-barrier-change-denied',
-          field: 'Permission overrides & Entra ID binding',
-          oldValue: null,
-          newValue: null,
-          reason:
-            'Refused barrier-permission override change without barrier:manage and verified MFA.',
-          byId,
-          at: new Date().toISOString(),
-        },
-      ]);
-      return {
-        ok: false,
-        code: 'FORBIDDEN',
-        error:
-          'FORBIDDEN: Only a user holding barrier:manage with verified MFA can grant or revoke barrier:view or barrier:manage.',
-      };
-    }
-
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: target.id,
-        addedPermissions: newlyAddedPermissions,
-        rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
+      }),
+      mfaVerified: options.mfaVerified === true,
+      field: 'Permission overrides & Entra ID binding',
+      auditReason:
+        'Refused barrier-permission override change without barrier:manage and verified MFA.',
+      errorMessage:
+        'FORBIDDEN: Only a user holding barrier:manage with verified MFA can grant or revoke barrier:view or barrier:manage.',
+      byId,
+      addedPermissions: newlyAddedPermissions,
+    });
+    if (gateDenied) return gateDenied;
 
     const nowIso = new Date().toISOString();
     const beforeSummary = JSON.stringify({

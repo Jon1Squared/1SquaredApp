@@ -1067,6 +1067,52 @@ export function sanitizeConflictSnapshotForViewer<
   };
 }
 
+function isConflictSnapshotObject(
+  val: unknown,
+): val is TenantEnquiryConflictSnapshotRecord {
+  return Boolean(
+    val &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      Array.isArray((val as { conflicts?: unknown }).conflicts),
+  );
+}
+
+export function sanitizeEnquiryAuditSnapshotForViewer(
+  snapshot: unknown,
+  hiddenTargets: HiddenConflictSnapshotTargets,
+): unknown {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return snapshot;
+  }
+  if (isConflictSnapshotObject(snapshot)) {
+    return sanitizeConflictSnapshotForViewer(snapshot, hiddenTargets);
+  }
+  const obj = snapshot as Record<string, unknown>;
+  let changed = false;
+  const nextObj: Record<string, unknown> = { ...obj };
+  if ('conflictSnapshot' in obj && isConflictSnapshotObject(obj.conflictSnapshot)) {
+    const cleaned = sanitizeConflictSnapshotForViewer(
+      obj.conflictSnapshot,
+      hiddenTargets,
+    );
+    if (cleaned !== obj.conflictSnapshot) {
+      nextObj.conflictSnapshot = cleaned;
+      changed = true;
+    }
+  }
+  for (const key of ['before', 'after'] as const) {
+    if (key in obj && obj[key] && typeof obj[key] === 'object') {
+      const cleaned = sanitizeEnquiryAuditSnapshotForViewer(obj[key], hiddenTargets);
+      if (cleaned !== obj[key]) {
+        nextObj[key] = cleaned;
+        changed = true;
+      }
+    }
+  }
+  return changed ? nextObj : snapshot;
+}
+
 export class TenantIntakeQuoteRepository extends TenantScopedRepository {
   private readonly auditRepo: TenantAuditRepository;
 
@@ -1165,6 +1211,72 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     });
   }
 
+  private hasNonEmptyConflictSnapshot(
+    enquiry: Pick<TenantEnquiryRecord, 'conflictSnapshot'>,
+  ): boolean {
+    const snap = enquiry.conflictSnapshot;
+    return Boolean(
+      snap &&
+        (snap.conflicts?.length ||
+          snap.knownPeople?.length ||
+          snap.knownOrganisations?.length),
+    );
+  }
+
+  public async loadHiddenConflictTargetsForAuditRows(
+    ctx: TenantContext,
+    viewerId: string,
+    rows: readonly { readonly recordType: string; readonly snapshot?: unknown }[],
+    options?: { hasRestrictedMatterAccess?: boolean },
+  ): Promise<HiddenConflictSnapshotTargets | undefined> {
+    const hasEnquirySnapshots = rows.some(
+      (row) =>
+        row.recordType === 'enquiry' &&
+        row.snapshot !== undefined &&
+        row.snapshot !== null,
+    );
+    if (!hasEnquirySnapshots) {
+      return undefined;
+    }
+    return this.listHiddenConflictSnapshotTargets(ctx, viewerId, options);
+  }
+
+  private async sanitizeEnquiriesForViewerInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    mappedEnquiries: readonly TenantEnquiryRecord[],
+    options: {
+      readonly viewerId: string;
+      readonly hasRestrictedMatterAccess: boolean;
+      readonly includeAll?: boolean;
+    },
+  ): Promise<TenantEnquiryRecord[]> {
+    if (
+      options.includeAll ||
+      !mappedEnquiries.some((e) => this.hasNonEmptyConflictSnapshot(e))
+    ) {
+      return [...mappedEnquiries];
+    }
+    const hiddenMatterIds = await this.listHiddenRestrictedMatterIdsInTx(
+      tx,
+      ctx,
+      options.viewerId,
+      options.hasRestrictedMatterAccess,
+    );
+    const hiddenClientIds = await this.listHiddenRestrictedClientIdsInTx(
+      tx,
+      ctx,
+      options.viewerId,
+    );
+    return mappedEnquiries.map((mapped) =>
+      this.sanitizeEnquiryConflictSnapshotForViewer(
+        mapped,
+        hiddenMatterIds,
+        hiddenClientIds,
+      ),
+    );
+  }
+
   public async sanitizeEnquiryForViewer<
     T extends { conflictSnapshot?: TenantEnquiryConflictSnapshotRecord | null },
   >(
@@ -1174,12 +1286,7 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
     options?: { hasRestrictedMatterAccess?: boolean },
   ): Promise<T> {
     const snap = enquiry.conflictSnapshot;
-    if (
-      !snap ||
-      (!snap.conflicts?.length &&
-        !snap.knownPeople?.length &&
-        !snap.knownOrganisations?.length)
-    ) {
+    if (!snap || !this.hasNonEmptyConflictSnapshot({ conflictSnapshot: snap })) {
       return enquiry;
     }
     const hiddenTargets = await this.listHiddenConflictSnapshotTargets(
@@ -3158,31 +3265,23 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
           `SELECT * FROM public.enquiries WHERE tenant_id = $1 AND id = ANY($2::text[])`,
           [ctx.tenantId, pageEnqIds],
         );
-        const hiddenMatterIds = await this.listHiddenRestrictedMatterIdsInTx(
-          tx,
-          ctx,
-          viewerId,
-          hasRestrictedMatterAccess,
-        );
-        const hiddenClientIds = await this.listHiddenRestrictedClientIdsInTx(
-          tx,
-          ctx,
-          viewerId,
-        );
-        const byId = new Map<string, TEnquiry>();
-        for (const row of enqRowsRes.rows) {
+        const mappedEnquiries = enqRowsRes.rows.map((row) => {
           this.assertRowTenant(
             ctx,
             row.tenant_id,
             'intakeQueue.listVisibleIntakeQueuePageWithCount.enquiries',
           );
-          const mapped = mapRowToEnquiry(row);
-          const clean = this.sanitizeEnquiryConflictSnapshotForViewer(
-            mapped,
-            hiddenMatterIds,
-            hiddenClientIds,
-          ) as unknown as TEnquiry;
-          byId.set(row.id, clean);
+          return mapRowToEnquiry(row);
+        });
+        const cleanEnquiries = await this.sanitizeEnquiriesForViewerInTx(
+          tx,
+          ctx,
+          mappedEnquiries,
+          { viewerId, hasRestrictedMatterAccess },
+        );
+        const byId = new Map<string, TEnquiry>();
+        for (const clean of cleanEnquiries) {
+          byId.set(clean.id, clean as unknown as TEnquiry);
         }
         enquiries = pageEnqIds
           .map((id) => byId.get(id))
@@ -3492,33 +3591,15 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
          ORDER BY e.id ASC`,
         sqlParams,
       );
-      const hiddenMatterIds = includeRestricted
-        ? new Set<string>()
-        : await this.listHiddenRestrictedMatterIdsInTx(
-            tx,
-            ctx,
-            viewerId,
-            hasRestrictedMatterAccess,
-          );
-      const hiddenClientIds = includeRestricted
-        ? {
-            hiddenPersonIds: new Set<string>(),
-            hiddenOrganisationIds: new Set<string>(),
-          }
-        : await this.listHiddenRestrictedClientIdsInTx(tx, ctx, viewerId);
-      return res.rows.map((row) => {
+      const mappedEnquiries = res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'enquiries.listEnquiriesByIds');
-        const mapped = mapRowToEnquiry(row);
-        return (
-          includeRestricted
-            ? mapped
-            : this.sanitizeEnquiryConflictSnapshotForViewer(
-                mapped,
-                hiddenMatterIds,
-                hiddenClientIds,
-              )
-        ) as unknown as T;
+        return mapRowToEnquiry(row);
       });
+      return (await this.sanitizeEnquiriesForViewerInTx(tx, ctx, mappedEnquiries, {
+        viewerId,
+        hasRestrictedMatterAccess,
+        includeAll: includeRestricted,
+      })) as unknown as T[];
     });
   }
 
@@ -3748,38 +3829,19 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
          LIMIT $${limitIdx}`,
         sqlParams,
       );
-      const candidateViewerId = params.viewerId ?? ctx.actorId;
-      const hiddenMatterIds = params.includeAll
-        ? new Set<string>()
-        : await this.listHiddenRestrictedMatterIdsInTx(
-            tx,
-            ctx,
-            candidateViewerId,
-            Boolean(params.hasRestrictedMatterAccess),
-          );
-      const hiddenClientIds = params.includeAll
-        ? {
-            hiddenPersonIds: new Set<string>(),
-            hiddenOrganisationIds: new Set<string>(),
-          }
-        : await this.listHiddenRestrictedClientIdsInTx(tx, ctx, candidateViewerId);
-      return res.rows.map((row) => {
+      const mappedEnquiries = res.rows.map((row) => {
         this.assertRowTenant(
           ctx,
           row.tenant_id,
           'enquiries.findSqlConflictEnquiryCandidates',
         );
-        const mapped = mapRowToEnquiry(row);
-        return (
-          params.includeAll
-            ? mapped
-            : this.sanitizeEnquiryConflictSnapshotForViewer(
-                mapped,
-                hiddenMatterIds,
-                hiddenClientIds,
-              )
-        ) as unknown as T;
+        return mapRowToEnquiry(row);
       });
+      return (await this.sanitizeEnquiriesForViewerInTx(tx, ctx, mappedEnquiries, {
+        viewerId: params.viewerId ?? ctx.actorId,
+        hasRestrictedMatterAccess: Boolean(params.hasRestrictedMatterAccess),
+        includeAll: params.includeAll,
+      })) as unknown as T[];
     });
   }
 

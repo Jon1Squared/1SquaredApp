@@ -28,7 +28,7 @@ import {
   emitTenantTelemetryEvent,
   evaluateBarriersListForViewer,
   extractEffectiveBarrierAllowedUserIds,
-  sanitizeConflictSnapshotForViewer,
+  sanitizeEnquiryAuditSnapshotForViewer,
   toBarrierTargetKey,
   type BarrierTargetLookupInput,
   type CollectBarrierTargetKeysInput,
@@ -53,7 +53,6 @@ import {
   type ResolvedPermissionSet,
   type TenantConfiguration,
   type TenantContext,
-  type TenantEnquiryConflictSnapshotRecord,
   type TenantSqlClient,
   type ViewerBarrierContext,
   type ViewerTargetBarrierEvaluation,
@@ -4143,52 +4142,6 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
   return hiddenKeys;
 }
 
-function isConflictSnapshotObject(
-  val: unknown,
-): val is TenantEnquiryConflictSnapshotRecord {
-  return Boolean(
-    val &&
-      typeof val === 'object' &&
-      !Array.isArray(val) &&
-      Array.isArray((val as { conflicts?: unknown }).conflicts),
-  );
-}
-
-function sanitizeEnquiryAuditSnapshotForViewer(
-  snapshot: unknown,
-  hiddenTargets: HiddenConflictSnapshotTargets,
-): unknown {
-  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
-    return snapshot;
-  }
-  if (isConflictSnapshotObject(snapshot)) {
-    return sanitizeConflictSnapshotForViewer(snapshot, hiddenTargets);
-  }
-  const obj = snapshot as Record<string, unknown>;
-  let changed = false;
-  const nextObj: Record<string, unknown> = { ...obj };
-  if ('conflictSnapshot' in obj && isConflictSnapshotObject(obj.conflictSnapshot)) {
-    const cleaned = sanitizeConflictSnapshotForViewer(
-      obj.conflictSnapshot,
-      hiddenTargets,
-    );
-    if (cleaned !== obj.conflictSnapshot) {
-      nextObj.conflictSnapshot = cleaned;
-      changed = true;
-    }
-  }
-  for (const key of ['before', 'after'] as const) {
-    if (key in obj && obj[key] && typeof obj[key] === 'object') {
-      const cleaned = sanitizeEnquiryAuditSnapshotForViewer(obj[key], hiddenTargets);
-      if (cleaned !== obj[key]) {
-        nextObj[key] = cleaned;
-        changed = true;
-      }
-    }
-  }
-  return changed ? nextObj : snapshot;
-}
-
 export function redactRestrictedAuditEntryForViewer(
   entry: AuditEntry,
   matters: readonly Matter[],
@@ -4196,19 +4149,11 @@ export function redactRestrictedAuditEntryForViewer(
   enquiryHiddenTargets?: HiddenConflictSnapshotTargets,
 ): AuditEntry {
   if (entry.recordType === 'enquiry') {
-    if (entry.snapshot && enquiryHiddenTargets) {
-      const nextSnapshot = sanitizeEnquiryAuditSnapshotForViewer(
-        entry.snapshot,
-        enquiryHiddenTargets,
-      );
-      if (nextSnapshot !== entry.snapshot) {
-        return {
-          ...entry,
-          snapshot: nextSnapshot,
-        };
-      }
-    }
-    return entry;
+    const nextSnapshot =
+      entry.snapshot && enquiryHiddenTargets
+        ? sanitizeEnquiryAuditSnapshotForViewer(entry.snapshot, enquiryHiddenTargets)
+        : entry.snapshot;
+    return nextSnapshot !== entry.snapshot ? { ...entry, snapshot: nextSnapshot } : entry;
   }
   if (entry.recordType !== 'person') return entry;
   const isConflictOnHire =
@@ -4523,17 +4468,10 @@ export async function listAuditEntriesForRecord(
       },
       openMatterBarrierCtx,
     );
-  const hasEnquirySnapshots = rows.some(
-    (row) =>
-      row.recordType === 'enquiry' &&
-      row.snapshot !== undefined &&
-      row.snapshot !== null,
-  );
-  const enquiryHiddenTargets = hasEnquirySnapshots
-    ? await intakeRepo.listHiddenConflictSnapshotTargets(ctx, viewer.id, {
-        hasRestrictedMatterAccess: hasRestrictedAccess,
-      })
-    : undefined;
+  const enquiryHiddenTargets =
+    await intakeRepo.loadHiddenConflictTargetsForAuditRows(ctx, viewer.id, rows, {
+      hasRestrictedMatterAccess: hasRestrictedAccess,
+    });
   return rows.map((row) =>
     redactRestrictedAuditEntryForViewer(
       mapFirmAuditRecordToAuditEntry(row),
@@ -4811,17 +4749,10 @@ export async function listFirmAuditEntriesPage(
       openMatterBarrierCtx,
     );
 
-  const hasEnquirySnapshots = collected.some(
-    (row) =>
-      row.recordType === 'enquiry' &&
-      row.snapshot !== undefined &&
-      row.snapshot !== null,
-  );
-  const enquiryHiddenTargets = hasEnquirySnapshots
-    ? await intakeRepo.listHiddenConflictSnapshotTargets(ctx, viewer.id, {
-        hasRestrictedMatterAccess: hasRestrictedAccess,
-      })
-    : undefined;
+  const enquiryHiddenTargets =
+    await intakeRepo.loadHiddenConflictTargetsForAuditRows(ctx, viewer.id, collected, {
+      hasRestrictedMatterAccess: hasRestrictedAccess,
+    });
 
   return {
     entries: collected.map((row) =>

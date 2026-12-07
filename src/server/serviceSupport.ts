@@ -6,6 +6,7 @@ import 'server-only';
  */
 
 import {
+  appendTenantAuditEntries,
   getActiveTenantConfiguration,
   getCatalogueRepository,
   getEvidenceArtifactRepository,
@@ -58,8 +59,11 @@ import {
 import {
   createDefaultRbacConfig,
   REGISTER_DOMAIN_ERROR_CODES,
+  validateUserOverrideOrRoleMutation,
 } from '@platform/core';
 import type {
+  PermissionKey,
+  ResolvedPermissionSet,
   TenantConfiguration,
   TenantContext,
   WorkTypesConfiguration,
@@ -745,4 +749,78 @@ export async function findHiddenQuoteAndEnquiryIdsForAudit(
     if (!visibleEnqSet.has(enqId)) hiddenEnquiryIds.add(enqId);
   }
   return { hiddenQuoteIds, hiddenEnquiryIds };
+}
+
+function formatAuthorisationGateError(err: unknown): {
+  ok: false;
+  code?: string;
+  error: string;
+} {
+  const code = err instanceof AuthorisationError ? err.code : undefined;
+  const message = err instanceof Error ? err.message : String(err);
+  return { ok: false, code, error: code ? `${code}: ${message}` : message };
+}
+
+/** Enforces base RBAC mutation rules and the D5 MFA barrier-manager gate. */
+export async function enforceBarrierPermissionMutationGate(params: {
+  readonly ctx: TenantContext;
+  readonly actorPerms: ResolvedPermissionSet;
+  readonly targetPersonId: string;
+  readonly rbacConfig: RbacConfiguration;
+  readonly affectsBarrierPermissions: boolean;
+  readonly mfaVerified: boolean;
+  readonly field: string;
+  readonly auditReason: string;
+  readonly errorMessage: string;
+  readonly byId: string;
+  readonly addedRoleKeys?: readonly string[];
+  readonly addedPermissions?: readonly PermissionKey[];
+}): Promise<{ ok: false; code?: string; error: string } | null> {
+  try {
+    validateUserOverrideOrRoleMutation({
+      actorPermissions: params.actorPerms,
+      targetPersonId: params.targetPersonId,
+      rbacConfig: params.rbacConfig,
+    });
+  } catch (err) {
+    return formatAuthorisationGateError(err);
+  }
+
+  if (
+    params.affectsBarrierPermissions &&
+    !(params.actorPerms.permissions.has('barrier:manage') && params.mfaVerified)
+  ) {
+    await appendTenantAuditEntries(params.ctx, [
+      {
+        recordType: 'person',
+        recordId: params.targetPersonId,
+        action: 'rbac-barrier-change-denied',
+        field: params.field,
+        oldValue: null,
+        newValue: null,
+        reason: params.auditReason,
+        byId: params.byId,
+        at: new Date().toISOString(),
+      },
+    ]);
+    return { ok: false, code: 'FORBIDDEN', error: params.errorMessage };
+  }
+
+  try {
+    validateUserOverrideOrRoleMutation({
+      actorPermissions: params.actorPerms,
+      targetPersonId: params.targetPersonId,
+      ...(params.addedRoleKeys !== undefined
+        ? { addedRoleKeys: params.addedRoleKeys }
+        : {}),
+      ...(params.addedPermissions !== undefined
+        ? { addedPermissions: params.addedPermissions }
+        : {}),
+      rbacConfig: params.rbacConfig,
+    });
+  } catch (err) {
+    return formatAuthorisationGateError(err);
+  }
+
+  return null;
 }
