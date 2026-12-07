@@ -1,9 +1,10 @@
 /** "Needs attention" rules for the home page and notifications. */
+import { minorUnitsToPounds, subtractMinorUnits } from '@platform/core-api';
 import { addMonths, formatDate, isBefore } from './dates';
 import { enquiryDisplayName, isEnquiryOpen } from './enquiries';
 import { resolveLabel, systemKeyOf } from './lists';
 import { recordDisplayName } from './names';
-import { formatGbp, formatWholePct } from './pms';
+import { formatGbp, formatWholePct, resolvePmsPence } from './pms';
 import type { StatusTone } from './search';
 import { isTaskOpen, isTaskOverdue, userTeams } from './tasks';
 import type { AnyRecord, ChoiceValue, Enquiry, Matter, Task, Team } from './types';
@@ -210,46 +211,53 @@ export function attentionList(
         }
 
         // 3b. Capped-fee matters where time recorded exceeds the cap
+        const capPence = resolvePmsPence(fin.fixed_fee_amount_pence, fin.fixed_fee_amount);
+        const recordedPence = resolvePmsPence(
+          fin.time_value_recorded_pence,
+          fin.time_value_recorded,
+        );
         if (
           fin.billing_basis === 'Capped Fee' &&
-          fin.fixed_fee_amount > 0 &&
-          fin.time_value_recorded > fin.fixed_fee_amount + 0.005
+          capPence > 0 &&
+          subtractMinorUnits(recordedPence, capPence) > 0
         ) {
           items.push({
             ...base,
             kind: 'pms_capped_fee_exceeded',
             label: 'Cap exceeded',
-            detail: `${formatGbp(fin.time_value_recorded)} time recorded against ${formatGbp(fin.fixed_fee_amount)} cap (PMS)`,
+            detail: `${formatGbp(minorUnitsToPounds(recordedPence))} time recorded against ${formatGbp(minorUnitsToPounds(capPence))} cap (PMS)`,
             tone: 'alert',
           });
         }
 
         // 3c. Bills over 60 days past due
+        const debtPence = resolvePmsPence(fin.outstanding_debt_pence, fin.outstanding_debt);
         if (
           fin.max_invoice_days_past_due !== null &&
           fin.max_invoice_days_past_due > 60 &&
-          fin.outstanding_debt > 0.005
+          debtPence > 0
         ) {
           items.push({
             ...base,
             kind: 'pms_overdue_bill_60',
             label: `Bill ${fin.max_invoice_days_past_due}d overdue`,
-            detail: `${formatGbp(fin.outstanding_debt)} outstanding debt over 60 days past due (PMS)`,
+            detail: `${formatGbp(minorUnitsToPounds(debtPence))} outstanding debt over 60 days past due (PMS)`,
             tone: 'alert',
           });
         }
 
         // 3d. Unbilled WIP older than 30 days
+        const wipPence = resolvePmsPence(fin.unbilled_wip_pence, fin.unbilled_wip);
         if (
           fin.oldest_unbilled_wip_days !== null &&
           fin.oldest_unbilled_wip_days > 30 &&
-          fin.unbilled_wip > 0.005
+          wipPence > 0
         ) {
           items.push({
             ...base,
             kind: 'pms_old_wip_30',
             label: `Unbilled WIP (${fin.oldest_unbilled_wip_days}d)`,
-            detail: `${formatGbp(fin.unbilled_wip)} unbilled WIP older than 30 days (PMS)`,
+            detail: `${formatGbp(minorUnitsToPounds(wipPence))} unbilled WIP older than 30 days (PMS)`,
             tone: 'warning',
           });
         }
