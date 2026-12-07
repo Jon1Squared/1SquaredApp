@@ -473,6 +473,22 @@ function resolveEffectiveCallTargetAndArgs(
       };
     }
     if (memberName === 'apply') {
+      const receiverExpr = unwrapExpression(unwrapped.expression);
+      if (ts.isIdentifier(receiverExpr) && receiverExpr.text === 'Reflect') {
+        const fnExpr = node.arguments[0];
+        const argArray = node.arguments[2]
+          ? unwrapExpression(node.arguments[2])
+          : null;
+        return {
+          callee: fnExpr
+            ? getCalleeName(fnExpr as ts.LeftHandSideExpression, aliasMap)
+            : null,
+          args:
+            argArray && ts.isArrayLiteralExpression(argArray)
+              ? [...argArray.elements]
+              : [],
+        };
+      }
       const argArray = node.arguments[1]
         ? unwrapExpression(node.arguments[1])
         : null;
@@ -1169,5 +1185,32 @@ describe('S1-02a B15 AST guard: no whole-tenant loads in server request paths', 
         (f) => f.fn === 'undefIds' && f.callee === 'listVisibleTasks',
       ),
     ).toBe(true);
+
+    // R1005: Reflect.apply(fn, thisArg, args) resolves callee and args identically to .apply
+    const reflectApplyUnbounded = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR1005ReflectApply.ts',
+      `export async function viaReflectApply(repo: any, ctx: unknown, viewerId: string) { return Reflect.apply(repo.listVisibleMatters, repo, [ctx, { viewerId }]); }`,
+    );
+    expect(
+      reflectApplyUnbounded.unexpected.some(
+        (f) => f.fn === 'viaReflectApply' && f.callee === 'listVisibleMatters',
+      ),
+    ).toBe(true);
+
+    const reflectBracketApply = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR1005ReflectBracketApply.ts',
+      `export async function viaReflectBracket(repo: any, ctx: unknown) { return Reflect['apply'](repo.listAllMattersUnfiltered, repo, [ctx]); }`,
+    );
+    expect(
+      reflectBracketApply.unexpected.some(
+        (f) => f.fn === 'viaReflectBracket' && f.callee === 'listAllMattersUnfiltered',
+      ),
+    ).toBe(true);
+
+    const reflectApplyBounded = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR1005ReflectApplyBounded.ts',
+      `export async function viaReflectBounded(repo: any, ctx: unknown, viewerId: string) { return Reflect.apply(repo.listVisibleMatters, repo, [ctx, { viewerId, limit: 25 }]); }`,
+    );
+    expect(reflectApplyBounded.unexpected).toEqual([]);
   });
 });
