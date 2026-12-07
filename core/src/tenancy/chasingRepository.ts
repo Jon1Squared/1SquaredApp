@@ -114,6 +114,79 @@ export type StoppedCommunicationChaseRecord = CommunicationChaseRecord & {
   readonly previousStatus: CommunicationChaseStatus;
 };
 
+export async function dropPendingChaseOutboxRowsInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  auditRepo: TenantAuditRepository,
+  params: {
+    readonly chaseIds: readonly string[];
+    readonly stoppedAt: string;
+    readonly actorId: string;
+    readonly stoppedReason: string;
+  },
+): Promise<readonly string[]> {
+  const uniqueChaseIds = Array.from(
+    new Set(params.chaseIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+  );
+  if (uniqueChaseIds.length === 0) {
+    return [];
+  }
+  const updRes = await tx.query<{ tenant_id: string; id: string }>(
+    `UPDATE public.email_outbox
+        SET status = 'dropped_chase_stopped',
+            last_error_code = 'CHASE_STOPPED',
+            updated_at = $3::timestamptz
+      WHERE tenant_id = $1
+        AND status = 'pending'
+        AND template_key LIKE 'communication.chase.%'
+        AND (
+          (
+            idempotency_key LIKE 'chase:%:step:%'
+            AND split_part(idempotency_key, ':', 2) = ANY($2::text[])
+          )
+          OR id IN (
+            SELECT cce.outbox_email_id
+              FROM public.communication_chase_events cce
+             WHERE cce.tenant_id = $1
+               AND cce.chase_id = ANY($2::text[])
+               AND cce.outbox_email_id IS NOT NULL
+          )
+        )
+     RETURNING tenant_id, id`,
+    [ctx.tenantId, uniqueChaseIds, params.stoppedAt],
+  );
+  if (updRes.rows.length === 0) {
+    return [];
+  }
+  const droppedIds: string[] = [];
+  const auditEntries: FirmAuditEntryInput[] = [];
+  const cleanActorId = params.actorId.trim() || 'system:communication-chases';
+  for (const row of updRes.rows) {
+    if (!row.tenant_id || row.tenant_id !== ctx.tenantId) {
+      const err = new Error(
+        `TENANCY_ISOLATION_ERROR: Cannot write or access EmailOutbox belonging to tenant "${row.tenant_id ?? 'unknown'}" under tenant "${ctx.tenantId}".`,
+      ) as Error & { code: string };
+      err.code = 'TENANCY_ISOLATION_ERROR';
+      throw err;
+    }
+    droppedIds.push(row.id);
+    // Zero-PII audit entry: never include recipient address, subject, or message body.
+    auditEntries.push({
+      recordType: 'email_outbox',
+      recordId: row.id,
+      action: 'email-dropped-chase-stopped',
+      field: 'status',
+      oldValue: 'pending',
+      newValue: 'dropped_chase_stopped',
+      byId: cleanActorId,
+      at: params.stoppedAt,
+      reason: `Cancelled pending chase email outbox item ${row.id} because communication chase stopped (${params.stoppedReason}).`,
+    });
+  }
+  await auditRepo.appendAuditEntriesInTx(tx, ctx, auditEntries);
+  return droppedIds;
+}
+
 export class TenantChasingRepository extends TenantScopedRepository {
   private readonly auditRepo: TenantAuditRepository;
 
@@ -127,6 +200,19 @@ export class TenantChasingRepository extends TenantScopedRepository {
     this.auditRepo =
       options.auditRepo ??
       new TenantAuditRepository({ poolManager: this.explicitPoolManager });
+  }
+
+  public async dropPendingChaseOutboxRowsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly chaseIds: readonly string[];
+      readonly stoppedAt: string;
+      readonly actorId: string;
+      readonly stoppedReason: string;
+    },
+  ): Promise<readonly string[]> {
+    return dropPendingChaseOutboxRowsInTx(tx, ctx, this.auditRepo, params);
   }
 
   public async startOrReplaceChaseInTx(
@@ -175,6 +261,14 @@ export class TenantChasingRepository extends TenantScopedRepository {
       ],
     );
     const supersededChaseId = priorRes.rows[0]?.id ?? null;
+    if (priorRes.rows.length > 0) {
+      await this.dropPendingChaseOutboxRowsInTx(tx, ctx, {
+        chaseIds: priorRes.rows.map((row) => row.id),
+        stoppedAt: input.sentAt,
+        actorId: input.createdByPersonId,
+        stoppedReason: 'superseded',
+      });
+    }
 
     const seqRes = await tx.query<{ seq: string }>(
       `SELECT nextval('public.tenant_communication_chase_id_seq')::text AS seq`,
@@ -267,6 +361,12 @@ export class TenantChasingRepository extends TenantScopedRepository {
     const row = res.rows[0];
     if (!row) return null;
     this.assertRowTenant(ctx, row.tenant_id, 'CommunicationChase');
+    await this.dropPendingChaseOutboxRowsInTx(tx, ctx, {
+      chaseIds: [row.id],
+      stoppedAt: params.stoppedAt,
+      actorId: params.stoppedByPersonId,
+      stoppedReason: params.reason,
+    });
     return {
       ...mapChaseRow(row),
       previousStatus: row.previous_status as CommunicationChaseStatus,
@@ -323,13 +423,22 @@ export class TenantChasingRepository extends TenantScopedRepository {
         RETURNING c.*, prior.previous_status`,
       sqlParams,
     );
-    return res.rows.map((row) => {
+    const stopped = res.rows.map((row) => {
       this.assertRowTenant(ctx, row.tenant_id, 'CommunicationChase');
       return {
         ...mapChaseRow(row),
         previousStatus: row.previous_status as CommunicationChaseStatus,
       };
     });
+    if (stopped.length > 0) {
+      await this.dropPendingChaseOutboxRowsInTx(tx, ctx, {
+        chaseIds: stopped.map((row) => row.id),
+        stoppedAt: params.stoppedAt,
+        actorId: params.stoppedByPersonId,
+        stoppedReason: params.reason,
+      });
+    }
+    return stopped;
   }
 
   public async stopChaseByIdInTx(
@@ -380,6 +489,12 @@ export class TenantChasingRepository extends TenantScopedRepository {
     );
     const updated = upd.rows[0]!;
     this.assertRowTenant(ctx, updated.tenant_id, 'CommunicationChase');
+    await this.dropPendingChaseOutboxRowsInTx(tx, ctx, {
+      chaseIds: [updated.id],
+      stoppedAt: params.stoppedAt,
+      actorId: params.stoppedByPersonId,
+      stoppedReason: params.reason,
+    });
     return mapChaseRow(updated);
   }
 

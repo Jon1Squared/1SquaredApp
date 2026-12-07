@@ -20,6 +20,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   MAX_EMAIL_TOTAL_ATTACHMENT_BYTES,
+  type CommunicationChaseStatus,
   type EmailAttachmentRef,
   type EmailInlineAttachment,
   type EmailOutboxAdminAttachmentResult,
@@ -1107,22 +1108,22 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     });
   }
 
-  public async markOutboxDroppedBarrier(
+  private async markOutboxDroppedTerminal(
     ctx: TenantContext,
     params: {
       readonly id: string;
       readonly claimToken: string;
-      readonly reasonCode?: string;
+      readonly targetStatus: 'dropped_barrier' | 'dropped_chase_stopped';
+      readonly reasonCode: string;
       readonly droppedAt?: Date;
       readonly auditEntries?: readonly FirmAuditEntryInput[];
     },
   ): Promise<{ readonly updated: boolean; readonly record: EmailOutboxRecord | null }> {
     const nowIso = (params.droppedAt ?? new Date()).toISOString();
-    const errorCode = params.reasonCode?.trim() || 'BARRIER_RECIPIENT_BLOCKED';
     return this.withTenantTransaction(ctx, async (tx) => {
       const res = await tx.query<DbEmailOutboxRow>(
         `UPDATE public.email_outbox
-            SET status = 'dropped_barrier',
+            SET status = $6,
                 attempt_count = attempt_count + 1,
                 claimed_at = NULL,
                 claim_token = NULL,
@@ -1133,7 +1134,14 @@ export class TenantOutboxRepository extends TenantScopedRepository {
             AND status = 'sending'
             AND claim_token = $3
          RETURNING *`,
-        [ctx.tenantId, params.id, params.claimToken, nowIso, errorCode],
+        [
+          ctx.tenantId,
+          params.id,
+          params.claimToken,
+          nowIso,
+          params.reasonCode,
+          params.targetStatus,
+        ],
       );
       const row = res.rows[0];
       if (!row) {
@@ -1148,6 +1156,113 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         );
       }
       return { updated: true, record: mapOutboxRow(row) };
+    });
+  }
+
+  public async markOutboxDroppedBarrier(
+    ctx: TenantContext,
+    params: {
+      readonly id: string;
+      readonly claimToken: string;
+      readonly reasonCode?: string;
+      readonly droppedAt?: Date;
+      readonly auditEntries?: readonly FirmAuditEntryInput[];
+    },
+  ): Promise<{ readonly updated: boolean; readonly record: EmailOutboxRecord | null }> {
+    return this.markOutboxDroppedTerminal(ctx, {
+      ...params,
+      targetStatus: 'dropped_barrier',
+      reasonCode: params.reasonCode?.trim() || 'BARRIER_RECIPIENT_BLOCKED',
+    });
+  }
+
+  public async markOutboxDroppedChaseStopped(
+    ctx: TenantContext,
+    params: {
+      readonly id: string;
+      readonly claimToken: string;
+      readonly reasonCode?: string;
+      readonly droppedAt?: Date;
+      readonly auditEntries?: readonly FirmAuditEntryInput[];
+    },
+  ): Promise<{ readonly updated: boolean; readonly record: EmailOutboxRecord | null }> {
+    return this.markOutboxDroppedTerminal(ctx, {
+      ...params,
+      targetStatus: 'dropped_chase_stopped',
+      reasonCode: params.reasonCode?.trim() || 'CHASE_STOPPED',
+    });
+  }
+
+  public async checkEmailOutboxChaseActive(
+    ctx: TenantContext,
+    params: {
+      readonly outboxId: string;
+      readonly chaseIdFromKey?: string | null;
+    },
+  ): Promise<{
+    readonly found: boolean;
+    readonly chaseId: string | null;
+    readonly status: CommunicationChaseStatus | null;
+    readonly stoppedReason: string | null;
+  }> {
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const cleanChaseId = params.chaseIdFromKey?.trim() ?? '';
+      let row: {
+        tenant_id: string;
+        id: string;
+        status: string;
+        stopped_reason: string | null;
+      } | null = null;
+      if (cleanChaseId) {
+        const byKeyRes = await tx.query<{
+          tenant_id: string;
+          id: string;
+          status: string;
+          stopped_reason: string | null;
+        }>(
+          `SELECT tenant_id, id, status, stopped_reason
+             FROM public.communication_chases
+            WHERE tenant_id = $1
+              AND id = $2
+            LIMIT 1`,
+          [ctx.tenantId, cleanChaseId],
+        );
+        row = byKeyRes.rows[0] ?? null;
+      }
+      if (!row) {
+        const byEventRes = await tx.query<{
+          tenant_id: string;
+          id: string;
+          status: string;
+          stopped_reason: string | null;
+        }>(
+          `SELECT cc.tenant_id, cc.id, cc.status, cc.stopped_reason
+             FROM public.communication_chase_events cce
+             JOIN public.communication_chases cc
+               ON cc.tenant_id = cce.tenant_id
+              AND cc.id = cce.chase_id
+            WHERE cce.tenant_id = $1
+              AND cce.outbox_email_id = $2
+            LIMIT 1`,
+          [ctx.tenantId, params.outboxId],
+        );
+        row = byEventRes.rows[0] ?? null;
+      }
+      if (!row) {
+        return {
+          found: false,
+          chaseId: null,
+          status: null,
+          stoppedReason: null,
+        };
+      }
+      this.assertRowTenant(ctx, row.tenant_id, 'CommunicationChase');
+      return {
+        found: true,
+        chaseId: row.id,
+        status: row.status as CommunicationChaseStatus,
+        stoppedReason: row.stopped_reason ?? null,
+      };
     });
   }
 
@@ -1332,7 +1447,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 updated_at = $2::timestamptz
           WHERE tenant_id = $1
             AND content_scrubbed_at IS NULL
-            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'failed_permanent')
+            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent')
             AND COALESCE(sent_at, updated_at, created_at) <= $3::timestamptz
          RETURNING tenant_id, id`,
         [ctx.tenantId, nowIso, cutoffIso],

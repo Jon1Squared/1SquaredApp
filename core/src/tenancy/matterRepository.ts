@@ -45,6 +45,7 @@ import {
   buildMatterExplicitAllowJsonSql,
   buildMatterHiddenFromViewerSql,
 } from './visibilitySql';
+import { dropPendingChaseOutboxRowsInTx } from './chasingRepository';
 
 export const MATTER_CONCURRENCY_CONFLICT_CODE = 'MATTER_CONCURRENCY_CONFLICT';
 export const MATTER_CONCURRENCY_CONFLICT_MESSAGE =
@@ -3666,6 +3667,12 @@ export class TenantMatterRepository extends TenantScopedRepository {
             at: chaseStopNowIso,
           })),
         );
+        await dropPendingChaseOutboxRowsInTx(tx, ctx, this.auditRepo, {
+          chaseIds: stoppedChaseRes.rows.map((stoppedRow) => stoppedRow.id),
+          stoppedAt: chaseStopNowIso,
+          actorId: chaseStopActorId,
+          stoppedReason: 'entity_missing',
+        });
       }
 
       await tx.query(

@@ -39936,6 +39936,7 @@ export async function retryCommunicationChaseRecord(
           [ctx.tenantId, lockedChase.id, stopCheck.reason, nowIso, actor.id],
         );
         const stoppedChase = await chasingRepo.getChaseById(ctx, lockedChase.id);
+        await chasingRepo.dropPendingChaseOutboxRowsInTx(tx, ctx, { chaseIds: [lockedChase.id], stoppedAt: nowIso, actorId: actor.id, stoppedReason: stopCheck.reason });
         await appendTenantAuditEntries(ctx, [
           {
             recordType: 'communication_chase',

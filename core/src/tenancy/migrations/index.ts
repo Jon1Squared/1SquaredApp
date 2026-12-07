@@ -4936,6 +4936,71 @@ DELETE FROM public.tenant_record_sequences WHERE counter_key = 'BAR';
 `.trim(),
 };
 
+export const EMAIL_OUTBOX_CHASE_STOPPED_MIGRATION_0032: TenantMigrationDefinition = {
+  version: '0032',
+  name: '0032_email_outbox_chase_stopped_status',
+  description:
+    'Add dropped_chase_stopped status to public.email_outbox check constraint and scrub partial index so queued chase emails are cancelled atomically when a chase stops (R970).',
+  dependsOn: ['0019', '0028', '0031'],
+  tablesChanged: ['email_outbox'],
+  upSql: `
+DO $$
+DECLARE
+  v_con RECORD;
+BEGIN
+  FOR v_con IN
+    SELECT c.conname
+      FROM pg_constraint c
+     WHERE c.conrelid = 'public.email_outbox'::regclass
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_allowlist%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.email_outbox DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+  ALTER TABLE public.email_outbox
+    ADD CONSTRAINT chk_email_outbox_status_0032
+    CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent'));
+END $$;
+
+DROP INDEX IF EXISTS public.idx_email_outbox_scrub;
+CREATE INDEX IF NOT EXISTS idx_email_outbox_scrub
+  ON public.email_outbox (tenant_id, updated_at)
+  WHERE content_scrubbed_at IS NULL
+    AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent');
+`.trim(),
+  downSql: `
+UPDATE public.email_outbox
+   SET status = 'dropped_allowlist'
+ WHERE status = 'dropped_chase_stopped';
+
+DO $$
+DECLARE
+  v_con RECORD;
+BEGIN
+  FOR v_con IN
+    SELECT c.conname
+      FROM pg_constraint c
+     WHERE c.conrelid = 'public.email_outbox'::regclass
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_chase_stopped%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.email_outbox DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+  ALTER TABLE public.email_outbox
+    ADD CONSTRAINT chk_email_outbox_status_0031
+    CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'failed_permanent'));
+END $$;
+
+DROP INDEX IF EXISTS public.idx_email_outbox_scrub;
+CREATE INDEX IF NOT EXISTS idx_email_outbox_scrub
+  ON public.email_outbox (tenant_id, updated_at)
+  WHERE content_scrubbed_at IS NULL
+    AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'failed_permanent');
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -4968,6 +5033,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   QUOTES_POA_AND_DISPATCH_MIGRATION_0029,
   MONEY_ON_ACCOUNT_MIGRATION_0030,
   INFORMATION_BARRIERS_MIGRATION_0031,
+  EMAIL_OUTBOX_CHASE_STOPPED_MIGRATION_0032,
 ];
 
 export function validateMigrationCatalogueOrder(

@@ -54,6 +54,7 @@ export interface OutboxDrainResult {
   readonly sentCount: number;
   readonly droppedAllowlistCount: number;
   readonly droppedBarrierCount: number;
+  readonly droppedChaseStoppedCount: number;
   readonly retriedCount: number;
   readonly failedPermanentCount: number;
   readonly scrubbedCount: number;
@@ -90,6 +91,7 @@ export async function drainEmailOutboxForTenant(
   let sentCount = 0;
   let droppedAllowlistCount = 0;
   let droppedBarrierCount = 0;
+  let droppedChaseStoppedCount = 0;
   let retriedCount = 0;
   let failedPermanentCount = 0;
   let skippedDisabled = false;
@@ -177,6 +179,58 @@ export async function drainEmailOutboxForTenant(
             });
           }
           continue;
+        }
+
+        if (row.templateKey.startsWith('communication.chase.')) {
+          const chaseKeyMatch = /^chase:([^:]+):step:\d+$/i.exec(
+            row.idempotencyKey,
+          );
+          const chaseCheck = await outboxRepo.checkEmailOutboxChaseActive(
+            ctx,
+            {
+              outboxId: row.id,
+              chaseIdFromKey: chaseKeyMatch?.[1] ?? null,
+            },
+          );
+          if (chaseCheck.found && chaseCheck.status === 'stopped') {
+            const stopDropRes = await outboxRepo.markOutboxDroppedChaseStopped(
+              ctx,
+              {
+                id: row.id,
+                claimToken: row.claimToken,
+                reasonCode: 'CHASE_STOPPED',
+                droppedAt: now,
+                auditEntries: [
+                  {
+                    recordType: 'email_outbox',
+                    recordId: row.id,
+                    action: 'email-dropped-chase-stopped',
+                    field: 'status',
+                    oldValue: 'sending',
+                    newValue: 'dropped_chase_stopped',
+                    byId: actorId,
+                    at: now.toISOString(),
+                    reason: `Stopped email outbox delivery ${row.id} at drain time because communication chase ${chaseCheck.chaseId} is stopped (${chaseCheck.stoppedReason ?? 'stopped'}).`,
+                  },
+                ],
+              },
+            );
+            if (stopDropRes.updated) {
+              droppedChaseStoppedCount += 1;
+              emitTenantTelemetryEvent({
+                eventName: 'outbox.delivery.dropped_chase_stopped',
+                severity: 'info',
+                tenantId: ctx.tenantId,
+                correlationId: row.correlationId,
+                properties: {
+                  outboxId: row.id,
+                  templateKey: row.templateKey,
+                  chaseId: chaseCheck.chaseId,
+                },
+              });
+            }
+            continue;
+          }
         }
 
         const outboxEntries = row.attachments.filter(
@@ -415,6 +469,7 @@ export async function drainEmailOutboxForTenant(
       sentCount,
       droppedAllowlistCount,
       droppedBarrierCount,
+      droppedChaseStoppedCount,
       retriedCount,
       failedPermanentCount,
       scrubbedCount: scrubRes.scrubbedCount,
@@ -429,6 +484,7 @@ export async function drainEmailOutboxForTenant(
     sentCount,
     droppedAllowlistCount,
     droppedBarrierCount,
+    droppedChaseStoppedCount,
     retriedCount,
     failedPermanentCount,
     scrubbedCount: scrubRes.scrubbedCount,

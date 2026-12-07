@@ -33,6 +33,8 @@ function outboxStatusTone(status: EmailOutboxStatus) {
     case 'failed_permanent':
       return 'alert' as const;
     case 'dropped_allowlist':
+    case 'dropped_barrier':
+    case 'dropped_chase_stopped':
     case 'pending':
     case 'sending':
     default:
@@ -160,6 +162,7 @@ export function AdminEmailOutboxPanel({
               <option value="pending">Pending</option>
               <option value="sent">Sent</option>
               <option value="dropped_allowlist">Dropped (allow-list)</option>
+              <option value="dropped_chase_stopped">Dropped (chase stopped)</option>
               <option value="failed_permanent">Failed permanent</option>
             </select>
             <button
