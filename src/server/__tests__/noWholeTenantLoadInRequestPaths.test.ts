@@ -266,11 +266,11 @@ export const DEFERRED_S1_02B_ALLOW_LIST: readonly AllowListEntry[] = [];
 export const MAX_DEFERRED_S1_02B_BASELINE_COUNT = 0;
 
 export interface B15TailAllowListEntry extends AllowListEntry {
-  readonly backlogItem: 'B15';
+  readonly backlogItem: 'B40';
 }
 
 /**
- * R702: Residual unbounded request-path visible-list loaders tracked explicitly against B15.
+ * R702: Residual unbounded request-path visible-list loaders tracked explicitly against B40 (D6).
  * Must stay empty of any newly guarded S1-02b reader and must never exceed MAX_B15_TAIL_ALLOW_LIST_COUNT.
  */
 export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
@@ -285,7 +285,7 @@ export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
     ],
     reason:
       'Home workspace role KPIs and worklists aggregate across visible matters, enquiries, tasks, and sign-offs pending panel-specific SQL aggregates/LIMITs.',
-    backlogItem: 'B15',
+    backlogItem: 'B40',
   },
   {
     file: 'src/server/services.ts',
@@ -293,7 +293,7 @@ export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
     callees: ['listVisibleMatters'],
     reason:
       'Key dates firm/team diary and exceptions report cross-reference visible matters when includeVisibleMatters is enabled.',
-    backlogItem: 'B15',
+    backlogItem: 'B40',
   },
   {
     file: 'src/server/services.ts',
@@ -301,7 +301,7 @@ export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
     callees: ['listVisibleEnquiries'],
     reason:
       'Key dates team diary cross-references visible enquiries for pre-matter limitation and deadline rows.',
-    backlogItem: 'B15',
+    backlogItem: 'B40',
   },
   {
     file: 'src/server/services.ts',
@@ -309,7 +309,7 @@ export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
     callees: ['listVisibleMatters'],
     reason:
       'Firm registers workspace loads visible matters for the matter selector and record access checks.',
-    backlogItem: 'B15',
+    backlogItem: 'B40',
   },
   {
     file: 'src/server/documentGenerationServices.ts',
@@ -317,7 +317,7 @@ export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
     callees: ['listVisibleMatters'],
     reason:
       'Document generation fallback when a caller invokes generateDocumentService without an explicit matterId.',
-    backlogItem: 'B15',
+    backlogItem: 'B40',
   },
 ];
 
@@ -364,21 +364,135 @@ function getMemberAccessName(expr: ts.Expression): string | null {
   return null;
 }
 
+function unwrapExpression(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isTypeAssertionExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isSatisfiesExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
 function getCalleeName(
   expr: ts.LeftHandSideExpression,
   aliasMap?: ReadonlyMap<string, string>,
 ): string | null {
-  if (ts.isIdentifier(expr)) {
-    return aliasMap?.get(expr.text) ?? expr.text;
+  const unwrapped = unwrapExpression(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return aliasMap?.get(unwrapped.text) ?? unwrapped.text;
   }
-  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    const memberName = unwrapped.name.text;
+    if (
+      memberName === 'call' ||
+      memberName === 'apply' ||
+      memberName === 'bind'
+    ) {
+      return getCalleeName(
+        unwrapped.expression as ts.LeftHandSideExpression,
+        aliasMap,
+      );
+    }
+    return memberName;
+  }
   if (
-    ts.isElementAccessExpression(expr) &&
-    ts.isStringLiteralLike(expr.argumentExpression)
+    ts.isElementAccessExpression(unwrapped) &&
+    ts.isStringLiteralLike(unwrapped.argumentExpression)
   ) {
-    return expr.argumentExpression.text;
+    const memberName = unwrapped.argumentExpression.text;
+    if (
+      memberName === 'call' ||
+      memberName === 'apply' ||
+      memberName === 'bind'
+    ) {
+      return getCalleeName(
+        unwrapped.expression as ts.LeftHandSideExpression,
+        aliasMap,
+      );
+    }
+    return memberName;
   }
   return null;
+}
+
+function resolveEffectiveCallTargetAndArgs(
+  node: ts.CallExpression,
+  aliasMap?: ReadonlyMap<string, string>,
+  allowOuterParentBind = false,
+): {
+  readonly callee: string | null;
+  readonly args: readonly ts.Expression[];
+} | null {
+  const unwrapped = unwrapExpression(node.expression);
+
+  // Curried invoke of fn.bind(thisArg, ...boundArgs)(...callArgs): evaluate on outer call with merged args.
+  if (ts.isCallExpression(unwrapped)) {
+    const innerResolved = resolveEffectiveCallTargetAndArgs(
+      unwrapped,
+      aliasMap,
+      true,
+    );
+    if (innerResolved) {
+      return {
+        callee: innerResolved.callee,
+        args: [...innerResolved.args, ...node.arguments],
+      };
+    }
+  }
+
+  // If this node is the inner callee of `fn.bind(thisArg)(...)`, skip evaluating twice; outer CallExpression evaluates it.
+  if (
+    !allowOuterParentBind &&
+    node.parent &&
+    ts.isCallExpression(node.parent) &&
+    unwrapExpression(node.parent.expression) === node
+  ) {
+    return null;
+  }
+
+  if (
+    ts.isPropertyAccessExpression(unwrapped) ||
+    (ts.isElementAccessExpression(unwrapped) &&
+      ts.isStringLiteralLike(unwrapped.argumentExpression))
+  ) {
+    const memberName = ts.isPropertyAccessExpression(unwrapped)
+      ? unwrapped.name.text
+      : (unwrapped.argumentExpression as ts.StringLiteralLike).text;
+    if (memberName === 'call' || memberName === 'bind') {
+      return {
+        callee: getCalleeName(
+          unwrapped.expression as ts.LeftHandSideExpression,
+          aliasMap,
+        ),
+        args: node.arguments.slice(1),
+      };
+    }
+    if (memberName === 'apply') {
+      const argArray = node.arguments[1]
+        ? unwrapExpression(node.arguments[1])
+        : null;
+      return {
+        callee: getCalleeName(
+          unwrapped.expression as ts.LeftHandSideExpression,
+          aliasMap,
+        ),
+        args:
+          argArray && ts.isArrayLiteralExpression(argArray)
+            ? [...argArray.elements]
+            : [],
+      };
+    }
+  }
+
+  return {
+    callee: getCalleeName(node.expression, aliasMap),
+    args: [...node.arguments],
+  };
 }
 
 function collectWholeTenantAliases(
@@ -391,12 +505,47 @@ function collectWholeTenantAliases(
     ...TARGET_PAGE_CALLEES,
     ...TARGET_CLIENT_SCAN_CALLEES,
   ]);
+  const resolveRhsName = (expr: ts.Expression): string | null => {
+    const unwrapped = unwrapExpression(expr);
+    if (ts.isIdentifier(unwrapped)) {
+      return aliasMap.get(unwrapped.text) ?? unwrapped.text;
+    }
+    if (
+      ts.isCallExpression(unwrapped) &&
+      (ts.isPropertyAccessExpression(unwrapped.expression) ||
+        ts.isElementAccessExpression(unwrapped.expression))
+    ) {
+      return getCalleeName(unwrapped.expression, aliasMap);
+    }
+    if (
+      ts.isPropertyAccessExpression(unwrapped) &&
+      unwrapped.name.text === 'bind'
+    ) {
+      return getCalleeName(
+        unwrapped.expression as ts.LeftHandSideExpression,
+        aliasMap,
+      );
+    }
+    return getMemberAccessName(unwrapped);
+  };
   const visit = (node: ts.Node): void => {
-    if (ts.isVariableDeclaration(node) && node.initializer) {
+    if (
+      ts.isImportDeclaration(node) &&
+      node.importClause?.namedBindings &&
+      ts.isNamedImports(node.importClause.namedBindings)
+    ) {
+      for (const spec of node.importClause.namedBindings.elements) {
+        if (!ts.isImportSpecifier(spec)) continue;
+        const importedName = spec.propertyName
+          ? spec.propertyName.text
+          : spec.name.text;
+        if (allMonitored.has(importedName)) {
+          aliasMap.set(spec.name.text, importedName);
+        }
+      }
+    } else if (ts.isVariableDeclaration(node) && node.initializer) {
       if (ts.isIdentifier(node.name)) {
-        const rhsName = ts.isIdentifier(node.initializer)
-          ? aliasMap.get(node.initializer.text) ?? node.initializer.text
-          : getMemberAccessName(node.initializer);
+        const rhsName = resolveRhsName(node.initializer);
         if (rhsName && allMonitored.has(rhsName)) {
           aliasMap.set(node.name.text, rhsName);
         }
@@ -421,8 +570,10 @@ function collectWholeTenantAliases(
   return aliasMap;
 }
 
-function hasEmployeesAndLeaversOnlyOption(node: ts.CallExpression): boolean {
-  const optArg = node.arguments[1];
+function hasEmployeesAndLeaversOnlyOption(
+  args: readonly ts.Expression[],
+): boolean {
+  const optArg = args[1];
   if (!optArg || !ts.isObjectLiteralExpression(optArg)) return false;
   return optArg.properties.some((prop) => {
     if (!ts.isPropertyAssignment(prop)) return false;
@@ -439,39 +590,64 @@ function hasEmployeesAndLeaversOnlyOption(node: ts.CallExpression): boolean {
 }
 
 function isPositiveLimitExpression(expr: ts.Expression): boolean {
-  if (ts.isParenthesizedExpression(expr)) {
-    return isPositiveLimitExpression(expr.expression);
-  }
-  if (ts.isNumericLiteral(expr)) {
-    const num = Number(expr.text);
+  const unwrapped = unwrapExpression(expr);
+  if (ts.isNumericLiteral(unwrapped)) {
+    const num = Number(unwrapped.text);
     return Number.isFinite(num) && num > 0;
   }
-  if (ts.isIdentifier(expr)) {
+  if (ts.isIdentifier(unwrapped)) {
     return (
-      expr.text !== 'undefined' &&
-      expr.text !== 'NaN' &&
-      expr.text !== 'Infinity'
+      unwrapped.text !== 'undefined' &&
+      unwrapped.text !== 'NaN' &&
+      unwrapped.text !== 'Infinity'
     );
   }
-  if (ts.isPropertyAccessExpression(expr)) {
+  if (ts.isPropertyAccessExpression(unwrapped)) {
     return (
-      expr.name.text !== 'undefined' &&
-      expr.name.text !== 'NaN' &&
-      expr.name.text !== 'Infinity'
+      unwrapped.name.text !== 'undefined' &&
+      unwrapped.name.text !== 'NaN' &&
+      unwrapped.name.text !== 'Infinity'
     );
   }
   return false;
 }
 
-function hasScopingOrLimitOption(node: ts.CallExpression): boolean {
-  for (const arg of node.arguments) {
+function isNonEmptyBoundingScopeExpression(expr: ts.Expression): boolean {
+  const unwrapped = unwrapExpression(expr);
+  if (
+    unwrapped.kind === ts.SyntaxKind.NullKeyword ||
+    unwrapped.kind === ts.SyntaxKind.UndefinedKeyword ||
+    ts.isVoidExpression(unwrapped)
+  ) {
+    return false;
+  }
+  if (ts.isIdentifier(unwrapped) && unwrapped.text === 'undefined') {
+    return false;
+  }
+  if (ts.isArrayLiteralExpression(unwrapped)) {
+    return unwrapped.elements.some((el) =>
+      isNonEmptyBoundingScopeExpression(el),
+    );
+  }
+  if (ts.isStringLiteralLike(unwrapped)) {
+    return unwrapped.text.trim().length > 0;
+  }
+  return true;
+}
+
+function hasScopingOrLimitOption(args: readonly ts.Expression[]): boolean {
+  for (const rawArg of args) {
+    const arg = unwrapExpression(rawArg);
     if (!ts.isObjectLiteralExpression(arg)) continue;
     for (const prop of arg.properties) {
       if (
         ts.isShorthandPropertyAssignment(prop) &&
         SCOPING_OR_LIMIT_KEYS.has(prop.name.text)
       ) {
-        return true;
+        if (prop.name.text !== 'undefined') {
+          return true;
+        }
+        continue;
       }
       if (!ts.isPropertyAssignment(prop)) continue;
       const keyName = ts.isIdentifier(prop.name)
@@ -486,7 +662,9 @@ function hasScopingOrLimitOption(node: ts.CallExpression): boolean {
         }
         continue;
       }
-      return true;
+      if (isNonEmptyBoundingScopeExpression(prop.initializer)) {
+        return true;
+      }
     }
   }
   return false;
@@ -562,7 +740,9 @@ export function scanSourceTextForWholeTenantCalls(
 
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
-      const callee = getCalleeName(node.expression, aliasMap);
+      const resolved = resolveEffectiveCallTargetAndArgs(node, aliasMap);
+      const callee = resolved?.callee ?? null;
+      const callArgs = resolved?.args ?? [];
       if (callee) {
         const isComponentFile = relPath.startsWith('src/components/');
         let flagged = false;
@@ -570,7 +750,7 @@ export function scanSourceTextForWholeTenantCalls(
         if (TARGET_WHOLE_TENANT_CALLEES.has(callee)) {
           if (
             callee === 'listAllPeople' &&
-            hasEmployeesAndLeaversOnlyOption(node)
+            hasEmployeesAndLeaversOnlyOption(callArgs)
           ) {
             flagged = false;
           } else {
@@ -578,7 +758,7 @@ export function scanSourceTextForWholeTenantCalls(
           }
         } else if (
           UNBOUNDED_VISIBLE_LIST_CALLEES.has(callee) &&
-          !hasScopingOrLimitOption(node)
+          !hasScopingOrLimitOption(callArgs)
         ) {
           flagged = true;
         } else if (TARGET_PAGE_CALLEES.has(callee)) {
@@ -924,9 +1104,70 @@ describe('S1-02a B15 AST guard: no whole-tenant loads in server request paths', 
       MAX_B15_TAIL_ALLOW_LIST_COUNT,
     );
     for (const entry of B15_TAIL_ALLOW_LIST) {
-      expect(entry.backlogItem).toBe('B15');
+      expect(entry.backlogItem).toBe('B40');
       expect(entry.callees.length).toBeGreaterThan(0);
       expect(entry.reason.trim().length).toBeGreaterThan(0);
     }
+
+    // R985: .call / .apply / .bind bypasses, renamed imports, and non-bounding scoping values
+    const callBypass = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR985Call.ts',
+      `export async function viaCall(repo: any, ctx: unknown) { return repo.listAllMattersUnfiltered.call(repo, ctx); }`,
+    );
+    expect(
+      callBypass.unexpected.some(
+        (f) => f.fn === 'viaCall' && f.callee === 'listAllMattersUnfiltered',
+      ),
+    ).toBe(true);
+
+    const applyBypass = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR985Apply.ts',
+      `export async function viaApply(repo: any, ctx: unknown, viewerId: string) { return repo.listVisibleMatters.apply(repo, [ctx, { viewerId }]); }`,
+    );
+    expect(
+      applyBypass.unexpected.some(
+        (f) => f.fn === 'viaApply' && f.callee === 'listVisibleMatters',
+      ),
+    ).toBe(true);
+
+    const bindBypass = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR985Bind.ts',
+      `export async function viaBind(repo: any, ctx: unknown) { return repo.listVisibleTasks.bind(repo)(ctx); }`,
+    );
+    expect(
+      bindBypass.unexpected.some(
+        (f) => f.fn === 'viaBind' && f.callee === 'listVisibleTasks',
+      ),
+    ).toBe(true);
+
+    const renamedImportBypass = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR985ImportAlias.ts',
+      `import { listVisibleMatters as loadAllM } from '@/tenancy'; export async function renamedImport(ctx: unknown, viewerId: string) { return loadAllM(ctx, { viewerId }); }`,
+    );
+    expect(
+      renamedImportBypass.unexpected.some(
+        (f) => f.fn === 'renamedImport' && f.callee === 'listVisibleMatters',
+      ),
+    ).toBe(true);
+
+    const emptyArrayScope = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR985EmptyScope.ts',
+      `export async function emptyIds(repo: any, ctx: unknown, viewerId: string) { return repo.listVisibleTasks(ctx, viewerId, { linkedRecordIds: [] }); }`,
+    );
+    expect(
+      emptyArrayScope.unexpected.some(
+        (f) => f.fn === 'emptyIds' && f.callee === 'listVisibleTasks',
+      ),
+    ).toBe(true);
+
+    const undefinedScope = scanSourceTextForWholeTenantCalls(
+      'src/server/syntheticR985UndefinedScope.ts',
+      `export async function undefIds(repo: any, ctx: unknown, viewerId: string) { return repo.listVisibleTasks(ctx, viewerId, { linkedRecordIds: undefined, relatedPersonId: null }); }`,
+    );
+    expect(
+      undefinedScope.unexpected.some(
+        (f) => f.fn === 'undefIds' && f.callee === 'listVisibleTasks',
+      ),
+    ).toBe(true);
   });
 });
