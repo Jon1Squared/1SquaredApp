@@ -40,6 +40,16 @@ export type VisibilityDocumentLinkRecord = Pick<
   'documentId' | 'entityType' | 'entityId'
 >;
 
+/**
+ * Builds record-visibility predicates for matters, enquiries, quotes, documents and tasks.
+ *
+ * Input contract: callers must supply every matter, enquiry and quote referenced by the
+ * records being checked (converted matters, linked enquiries and task links), loaded via
+ * unfiltered by-ID queries rather than a filtered or paginated list.
+ *
+ * Any linked record absent from `opts.matters`, `opts.enquiries` or `opts.quotes` is
+ * treated as hidden (fail closed, R976).
+ */
 export function buildRecordVisibility(
   store: { teams?: readonly Team[] } | null | undefined,
   user: Person | null | undefined,

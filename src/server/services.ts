@@ -2845,7 +2845,7 @@ export async function savePersonRecord(
   const barrierDenied = await enforceD5BarrierPermissionDenialAndAudit({
     ctx: personCtx, actorPerms: permSet, targetPersonId: existing?.id ?? 'new-person',
     affectsBarrierPermissions: doesPersonResolvedRoleChangeAffectBarrierPermissions({ existingPerson: existing, nextPerson: person, teams, rbacConfig }),
-    mfaVerified: (opts.mfaVerified ?? permSet.mfaVerified) === true, field: 'Employee role type',
+    mfaVerified: opts.mfaVerified === true, field: 'Employee role type',
     auditReason: 'Refused employee record change affecting barrier permissions without barrier:manage and verified MFA.',
     errorMessage: 'Only a barrier manager with multi-factor authentication can assign or remove a role that grants information barrier access.',
     byId: opts.byId,
