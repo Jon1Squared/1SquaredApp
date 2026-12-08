@@ -43,6 +43,7 @@ import {
   resolveEffectiveMatterCostsConfig,
   syncRateCardsWithPmsFeeEarners,
 } from '@/domain/matterCosts';
+import { resolvePersonAuthoritativeRoles } from '@/domain/rbac';
 import {
   AuthorisationError,
   getActiveActorSession,
@@ -58,6 +59,7 @@ import {
 } from './entraAuth';
 import {
   createDefaultRbacConfig,
+  doesRoleChangeAffectBarrierPermissions,
   REGISTER_DOMAIN_ERROR_CODES,
   validateUserOverrideOrRoleMutation,
 } from '@platform/core';
@@ -761,6 +763,92 @@ function formatAuthorisationGateError(err: unknown): {
   return { ok: false, code, error: code ? `${code}: ${message}` : message };
 }
 
+function resolveEffectiveStoredRoleKeysForD5(
+  person: Person | null | undefined,
+  teams: readonly Team[],
+  rbacConfig: RbacConfiguration,
+): string[] {
+  // Pure external contacts without employment/role fields resolve to [] rather than
+  // ['fee_earner'], so contact creation/conversion cannot falsely trigger employee D5 checks.
+  if (
+    !person ||
+    (!person.isEmployee &&
+      !person.employment &&
+      !person.employeeRoleId &&
+      !person.appRole &&
+      !(person.roles && person.roles.length > 0))
+  ) {
+    return [];
+  }
+  return resolvePersonAuthoritativeRoles(
+    person,
+    teams,
+    Object.keys(rbacConfig.roles ?? {}),
+  );
+}
+
+/**
+ * Compares effective resolved role keys before and after a person/employee update to
+ * detect whether barrier permissions (`barrier:view` / `barrier:manage`) are affected (`R1007`, D5).
+ */
+export function doesPersonResolvedRoleChangeAffectBarrierPermissions(params: {
+  readonly existingPerson: Person | null | undefined;
+  readonly nextPerson: Person;
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration;
+}): boolean {
+  return doesRoleChangeAffectBarrierPermissions({
+    previousRoles: resolveEffectiveStoredRoleKeysForD5(
+      params.existingPerson,
+      params.teams,
+      params.rbacConfig,
+    ),
+    nextRoles: resolveEffectiveStoredRoleKeysForD5(
+      params.nextPerson,
+      params.teams,
+      params.rbacConfig,
+    ),
+    rbacConfig: params.rbacConfig,
+  });
+}
+
+/**
+ * Refuses and writes a content-free `rbac-barrier-change-denied` audit row when a
+ * barrier-permission change is attempted without `barrier:manage` and verified MFA (D5).
+ */
+export async function enforceD5BarrierPermissionDenialAndAudit(params: {
+  readonly ctx: TenantContext;
+  readonly actorPerms: ResolvedPermissionSet;
+  readonly targetPersonId: string;
+  readonly affectsBarrierPermissions: boolean;
+  readonly mfaVerified: boolean;
+  readonly field: string;
+  readonly auditReason: string;
+  readonly errorMessage: string;
+  readonly byId: string;
+}): Promise<{ ok: false; code: 'FORBIDDEN'; error: string } | null> {
+  if (
+    !params.affectsBarrierPermissions ||
+    (params.actorPerms.permissions.has('barrier:manage') && params.mfaVerified)
+  ) {
+    return null;
+  }
+  await appendTenantAuditEntries(params.ctx, [
+    {
+      recordType: 'person',
+      recordId: params.targetPersonId,
+      action: 'rbac-barrier-change-denied',
+      field: params.field,
+      oldValue: null,
+      newValue: null,
+      reason: params.auditReason,
+      byId: params.byId,
+      at: new Date().toISOString(),
+    },
+  ]);
+  return { ok: false, code: 'FORBIDDEN', error: params.errorMessage };
+}
+
 /** Enforces base RBAC mutation rules and the D5 MFA barrier-manager gate. */
 export async function enforceBarrierPermissionMutationGate(params: {
   readonly ctx: TenantContext;
@@ -786,24 +874,19 @@ export async function enforceBarrierPermissionMutationGate(params: {
     return formatAuthorisationGateError(err);
   }
 
-  if (
-    params.affectsBarrierPermissions &&
-    !(params.actorPerms.permissions.has('barrier:manage') && params.mfaVerified)
-  ) {
-    await appendTenantAuditEntries(params.ctx, [
-      {
-        recordType: 'person',
-        recordId: params.targetPersonId,
-        action: 'rbac-barrier-change-denied',
-        field: params.field,
-        oldValue: null,
-        newValue: null,
-        reason: params.auditReason,
-        byId: params.byId,
-        at: new Date().toISOString(),
-      },
-    ]);
-    return { ok: false, code: 'FORBIDDEN', error: params.errorMessage };
+  const barrierDenied = await enforceD5BarrierPermissionDenialAndAudit({
+    ctx: params.ctx,
+    actorPerms: params.actorPerms,
+    targetPersonId: params.targetPersonId,
+    affectsBarrierPermissions: params.affectsBarrierPermissions,
+    mfaVerified: params.mfaVerified,
+    field: params.field,
+    auditReason: params.auditReason,
+    errorMessage: params.errorMessage,
+    byId: params.byId,
+  });
+  if (barrierDenied) {
+    return barrierDenied;
   }
 
   try {

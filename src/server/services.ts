@@ -64,7 +64,9 @@ import {
   type GuardedJobOptions,
 } from './authorize';
 import {
+  doesPersonResolvedRoleChangeAffectBarrierPermissions,
   enforceBarrierPermissionMutationGate,
+  enforceD5BarrierPermissionDenialAndAudit,
   escapeHtmlTextForEmail,
   loadEffectiveRbacConfigForMatterAccess,
   loadEffectiveTenantRbacConfig,
@@ -389,7 +391,6 @@ import {
   runWithActiveActorSession,
   supersedeConfirmedKeyDate,
   syncReminderForConfirmedKeyDate,
-  validateUserOverrideOrRoleMutation,
   type EntraIdRawTokenClaims,
   type PermissionKey,
   type RbacConfiguration,
@@ -2840,6 +2841,16 @@ export async function savePersonRecord(
       );
     }
   }
+
+  const barrierDenied = await enforceD5BarrierPermissionDenialAndAudit({
+    ctx: personCtx, actorPerms: permSet, targetPersonId: existing?.id ?? 'new-person',
+    affectsBarrierPermissions: doesPersonResolvedRoleChangeAffectBarrierPermissions({ existingPerson: existing, nextPerson: person, teams, rbacConfig }),
+    mfaVerified: (opts.mfaVerified ?? permSet.mfaVerified) === true, field: 'Employee role type',
+    auditReason: 'Refused employee record change affecting barrier permissions without barrier:manage and verified MFA.',
+    errorMessage: 'Only a barrier manager with multi-factor authentication can assign or remove a role that grants information barrier access.',
+    byId: opts.byId,
+  });
+  if (barrierDenied) return deny('FORBIDDEN', barrierDenied.error);
 
   if (missingEmployeeRoleType) {
     return {
@@ -13688,22 +13699,15 @@ export async function updateEmployeeRoleSetting(
               ? ['fee_earner']
               : [];
 
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: person.id,
-        addedRoleKeys,
-        rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
+    const gateDenied = await enforceBarrierPermissionMutationGate({
+      ctx, actorPerms, targetPersonId: person.id, rbacConfig,
+      affectsBarrierPermissions: doesPersonResolvedRoleChangeAffectBarrierPermissions({ existingPerson: person, nextPerson: { ...person, appRole }, teams, rbacConfig }),
+      mfaVerified: options.mfaVerified === true, field: 'App role',
+      auditReason: 'Refused legacy appRole change affecting barrier permissions without barrier:manage and verified MFA.',
+      errorMessage: 'FORBIDDEN: Only a barrier manager with verified MFA can assign or remove a role that grants information barrier access.',
+      byId, addedRoleKeys,
+    });
+    if (gateDenied) return gateDenied;
 
     const beforeJson = JSON.stringify({ appRole: person.appRole ?? null });
     person.appRole = appRole;
