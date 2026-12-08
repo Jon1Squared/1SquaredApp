@@ -6,7 +6,7 @@ export const moneyOnAccountArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'How to send Payment on Account transfer instructions, follow automated payment reminders, record or match client account receipts, reverse receipts safely, and unlock the Funds on account opening check.',
-  updated: '2026-11-27',
+  updated: '2026-12-07',
   body: `
 This guide explains how **Money on Account** works on matters — from sending transfer instructions to the client, through recording or matching cleared funds, to satisfying the **Funds on account** opening check before work begins.
 
@@ -31,7 +31,7 @@ If your firm has turned on automated Money on Account reminders, sending a payme
 2. **Second reminder (14 days after sending by default):** Queues a second reminder email if funds are still awaited.
 3. **Fee-earner follow-up task (21 days after sending by default):** Raises an open follow-up task for an authorised member of the matter team (without disclosing restricted matters to anyone outside them).
 
-- **Automatic stop:** Automated reminders stop immediately whenever cleared receipts cover the request amount in full, the request is cancelled, or the matter is closed, archived, or deleted.
+- **Automatic stop:** Automated reminders stop immediately whenever cleared receipts cover the request amount in full, the request is cancelled, or the matter is closed, archived, or deleted — and stopping reminders (whether automatically or manually) also cancels any follow-up reminder email already queued for sending.
 - **Manual controls:** Authorised staff can click **Stop chasing** at any time, or use **Retry follow-up** if an escalation task needed an eligible team owner or recovered from a delivery issue.
 
 ## 3. Recording and matching client account receipts
@@ -67,11 +67,10 @@ Work types configured by your firm to require cleared funds upfront (such as **R
 - **Client privacy for Finance staff:** While Finance users can inspect **Funds on account**, **Conflict check**, and **Signed engagement letter** progress on the opening checklist for accessible matters, confidential **Client Due Diligence** verdicts and identity documents remain hidden as **Not available to you**.
 - **Partner override:** Partners and Managing Partners can record an audited override for **Funds on account** with a written reason of at least 10 characters where firm policy permits opening ahead of cleared funds.
 
-## 5. Client account bank details and audit controls
+## 5. Client account bank details and safeguards
 
-Your firm’s Money on Account configuration (including whether the feature is turned on, payment reference prefix, and masked client account bank details) is displayed read-only under **Administration → Email Outbox**.
+Your firm’s Money on Account settings — including whether the feature is turned on, the payment reference prefix, and your masked client account bank details — are set in the firm’s configuration and shown read-only at the bottom of **Administration → Email Outbox**. A screen to edit client account bank details in the app is planned.
 
-- **Multi-factor authentication & audit logging:** Any change to your firm’s client account bank details requires verified administrator multi-factor authentication and writes an immutable entry to the firm audit log showing who made the change, when, the reason, and the old and new values with all but the last two digits of the sort code and account number masked.
 - **Live protection:** Demonstration placeholder bank details are automatically rejected in live client deployments so clients can never be sent invalid test bank details.
 `.trim(),
 };

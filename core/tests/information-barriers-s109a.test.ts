@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BARRIER_CONCURRENCY_CONFLICT_CODE,
@@ -58,7 +59,6 @@ import {
 import { runMigrateJobSweep } from '../../scripts/run-job';
 import { isActionDenied } from '@/domain/actionResult';
 import {
-  redactRecordId,
   reconcileServerConflictMatches,
   searchMatterConflicts,
 } from '@/domain/matterConflicts';
@@ -2240,7 +2240,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
   });
 
   it('9. R887/R888/R899 Migration 0031 zero-drift with seeded relationshipPartnerId, Migrated label, job telemetry, idempotency, and down-rollback', async () => {
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0031');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0032');
     const tenantId = 's109a-mig-drift';
     await provisionPostgresClusterRolesAndDatabases({
       tenants: [{ tenantId, environment: 'test' }],
@@ -2252,6 +2252,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
 
     // Ensure clean 0030 baseline
     await runner.applyUp(ctx);
+    await runner.rollbackVersion(ctx, '0032');
     await runner.rollbackVersion(ctx, '0031');
 
     // Seed 5 test matters at version 0030
@@ -2384,11 +2385,12 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
     expect(secondSweep.exitCode).toBe(0);
     expect((await barrierRepo.listBarriers(ctx)).length).toBe(3);
 
-    // Roll back 0031 cleanly -> 0030, then re-apply cleanly via pre+full
+    // Roll back 0032 & 0031 cleanly -> 0030, then re-apply cleanly via pre+full
+    expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0031')).toBe(true);
     await runner.applyUp(ctx, pre0031Migrations);
     const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-    expect(reapplied.map((m) => m.version)).toEqual(['0031']);
+    expect(reapplied.map((m) => m.version)).toEqual(['0031', '0032']);
     expect(INFORMATION_BARRIERS_MIGRATION_0031.version).toBe('0031');
   });
 
@@ -2724,10 +2726,16 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
           },
           'P-000002',
         );
+        const legacyHiddenHash = crypto
+          .createHash('sha256')
+          .update(`${ctx.tenantId}:${hiddenExistingMatterId}`)
+          .digest('hex')
+          .slice(0, 16);
         const hiddenMatch = feSearch.matches.find(
           (m) =>
-            m.matchedRecordId === redactRecordId(ctx.tenantId, hiddenExistingMatterId) ||
-            (m.restricted && m.matterNumber !== hiddenExistingMatterNumber),
+            Boolean(m.restricted) &&
+            m.matchedRecordId !== legacyHiddenHash &&
+            m.matterNumber !== hiddenExistingMatterNumber,
         );
         expect(hiddenMatch).toBeDefined();
         expect(hiddenMatch?.restricted).toBe(true);

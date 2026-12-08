@@ -6,11 +6,15 @@ import 'server-only';
  */
 
 import {
+  appendTenantAuditEntries,
   getActiveTenantConfiguration,
   getCatalogueRepository,
+  getEvidenceArtifactRepository,
   getHrAndRbacRepository,
+  getIntakeQuoteRepository,
   getPartyRepository,
   getPmsRepository,
+  getRegisterRepository,
   resolveCurrentTenantContext,
   resolveVerifiedTenantConfiguration,
 } from '@/platform/tenantRuntime';
@@ -39,6 +43,7 @@ import {
   resolveEffectiveMatterCostsConfig,
   syncRateCardsWithPmsFeeEarners,
 } from '@/domain/matterCosts';
+import { resolvePersonAuthoritativeRoles } from '@/domain/rbac';
 import {
   AuthorisationError,
   getActiveActorSession,
@@ -54,9 +59,13 @@ import {
 } from './entraAuth';
 import {
   createDefaultRbacConfig,
+  doesRoleChangeAffectBarrierPermissions,
   REGISTER_DOMAIN_ERROR_CODES,
+  validateUserOverrideOrRoleMutation,
 } from '@platform/core';
 import type {
+  PermissionKey,
+  ResolvedPermissionSet,
   TenantConfiguration,
   TenantContext,
   WorkTypesConfiguration,
@@ -577,4 +586,324 @@ export function mapRegisterErrorToDenial(err: unknown): RegisterServiceDenialOrE
     'INTERNAL_ERROR',
     'The requested register operation could not be completed.',
   );
+}
+
+export interface AuditRecordLinks {
+  key: string;
+  matterIds: string[];
+  enquiryIds: string[];
+  quoteIds: string[];
+  personIds: string[];
+  organisationIds: string[];
+}
+
+export async function resolveAuditRegisterAndEvidenceLinks(
+  ctx: TenantContext,
+  registerIds: readonly string[],
+  evidenceIds: readonly string[],
+  buildKey: (recordType: string, recordId: string) => string,
+): Promise<{
+  evaluated: AuditRecordLinks[];
+  hiddenKeys: string[];
+}> {
+  const registerRepo = getRegisterRepository();
+  const evidenceRepo = getEvidenceArtifactRepository();
+  const loadRegisterUnrestricted = (id: string) =>
+    registerRepo.getRegisterRecordById(ctx, id, {
+      // Reason: Evaluate register record matter, enquiry, person, and organisation links fail-closed for audit rows without bypassing barriers while keeping CDD permission checks separate.
+      includeRestricted: true,
+    });
+
+  const [registerRecs, evidenceRecs] = await Promise.all([
+    Promise.all(registerIds.map((id) => loadRegisterUnrestricted(id))),
+    Promise.all(evidenceIds.map((id) => evidenceRepo.getArtifactById(ctx, id))),
+  ]);
+
+  const regById = new Map<
+    string,
+    Awaited<ReturnType<typeof loadRegisterUnrestricted>>
+  >();
+  registerIds.forEach((id, idx) => {
+    regById.set(id, registerRecs[idx] ?? null);
+  });
+
+  const extraRegisterIds = Array.from(
+    new Set(
+      evidenceRecs
+        .filter(
+          (a): a is NonNullable<typeof a> =>
+            Boolean(a && a.subjectType === 'register' && a.subjectId),
+        )
+        .map((a) => a.subjectId)
+        .filter((id) => !regById.has(id)),
+    ),
+  );
+  if (extraRegisterIds.length > 0) {
+    const extraRegs = await Promise.all(
+      extraRegisterIds.map((id) => loadRegisterUnrestricted(id)),
+    );
+    extraRegisterIds.forEach((id, idx) => {
+      regById.set(id, extraRegs[idx] ?? null);
+    });
+  }
+
+  const evaluated: AuditRecordLinks[] = [];
+  const hiddenKeys: string[] = [];
+
+  for (const id of registerIds) {
+    const rec = regById.get(id);
+    if (!rec) {
+      hiddenKeys.push(buildKey('register_record', id));
+      continue;
+    }
+    evaluated.push({
+      key: buildKey('register_record', id),
+      matterIds: rec.matterId ? [rec.matterId] : [],
+      enquiryIds: rec.enquiryId ? [rec.enquiryId] : [],
+      quoteIds: [],
+      personIds: rec.personId ? [rec.personId] : [],
+      organisationIds: rec.organisationId ? [rec.organisationId] : [],
+    });
+  }
+
+  evidenceIds.forEach((id, idx) => {
+    const art = evidenceRecs[idx];
+    const rowKey = buildKey('evidence_artifact', id);
+    if (!art || !art.subjectId) {
+      hiddenKeys.push(rowKey);
+      return;
+    }
+    if (art.subjectType === 'register') {
+      const reg = regById.get(art.subjectId);
+      if (!reg) {
+        hiddenKeys.push(rowKey);
+        return;
+      }
+      evaluated.push({
+        key: rowKey,
+        matterIds: reg.matterId ? [reg.matterId] : [],
+        enquiryIds: reg.enquiryId ? [reg.enquiryId] : [],
+        quoteIds: [],
+        personIds: reg.personId ? [reg.personId] : [],
+        organisationIds: reg.organisationId ? [reg.organisationId] : [],
+      });
+      return;
+    }
+    evaluated.push({
+      key: rowKey,
+      matterIds: art.subjectType === 'matter' ? [art.subjectId] : [],
+      enquiryIds: art.subjectType === 'enquiry' ? [art.subjectId] : [],
+      quoteIds: art.subjectType === 'quote' ? [art.subjectId] : [],
+      personIds: art.subjectType === 'person' ? [art.subjectId] : [],
+      organisationIds: art.subjectType === 'organisation' ? [art.subjectId] : [],
+    });
+  });
+
+  return { evaluated, hiddenKeys };
+}
+
+export async function findHiddenQuoteAndEnquiryIdsForAudit(
+  ctx: TenantContext,
+  evaluated: readonly AuditRecordLinks[],
+  viewerId: string,
+  hasRestrictedMatterAccess: boolean,
+  baseHiddenQuoteIds: ReadonlySet<string>,
+  baseHiddenEnquiryIds: ReadonlySet<string>,
+): Promise<{
+  hiddenQuoteIds: Set<string>;
+  hiddenEnquiryIds: Set<string>;
+}> {
+  const hiddenQuoteIds = new Set(baseHiddenQuoteIds);
+  const hiddenEnquiryIds = new Set(baseHiddenEnquiryIds);
+  const neededQuoteIds = Array.from(
+    new Set(
+      evaluated.flatMap((e) => e.quoteIds).filter((id) => id && !hiddenQuoteIds.has(id)),
+    ),
+  );
+  const neededEnquiryIds = Array.from(
+    new Set(
+      evaluated
+        .flatMap((e) => e.enquiryIds)
+        .filter((id) => id && !hiddenEnquiryIds.has(id)),
+    ),
+  );
+  const intakeRepo = getIntakeQuoteRepository();
+  const [visibleQuotes, visibleEnquiries] = await Promise.all([
+    neededQuoteIds.length > 0
+      ? intakeRepo.listQuotesByIds<{ id: string }>(ctx, neededQuoteIds, {
+          viewerId,
+          hasRestrictedMatterAccess,
+        })
+      : Promise.resolve([]),
+    neededEnquiryIds.length > 0
+      ? intakeRepo.listEnquiriesByIds<{ id: string }>(ctx, neededEnquiryIds, {
+          viewerId,
+          hasRestrictedMatterAccess,
+        })
+      : Promise.resolve([]),
+  ]);
+  const visibleQuoteSet = new Set(visibleQuotes.map((q) => q.id));
+  const visibleEnqSet = new Set(visibleEnquiries.map((e) => e.id));
+  for (const qId of neededQuoteIds) {
+    if (!visibleQuoteSet.has(qId)) hiddenQuoteIds.add(qId);
+  }
+  for (const enqId of neededEnquiryIds) {
+    if (!visibleEnqSet.has(enqId)) hiddenEnquiryIds.add(enqId);
+  }
+  return { hiddenQuoteIds, hiddenEnquiryIds };
+}
+
+function formatAuthorisationGateError(err: unknown): {
+  ok: false;
+  code?: string;
+  error: string;
+} {
+  const code = err instanceof AuthorisationError ? err.code : undefined;
+  const message = err instanceof Error ? err.message : String(err);
+  return { ok: false, code, error: code ? `${code}: ${message}` : message };
+}
+
+function resolveEffectiveStoredRoleKeysForD5(
+  person: Person | null | undefined,
+  teams: readonly Team[],
+  rbacConfig: RbacConfiguration,
+): string[] {
+  // Pure external contacts without employment/role fields resolve to [] rather than
+  // ['fee_earner'], so contact creation/conversion cannot falsely trigger employee D5 checks.
+  if (
+    !person ||
+    (!person.isEmployee &&
+      !person.employment &&
+      !person.employeeRoleId &&
+      !person.appRole &&
+      !(person.roles && person.roles.length > 0))
+  ) {
+    return [];
+  }
+  return resolvePersonAuthoritativeRoles(
+    person,
+    teams,
+    Object.keys(rbacConfig.roles ?? {}),
+  );
+}
+
+/**
+ * Compares effective resolved role keys before and after a person/employee update to
+ * detect whether barrier permissions (`barrier:view` / `barrier:manage`) are affected (`R1007`, D5).
+ */
+export function doesPersonResolvedRoleChangeAffectBarrierPermissions(params: {
+  readonly existingPerson: Person | null | undefined;
+  readonly nextPerson: Person;
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration;
+}): boolean {
+  return doesRoleChangeAffectBarrierPermissions({
+    previousRoles: resolveEffectiveStoredRoleKeysForD5(
+      params.existingPerson,
+      params.teams,
+      params.rbacConfig,
+    ),
+    nextRoles: resolveEffectiveStoredRoleKeysForD5(
+      params.nextPerson,
+      params.teams,
+      params.rbacConfig,
+    ),
+    rbacConfig: params.rbacConfig,
+  });
+}
+
+/**
+ * Refuses and writes a content-free `rbac-barrier-change-denied` audit row when a
+ * barrier-permission change is attempted without `barrier:manage` and verified MFA (D5).
+ */
+export async function enforceD5BarrierPermissionDenialAndAudit(params: {
+  readonly ctx: TenantContext;
+  readonly actorPerms: ResolvedPermissionSet;
+  readonly targetPersonId: string;
+  readonly affectsBarrierPermissions: boolean;
+  readonly mfaVerified: boolean;
+  readonly field: string;
+  readonly auditReason: string;
+  readonly errorMessage: string;
+  readonly byId: string;
+}): Promise<{ ok: false; code: 'FORBIDDEN'; error: string } | null> {
+  if (
+    !params.affectsBarrierPermissions ||
+    (params.actorPerms.permissions.has('barrier:manage') && params.mfaVerified)
+  ) {
+    return null;
+  }
+  await appendTenantAuditEntries(params.ctx, [
+    {
+      recordType: 'person',
+      recordId: params.targetPersonId,
+      action: 'rbac-barrier-change-denied',
+      field: params.field,
+      oldValue: null,
+      newValue: null,
+      reason: params.auditReason,
+      byId: params.byId,
+      at: new Date().toISOString(),
+    },
+  ]);
+  return { ok: false, code: 'FORBIDDEN', error: params.errorMessage };
+}
+
+/** Enforces base RBAC mutation rules and the D5 MFA barrier-manager gate. */
+export async function enforceBarrierPermissionMutationGate(params: {
+  readonly ctx: TenantContext;
+  readonly actorPerms: ResolvedPermissionSet;
+  readonly targetPersonId: string;
+  readonly rbacConfig: RbacConfiguration;
+  readonly affectsBarrierPermissions: boolean;
+  readonly mfaVerified: boolean;
+  readonly field: string;
+  readonly auditReason: string;
+  readonly errorMessage: string;
+  readonly byId: string;
+  readonly addedRoleKeys?: readonly string[];
+  readonly addedPermissions?: readonly PermissionKey[];
+}): Promise<{ ok: false; code?: string; error: string } | null> {
+  try {
+    validateUserOverrideOrRoleMutation({
+      actorPermissions: params.actorPerms,
+      targetPersonId: params.targetPersonId,
+      rbacConfig: params.rbacConfig,
+    });
+  } catch (err) {
+    return formatAuthorisationGateError(err);
+  }
+
+  const barrierDenied = await enforceD5BarrierPermissionDenialAndAudit({
+    ctx: params.ctx,
+    actorPerms: params.actorPerms,
+    targetPersonId: params.targetPersonId,
+    affectsBarrierPermissions: params.affectsBarrierPermissions,
+    mfaVerified: params.mfaVerified,
+    field: params.field,
+    auditReason: params.auditReason,
+    errorMessage: params.errorMessage,
+    byId: params.byId,
+  });
+  if (barrierDenied) {
+    return barrierDenied;
+  }
+
+  try {
+    validateUserOverrideOrRoleMutation({
+      actorPermissions: params.actorPerms,
+      targetPersonId: params.targetPersonId,
+      ...(params.addedRoleKeys !== undefined
+        ? { addedRoleKeys: params.addedRoleKeys }
+        : {}),
+      ...(params.addedPermissions !== undefined
+        ? { addedPermissions: params.addedPermissions }
+        : {}),
+      rbacConfig: params.rbacConfig,
+    });
+  } catch (err) {
+    return formatAuthorisationGateError(err);
+  }
+
+  return null;
 }

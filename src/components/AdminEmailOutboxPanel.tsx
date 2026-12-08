@@ -33,6 +33,8 @@ function outboxStatusTone(status: EmailOutboxStatus) {
     case 'failed_permanent':
       return 'alert' as const;
     case 'dropped_allowlist':
+    case 'dropped_barrier':
+    case 'dropped_chase_stopped':
     case 'pending':
     case 'sending':
     default:
@@ -160,6 +162,8 @@ export function AdminEmailOutboxPanel({
               <option value="pending">Pending</option>
               <option value="sent">Sent</option>
               <option value="dropped_allowlist">Dropped (allow-list)</option>
+              <option value="dropped_barrier">Dropped (information barrier)</option>
+              <option value="dropped_chase_stopped">Dropped (chase stopped)</option>
               <option value="failed_permanent">Failed permanent</option>
             </select>
             <button
@@ -389,7 +393,7 @@ export function AdminEmailOutboxPanel({
                 </div>
               ) : null}
               <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                Changes to client account bank details require administrator multi-factor authentication and are recorded (masked) in the firm audit log.
+                Client account bank details are set in the firm&apos;s configuration and shown here read-only; a screen to edit them in the app is planned.
               </div>
             </div>
           ) : null}

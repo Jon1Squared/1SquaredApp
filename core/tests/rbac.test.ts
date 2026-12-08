@@ -230,7 +230,6 @@ import {
   CONFLICT_SEARCHED_SOURCES,
   formatConversionConflictWarningsNotice,
   normaliseConversionConflictWarnings,
-  redactRecordId,
   searchMatterConflicts,
 } from '../../src/domain/matterConflicts';
 import { getDocumentRepository } from '../../src/server/documentGenerationServices';
@@ -5527,23 +5526,19 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         expect(draftQuickAudit).toBeDefined();
         expect(draftQuickAudit?.action).toBe('conflict-decision');
 
-        // R256, R257 & R290: saveEnquiryRecord stores a redacted restricted hit in conflictSnapshot with a tenant-salted SHA-256 recordId
+        // R256, R257 & R972: saveEnquiryRecord stores a redacted restricted hit in conflictSnapshot with a per-run opaque 32-hex recordId
         expect(blockedEnq.conflictSnapshot).toBeDefined();
         const redactedSnapshotHit = blockedEnq.conflictSnapshot!.conflicts.find(
           (h) => h.name === 'Restricted matter',
         );
         expect(redactedSnapshotHit).toBeDefined();
-        expect(redactedSnapshotHit!.recordId).toMatch(/^restricted-[0-9a-f]{16}$/);
-        const expectedSha256Prefix = crypto
+        expect(redactedSnapshotHit!.recordId).toMatch(/^restricted-[0-9a-f]{32}$/);
+        const legacySha256Prefix = crypto
           .createHash('sha256')
           .update(`not-a-law-firm:${restrictedMatter.id}`)
           .digest('hex')
           .slice(0, 16);
-        expect(redactRecordId('not-a-law-firm', restrictedMatter.id)).toBe(expectedSha256Prefix);
-        expect(redactedSnapshotHit!.recordId).toBe(`restricted-${expectedSha256Prefix}`);
-        expect(redactRecordId('not-a-law-firm', restrictedMatter.id)).not.toBe(
-          redactRecordId('pembroke-vaughan', restrictedMatter.id),
-        );
+        expect(redactedSnapshotHit!.recordId).not.toBe(`restricted-${legacySha256Prefix}`);
         const searchTenantA = runEnquiryConflictSearch(
           { callingOnBehalfOf: 'Vanguard Secret Counterparty Ltd' },
           allPeople,
@@ -5568,12 +5563,13 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           () => false,
           'pembroke-vaughan',
         );
-        expect(searchTenantA.allConflicts[0]?.recordId).toMatch(/^restricted-[0-9a-f]{16}$/);
-        expect(searchTenantB.allConflicts[0]?.recordId).toMatch(/^restricted-[0-9a-f]{16}$/);
+        expect(searchTenantA.allConflicts[0]?.recordId).toMatch(/^restricted-[0-9a-f]{32}$/);
+        expect(searchTenantB.allConflicts[0]?.recordId).toMatch(/^restricted-[0-9a-f]{32}$/);
         expect(searchTenantA.allConflicts[0]?.recordId).not.toBe(
           searchTenantB.allConflicts[0]?.recordId,
         );
-        // R304: detectPreliminaryConflicts forwards tenantId so client and server hashes match
+        expect(searchTenantA.allConflicts[0]?.recordId).not.toBe(`restricted-${legacySha256Prefix}`);
+        // R972: each conflict search call produces a distinct opaque per-run token
         const prelimTenantA = detectPreliminaryConflicts(
           { callingOnBehalfOf: 'Vanguard Secret Counterparty Ltd' },
           allPeople,
@@ -5586,7 +5582,8 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
           () => false,
           'not-a-law-firm',
         );
-        expect(prelimTenantA[0]?.recordId).toBe(searchTenantA.allConflicts[0]?.recordId);
+        expect(prelimTenantA[0]?.recordId).toMatch(/^restricted-[0-9a-f]{32}$/);
+        expect(prelimTenantA[0]?.recordId).not.toBe(searchTenantA.allConflicts[0]?.recordId);
         expect(redactedSnapshotHit!.recordId).not.toContain(restrictedMatter.id);
         expect(JSON.stringify(blockedEnq.conflictSnapshot)).not.toContain(restrictedMatter.id);
         expect(JSON.stringify(blockedEnq.conflictSnapshot)).not.toContain(

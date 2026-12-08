@@ -2354,7 +2354,13 @@ test.describe.serial('S1-08: Joined Stage 1 journey — Enquiry -> Quote -> CDD 
       await expect(moaAdminCard).toBeVisible({ timeout: 15_000 });
       await expect(moaAdminCard).toContainText('**-**-00');
       await expect(moaAdminCard).toContainText('******00');
-      await expect(moaAdminCard).toContainText('multi-factor authentication');
+      await expect(moaAdminCard).toContainText(
+        "Client account bank details are set in the firm's configuration and shown here read-only; a screen to edit them in the app is planned.",
+      );
+      await expect(moaAdminCard).not.toContainText('Changes to client account bank details');
+      await expect(
+        adminPage.locator('[data-testid="outbox-status-filter"] option[value="dropped_barrier"]'),
+      ).toHaveText('Dropped (information barrier)');
       expect(adminErrors).toEqual([]);
     } finally {
       await adminContext.close();

@@ -1590,6 +1590,7 @@ export type AuditAction =
   | 'data-cleared'
   | 'conflict-decision'
   | 'entra-link'
+  | 'rbac-barrier-change-denied'
   | 'rate-override-upsert'
   | 'rate-override-delete';
 

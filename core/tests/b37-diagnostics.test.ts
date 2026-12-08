@@ -115,8 +115,9 @@ describe('B37: Connection starvation and stall diagnostics', () => {
 
       env.NODE_ENV = 'production';
       env.VITEST = 'true';
-      expect(isNestedTxDiagnosticsEnabled()).toBe(true);
-      expect(isStallDiagnosticsEnabled()).toBe(true);
+      // R963: VITEST alone never enables test-only diagnostics when NODE_ENV === 'production'.
+      expect(isNestedTxDiagnosticsEnabled()).toBe(false);
+      expect(isStallDiagnosticsEnabled()).toBe(false);
     } finally {
       if (prevNodeEnv === undefined) delete env.NODE_ENV;
       else env.NODE_ENV = prevNodeEnv;

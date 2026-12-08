@@ -16,6 +16,7 @@
  *    their own submitted version.
  */
 
+import crypto from 'node:crypto';
 import type {
   DocumentGenerationEngine,
   DocumentStorageProvider,
@@ -30,6 +31,7 @@ import type {
   TenantContext,
 } from '../../api/index';
 import type { TenantDocumentRepository } from '../../tenancy/documentRepository';
+import type { TenantSqlClient } from '../../tenancy/tenantScopedRepository';
 import {
   hasDocumentPermission,
   type DocumentPermissionActor,
@@ -206,6 +208,10 @@ export function findUnmappedPlaceholders(
 /**
  * Uploads a `.docx` template to create a new template (with v1 `Draft`) or a new `Draft` version
  * on an existing template.
+ *
+ * R969: Uploads the blob outside DB locks under a unique `objectId`, then serialises template row
+ * locking (`FOR UPDATE` + xact lock), monotonic version allocation, plain `INSERT`, and optional
+ * audit writing inside one transaction (cleaning up the uploaded blob if persistence rolls back).
  */
 export async function createOrUploadDraftTemplateVersion(params: {
   ctx: TenantContext;
@@ -216,13 +222,30 @@ export async function createOrUploadDraftTemplateVersion(params: {
   actor: DocumentPermissionActor;
   config: TenantConfiguration;
   input: CreateTemplateWithUploadInput;
+  onBeforeCommitInTx?: (
+    tx: TenantSqlClient,
+    result: {
+      template: DocumentTemplateRecord;
+      version: DocumentTemplateVersionRecord;
+      unmappedPlaceholders: string[];
+    },
+  ) => Promise<void>;
 }): Promise<{
   template: DocumentTemplateRecord;
   version: DocumentTemplateVersionRecord;
   unmappedPlaceholders: string[];
 }> {
-  const { ctx, repo, storage, engine, catalogue, actor, config, input } =
-    params;
+  const {
+    ctx,
+    repo,
+    storage,
+    engine,
+    catalogue,
+    actor,
+    config,
+    input,
+    onBeforeCommitInTx,
+  } = params;
   assertBuildPermission(actor, config);
 
   if (!/\.docx$/i.test(input.fileName)) {
@@ -243,37 +266,6 @@ export async function createOrUploadDraftTemplateVersion(params: {
   if (extraction.validationErrors.length > 0) {
     const firstErr = extraction.validationErrors[0]!;
     throw new Error(`${firstErr.code}: ${firstErr.message}`);
-  }
-
-  const nowIso = new Date().toISOString();
-  const existingTemplate = input.templateId
-    ? await repo.getTemplateById(ctx, input.templateId)
-    : await repo.getTemplateByCode(ctx, input.code);
-
-  const templateId =
-    existingTemplate?.id ??
-    input.templateId ??
-    `TPL-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-
-  const existingVersions = await repo.listVersionsForTemplate(ctx, templateId);
-  const nextVersionNumber =
-    existingVersions.reduce((max, v) => Math.max(max, v.versionNumber), 0) + 1;
-  const versionId = `${templateId}-V${nextVersionNumber}`;
-
-  const storedBlob = await storage.putObject(ctx, {
-    category: 'templates',
-    objectId: versionId,
-    fileName: input.fileName,
-    contentType:
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    bytes: input.docxBytes,
-  });
-
-  if (storedBlob.scanStatus === 'infected') {
-    await storage.deleteObject(ctx, { blobKey: storedBlob.blobKey });
-    throw new Error(
-      'TEMPLATE_MALWARE_DETECTED: Uploaded template failed malware/macro security scan and was rejected.',
-    );
   }
 
   const promptedFields = input.promptedFields ?? [];
@@ -300,62 +292,172 @@ export async function createOrUploadDraftTemplateVersion(params: {
       (usesFinancialFields ? resolveRolesWithFinanceView(config) : undefined),
   };
 
-  const template: DocumentTemplateRecord = existingTemplate
-    ? {
-        ...existingTemplate,
-        name: input.name,
-        description: input.description,
-        category: input.category,
-        tags: input.tags ?? existingTemplate.tags,
-        outputDocumentType: input.outputDocumentType,
-        filenamePattern: input.filenamePattern,
-        availabilityRules,
-        updatedAt: nowIso,
+  // Upload binary before opening DB TX under a unique objectId so concurrent uploads never collide on blobKey
+  const uniqueBlobObjectId = `draft-${crypto.randomUUID()}`;
+  const storedBlob = await storage.putObject(ctx, {
+    category: 'templates',
+    objectId: uniqueBlobObjectId,
+    fileName: input.fileName,
+    contentType:
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    bytes: input.docxBytes,
+  });
+
+  if (storedBlob.scanStatus === 'infected') {
+    await storage.deleteObject(ctx, { blobKey: storedBlob.blobKey });
+    throw new Error(
+      'TEMPLATE_MALWARE_DETECTED: Uploaded template failed malware/macro security scan and was rejected.',
+    );
+  }
+
+  try {
+    return await repo.withTenantTransaction(ctx, async (tx) => {
+      const nowIso = new Date().toISOString();
+      const trimmedTemplateId = input.templateId?.trim();
+      const trimmedCode = input.code.trim();
+      const normalizedInputCode = trimmedCode.toLowerCase();
+
+      // R998: resolve candidate template identities unlocked first, acquire all advisory locks
+      // in a single canonical sorted order BEFORE any row FOR UPDATE lock so code-path imports
+      // and ID-path uploads cannot invert lock order (eliminates 40P01 deadlocks and create races).
+      const resolvedById = trimmedTemplateId
+        ? await repo.resolveTemplateIdentityInTx(tx, ctx, {
+            templateId: trimmedTemplateId,
+          })
+        : null;
+      const resolvedByCode = normalizedInputCode
+        ? await repo.resolveTemplateIdentityInTx(tx, ctx, {
+            code: trimmedCode,
+          })
+        : null;
+
+      const advisoryKeys = new Set<string>();
+      if (normalizedInputCode) {
+        advisoryKeys.add(`code:${normalizedInputCode}`);
       }
-    : {
-        id: templateId,
+      if (trimmedTemplateId) {
+        advisoryKeys.add(`id:${trimmedTemplateId}`);
+      }
+      if (resolvedById) {
+        advisoryKeys.add(`id:${resolvedById.id}`);
+        advisoryKeys.add(`code:${resolvedById.code.trim().toLowerCase()}`);
+      }
+      if (resolvedByCode) {
+        advisoryKeys.add(`id:${resolvedByCode.id}`);
+        advisoryKeys.add(`code:${resolvedByCode.code.trim().toLowerCase()}`);
+      }
+      for (const lockKey of Array.from(advisoryKeys).sort()) {
+        await repo.acquireTemplateUploadLockInTx(tx, ctx, lockKey);
+      }
+
+      const existingTemplate = trimmedTemplateId
+        ? await repo.getTemplateByIdForUpdateInTx(tx, ctx, trimmedTemplateId)
+        : await repo.getTemplateByCodeForUpdateInTx(tx, ctx, trimmedCode);
+
+      if (trimmedTemplateId && !existingTemplate) {
+        const existingByCode = await repo.getTemplateByCodeForUpdateInTx(
+          tx,
+          ctx,
+          trimmedCode,
+        );
+        if (existingByCode) {
+          throw new Error(
+            `TEMPLATE_CODE_CONFLICT: A template with code "${input.code}" already exists.`,
+          );
+        }
+      }
+
+      const templateId =
+        existingTemplate?.id ??
+        trimmedTemplateId ??
+        `TPL-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+
+      const maxVer = await repo.getMaxTemplateVersionNumberInTx(
+        tx,
+        ctx,
+        templateId,
+      );
+      const nextVersionNumber = maxVer + 1;
+      const versionId = `${templateId}-V${nextVersionNumber}`;
+
+      const template: DocumentTemplateRecord = existingTemplate
+        ? {
+            ...existingTemplate,
+            name: input.name,
+            description: input.description,
+            category: input.category,
+            tags: input.tags ?? existingTemplate.tags,
+            outputDocumentType: input.outputDocumentType,
+            filenamePattern: input.filenamePattern,
+            availabilityRules,
+            updatedAt: nowIso,
+          }
+        : {
+            id: templateId,
+            tenantId: ctx.tenantId,
+            code: input.code,
+            name: input.name,
+            description: input.description,
+            category: input.category,
+            tags: input.tags ?? [],
+            outputDocumentType: input.outputDocumentType,
+            filenamePattern: input.filenamePattern,
+            availabilityRules,
+            activeVersionId: null,
+            status: 'Draft',
+            createdByUserId: actor.id,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+      const version: DocumentTemplateVersionRecord = {
+        id: versionId,
         tenantId: ctx.tenantId,
-        code: input.code,
-        name: input.name,
-        description: input.description,
-        category: input.category,
-        tags: input.tags ?? [],
-        outputDocumentType: input.outputDocumentType,
-        filenamePattern: input.filenamePattern,
-        availabilityRules,
-        activeVersionId: null,
+        templateId,
+        versionNumber: nextVersionNumber,
+        engine: engine.engineId,
         status: 'Draft',
+        storageProvider: storedBlob.storageProvider,
+        blobKey: storedBlob.blobKey,
+        fileName: input.fileName,
+        fileSha256: storedBlob.sha256,
+        fileSizeBytes: storedBlob.sizeBytes,
+        scanStatus: storedBlob.scanStatus,
+        extractedPlaceholders: extraction.placeholders,
+        fieldMappings: autoMappings,
+        promptedFields,
         createdByUserId: actor.id,
         createdAt: nowIso,
-        updatedAt: nowIso,
+        changeNote: input.changeNote ?? `Version ${nextVersionNumber} draft`,
       };
 
-  const version: DocumentTemplateVersionRecord = {
-    id: versionId,
-    tenantId: ctx.tenantId,
-    templateId,
-    versionNumber: nextVersionNumber,
-    engine: engine.engineId,
-    status: 'Draft',
-    storageProvider: storedBlob.storageProvider,
-    blobKey: storedBlob.blobKey,
-    fileName: input.fileName,
-    fileSha256: storedBlob.sha256,
-    fileSizeBytes: storedBlob.sizeBytes,
-    scanStatus: storedBlob.scanStatus,
-    extractedPlaceholders: extraction.placeholders,
-    fieldMappings: autoMappings,
-    promptedFields,
-    createdByUserId: actor.id,
-    createdAt: nowIso,
-    changeNote: input.changeNote ?? `Version ${nextVersionNumber} draft`,
-  };
+      const savedTemplate = await repo.putTemplateInTx(tx, ctx, template);
+      const savedVersion = await repo.insertTemplateVersionInTx(tx, ctx, version);
+      const unmappedPlaceholders = findUnmappedPlaceholders(
+        savedVersion,
+        catalogue,
+      );
 
-  await repo.putTemplate(ctx, template);
-  await await repo.putTemplateVersion(ctx, version);
+      if (onBeforeCommitInTx) {
+        await onBeforeCommitInTx(tx, {
+          template: savedTemplate,
+          version: savedVersion,
+          unmappedPlaceholders,
+        });
+      }
 
-  const unmappedPlaceholders = findUnmappedPlaceholders(version, catalogue);
-  return { template, version, unmappedPlaceholders };
+      return {
+        template: savedTemplate,
+        version: savedVersion,
+        unmappedPlaceholders,
+      };
+    });
+  } catch (err) {
+    await storage
+      .deleteObject(ctx, { blobKey: storedBlob.blobKey })
+      .catch(() => undefined);
+    throw err;
+  }
 }
 
 /**
@@ -425,7 +527,7 @@ export async function updateDraftTemplateVersion(params: {
   };
 
   await repo.putTemplate(ctx, updatedTemplate);
-  await await repo.putTemplateVersion(ctx, updatedVersion);
+  await repo.putTemplateVersion(ctx, updatedVersion);
 
   return {
     template: updatedTemplate,

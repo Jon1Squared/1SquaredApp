@@ -6,7 +6,7 @@ export const mattersEnquiriesTasksNavigationArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'How the Key Dates & Limitation module connects with Enquiries, Quotes, Tasks, Matter opening and closure gates, the single-task reminder model, and left-rail navigation.',
-  updated: '2026-12-03',
+  updated: '2026-12-07',
   body: `
 This guide explains how **Matters**, **Enquiries**, **Quotes**, **Tasks**, and **Navigation** work together across 1Squared, including how the [Key Dates & Limitation](/docs/key-dates-overview) module, per-tenant matter, intake, quote, and task/workflow storage, conflict review routing, and record-action permissions integrate into each screen.
 
@@ -26,6 +26,7 @@ This guide explains how **Matters**, **Enquiries**, **Quotes**, **Tasks**, and *
 - **Per-tenant transactional storage (\`S0-17a\`)**: Enquiries and quotes are stored per tenant with sequentially allocated \`ENQ-\`, \`QTE-\`, and \`Q-YYYY-\` reference numbers. Creating, editing, routing, logging contact, closing, reopening, or converting an enquiry or quote commits atomically in a single transaction alongside its audit entry (and, on conversion to a matter, alongside the new matter, automatic onboarding tasks, and notifications).
 - On the **Enquiry detail** screen (\`/enquiries/[id]\`), fee earners and call handlers can capture early key dates (such as a provisional limitation date or ACAS early conciliation deadline) in the **Key dates & limitation** panel.
 - When an enquiry is converted into a matter, every non-superseded key date on the enquiry is automatically carried across onto the new matter with \`source: 'carried_from_enquiry'\`, preserving its calculation audit trail and verification state.
+- **Enquiry received date and time**: The received date and time can only be changed while the enquiry is a draft, cannot be in the future, and cannot be earlier than the firm’s enquiry retention period.
 - **Enquiry permissions and privacy notice validation (S0-05, S0-11a)**:
   - \`enquiry:create\`: Required to log a new enquiry (\`saveEnquiryAction\` when creating).
   - \`enquiry:edit\`: Required to edit an existing enquiry, log a contact attempt (\`logEnquiryContactAction\`), or queue an enquiry email (\`sendEnquiryEmailAction\`). Recipient email syntax is validated strictly before queueing (rejecting semicolons, commas, or malformed domains), subject line breaks are rejected, HTML body markup is sanitised against a strict attribute-free formatting allow-list (single-pass entity decoding in text nodes so entities such as \`&\` and non-breaking spaces do not double-escape, fixed-point stripping of nested script/style containers, and removal of \`<iframe>\`, \`<svg>\`, \`<img>\`, inline styles, and attributes), and composing pairs the \`submissionId\` with a SHA-256 content digest so identical retries deduplicate whilst edited resends queue a fresh email. Submitting an enquiry email records an \`email-queued\` audit entry referencing only the outbox ID and recipient count (storing zero recipient addresses, subjects, or body text in the audit log), then drains the outbox through the tenant's allow-list and configured \`EmailSender\`.

@@ -35,6 +35,7 @@ import {
 } from '../domain/costs/rates';
 import { minorUnitsToPounds, poundsToMinorUnits } from '../domain/money/index';
 import { TenantAuditRepository } from './auditRepository';
+import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import {
   TenantScopedRepository,
   toIsoString,
@@ -225,7 +226,19 @@ function formatServerLocalYmd(now: Date, timeZone: string): string {
 }
 
 export class TenantRateOverrideRepository extends TenantScopedRepository {
-  private readonly auditRepo = new TenantAuditRepository();
+  private readonly auditRepo: TenantAuditRepository;
+
+  public constructor(
+    options: {
+      poolManager?: TenantPostgresPoolManager;
+      auditRepo?: TenantAuditRepository;
+    } = {},
+  ) {
+    super({ poolManager: options.poolManager });
+    this.auditRepo =
+      options.auditRepo ??
+      new TenantAuditRepository({ poolManager: this.explicitPoolManager });
+  }
 
   private async allocateNextOverrideIdInTx(
     tx: TenantSqlClient,

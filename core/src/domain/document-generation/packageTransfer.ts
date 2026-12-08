@@ -21,6 +21,7 @@ import type {
   TenantContext,
 } from '../../api/index';
 import type { TenantDocumentRepository } from '../../tenancy/documentRepository';
+import type { TenantSqlClient } from '../../tenancy/tenantScopedRepository';
 import { createOrUploadDraftTemplateVersion } from './approvalWorkflow';
 import {
   hasDocumentPermission,
@@ -102,13 +103,31 @@ export async function importTemplatePackage(params: {
   actor: DocumentPermissionActor;
   config: TenantConfiguration;
   pkg: TemplatePackageManifest;
+  onBeforeCommitInTx?: (
+    tx: TenantSqlClient,
+    result: {
+      template: DocumentTemplateRecord;
+      version: DocumentTemplateVersionRecord;
+      unmappedPlaceholders: string[];
+    },
+  ) => Promise<void>;
 }): Promise<{
   template: DocumentTemplateRecord;
   version: DocumentTemplateVersionRecord;
   unmappedPlaceholders: string[];
   validationWarnings: string[];
 }> {
-  const { ctx, repo, storage, engine, catalogue, actor, config, pkg } = params;
+  const {
+    ctx,
+    repo,
+    storage,
+    engine,
+    catalogue,
+    actor,
+    config,
+    pkg,
+    onBeforeCommitInTx,
+  } = params;
 
   if (!hasDocumentPermission(actor, 'document_template:build', config)) {
     throw new Error(
@@ -173,6 +192,7 @@ export async function importTemplatePackage(params: {
         pkg.version.changeNote ??
         `Imported from template package (${pkg.exportedAt.slice(0, 10)})`,
     },
+    onBeforeCommitInTx,
   });
 
   return {

@@ -6,13 +6,13 @@ export const quotesAndPricingArticle: DocArticle = {
   section: 'enquiries',
   summary:
     'How to include Price Transparency wording and an upfront Payment on Account on quotes, download or email quote PDFs, record quotes sent offline, and manage automated quote follow-ups.',
-  updated: '2026-11-30',
+  updated: '2026-12-07',
   body: `
 This guide explains how **fee quotes**, **Price Transparency disclosures**, **Payment on Account requests**, **quote PDFs**, and **automated quote follow-ups** work from initial draft through to matter conversion.
 
 ## 1. Price Transparency wording in Administration
 
-If your firm has turned on Price Transparency disclosures, administrators with multi-factor authentication verified can configure default and work-type-specific **Price Transparency & Service Information** under **Administration → Work types**:
+If your firm has turned on Price Transparency disclosures, anyone with access to **Administration** — by default **System Administrators, Managing Partners and Partners** — once they have verified multi-factor authentication can configure default and work-type-specific **Price Transparency & Service Information** under **Administration → Work types**:
 
 1. Set firm default wording for your headline pricing summary, service scope, key stages, typical timescales, disbursements guidance, and exclusions or VAT notes, and choose whether Price Transparency disclosures are included by default.
 2. Select any practice area or individual work type to override specific sections where specialist guidance applies. Badges next to each field show whether wording comes from the work type, the parent practice area, or the firm default, and **Use inherited** clears a field override back to the inherited wording.
@@ -49,13 +49,13 @@ If your firm has turned on automated quote reminders, emailing a quote starts a 
 2. **Second reminder (14 days after sending by default):** Queues a second reminder email if no outcome has been recorded.
 3. **Fee-earner escalation task (21 days after sending by default):** Creates an open follow-up task for the quote’s fee earner or an eligible team lead permitted to see the quote.
 
-- **Automatic stop:** Automated follow-ups stop immediately whenever the quote is marked **Accepted** or **Declined**, converted to a matter, revised into a new version, or expires past its valid-until date.
-- **Manual stop & retries:** Authorised staff can click **Stop chasing** on the quote page at any time, or **Retry follow-up** if an escalation task needed an eligible owner or recovered from a delivery error.
+- **Automatic stop:** Automated follow-ups stop immediately whenever the quote is marked **Accepted** or **Declined**, converted to a matter, revised into a new version, or expires past its valid-until date, cancelling any follow-up reminder email already queued for sending.
+- **Manual stop & retries:** Authorised staff can click **Stop chasing** on the quote page at any time (cancelling any queued follow-up email), or **Retry follow-up** if an escalation task needed an eligible owner or recovered from a delivery error.
 - **Re-sending a revised quote:** Revising and emailing a new version stops reminders for the superseded version and begins a clean reminder schedule for the new version.
 
 ## 5. Carrying Payment on Account into a new matter
 
-When an accepted quote is converted into a new matter, the requested Payment on Account amount carries over automatically into the **Costs & billing** section of the new matter form so finance and fee earners do not need to re-enter it.
+When an accepted quote is converted into a new matter, the requested Payment on Account amount carries over automatically into the **Matter costs** section of the new matter form so finance and fee earners do not need to re-enter it.
 
 ## 6. Client information barriers and quotes
 

@@ -65,7 +65,7 @@ export function buildTargetBarrierHiddenSql(
   viewerParamIndex = 2,
   tenantIdExpr = '$1',
 ): string {
-  const v = `$${viewerParamIndex}::text`;
+  const v = `COALESCE($${viewerParamIndex}::text, '')`;
   return `EXISTS (
     SELECT 1
       FROM public.information_barrier_targets ibt
@@ -107,7 +107,7 @@ export function buildMatterBarrierHiddenSql(
   alias = 'm',
   viewerParamIndex = 2,
 ): string {
-  const v = `$${viewerParamIndex}::text`;
+  const v = `COALESCE($${viewerParamIndex}::text, '')`;
   return `(
     ${buildTargetBarrierHiddenSql('matter', `${alias}.id`, viewerParamIndex, `${alias}.tenant_id`)}
     OR EXISTS (
@@ -165,7 +165,7 @@ export function buildMatterHiddenFromViewerSql(
   viewerParamIndex = 2,
   hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
 ): string {
-  const v = `$${viewerParamIndex}::text`;
+  const v = `COALESCE($${viewerParamIndex}::text, '')`;
   const allowJson = buildMatterExplicitAllowJsonSql(alias);
   const hasRestrictedSql = toSqlBooleanExpr(hasRestrictedAccessExpr);
   const namedParticipantSql = buildMatterNamedParticipantSqlCondition(alias, v);
@@ -178,7 +178,7 @@ export function buildMatterHiddenFromViewerSql(
         ${alias}.is_staff_matter = TRUE
         OR jsonb_array_length(${allowJson}) > 0
       )
-      AND (
+      AND COALESCE(
         CASE
           WHEN jsonb_array_length(${allowJson}) > 0
             THEN NOT (${v} <> '' AND COALESCE(${allowJson} ? ${v}, FALSE))
@@ -186,7 +186,8 @@ export function buildMatterHiddenFromViewerSql(
             ${v} <> ''
             AND ${namedParticipantSql}
           )
-        END
+        END,
+        TRUE
       )
     )
   )`;
@@ -224,7 +225,7 @@ export function buildEnquiryDraftOnlySqlPredicate(
   viewerParamIndex = 2,
   alias = 'e',
 ): string {
-  const v = `$${viewerParamIndex}::text`;
+  const v = `COALESCE($${viewerParamIndex}::text, '')`;
   return `(
     ${alias}.status <> 'Draft'
     OR (

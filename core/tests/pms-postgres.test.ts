@@ -2786,8 +2786,10 @@ describe('S0-18: PostgreSQL Per-Tenant PMS Data & PMS Links Repository, ADR 0029
       expect(corruptWarns.length).toBe(1);
       const parsedWarn = JSON.parse(corruptWarns[0]!);
       expect(parsedWarn).toEqual({
+        level: 'warn',
         event: 'pms.corrupt_money_text',
         tenantId: ctxA.tenantId,
+        correlationId: ctxA.correlationId,
         corruptCount: 1,
       });
       expect(corruptWarns[0]).not.toContain('CORRUPT_TEXT_SECRET_42');

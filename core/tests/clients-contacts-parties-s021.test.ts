@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -45,7 +46,6 @@ import { resolveListValueId } from '@/domain/lists';
 import {
   CONFLICT_SEARCHED_SOURCES,
   buildEffectiveConflictParties,
-  redactRecordId,
   searchMatterConflicts,
 } from '@/domain/matterConflicts';
 import type {
@@ -1093,16 +1093,24 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
         expect(snapJson).not.toContain(staffMatter.id);
         expect(snapJson).not.toContain(emptyWallMatter.id);
 
+        const legacyHash = (recordId: string) =>
+          crypto
+            .createHash('sha256')
+            .update(`${ctx.tenantId}:${recordId}`)
+            .digest('hex')
+            .slice(0, 16);
+        expect(restrictedEnqSnap.conflicts).toHaveLength(2);
         expect(
-          restrictedEnqSnap.conflicts.some(
-            (c) => c.recordId === `restricted-${redactRecordId(ctx.tenantId, staffMatter.id)}`,
+          restrictedEnqSnap.conflicts.every(
+            (c) =>
+              /^restricted-[0-9a-f]{32}$/.test(c.recordId) &&
+              c.recordId !== `restricted-${legacyHash(staffMatter.id)}` &&
+              c.recordId !== `restricted-${legacyHash(emptyWallMatter.id)}`,
           ),
         ).toBe(true);
         expect(
-          restrictedEnqSnap.conflicts.some(
-            (c) => c.recordId === `restricted-${redactRecordId(ctx.tenantId, emptyWallMatter.id)}`,
-          ),
-        ).toBe(true);
+          new Set(restrictedEnqSnap.conflicts.map((c) => c.recordId)).size,
+        ).toBe(2);
 
         // 2b. Matter conflict search redacts restricted hits for unpermitted viewer
         const blockedMatches = searchMatterConflicts(
@@ -1148,7 +1156,7 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
             (bm) =>
               /^match-restricted-search-op-1-[0-9a-f]{32}$/.test(bm.id) &&
               !bm.id.includes(staffMatter.id) &&
-              bm.id !== `match-restricted-search-op-1-${redactRecordId(ctx.tenantId, `search-op-1:${staffMatter.id}`)}`,
+              bm.id !== `match-restricted-search-op-1-${legacyHash(`search-op-1:${staffMatter.id}`)}`,
           ),
         ).toBe(true);
         expect(
@@ -1156,7 +1164,7 @@ describe('S0-21: Canonical Contact Personas, Conflict Traversal, Merge Execution
             (bm) =>
               /^match-restricted-search-op-2-[0-9a-f]{32}$/.test(bm.id) &&
               !bm.id.includes(emptyWallMatter.id) &&
-              bm.id !== `match-restricted-search-op-2-${redactRecordId(ctx.tenantId, `search-op-2:${emptyWallMatter.id}`)}`,
+              bm.id !== `match-restricted-search-op-2-${legacyHash(`search-op-2:${emptyWallMatter.id}`)}`,
           ),
         ).toBe(true);
 

@@ -6,13 +6,13 @@ export const clientDueDiligenceArticle: DocArticle = {
   section: 'people-organisations',
   summary:
     'How to open, review and maintain a client’s due diligence checklist, upload verification documents safely, log manual checks honestly, and respond to scheduled re-check reminders.',
-  updated: '2026-11-26',
+  updated: '2026-12-07',
   body: `
 Client Due Diligence (CDD) is held at **client level** on each individual Person or Organisation profile rather than starting from scratch on every new file. Once a client’s CDD record is up to date, every new matter for that client reuses it automatically unless the risk level rises or a re-check date falls due.
 
 ## 1. Where to find Client Due Diligence
 
-Open any external **Person** or **Organisation** profile and scroll to the **Client Due Diligence** panel. Authorised staff can also review active records in **Registers → Client Due Diligence** and monitor pending or overdue checks from the **AML & CDD queue** panel on the Risk & Compliance Home screen.
+Open any external **Person** or **Organisation** profile and scroll to the **Client Due Diligence** panel. Authorised staff can also review active records in **Registers → Client Due Diligence** and monitor pending or overdue checks from the **AML & Customer Due Diligence queue** panel on the Risk & Compliance Home screen.
 
 - **Who can view CDD:** Fee earners, legal secretaries, supervisors, partners, managing partner, and risk & compliance (for clients they are permitted to see).
 - **Who can update CDD and upload documents:** Fee earners, legal secretaries, supervisors, partners, managing partner, and risk & compliance.
@@ -45,12 +45,12 @@ Open any external **Person** or **Organisation** profile and scroll to the **Cli
 
 Until the firm enables a live electronic ID or automated screening provider in a later release:
 
-- Every completed check displays **Recorded manually by [name] on [date]** alongside the profile’s **ID Verification** summary.
+- Every completed check displays **Recorded by [name] on [date]**, with the record marked **Recorded manually** alongside the profile’s **ID Verification** summary.
 - The **Sanctions & PEP** indicator displays **Not checked** (or **Not yet checked** on the checklist panel) until either an external screening service runs or an authorised user logs a manual watchlist check using **Record watchlist check**, choosing **No match recorded (manual check)**, **Potential match flagged**, or **Pending review** together with scope, reference code, and notes.
 - For regulatory audit retention, completed CDD records and uploaded evidence files are kept even when expired enquiries are anonymised.
 
 ## 5. Scheduled re-check reminders
 
-Daily register reminder checks inspect **Recorded** CDD records as they approach or pass their re-check due date according to your firm’s reminder schedule (defaulting in demo configuration to **30 days before**, **7 days before**, **on the due date**, **7 days after**, and **30 days after** when overdue), alerting the assigned client owner, or falling back to the most recent active matter fee earner, or the Risk & Compliance team where no fee earner is assigned.
+Daily register reminder checks inspect **Recorded** CDD records as they approach or pass their re-check due date according to your firm’s reminder schedule (defaulting in demo configuration to **30 days before**, **7 days before**, **on the due date**, **7 days after**, and **30 days after** when overdue); reminders go to the client’s owner first. If nobody suitable is found, they go to the fee earner (or responsible partner) on the client’s most recent opened matter, then to Risk & Compliance officers and Managing Partners.
 `,
 };

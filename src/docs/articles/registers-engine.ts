@@ -6,7 +6,7 @@ export const registersEngineArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'How the Configurable Registers Engine manages undertakings, complaints, SRA breaches, periodic file reviews, partner sign-offs, tenant custom registers, extension hooks, and automated due/review reminders.',
-  updated: '2026-11-25',
+  updated: '2026-12-07',
   body: `
 The **Registers** workspace (\`/registers\`) provides a single, configurable per-tenant engine for regulatory and practice registers, persisted per tenant (\`0017_registers_engine_expand\`, \`TenantRegisterRepository\`) with full state-transition history across both \`/registers\` and the Home partner sign-off queue (\`approveSignOff\`, \`discussSignOff\`, and \`flagMatterWriteOff\`), single-allocator \`SO-\` reference numbering, reminder deduplication, and same-transaction audit logging.
 
@@ -16,7 +16,7 @@ The **Registers** workspace (\`/registers\`) provides a single, configurable per
 
 | Key | Label | Initial Status | Creation & Governance |
 | --- | --- | --- | --- |
-| Sign-Off | Sign-Off | Pending approval | Supports write-off sign-offs raised through **Flag write-off**; moves through **Pending approval** → **Discussing** → **Approved** or **Rejected** with concurrent-edit protection, no self-approval, approver notifications, and aligned approvals across the Home sign-off queue and **Registers** for Partners, Managing Partners, Risk & Compliance officers, and Supervisors |
+| Sign-Off | Sign-Off | Pending approval | Supports write-off sign-offs raised through **Flag write-off**; moves through **Pending approval** → **Discussing** → **Approved** or **Rejected** with concurrent-edit protection, no self-approval, approver notifications, and aligned approvals across **Sign-offs & approvals waiting on you** (on the Partner, Managing Partner, and Administrator Home screens) and **Registers** (where Risk & Compliance officers and Supervisors act). Partners, Managing Partners, Risk & Compliance officers and Supervisors approve write-offs; a System Administrator can approve one only in an emergency where no specific partner has been assigned, and this is recorded |
 | High-Risk Opening | High-Risk Opening | Pending Partner approval | Created automatically when a prospective matter rated **High** or **Critical** is submitted (not created manually in **Registers**); enforces sequential approval by an independent **Partner** or **Managing Partner** (not the matter’s lead fee earner or responsible partner) followed by a different **Risk & Compliance** officer with no administrator bypass, moving to **Rejected** if declined or **Withdrawn** automatically if downgraded below High or abandoned |
 | \`undertaking\` | Undertaking | \`open\` | **Direct creation without two-person approval** (\`approvalRules: null\`): any permitted fee earner (\`undertaking:manage\`) records an undertaking directly as \`open\` and can record variations (\`varied\`), mark overdue (\`overdue\`), reopen (\`open\`), discharge (\`discharged\`), or cancel (\`cancelled\`) |
 | \`complaint\` | Client Complaint | \`open\` | Stages from \`open\` → \`investigating\` → \`resolved\` / \`closed\`; supports optional assigned reviewer (\`register_review_assigned\`) |

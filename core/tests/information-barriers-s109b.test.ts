@@ -12,6 +12,7 @@
  * Invented fixtures only (`not-a-law-firm`, `tenant-alpha`, `tenant-bravo`, `P-0000NN`).
  */
 
+import crypto from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -41,7 +42,6 @@ import { isActionDenied } from '@/domain/actionResult';
 import {
   hasUnapprovedRestrictedMatches,
   reconcileServerConflictMatches,
-  redactRecordId,
   searchMatterConflicts,
 } from '@/domain/matterConflicts';
 import type { MicrosoftGraphCalendarAdapter } from '@/domain/keyDateCalendarSync';
@@ -2991,7 +2991,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
             fieldValues: seedMatterFieldValues,
             title: 'R914 Conflict Review Matter',
             clientId: sourceOrgId,
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             responsiblePartnerId: 'P-000003',
             supervisingPartnerId: 'P-000003',
             leadFeeEarnerId: 'P-000003',
@@ -4122,12 +4122,18 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     const matterHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted matter')!;
     const clientHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted client')!;
     const enquiryHit1 = restricted1.find((m) => m.matchedRecordName === 'Match on a restricted enquiry')!;
-    expect(matterHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenMatter1.id}`));
-    expect(matterHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenMatter2.id}`));
-    expect(clientHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:person:${hiddenPerson1.id}`));
-    expect(clientHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:person:${hiddenPerson2.id}`));
-    expect(enquiryHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenEnquiry1.id}`));
-    expect(enquiryHit1.id).not.toContain(redactRecordId(tenantId, `${partyId}:${hiddenEnquiry2.id}`));
+    const legacyHash = (recordId: string) =>
+      crypto
+        .createHash('sha256')
+        .update(`${tenantId}:${recordId}`)
+        .digest('hex')
+        .slice(0, 16);
+    expect(matterHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenMatter1.id}`));
+    expect(matterHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenMatter2.id}`));
+    expect(clientHit1.id).not.toContain(legacyHash(`${partyId}:person:${hiddenPerson1.id}`));
+    expect(clientHit1.id).not.toContain(legacyHash(`${partyId}:person:${hiddenPerson2.id}`));
+    expect(enquiryHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenEnquiry1.id}`));
+    expect(enquiryHit1.id).not.toContain(legacyHash(`${partyId}:${hiddenEnquiry2.id}`));
 
     // Reconciling a persisted Risk-approved matter preserves approved IDs & decisions across fresh CSPRNG tokens
     const storedApproved = restricted1.map((m) => ({
@@ -4572,7 +4578,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           {
             ...seedTemplate,
             fieldValues: structuredClone(seedMatterFieldValues),
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             title: 'Unlinked Exact Name Party Matter R919',
             clientId: unbarrieredClientId,
             responsiblePartnerId: 'P-000002',
@@ -4636,7 +4642,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         const tamperedPartyPayload: Parameters<typeof saveMatterRecord>[0] = {
           ...seedTemplate,
           fieldValues: structuredClone(seedMatterFieldValues),
-          engagementLetterStatus: 'Not started',
+          engagementLetterStatus: 'Drafting',
           title: 'Tampered Party Link Matter R919',
           clientId: unbarrieredClientId,
           responsiblePartnerId: 'P-000002',
@@ -4664,7 +4670,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         const tamperedClientPayload: Parameters<typeof saveMatterRecord>[0] = {
           ...seedTemplate,
           fieldValues: structuredClone(seedMatterFieldValues),
-          engagementLetterStatus: 'Not started',
+          engagementLetterStatus: 'Drafting',
           title: 'Tampered Client ID Matter R919',
           clientId: barrieredPersonId,
           responsiblePartnerId: 'P-000002',
@@ -5401,7 +5407,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     ): Parameters<typeof saveMatterRecord>[0] => ({
       ...seedTemplate,
       fieldValues: structuredClone(seedMatterFieldValues),
-      engagementLetterStatus: 'Not started',
+      engagementLetterStatus: 'Drafting',
       title: 'R925 Enquiry Promotion Check',
       clientId: visibleOrgId,
       additionalClientIds: [],
@@ -5744,7 +5750,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
     ): Parameters<typeof saveMatterRecord>[0] => ({
       ...seedTemplate,
       fieldValues: structuredClone(seedMatterFieldValues),
-      engagementLetterStatus: 'Not started',
+      engagementLetterStatus: 'Drafting',
       title: 'R927 Oracle Indistinguishability Check',
       clientId: visibleClientId,
       responsiblePartnerId: 'P-000001',
@@ -6321,7 +6327,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           {
             ...template,
             fieldValues: structuredClone(seedMatterFieldValues),
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             title: 'R937 Partner Owned Client Barriered Matter',
             clientId: barPersonId,
             responsiblePartnerId: 'P-000001',
@@ -6338,7 +6344,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           {
             ...template,
             fieldValues: structuredClone(seedMatterFieldValues),
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             title: 'R937 Staff Handover Matter Without Barrier',
             clientId: visPersonId,
             responsiblePartnerId: 'P-000001',
@@ -6815,7 +6821,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           {
             ...tmpl,
             fieldValues: structuredClone(seedMatterFieldValues),
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             title: 'R935 Referred Blocked Matter',
             clientId: blockedOrgId,
             responsiblePartnerId: 'P-000001',
@@ -6867,7 +6873,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
               {
                 ...tmpl,
                 fieldValues: structuredClone(seedMatterFieldValues),
-                engagementLetterStatus: 'Not started',
+                engagementLetterStatus: 'Drafting',
                 title: 'R935 Zero Risk Team Matter',
                 clientId: noRiskTeamOrgId,
                 responsiblePartnerId: 'P-000005',
@@ -6900,7 +6906,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           {
             ...tmpl,
             fieldValues: structuredClone(seedMatterFieldValues),
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             title: 'R935 Referred Allowed Matter',
             clientId: allowedOrgId,
             responsiblePartnerId: 'P-000001',
@@ -7246,7 +7252,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
               comments: [],
               runs: [],
             },
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             title: 'R935 Converted Blocked Matter',
             clientId: barOrgId,
             sourceEnquiryId: convEnqId,
@@ -7657,7 +7663,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
                 comments: [],
                 runs: [],
               },
-              engagementLetterStatus: 'Not started',
+              engagementLetterStatus: 'Drafting',
               title: 'R935 MoA Quote Chase Matter',
               clientId: visOrgId,
               responsiblePartnerId: 'P-000001',
@@ -7824,7 +7830,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
           {
             ...cloneSeedMatterTemplate(),
             fieldValues: structuredClone(seed.matters[0]!.fieldValues),
-            engagementLetterStatus: 'Not started',
+            engagementLetterStatus: 'Drafting',
             title: 'Sug3 Barriered Audit Matter',
             clientId: barOrgId,
             responsiblePartnerId: 'P-000001',

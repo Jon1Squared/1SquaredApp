@@ -142,6 +142,25 @@ export function sanitizeTelemetryString(value: string): string {
     .replace(EMAIL_IN_TEXT_REGEX, '[REDACTED_EMAIL]');
 }
 
+export const TELEMETRY_SAFE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/;
+
+function extractSafeTelemetryErrorCode(error: unknown): string | undefined {
+  const explicitCode =
+    typeof (error as { code?: unknown })?.code === 'string'
+      ? (error as { code: string }).code.trim()
+      : '';
+  if (explicitCode && TELEMETRY_SAFE_ERROR_CODE_PATTERN.test(explicitCode)) {
+    return explicitCode;
+  }
+  if (error instanceof Error && typeof error.message === 'string') {
+    const prefixMatch = /^\s*([A-Z][A-Z0-9_]{2,63})\s*:/.exec(error.message);
+    if (prefixMatch?.[1] && TELEMETRY_SAFE_ERROR_CODE_PATTERN.test(prefixMatch[1])) {
+      return prefixMatch[1];
+    }
+  }
+  return undefined;
+}
+
 export function sanitizeTelemetryValue(
   value: unknown,
   depth = 0,
@@ -162,12 +181,10 @@ export function sanitizeTelemetryValue(
     return value.map((item) => sanitizeTelemetryValue(item, depth + 1));
   }
   if (value instanceof Error) {
+    const code = extractSafeTelemetryErrorCode(value);
     return {
       errorName: value.name || 'Error',
-      message: sanitizeTelemetryString(value.message || 'Error'),
-      ...(typeof (value as { code?: unknown }).code === 'string'
-        ? { code: sanitizeTelemetryString(String((value as { code?: unknown }).code)) }
-        : {}),
+      ...(code ? { code } : {}),
     };
   }
   if (typeof value === 'object') {
@@ -206,7 +223,6 @@ export interface RecordedTelemetryEntry {
   readonly timestamp: string;
   readonly properties: Readonly<Record<string, unknown>>;
   readonly errorName?: string;
-  readonly errorMessage?: string;
   readonly errorCode?: string;
 }
 
@@ -252,12 +268,15 @@ export class PlatformTelemetryRecorder {
       attributes: flatAttributes,
     });
     if (frozen.kind === 'exception') {
-      const safeErr = new Error(frozen.errorMessage ?? frozen.eventName);
+      const safeLabel = frozen.errorCode
+        ? `${frozen.eventName}:${frozen.errorCode}`
+        : frozen.eventName;
+      const safeErr = new Error(safeLabel);
       safeErr.name = frozen.errorName ?? 'Error';
       span.recordException(safeErr);
       span.setStatus({
         code: SpanStatusCode.ERROR,
-        message: frozen.errorMessage ?? frozen.eventName,
+        message: safeLabel,
       });
     } else {
       span.addEvent(frozen.eventName, flatAttributes);
@@ -410,16 +429,9 @@ export function emitTenantTelemetryException(params: {
     params.correlationId,
   );
   const sanitisedProps = sanitizeTelemetryProperties(params.properties);
-  const rawMessage =
-    params.error instanceof Error
-      ? params.error.message
-      : String(params.error ?? 'Unknown error');
   const errorName =
     params.error instanceof Error ? params.error.name || 'Error' : 'Error';
-  const rawCode =
-    typeof (params.error as { code?: unknown })?.code === 'string'
-      ? ((params.error as { code: string }).code ?? undefined)
-      : undefined;
+  const errorCode = extractSafeTelemetryErrorCode(params.error);
 
   const recorder = params.recorder ?? getPlatformTelemetryRecorder();
   return recorder.record({
@@ -431,8 +443,7 @@ export function emitTenantTelemetryException(params: {
     timestamp: new Date().toISOString(),
     properties: sanitisedProps,
     errorName,
-    errorMessage: sanitizeTelemetryString(rawMessage),
-    ...(rawCode ? { errorCode: sanitizeTelemetryString(rawCode) } : {}),
+    ...(errorCode ? { errorCode } : {}),
   });
 }
 

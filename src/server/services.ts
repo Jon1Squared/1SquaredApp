@@ -64,6 +64,9 @@ import {
   type GuardedJobOptions,
 } from './authorize';
 import {
+  doesPersonResolvedRoleChangeAffectBarrierPermissions,
+  enforceBarrierPermissionMutationGate,
+  enforceD5BarrierPermissionDenialAndAudit,
   escapeHtmlTextForEmail,
   loadEffectiveRbacConfigForMatterAccess,
   loadEffectiveTenantRbacConfig,
@@ -234,6 +237,8 @@ import {
   isEnquiryRouted,
   isReadyForRetentionAnonymisation,
   mergePeopleWithEnquiries,
+  resolveInitialRoutedEnquiryStatus,
+  resolveValidatedEnquiryReceivedAt,
   runEnquiryConflictSearch,
   validateEnquiryInput,
 } from '@/domain/enquiries';
@@ -317,7 +322,9 @@ import {
   OPENING_GATE_KEY_DATES_ROLLBACK_CODE,
   OPENING_GATE_OVERRIDE_ERROR_CODES,
   resolveMatterRiskSystemKey,
+  resolveNonPmsEngagementLetterStatus,
   resolveOpeningGateCddOutcome,
+  validateNonPmsEngagementLetterStatusInput,
   type OpeningGateCddOutcomeStatus,
   type OpeningGateEvaluation,
   type OpeningGateHighRiskRecordView,
@@ -384,7 +391,6 @@ import {
   runWithActiveActorSession,
   supersedeConfirmedKeyDate,
   syncReminderForConfirmedKeyDate,
-  validateUserOverrideOrRoleMutation,
   type EntraIdRawTokenClaims,
   type PermissionKey,
   type RbacConfiguration,
@@ -453,7 +459,6 @@ import {
   hasActiveTenantTransaction,
   INVALID_PARENT_ORGANISATION_CODE,
   isActorActiveParticipantOnMatterRecord,
-  isEngagementStatusRegression,
   isValidEmailAddress,
   loadActiveTenantRegistry,
   ManualIdentityVerificationProvider,
@@ -497,6 +502,9 @@ import {
   validateRegistersConfig,
   validateRegisterTransitionExecution,
   validateWorkTypesConfig,
+  doesOverrideChangeAffectBarrierPermissions,
+  doesRoleChangeAffectBarrierPermissions,
+  haveBarrierPermissionHoldersChanged,
   verifyEvidenceArtifacts,
   createZeroGlobalSearchCounts,
 } from '@platform/core';
@@ -626,7 +634,11 @@ export {
 } from './financeServices';
 import { loadScopedConflictSearchGraphForParity } from './conflictSearchGraphServices';
 export { loadScopedConflictSearchGraphForParity };
-import { buildRecordVisibility, EMPTY_HIDDEN_KEY_DATE_IDS } from './visibility';
+import {
+  buildRecordVisibility,
+  EMPTY_HIDDEN_KEY_DATE_IDS,
+  excludeOtherUsersDraftEnquiries,
+} from './visibility';
 import type {
   Address,
   AnyRecord,
@@ -2830,6 +2842,16 @@ export async function savePersonRecord(
     }
   }
 
+  const barrierDenied = await enforceD5BarrierPermissionDenialAndAudit({
+    ctx: personCtx, actorPerms: permSet, targetPersonId: existing?.id ?? 'new-person',
+    affectsBarrierPermissions: doesPersonResolvedRoleChangeAffectBarrierPermissions({ existingPerson: existing, nextPerson: person, teams, rbacConfig }),
+    mfaVerified: opts.mfaVerified === true, field: 'Employee role type',
+    auditReason: 'Refused employee record change affecting barrier permissions without barrier:manage and verified MFA.',
+    errorMessage: 'Only a barrier manager with multi-factor authentication can assign or remove a role that grants information barrier access.',
+    byId: opts.byId,
+  });
+  if (barrierDenied) return deny('FORBIDDEN', barrierDenied.error);
+
   if (missingEmployeeRoleType) {
     return {
       person: null as unknown as Person,
@@ -2969,7 +2991,7 @@ export async function savePersonRecord(
         });
       }
 
-      if (rawEmpInput?.payroll) {
+      if (rawEmpInput?.payroll !== undefined) {
         const oldPay = existing?.employment?.payroll;
         const newPay = nextEmployment?.payroll;
         if (JSON.stringify(oldPay ?? null) !== JSON.stringify(newPay ?? null)) {
@@ -2983,7 +3005,7 @@ export async function savePersonRecord(
               : null,
             newValue: newPay
               ? `NI: ${maskNationalInsuranceNumber(newPay.nationalInsuranceNumber || '')}, Bank: ${maskBankDetails(newPay.bankSortCode || '', newPay.bankAccountNumber || '').accountNumber}, Ref: ${newPay.externalPayrollReference || '—'}`
-              : null,
+              : 'Cleared',
             byId: opts.byId,
             at: now,
           });
@@ -6537,25 +6559,12 @@ export async function saveMatterRecord(
     if (!input.practiceAreaId) errors.practiceAreaId = 'Practice area is required.';
     if (!input.workTypeSubcategoryId) errors.workTypeSubcategoryId = 'Work type subcategory is required.';
   }
-  if (
-    opts.source !== 'pms_import' &&
-    input.engagementLetterStatus !== undefined &&
-    isEngagementLetterSignedStatus(input.engagementLetterStatus) &&
-    !(existing && isEngagementLetterSignedStatus(existing.engagementLetterStatus))
-  ) {
-    errors.engagementLetterStatus =
-      'Engagement letter cannot be marked as signed directly on matter save. Use "Mark engagement signed" instead.';
-  } else if (
-    opts.source !== 'pms_import' &&
-    existing &&
-    input.engagementLetterStatus !== undefined &&
-    isEngagementStatusRegression(
-      existing.engagementLetterStatus,
+  if (opts.source !== 'pms_import') {
+    const engErr = validateNonPmsEngagementLetterStatusInput(
       input.engagementLetterStatus,
-    )
-  ) {
-    errors.engagementLetterStatus =
-      'Engagement letter status cannot move backwards once progressed.';
+      existing?.engagementLetterStatus,
+    );
+    if (engErr) errors.engagementLetterStatus = engErr;
   }
   const retainerError = validateRetainerMoniesOnAccountInput(
     input.retainerMoniesOnAccountGbp,
@@ -7758,18 +7767,9 @@ export async function saveMatterRecord(
     amlCompletedAt: existing?.amlCompletedAt ?? null,
     sourceOfFundsVerified: existing?.sourceOfFundsVerified ?? 'In progress',
     sourceOfWealthVerified: existing?.sourceOfWealthVerified ?? 'N/A',
-    engagementLetterStatus:
-      !isPmsImport &&
-      input.engagementLetterStatus !== undefined &&
-      ((isEngagementLetterSignedStatus(input.engagementLetterStatus) &&
-        !(existing && isEngagementLetterSignedStatus(existing.engagementLetterStatus))) ||
-        (existing &&
-          isEngagementStatusRegression(
-            existing.engagementLetterStatus,
-            input.engagementLetterStatus,
-          )))
-        ? existing?.engagementLetterStatus ?? 'Drafting'
-        : input.engagementLetterStatus ?? existing?.engagementLetterStatus ?? 'Drafting',
+    engagementLetterStatus: isPmsImport
+      ? input.engagementLetterStatus ?? existing?.engagementLetterStatus ?? 'Drafting'
+      : resolveNonPmsEngagementLetterStatus(input.engagementLetterStatus, existing?.engagementLetterStatus),
     engagementLetterSentAt: isPmsImport
       ? input.engagementLetterSentAt !== undefined
         ? input.engagementLetterSentAt
@@ -9333,30 +9333,39 @@ export async function runMatterConflictSearchRecord(
     };
   }
   const matterRepo = getMatterRepository();
-  const [staffPeople, teams, currentMatterDirect, currentMatterBarrierCtx] =
+  const [staffPeople, teams, rbacConfig, currentMatterDirect] =
     await Promise.all([
       loadStaffPeople(ctx),
       getHrAndRbacRepository().listAllTeams<Team>(ctx),
+      loadEffectiveTenantRbacConfig(ctx),
       input.currentMatterId
         ? matterRepo.getMatterById<Matter>(ctx, input.currentMatterId, {
             includeRestricted: true,
           })
         : Promise.resolve<Matter | null>(null),
-      input.currentMatterId
-        ? hydrateViewerBarrierContext(ctx, byId, [input.currentMatterId])
-        : Promise.resolve<ViewerBarrierContext | null>(null),
     ]);
   const actingUser = staffPeople.find((p) => p.id === byId) ?? null;
+  const activeSessionForSearch = getActiveActorSession();
+  const effectiveTokenRoles =
+    actingUser && activeSessionForSearch?.personId === actingUser.id
+      ? activeSessionForSearch.tokenRoles
+      : undefined;
   if (
     !actingUser ||
     !actingUser.isEmployee ||
     (!hasPersonPermission(actingUser, 'matter:create', {
       allPeople: staffPeople,
       teams,
+      tokenRoles: effectiveTokenRoles,
+      tokenRolesActorId: byId,
+      config: { rbac: rbacConfig },
     }) &&
       !hasPersonPermission(actingUser, 'matter:edit', {
         allPeople: staffPeople,
         teams,
+        tokenRoles: effectiveTokenRoles,
+        tokenRolesActorId: byId,
+        config: { rbac: rbacConfig },
       }))
   ) {
     return {
@@ -9370,38 +9379,73 @@ export async function runMatterConflictSearchRecord(
   const actorHasRiskView = hasPersonPermission(actingUser, 'risk:view', {
     allPeople: staffPeople,
     teams,
+    tokenRoles: effectiveTokenRoles,
+    tokenRolesActorId: byId,
+    config: { rbac: rbacConfig },
   });
   const searchSignals = extractConflictSignalsFromParties(input.parties ?? [], {
     excludeEnquiryId: input.sourceEnquiryId,
   });
-  const graph = await loadFullConflictSearchGraph(
-    ctx,
-    searchSignals,
-    byId,
-    staffPeople,
-    teams,
-  );
-  const matters = dedupeById([
-    ...graph.matters,
-    ...(currentMatterDirect ? [currentMatterDirect] : []),
+  const [graph, currentMatterBarrierCtx] = await Promise.all([
+    loadFullConflictSearchGraph(
+      ctx,
+      searchSignals,
+      byId,
+      staffPeople,
+      teams,
+      rbacConfig,
+    ),
+    currentMatterDirect
+      ? hydrateViewerBarrierContextForRecords(ctx, byId, {
+          matters: [currentMatterDirect],
+        })
+      : Promise.resolve<ViewerBarrierContext | null>(null),
   ]);
   const { people, organisations, links, enquiries, canViewMatter, canViewEnquiry } =
     graph;
+  const canAccessCurrentMatter = Boolean(
+    currentMatterDirect &&
+      currentMatterBarrierCtx &&
+      canPersonAccessMatter(
+        currentMatterDirect,
+        byId,
+        actingUser,
+        {
+          allPeople: people,
+          teams,
+          tokenRoles: effectiveTokenRoles,
+          tokenRolesActorId: byId,
+          config: { rbac: rbacConfig },
+        },
+        currentMatterBarrierCtx,
+      ),
+  );
+  // R971: Never disclose, mutate, or exclude an inaccessible currentMatterId; treat it like a missing ID.
+  const matters = canAccessCurrentMatter && currentMatterDirect
+    ? dedupeById([...graph.matters, currentMatterDirect])
+    : graph.matters;
   const nowIso = new Date().toISOString();
   const actorDisplayName = personDisplayName(actingUser);
   const canViewMatterForSearch = (m: Matter): boolean =>
-    currentMatterDirect && m.id === currentMatterDirect.id && currentMatterBarrierCtx
+    canAccessCurrentMatter && currentMatterDirect && m.id === currentMatterDirect.id && currentMatterBarrierCtx
       ? canPersonAccessMatter(
           m,
           byId,
           actingUser,
-          { allPeople: people, teams },
+          {
+            allPeople: people,
+            teams,
+            tokenRoles: effectiveTokenRoles,
+            tokenRolesActorId: byId,
+            config: { rbac: rbacConfig },
+          },
           currentMatterBarrierCtx,
         )
       : canViewMatter(m);
   const matches = searchMatterConflicts(
     {
       ...input,
+      currentMatterId: canAccessCurrentMatter ? input.currentMatterId : undefined,
       canReviewConditions: actorHasRiskView,
       reviewerUserId: actorHasRiskView ? byId : null,
       reviewerDisplayName: actorHasRiskView ? actorDisplayName : null,
@@ -9434,23 +9478,19 @@ export async function runMatterConflictSearchRecord(
     ).length,
     searchedSources: [...CONFLICT_SEARCHED_SOURCES],
   };
-  let savedMatter = currentMatterDirect;
+  let savedMatter = canAccessCurrentMatter ? currentMatterDirect : null;
   const hasSavedMatter = Boolean(savedMatter);
   let matterUpdated = false;
   let auditWritten = false;
   if (
     savedMatter &&
-    currentMatterBarrierCtx &&
-    canPersonAccessMatter(
-      savedMatter,
-      byId,
-      actingUser,
-      { allPeople: people, teams },
-      currentMatterBarrierCtx,
-    ) &&
+    canAccessCurrentMatter &&
     hasPersonPermission(actingUser, 'matter:edit', {
       allPeople: people,
       teams,
+      tokenRoles: effectiveTokenRoles,
+      tokenRolesActorId: byId,
+      config: { rbac: rbacConfig },
     }) &&
     savedMatter.conflictCheckRecord
   ) {
@@ -13659,22 +13699,15 @@ export async function updateEmployeeRoleSetting(
               ? ['fee_earner']
               : [];
 
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: person.id,
-        addedRoleKeys,
-        rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
+    const gateDenied = await enforceBarrierPermissionMutationGate({
+      ctx, actorPerms, targetPersonId: person.id, rbacConfig,
+      affectsBarrierPermissions: doesPersonResolvedRoleChangeAffectBarrierPermissions({ existingPerson: person, nextPerson: { ...person, appRole }, teams, rbacConfig }),
+      mfaVerified: options.mfaVerified === true, field: 'App role',
+      auditReason: 'Refused legacy appRole change affecting barrier permissions without barrier:manage and verified MFA.',
+      errorMessage: 'FORBIDDEN: Only a barrier manager with verified MFA can assign or remove a role that grants information barrier access.',
+      byId, addedRoleKeys,
+    });
+    if (gateDenied) return gateDenied;
 
     const beforeJson = JSON.stringify({ appRole: person.appRole ?? null });
     person.appRole = appRole;
@@ -15383,6 +15416,10 @@ export async function saveEnquiryRecord(
     store.values,
   );
 
+  const receivedAtRes = resolveValidatedEnquiryReceivedAt({
+    existing, inputReceivedAt: input.receivedAt, nowIso: now, retentionMonths: store.enquirySettings.retentionMonths,
+  });
+  if (receivedAtRes.error && asDraft) return { errors: { receivedAt: receivedAtRes.error } };
   if (!asDraft) {
     const isLegacyUnconfirmedRoutedEnquiry = Boolean(
       existing &&
@@ -15396,6 +15433,7 @@ export async function saveEnquiryRecord(
     const errors: Record<string, string> = {
       ...cfValidation.errors,
       ...validateEnquiryInput(mergedInput),
+      ...(receivedAtRes.error ? { receivedAt: receivedAtRes.error } : {}),
     };
     if (isLegacyUnconfirmedRoutedEnquiry) {
       delete errors.privacyNoticeGiven;
@@ -15466,7 +15504,7 @@ export async function saveEnquiryRecord(
     {
       recordedAt: now,
       recordedById: opts.byId,
-      enquiries: conflictGraph.enquiries.filter((e) => conflictGraph.canViewEnquiry(e)),
+      enquiries: excludeOtherUsersDraftEnquiries(conflictGraph.enquiries, opts.byId),
       excludeEnquiryId: existing?.id ?? null,
       links: conflictGraph.links,
       canViewMatter: conflictGraph.canViewMatter,
@@ -15486,7 +15524,7 @@ export async function saveEnquiryRecord(
 
   return intakeRepo.withTenantTransaction(enqCtx, async () => {
   const id = existing?.id ?? (await intakeRepo.allocateNextEnquiryId(enqCtx));
-  const receivedAt = input.receivedAt || existing?.receivedAt || now;
+  const receivedAt = receivedAtRes.receivedAt;
 
   if (asDraft) {
     const draftEnquiry: Enquiry = {
@@ -15529,7 +15567,7 @@ export async function saveEnquiryRecord(
       referredToOrganisationId: existing?.referredToOrganisationId ?? null,
       referredToName: existing?.referredToName,
       convertedMatterId: existing?.convertedMatterId ?? null,
-      contactLog: input.contactLog ?? existing?.contactLog ?? [],
+      contactLog: existing?.contactLog ?? [],
       customFields: cfValidation.values,
       anonymisedAt: existing?.anonymisedAt ?? null,
       createdById: existing?.createdById ?? opts.byId,
@@ -15634,9 +15672,7 @@ export async function saveEnquiryRecord(
     : existing?.assignedToId ?? null;
   const defaultStatus: EnquiryStatus = assignedToId ? 'Assigned' : 'New';
   const nextStatus: EnquiryStatus = isInitialRoute
-    ? input.status && input.status !== 'Draft'
-      ? input.status
-      : defaultStatus
+    ? resolveInitialRoutedEnquiryStatus(input.status, defaultStatus)
     : existing.status;
 
   const enquiry: Enquiry = {
@@ -15677,20 +15713,12 @@ export async function saveEnquiryRecord(
         : existing?.nextActionDate ?? firstContactDueAt.slice(0, 10),
     conflictStatus: conflictSnapshot.conflictStatus,
     conflictSnapshot,
-    closeReasonId:
-      input.closeReasonId !== undefined ? input.closeReasonId : existing?.closeReasonId ?? null,
-    closeNotes: input.closeNotes !== undefined ? input.closeNotes : existing?.closeNotes,
-    referredToOrganisationId:
-      input.referredToOrganisationId !== undefined
-        ? input.referredToOrganisationId
-        : existing?.referredToOrganisationId ?? null,
-    referredToName:
-      input.referredToName !== undefined ? input.referredToName : existing?.referredToName,
-    convertedMatterId:
-      input.convertedMatterId !== undefined
-        ? input.convertedMatterId
-        : existing?.convertedMatterId ?? null,
-    contactLog: input.contactLog ?? existing?.contactLog ?? [],
+    closeReasonId: existing?.closeReasonId ?? null,
+    closeNotes: existing?.closeNotes,
+    referredToOrganisationId: existing?.referredToOrganisationId ?? null,
+    referredToName: existing?.referredToName,
+    convertedMatterId: existing?.convertedMatterId ?? null,
+    contactLog: existing?.contactLog ?? [],
     customFields: cfValidation.values,
     anonymisedAt: existing?.anonymisedAt ?? null,
     createdById: existing?.createdById ?? opts.byId,
@@ -16063,7 +16091,7 @@ export async function assignEnquiryRecord(
     await flushStagedAuditEntries(enqCtx);
   });
 
-  return { enquiry: enq };
+  return { enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }) };
   });
 }
 
@@ -16169,7 +16197,7 @@ export async function logEnquiryContactRecord(
   const failedCount = hasSpoken ? 0 : enq.contactLog.filter((c) => c.outcome !== 'Spoke').length;
 
   return {
-    enquiry: enq,
+    enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }),
     suggestNoResponse: isEnquiryOpen(enq) && failedCount >= threshold,
   };
   });
@@ -16320,7 +16348,7 @@ export async function sendEnquiryEmailRecord(
     }
   }
 
-  return { enquiry: enq };
+  return { enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }) };
   });
 }
 
@@ -16599,7 +16627,10 @@ export async function closeEnquiryRecord(
   if (nonEngagementTask) {
     await drainNotificationOutboxesBestEffort(enqCtx, undefined, byId);
   }
-  return { enquiry: enq, nonEngagementTask };
+  return {
+    enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }),
+    nonEngagementTask,
+  };
   });
 }
 
@@ -16678,7 +16709,7 @@ export async function reopenEnquiryRecord(
     await flushStagedAuditEntries(enqCtx);
   });
 
-  return { enquiry: enq };
+  return { enquiry: await intakeRepo.sanitizeEnquiryForViewer(enqCtx, enq, byId, { hasRestrictedMatterAccess: hasRestrictedAccess }) };
   });
 }
 
@@ -16856,7 +16887,7 @@ export async function prepareEnquiryConversion(
     organisations,
     matters,
     store.values,
-    enquiries.filter((e) => canViewEnquiry(e)),
+    excludeOtherUsersDraftEnquiries(enquiries, byId),
     enq.id,
     links,
     canViewMatter,
@@ -18208,8 +18239,8 @@ export async function rerunAutomaticPmsMatching(
   await pmsRepo.withTenantTransaction(ctx, async () => {
     const [existingLinks, people, organisations, matters, pms] = await Promise.all([
       pmsRepo.listPmsLinks<PmsLink>(ctx),
-      getPartyRepository().listAllPeople<Person>(ctx),
-      getPartyRepository().listAllOrganisations<Organisation>(ctx),
+      getPartyRepository().listAllPeople<Person>(ctx, { includeRestricted: true }), // Reason: Automatic PMS matching must preserve links for barriered clients; returns totalLinks count only.
+      getPartyRepository().listAllOrganisations<Organisation>(ctx, { includeRestricted: true }), // Reason: Automatic PMS matching must preserve links for barriered clients; returns totalLinks count only.
       getMatterRepository().listAllMattersUnfiltered<Matter>(ctx),
       getTenantPmsSource(ctx),
     ]);
@@ -19061,22 +19092,26 @@ export async function updateEmployeeRolesAndSupports(
         : Array.from(prevRoles);
     const addedRoleKeys = nextRoles.filter((rk) => !prevRoles.has(rk));
 
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: person.id,
-        addedRoleKeys,
+    const gateDenied = await enforceBarrierPermissionMutationGate({
+      ctx,
+      actorPerms,
+      targetPersonId: person.id,
+      rbacConfig,
+      affectsBarrierPermissions: doesRoleChangeAffectBarrierPermissions({
+        previousRoles: Array.from(prevRoles),
+        nextRoles,
         rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
+      }),
+      mfaVerified: options.mfaVerified === true,
+      field: 'Roles & supported fee earners',
+      auditReason:
+        'Refused barrier-permission role change without barrier:manage and verified MFA.',
+      errorMessage:
+        'FORBIDDEN: Only a user holding barrier:manage with verified MFA can assign or remove roles carrying barrier:view or barrier:manage.',
+      byId,
+      addedRoleKeys,
+    });
+    if (gateDenied) return gateDenied;
 
     const beforeJson = JSON.stringify({
       roles: person.roles ?? [],
@@ -19296,6 +19331,8 @@ export async function updatePersonPermissionOverrides(
     const cleanRevoke = Array.from(
       new Set((input.revoke ?? []).filter(isRegisteredPermissionKey)),
     );
+    const effectiveNextGrant = cleanGrant.filter(isUserAssignablePermissionKey);
+    const effectiveNextRevoke = cleanRevoke.filter((p) => !cleanGrant.includes(p));
     const prevGrant = new Set<PermissionKey>(
       target.permissionOverrides?.grant ?? [],
     );
@@ -19306,22 +19343,27 @@ export async function updatePersonPermissionOverrides(
       ]),
     );
 
-    try {
-      validateUserOverrideOrRoleMutation({
-        actorPermissions: actorPerms,
-        targetPersonId: target.id,
-        addedPermissions: newlyAddedPermissions,
-        rbacConfig,
-      });
-    } catch (err) {
-      const code = err instanceof AuthorisationError ? err.code : undefined;
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code,
-        error: code ? `${code}: ${message}` : message,
-      };
-    }
+    const gateDenied = await enforceBarrierPermissionMutationGate({
+      ctx,
+      actorPerms,
+      targetPersonId: target.id,
+      rbacConfig,
+      affectsBarrierPermissions: doesOverrideChangeAffectBarrierPermissions({
+        previousGrant: target.permissionOverrides?.grant ?? [],
+        previousRevoke: target.permissionOverrides?.revoke ?? [],
+        nextGrant: effectiveNextGrant,
+        nextRevoke: effectiveNextRevoke,
+      }),
+      mfaVerified: options.mfaVerified === true,
+      field: 'Permission overrides & Entra ID binding',
+      auditReason:
+        'Refused barrier-permission override change without barrier:manage and verified MFA.',
+      errorMessage:
+        'FORBIDDEN: Only a user holding barrier:manage with verified MFA can grant or revoke barrier:view or barrier:manage.',
+      byId,
+      addedPermissions: newlyAddedPermissions,
+    });
+    if (gateDenied) return gateDenied;
 
     const nowIso = new Date().toISOString();
     const beforeSummary = JSON.stringify({
@@ -19601,6 +19643,25 @@ export async function updateTenantRbacConfig(
       const nextRbac =
         patch === null ? baseRbac : mergeRbacConfigOverlay(currentRbac, patch);
       const nowIso = new Date().toISOString();
+      if (
+        haveBarrierPermissionHoldersChanged(currentRbac, nextRbac) &&
+        !(actorPerms.permissions.has('barrier:manage') && options.mfaVerified === true)
+      ) {
+        await appendTenantAuditEntries(ctx, [
+          {
+            recordType: 'system',
+            recordId: 'TENANT-RBAC-CONFIG',
+            action: 'rbac-barrier-change-denied',
+            field: 'Tenant RBAC & Entra ID Identity Mapping',
+            oldValue: null,
+            newValue: null,
+            reason: 'Refused barrier-permission RBAC configuration change without barrier:manage and verified MFA.',
+            byId,
+            at: nowIso,
+          },
+        ]);
+        return { ok: false, code: 'FORBIDDEN', error: 'FORBIDDEN: Only a user holding barrier:manage with verified MFA can change who holds barrier:view or barrier:manage.' };
+      }
       const expectedRowVersion =
         options.expectedRowVersion !== undefined
           ? options.expectedRowVersion
@@ -24418,7 +24479,7 @@ export async function prepareQuoteConversionRecord(
     organisations,
     matters,
     store.values,
-    enquiries.filter((e) => graph.canViewEnquiry(e)),
+    excludeOtherUsersDraftEnquiries(enquiries, byId),
     quote.linkedEnquiryId ?? null,
     links,
     graph.canViewMatter,
@@ -34854,8 +34915,6 @@ export async function executeQuoteExpiryForTenant(
     statementTimeoutMs?: number;
     signal?: AbortSignal;
     tenantConfig?: TenantConfiguration;
-    /** Test-only hook invoked right before expiring each candidate quote (`R675`). */
-    onBeforeExpireQuote?: (quoteId: string) => Promise<void>;
   },
 ): Promise<ControlledJobRunOutcome<{ summary: QuoteExpiryJobSummary }>> {
   const tenantConfig = resolveVerifiedTenantConfiguration(ctx, options.tenantConfig);
@@ -34885,12 +34944,6 @@ export async function executeQuoteExpiryForTenant(
       let expiredCount = 0;
 
       for (const quote of candidates) {
-        if (
-          options.onBeforeExpireQuote &&
-          (process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST))
-        ) {
-          await options.onBeforeExpireQuote(quote.id);
-        }
         const expireResult = await intakeRepo.expireQuoteIfOverdue<Quote>(
           ctx,
           quote.id,
@@ -36538,8 +36591,9 @@ export async function previewIntakeDuplicatesAndConflictsRecord(
     const finalGraphOrgs = excludeId
       ? graphOrgs.filter((o) => o.id !== excludeId)
       : graphOrgs;
-    const visibleEnquiriesForConflict = graph.enquiries.filter((e) =>
-      graph.canViewEnquiry(e),
+    const visibleEnquiriesForConflict = excludeOtherUsersDraftEnquiries(
+      graph.enquiries,
+      actor.id,
     );
 
     const searchRes = runEnquiryConflictSearch(
@@ -39899,6 +39953,7 @@ export async function retryCommunicationChaseRecord(
           [ctx.tenantId, lockedChase.id, stopCheck.reason, nowIso, actor.id],
         );
         const stoppedChase = await chasingRepo.getChaseById(ctx, lockedChase.id);
+        await chasingRepo.dropPendingChaseOutboxRowsInTx(tx, ctx, { chaseIds: [lockedChase.id], stoppedAt: nowIso, actorId: actor.id, stoppedReason: stopCheck.reason });
         await appendTenantAuditEntries(ctx, [
           {
             recordType: 'communication_chase',

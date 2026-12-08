@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.7.0';
+export const CORE_API_VERSION = '2.8.0';
 
 import type {
   FeeArrangementCapEntry,
@@ -2192,6 +2192,7 @@ export type EmailOutboxStatus =
   | 'sent'
   | 'dropped_allowlist'
   | 'dropped_barrier'
+  | 'dropped_chase_stopped'
   | 'failed_permanent';
 
 export interface EmailOutboxRecord {

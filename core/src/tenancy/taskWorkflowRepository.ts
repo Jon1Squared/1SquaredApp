@@ -2182,21 +2182,61 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     ctx: TenantContext,
     recordType: string,
     recordId: string,
+    options?: { readonly openOnly?: boolean },
   ): Promise<T[]> {
     if (!recordType?.trim() || !recordId?.trim()) return [];
     return this.listVisibleTasks<T>(ctx, ctx.actorId, {
       linkedRecordType: recordType.trim(),
       linkedRecordId: recordId.trim(),
       includeRestricted: true,
+      openOnly: options?.openOnly,
     });
   }
 
-  public async listTasksByIdsOrIdempotencyKeys<T = TenantTaskRecord>(
+  public async listTasksLinkedToRecordInTx<T = TenantTaskRecord>(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    recordType: string,
+    recordId: string,
+    options?: { readonly openOnly?: boolean },
+  ): Promise<T[]> {
+    const cleanType = recordType?.trim();
+    const cleanId = recordId?.trim();
+    if (!cleanType || !cleanId) return [];
+    const openClause = options?.openOnly
+      ? ` AND t.status IN ('To do', 'In progress', 'Waiting')`
+      : '';
+    const res = await tx.query<TaskRow>(
+      `SELECT t.* FROM tasks t
+       JOIN task_linked_records tlr
+         ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id
+       WHERE t.tenant_id = $1
+         AND tlr.record_type = $2
+         AND tlr.record_id = $3${openClause}
+       ORDER BY t.id ASC`,
+      [ctx.tenantId, cleanType, cleanId],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'tasks.listTasksLinkedToRecordInTx');
+    }
+    const linkedMap = await this.loadTaskLinkedRecordsInTx(
+      tx,
+      ctx,
+      res.rows.map((r) => r.id),
+    );
+    return res.rows.map(
+      (row) => mapRowToTask(row, linkedMap.get(row.id)) as unknown as T,
+    );
+  }
+
+  public async listTasksByIdsOrIdempotencyKeysInTx<T = TenantTaskRecord>(
+    tx: TenantSqlClient,
     ctx: TenantContext,
     filter: {
       readonly ids?: readonly string[];
       readonly keyDateIds?: readonly string[];
       readonly idempotencyKeys?: readonly string[];
+      readonly openOnly?: boolean;
     },
   ): Promise<T[]> {
     const ids = Array.from(
@@ -2217,30 +2257,45 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     if (ids.length === 0 && keyDateIds.length === 0 && idempotencyKeys.length === 0) {
       return [];
     }
-    return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<TaskRow>(
-        `SELECT * FROM tasks t
-         WHERE t.tenant_id = $1
-           AND (
-             t.id = ANY($2::text[])
-             OR t.linked_key_date_id = ANY($3::text[])
-             OR (t.profile_json->>'idempotencyKey') = ANY($4::text[])
-           )
-         ORDER BY t.id ASC`,
-        [ctx.tenantId, ids, keyDateIds, idempotencyKeys],
-      );
-      for (const row of res.rows) {
-        this.assertRowTenant(ctx, row.tenant_id, 'tasks.listTasksByIdsOrIdempotencyKeys');
-      }
-      const linkedMap = await this.loadTaskLinkedRecordsInTx(
-        tx,
-        ctx,
-        res.rows.map((r) => r.id),
-      );
-      return res.rows.map(
-        (row) => mapRowToTask(row, linkedMap.get(row.id)) as unknown as T,
-      );
-    });
+    const openClause = filter.openOnly
+      ? ` AND t.status IN ('To do', 'In progress', 'Waiting')`
+      : '';
+    const res = await tx.query<TaskRow>(
+      `SELECT * FROM tasks t
+       WHERE t.tenant_id = $1
+         AND (
+           t.id = ANY($2::text[])
+           OR t.linked_key_date_id = ANY($3::text[])
+           OR (t.profile_json->>'idempotencyKey') = ANY($4::text[])
+         )${openClause}
+       ORDER BY t.id ASC`,
+      [ctx.tenantId, ids, keyDateIds, idempotencyKeys],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'tasks.listTasksByIdsOrIdempotencyKeys');
+    }
+    const linkedMap = await this.loadTaskLinkedRecordsInTx(
+      tx,
+      ctx,
+      res.rows.map((r) => r.id),
+    );
+    return res.rows.map(
+      (row) => mapRowToTask(row, linkedMap.get(row.id)) as unknown as T,
+    );
+  }
+
+  public async listTasksByIdsOrIdempotencyKeys<T = TenantTaskRecord>(
+    ctx: TenantContext,
+    filter: {
+      readonly ids?: readonly string[];
+      readonly keyDateIds?: readonly string[];
+      readonly idempotencyKeys?: readonly string[];
+      readonly openOnly?: boolean;
+    },
+  ): Promise<T[]> {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listTasksByIdsOrIdempotencyKeysInTx<T>(tx, ctx, filter),
+    );
   }
 
   public async listTasksOwnedByPerson<T = TenantTaskRecord>(

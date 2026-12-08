@@ -19,7 +19,9 @@ import {
 } from '../src/index';
 
 describe('S1-06: Communication Chasing & Engagement Config Schemas, Defaults & Monotonic B2 Ranking', () => {
-  it('1. Bumps CORE_API_VERSION (^2.4.0) and exposes safe core defaults (enabled: false, sendEmails: false, empty wording)', () => {
+  it('1. Bumps CORE_API_VERSION (^2.4.0 / 2.8.0) and exposes safe core defaults (enabled: false, sendEmails: false, empty wording)', () => {
+    expect(CORE_API_VERSION).toBe('2.8.0');
+    expect(isCoreApiRangeCompatible(CORE_API_VERSION, '^2.8.0')).toBe(true);
     expect(isCoreApiRangeCompatible(CORE_API_VERSION, '^2.4.0')).toBe(true);
     expect(NON_ENGAGEMENT_DOCUMENT_TYPE).toBe('non_engagement');
 

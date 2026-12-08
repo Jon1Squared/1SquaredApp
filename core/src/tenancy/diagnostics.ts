@@ -157,7 +157,7 @@ function getPoolManagersRegistry(): Set<WeakRef<PoolMetricsProvider>> {
 function isTestEnvironment(): boolean {
   return (
     typeof process !== 'undefined' &&
-    (process.env?.NODE_ENV === 'test' || Boolean(process.env?.VITEST))
+    process.env?.NODE_ENV === 'test'
   );
 }
 

@@ -32,6 +32,7 @@ import type {
   TenantContext,
 } from '../../api/index';
 import type { TenantDocumentRepository } from '../../tenancy/documentRepository';
+import type { TenantSqlClient } from '../../tenancy/tenantScopedRepository';
 import {
   evaluateTargetBarrierAccess,
   type ViewerBarrierContext,
@@ -842,8 +843,9 @@ export async function listAccessibleDocumentsForEntity(params: {
 }
 
 /**
- * Soft-deletes a generated document and removes its binary from storage,
- * requiring `document:delete` and record-level access to any linked matter.
+ * Soft-deletes a generated document inside an atomic database transaction
+ * (`FOR UPDATE` row lock, re-evaluated access/barrier checks, soft-delete row, and
+ * optional atomic audit hook) and removes its binary from storage ONLY after commit.
  */
 export async function deleteGeneratedDocument(params: {
   ctx: TenantContext;
@@ -852,8 +854,20 @@ export async function deleteGeneratedDocument(params: {
   actor: DocumentPermissionActor;
   config: TenantConfiguration;
   documentId: string;
-  barrierContext: ViewerBarrierContext;
-  resolveMatterSubject: (matterId: string) => MatterAccessSubject | null | undefined;
+  barrierContext?: ViewerBarrierContext;
+  resolveMatterSubject?: (matterId: string) => MatterAccessSubject | null | undefined;
+  resolveAccessAndBarriersInTx?: (
+    tx: TenantSqlClient,
+    doc: GeneratedDocumentRecord,
+    docLinks: readonly DocumentLinkRecord[],
+  ) => Promise<{
+    barrierContext: ViewerBarrierContext;
+    resolveMatterSubject: (matterId: string) => MatterAccessSubject | null | undefined;
+  }>;
+  onBeforeCommitInTx?: (
+    tx: TenantSqlClient,
+    deleted: GeneratedDocumentRecord,
+  ) => Promise<void>;
 }): Promise<GeneratedDocumentRecord> {
   const {
     ctx,
@@ -864,6 +878,8 @@ export async function deleteGeneratedDocument(params: {
     documentId,
     barrierContext,
     resolveMatterSubject,
+    resolveAccessAndBarriersInTx,
+    onBeforeCommitInTx,
   } = params;
 
   if (!hasDocumentPermission(actor, 'document:delete', config)) {
@@ -872,89 +888,127 @@ export async function deleteGeneratedDocument(params: {
     );
   }
 
-  const doc = await repo.getDocumentById(ctx, documentId, {
-    viewerId: actor.id,
-  });
-  if (!doc || doc.isDeleted) {
-    throw new Error('DOCUMENT_NOT_FOUND: Document not found.');
-  }
+  // R968: Acquire FOR UPDATE lock, re-check access/barriers, persist soft delete, and write audit inside ONE TX before removing blob post-commit.
+  const deleted = await repo.withTenantTransaction(ctx, async (tx) => {
+    const doc = await repo.getDocumentByIdForUpdateInTx(tx, ctx, documentId, {
+      viewerId: actor.id,
+    });
+    if (!doc || doc.isDeleted) {
+      throw new Error('DOCUMENT_NOT_FOUND: Document not found.');
+    }
 
-  const docLinks = await repo.listLinksForDocument(ctx, doc.id);
-  const referencedMatterIds = Array.from(
-    new Set([
-      ...(doc.primaryMatterId ? [doc.primaryMatterId] : []),
-      ...docLinks
-        .filter((l) => l.entityType === 'matter')
-        .map((l) => l.entityId),
-    ]),
-  );
-  const linkedMatters: MatterAccessSubject[] = [];
-  for (const mId of referencedMatterIds) {
-    const m = resolveMatterSubject(mId);
-    if (
-      !m ||
-      !canActorAccessMatterRecord(actor, m, config, barrierContext)
-    ) {
+    const docLinks = await repo.listLinksForDocumentInTx(tx, ctx, doc.id);
+    const resolvedAccess = resolveAccessAndBarriersInTx
+      ? await resolveAccessAndBarriersInTx(tx, doc, docLinks)
+      : { barrierContext, resolveMatterSubject };
+    if (!resolvedAccess.barrierContext || !resolvedAccess.resolveMatterSubject) {
       throw new Error(
-        'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a restricted matter they cannot access.',
+        'DOCUMENT_BARRIER_CONTEXT_REQUIRED: Document deletion requires verified access and barrier context.',
       );
     }
-    linkedMatters.push(m);
-  }
-  if (!barrierContext.isSystemNoBarriers) {
-    const docEval = evaluateTargetBarrierAccess(
-      barrierContext,
-      'document',
-      doc.id,
-      actor.id,
+
+    const effectiveBarrierContext = resolvedAccess.barrierContext;
+    const effectiveResolveMatter = resolvedAccess.resolveMatterSubject;
+
+    const referencedMatterIds = Array.from(
+      new Set([
+        ...(doc.primaryMatterId ? [doc.primaryMatterId] : []),
+        ...docLinks
+          .filter((l) => l.entityType === 'matter')
+          .map((l) => l.entityId),
+      ]),
     );
-    if (docEval.hasActiveBarrier && !docEval.allowed) {
-      throw new Error(
-        'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document restricted by an active information barrier.',
+    for (const mId of referencedMatterIds) {
+      const m = effectiveResolveMatter(mId);
+      if (
+        !m ||
+        !canActorAccessMatterRecord(actor, m, config, effectiveBarrierContext)
+      ) {
+        throw new Error(
+          'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a restricted matter they cannot access.',
+        );
+      }
+    }
+    if (!effectiveBarrierContext.isSystemNoBarriers) {
+      const docEval = evaluateTargetBarrierAccess(
+        effectiveBarrierContext,
+        'document',
+        doc.id,
+        actor.id,
       );
-    }
-    for (const link of docLinks) {
-      if (link.entityType === 'person' || link.entityType === 'organisation') {
-        const clientEval = evaluateTargetBarrierAccess(
-          barrierContext,
-          link.entityType,
-          link.entityId,
-          actor.id,
+      if (docEval.hasActiveBarrier && !docEval.allowed) {
+        throw new Error(
+          'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document restricted by an active information barrier.',
         );
-        if (clientEval.hasActiveBarrier && !clientEval.allowed) {
-          throw new Error(
-            'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a barriered client.',
+      }
+      for (const link of docLinks) {
+        if (link.entityType === 'person' || link.entityType === 'organisation') {
+          const clientEval = evaluateTargetBarrierAccess(
+            effectiveBarrierContext,
+            link.entityType,
+            link.entityId,
+            actor.id,
           );
+          if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+            throw new Error(
+              'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a barriered client.',
+            );
+          }
+        }
+      }
+      for (const untypedId of [doc.primaryClientId, doc.recipientPartyId]) {
+        const cleanId = untypedId?.trim();
+        if (!cleanId) continue;
+        for (const t of ['person', 'organisation'] as const) {
+          const clientEval = evaluateTargetBarrierAccess(
+            effectiveBarrierContext,
+            t,
+            cleanId,
+            actor.id,
+          );
+          if (clientEval.hasActiveBarrier && !clientEval.allowed) {
+            throw new Error(
+              'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a barriered client.',
+            );
+          }
         }
       }
     }
-    for (const untypedId of [doc.primaryClientId, doc.recipientPartyId]) {
-      const cleanId = untypedId?.trim();
-      if (!cleanId) continue;
-      for (const t of ['person', 'organisation'] as const) {
-        const clientEval = evaluateTargetBarrierAccess(
-          barrierContext,
-          t,
-          cleanId,
-          actor.id,
-        );
-        if (clientEval.hasActiveBarrier && !clientEval.allowed) {
-          throw new Error(
-            'DOCUMENT_RECORD_ACCESS_DENIED: Actor cannot delete a document linked to a barriered client.',
-          );
-        }
-      }
+
+    const nextDeleted: GeneratedDocumentRecord = {
+      ...doc,
+      isDeleted: true,
+      deletedByUserId: actor.id,
+      deletedAt: new Date().toISOString(),
+    };
+
+    const saved = await repo.putDocumentInTx(tx, ctx, nextDeleted);
+    if (onBeforeCommitInTx) {
+      await onBeforeCommitInTx(tx, saved);
     }
+    return saved;
+  });
+
+  try {
+    await storage.deleteObject(ctx, { blobKey: deleted.storageKey });
+  } catch (err) {
+    const errorCode =
+      err instanceof Error
+        ? (err as { code?: unknown }).code
+          ? String((err as { code?: unknown }).code)
+          : err.name
+        : 'DOCUMENT_BLOB_DELETE_POST_COMMIT_FAILED';
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'document_generation.blob_delete_post_commit_failed',
+        tenantId: ctx.tenantId,
+        correlationId: ctx.correlationId,
+        documentId: deleted.id,
+        errorCode: errorCode.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64),
+      }),
+    );
   }
 
-  await storage.deleteObject(ctx, { blobKey: doc.storageKey });
-
-  const deleted: GeneratedDocumentRecord = {
-    ...doc,
-    isDeleted: true,
-    deletedByUserId: actor.id,
-    deletedAt: new Date().toISOString(),
-  };
-
-  return repo.putDocument(ctx, deleted);
+  return deleted;
 }

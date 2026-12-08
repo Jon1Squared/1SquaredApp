@@ -6,15 +6,15 @@ export const signOffQueueArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'Who can approve or discuss write-off sign-offs and two-stage High-risk matter openings, how matter access and assigned-partner checks work, and how distinct approver and no-self-approval rules are enforced.',
-  updated: '2026-11-25',
+  updated: '2026-12-07',
   body: `
-The **Sign-offs & approvals** queue on the Partner, Managing Partner, Risk & Compliance, and Supervisor Home workspaces surfaces pending write-off sign-off requests (created through **Flag write-off**) alongside Stage 1 and Stage 2 **High-risk matter opening** approvals. In addition, the **High-risk matters & PEP register** panel on the Risk & Compliance Home workspace highlights prospective matters awaiting Stage 2 Risk & Compliance sign-off. Undertakings are managed directly by permitted fee earners in the [Configurable registers and undertakings](/docs/registers-engine) workspace without two-person partner sign-off. Every sign-off and High-risk opening decision checks matter permissions, enforces concurrency protection, records full approval history and firm audit entries, and notifies the requester automatically.
+The **Sign-offs & approvals waiting on you** panel on the Partner, Managing Partner, and Administrator Home screens surfaces pending write-off sign-off requests (created through **Flag write-off**) alongside Stage 1 and Stage 2 **High-risk matter opening** approvals, whilst Risk & Compliance officers and Supervisors act on write-offs and other approvals from **Registers**. In addition, the **High-risk matters, PEPs & sanctions watch** panel on the Risk & Compliance Home screen highlights prospective matters awaiting Stage 2 Risk & Compliance sign-off. Undertakings are managed directly by permitted fee earners in the [Configurable registers and undertakings](/docs/registers-engine) workspace without two-person partner sign-off. Every sign-off and High-risk opening decision checks matter permissions, enforces concurrency protection, records full approval history and firm audit entries, and notifies the requester automatically.
 
 ## 1. Who can approve or request discussion on write-offs
 
-Write-off approvals are aligned across the Home **Sign-offs & approvals** panel and **Registers**. On the server, approving or requesting discussion on a write-off enforces:
+Write-off approvals are aligned across **Sign-offs & approvals waiting on you** on Home and **Registers**. On the server, approving or requesting discussion on a write-off enforces:
 
-1. **Permission**: The acting user must hold write-off approval or register approval permission, permitting **Partner**, **Managing Partner**, **Risk & Compliance**, and **Supervisor** (non-fee-earning administrators cannot approve).
+1. **Permission**: Partners, Managing Partners, Risk & Compliance officers and Supervisors approve write-offs. A System Administrator can approve one only in an emergency where no specific partner has been assigned, and this is recorded.
 2. **Matter visibility**: When a sign-off item links to a matter, the acting user must have access to that matter (restricted staff matters and ethical-wall matters remain hidden unless specifically permitted).
 3. **Assigned partner check**:
    - When a specific partner is assigned to the sign-off item, **only that assigned partner** may approve or discuss it.

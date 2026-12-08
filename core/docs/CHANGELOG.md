@@ -2,6 +2,14 @@
 
 All notable changes to `@platform/core` and `@platform/core-api` are documented in this file.
 
+## 2026-12-07 — Extension API v2.8.0 (Stage 1 Exit Hardening: Chasing Outbox Cancellation Contract, ADR 0042)
+
+### Added (Backward Compatible within `^2.0.0`)
+- **`CORE_API_VERSION` bumped from `'2.7.0'` to `'2.8.0'` (`@platform/core-api`, `core/src/api/index.ts`, [ADR 0042](../../docs/decisions/0042-generic-communication-chasing-mechanism.md)):**
+  - Added `'dropped_chase_stopped'` to `EmailOutboxStatus` so stopping or superseding a communication chase (engagement letter signed/withdrawn, quote accepted/declined/expired/superseded, money on account received/cancelled, manual stop, or matter closure/deletion) cancels pending/retrying reminder emails atomically in the same transaction (`cancelQueuedChaseOutboxEmailsInTx`), whilst `drainEmailOutboxForTenant` re-verifies active chase status immediately before sending.
+  - Adding `'dropped_chase_stopped'` to the `EmailOutboxStatus` union is additive for producers; extensions that `switch` exhaustively over `EmailOutboxStatus` must add a case (or a `default`) when moving to `^2.8.0`.
+  - Added migration `0032_email_outbox_chase_stopped_status` (`CORE_REQUIRED_SCHEMA_VERSION = '0032'`, expand-only CHECK constraint addition on `public.email_outbox.status`, reversible downgrade cleaning stopped chase rows first).
+
 ## 2026-11-29 — Extension API v2.7.0 (`S1-09a` Core Information Barriers, RBAC & Outbox Attribution Contracts, ADR 0044)
 
 ### Added (Backward Compatible within `^2.0.0`)

@@ -122,8 +122,10 @@ function warnIfCorruptMoneyText(
   if (corruptTracker.count > 0) {
     console.warn(
       JSON.stringify({
+        level: 'warn',
         event: 'pms.corrupt_money_text',
         tenantId: ctx.tenantId,
+        correlationId: ctx.correlationId,
         corruptCount: corruptTracker.count,
       }),
     );

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
@@ -86,7 +87,6 @@ import {
 import { isReadyForRetentionAnonymisation } from '@/domain/enquiries';
 import { sortIntakeQueue, type IntakeQueueRow } from '@/domain/quotes';
 import { computeMatterPartyUsageCounts } from '@/domain/matterParties';
-import { redactRecordId } from '@/domain/matterConflicts';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import notALawFirmConfig from '../../client-not-a-law-firm/config/base.json';
@@ -1124,7 +1124,7 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
   );
 
   it(
-    '4. S1-02b C2 preview & picker: restricted-matter redaction via redactRecordId, exact parity with full conflict search, and picker isolation',
+    '4. S1-02b C2 preview & picker: restricted-matter redaction with per-run opaque tokens, parity with full conflict search, and picker isolation',
     async () => {
       const env = await provisionAndSeedTwoTenants();
       const alphaPartner = makeActorSession(
@@ -1156,9 +1156,16 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
         );
         if (isActionDenied(preview)) throw new Error(preview.error);
 
-        const expectedRedactedId = `restricted-${redactRecordId(env.tenantAlpha, env.alphaStaffMatter.id)}`;
+        const legacyStaffHash = `restricted-${crypto
+          .createHash('sha256')
+          .update(`${env.tenantAlpha}:${env.alphaStaffMatter.id}`)
+          .digest('hex')
+          .slice(0, 16)}`;
         const redactedStaffHit = preview.possibleConflicts.find(
-          (c) => c.recordId === expectedRedactedId,
+          (c) =>
+            /^restricted-[0-9a-f]{32}$/.test(c.recordId) &&
+            c.recordId !== legacyStaffHash &&
+            c.name === 'Restricted matter',
         );
         expect(redactedStaffHit).toBeDefined();
         expect(redactedStaffHit?.recordType).toBe('matter');
@@ -1200,6 +1207,10 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
         );
         expect(savedEnq.errors).toBeUndefined();
         const savedConflicts = savedEnq.enquiry?.conflictSnapshot?.conflicts ?? [];
+        const savedRestrictedHit = savedConflicts.find((h) => h.name === 'Restricted matter');
+        expect(savedRestrictedHit?.recordId).toMatch(/^restricted-[0-9a-f]{32}$/);
+        expect(savedRestrictedHit?.recordId).not.toBe(redactedStaffHit?.recordId);
+        expect(savedRestrictedHit?.recordId).not.toBe(legacyStaffHash);
         const normalizeHits = (
           hits: ReadonlyArray<{
             recordType: string;
@@ -1209,7 +1220,10 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
           }>,
         ) =>
           hits
-            .map((h) => `${h.recordType}|${h.recordId}|${h.name}|${h.href}`)
+            .map(
+              (h) =>
+                `${h.recordType}|${h.recordId.startsWith('restricted-') ? 'restricted' : h.recordId}|${h.name}|${h.href}`,
+            )
             .sort();
         expect(normalizeHits(preview.possibleConflicts)).toEqual(normalizeHits(savedConflicts));
 

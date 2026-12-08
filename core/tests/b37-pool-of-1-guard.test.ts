@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { TenantAuditRepository } from '../src/tenancy/auditRepository';
+import { TenantRateOverrideRepository } from '../src/tenancy/rateOverrideRepository';
 import {
   TenantDocumentRepository,
   TenantInformationBarrierRepository,
@@ -1027,5 +1029,168 @@ describe('B37: Pool-of-1 connection starvation guard & CTE visibility parity', (
     }
 
     expect(getNestedConnectionAcquisitions()).toEqual([]);
+  });
+
+  it('R967: shares explicitPoolManager with TenantAuditRepository across party merge and rate-override transactions on a pool of 1 with atomic rollback', async () => {
+    const ctx = testDataResetContext();
+    const explicitPool1 = new TenantPostgresPoolManager({
+      maxConnectionsPerTenant: 1,
+      connectionTimeoutMillis: 2_000,
+    });
+    const partyRepo = new TenantPartyRepository({ poolManager: explicitPool1 });
+    const rateRepo = new TenantRateOverrideRepository({ poolManager: explicitPool1 });
+    const auditRepo = new TenantAuditRepository({ poolManager: explicitPool1 });
+
+    try {
+      const allOrgs = await partyRepo.listAllOrganisations(ctx);
+      expect(allOrgs.length).toBeGreaterThanOrEqual(2);
+      const survivorOrgId = allOrgs[0]!.id;
+      const mergedOrgId = allOrgs[1]!.id;
+
+      // 1a. Outer transaction throwing after executeMergeInTransaction must roll back BOTH merge and audit rows (zero nested acquisitions)
+      clearNestedConnectionAcquisitions();
+      const rollbackMarker = `R967-MERGE-RB-${Date.now()}`;
+      await expect(
+        partyRepo.withTenantTransaction(ctx, async () => {
+          await partyRepo.executeMergeInTransaction(ctx, {
+            recordType: 'organisation',
+            survivorId: survivorOrgId,
+            mergedId: mergedOrgId,
+            auditEntries: [
+              {
+                recordType: 'organisation',
+                recordId: survivorOrgId,
+                action: 'merge',
+                field: 'Merged duplicate',
+                oldValue: mergedOrgId,
+                newValue: rollbackMarker,
+                byId: 'P-000001',
+                at: '2026-12-07T12:00:00.000Z',
+              },
+            ],
+          });
+          throw new Error('FORCED_MERGE_OUTER_ROLLBACK');
+        }),
+      ).rejects.toThrow(/FORCED_MERGE_OUTER_ROLLBACK/);
+      expect(getNestedConnectionAcquisitions()).toEqual([]);
+
+      const auditsAfterMergeRb = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'organisation',
+        survivorOrgId,
+      );
+      expect(auditsAfterMergeRb.some((a) => a.newValue === rollbackMarker)).toBe(false);
+
+      // 1b. Normal merge commits cleanly with zero nested connection acquisitions
+      const commitMarker = `R967-MERGE-OK-${Date.now()}`;
+      await partyRepo.executeMergeInTransaction(ctx, {
+        recordType: 'organisation',
+        survivorId: survivorOrgId,
+        mergedId: mergedOrgId,
+        auditEntries: [
+          {
+            recordType: 'organisation',
+            recordId: survivorOrgId,
+            action: 'merge',
+            field: 'Merged duplicate',
+            oldValue: mergedOrgId,
+            newValue: commitMarker,
+            byId: 'P-000001',
+            at: '2026-12-07T12:01:00.000Z',
+          },
+        ],
+      });
+      expect(getNestedConnectionAcquisitions()).toEqual([]);
+      const auditsAfterMergeCommit = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'organisation',
+        survivorOrgId,
+      );
+      expect(auditsAfterMergeCommit.some((a) => a.newValue === commitMarker)).toBe(true);
+
+      // 2a. Rate-override upsert inside an outer failing transaction rolls back BOTH override and audit with zero nested acquisitions
+      clearNestedConnectionAcquisitions();
+      const rateRollbackMarker = `R967-RATE-RB-${Date.now()}`;
+      await expect(
+        rateRepo.withTenantTransaction(ctx, async () => {
+          await rateRepo.upsertClientRateOverride(
+            ctx,
+            {
+              clientType: 'organisation',
+              clientId: survivorOrgId,
+              gradeKey: 'partner',
+              rateMinorUnits: 45_000,
+              effectiveFrom: '2099-01-01',
+              effectiveTo: '2099-12-31',
+              byId: 'P-000001',
+              notes: rateRollbackMarker,
+            },
+            [
+              {
+                recordType: 'organisation',
+                recordId: survivorOrgId,
+                action: 'update',
+                field: 'Client rate override',
+                oldValue: null,
+                newValue: rateRollbackMarker,
+                byId: 'P-000001',
+                at: '2026-12-07T12:02:00.000Z',
+              },
+            ],
+          );
+          throw new Error('FORCED_RATE_OUTER_ROLLBACK');
+        }),
+      ).rejects.toThrow(/FORCED_RATE_OUTER_ROLLBACK/);
+      expect(getNestedConnectionAcquisitions()).toEqual([]);
+
+      const overridesAfterRb = await rateRepo.listClientRateOverrides(ctx, {
+        clientId: survivorOrgId,
+      });
+      expect(overridesAfterRb.some((o) => o.notes === rateRollbackMarker)).toBe(false);
+      const auditsAfterRateRb = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'organisation',
+        survivorOrgId,
+      );
+      expect(auditsAfterRateRb.some((a) => a.newValue === rateRollbackMarker)).toBe(false);
+
+      // 2b. Normal rate-override upsert commits both override and audit with zero nested acquisitions
+      const rateCommitMarker = `R967-RATE-OK-${Date.now()}`;
+      const savedOverride = await rateRepo.upsertClientRateOverride(
+        ctx,
+        {
+          clientType: 'organisation',
+          clientId: survivorOrgId,
+          gradeKey: 'partner',
+          rateMinorUnits: 47_500,
+          effectiveFrom: '2099-01-01',
+          effectiveTo: '2099-12-31',
+          byId: 'P-000001',
+          notes: rateCommitMarker,
+        },
+        [
+          {
+            recordType: 'organisation',
+            recordId: survivorOrgId,
+            action: 'update',
+            field: 'Client rate override',
+            oldValue: null,
+            newValue: rateCommitMarker,
+            byId: 'P-000001',
+            at: '2026-12-07T12:03:00.000Z',
+          },
+        ],
+      );
+      expect(getNestedConnectionAcquisitions()).toEqual([]);
+      expect(savedOverride.notes).toBe(rateCommitMarker);
+      const auditsAfterRateCommit = await auditRepo.listAuditEntriesForRecord(
+        ctx,
+        'organisation',
+        survivorOrgId,
+      );
+      expect(auditsAfterRateCommit.some((a) => a.newValue === rateCommitMarker)).toBe(true);
+    } finally {
+      await explicitPool1.closeAllPools();
+    }
   });
 });

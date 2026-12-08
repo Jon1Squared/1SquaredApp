@@ -128,6 +128,23 @@ const FALLBACK_EMAIL_IN_TEXT_REGEX =
 const FALLBACK_TOKEN_IN_TEXT_REGEX =
   /\bBearer\s+[A-Za-z0-9._~+/=-]+|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|\b(?:sk-[a]nt-[A-Za-z0-9_-]+|a[k]_[A-Za-z0-9]{16,})\b/gi;
 
+const FALLBACK_SAFE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/;
+
+function extractSafeFallbackTelemetryErrorCode(error: Error): string | undefined {
+  const rawCode = (error as { code?: unknown }).code;
+  const explicitCode = typeof rawCode === 'string' ? rawCode.trim() : '';
+  if (explicitCode && FALLBACK_SAFE_ERROR_CODE_PATTERN.test(explicitCode)) {
+    return explicitCode;
+  }
+  if (typeof error.message === 'string') {
+    const prefixMatch = /^\s*([A-Z][A-Z0-9_]{2,63})\s*:/.exec(error.message);
+    if (prefixMatch?.[1] && FALLBACK_SAFE_ERROR_CODE_PATTERN.test(prefixMatch[1])) {
+      return prefixMatch[1];
+    }
+  }
+  return undefined;
+}
+
 function sanitizeFallbackTelemetryString(value: string): string {
   return value
     .replace(FALLBACK_TOKEN_IN_TEXT_REGEX, '[REDACTED_TOKEN]')
@@ -151,16 +168,10 @@ function sanitizeFallbackTelemetryValue(value: unknown, depth = 0): unknown {
     return value.map((item) => sanitizeFallbackTelemetryValue(item, depth + 1));
   }
   if (value instanceof Error) {
+    const code = extractSafeFallbackTelemetryErrorCode(value);
     return {
       errorName: value.name || 'Error',
-      message: sanitizeFallbackTelemetryString(value.message || 'Error'),
-      ...(typeof (value as { code?: unknown }).code === 'string'
-        ? {
-            code: sanitizeFallbackTelemetryString(
-              String((value as { code?: unknown }).code),
-            ),
-          }
-        : {}),
+      ...(code ? { code } : {}),
     };
   }
   if (typeof value === 'object') {

@@ -1296,6 +1296,12 @@ export function createVerifiedTenantContext(
   >,
 ): TenantContext {
   const cfg = configOverride ?? getActiveTenantConfiguration();
+  const claimedTenantId = claims.tenantId?.trim() ?? '';
+  if (!claimedTenantId || claimedTenantId !== cfg.tenantId) {
+    throw new Error(
+      `TENANCY_FORGERY_DETECTED: Token tenant "${claimedTenantId || '(empty)'}" does not match active tenant "${cfg.tenantId}".`,
+    );
+  }
   return resolveTenantFromVerifiedToken({
     verifiedToken: {
       __verifiedByOidcMiddleware: true,

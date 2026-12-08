@@ -166,7 +166,7 @@ declare global {
 }
 
 function isTestEnv(): boolean {
-  return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  return process.env.NODE_ENV === 'test';
 }
 
 function isLiveBlobEnvironment(environment?: string): boolean {
@@ -387,6 +387,15 @@ export async function resolveTenantContextForStoreUser(
       | undefined) ??
     getTestEntraSessionOverride() ??
     undefined;
+
+  const normalizedUserId = typeof userId === 'string' ? userId.trim() : '';
+  const isSystemActor = normalizedUserId.startsWith('system:');
+  const isUnitTestEnv = process.env.NODE_ENV === 'test';
+  if (!verifiedSession && !isSystemActor && !isUnitTestEnv) {
+    throw new Error(
+      `UNAUTHENTICATED: Verified Entra ID session is required for user "${normalizedUserId || 'anonymous'}".`,
+    );
+  }
 
   const tenantCfg = getActiveTenantConfiguration();
   const prelimCtx = verifiedSession
@@ -1287,47 +1296,41 @@ export async function uploadTemplateDraftService(
   const buf = Buffer.from(input.docxBase64, 'base64');
   const docxBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 
-  return repo.withTenantTransaction(ctx, async () => {
-    const result = await createOrUploadDraftTemplateVersion({
-      ctx,
-      repo,
-      storage,
-      engine,
-      catalogue,
-      actor,
-      config,
-      input: {
-        templateId: input.templateId,
-        code: input.code,
-        name: input.name,
-        description: input.description,
-        category: input.category,
-        tags: input.tags,
-        outputDocumentType: input.outputDocumentType,
-        filenamePattern: input.filenamePattern,
-        availabilityRules: input.availabilityRules,
-        fileName: input.fileName,
-        docxBytes,
-        fieldMappings: input.fieldMappings,
-        promptedFields: input.promptedFields,
-        changeNote: input.changeNote,
-      },
-    });
-
-    await appendDocGenAuditInTransaction(ctx, {
-      recordType: 'matter',
-      recordId: result.template.id,
-      action: 'create',
-      field: `Document Template Draft Uploaded (${result.template.code} v${result.version.versionNumber})`,
-      oldValue: null,
-      newValue: `${result.template.name} · ${result.version.extractedPlaceholders.length} placeholders (${result.version.extractedPlaceholders.length > 0 ? result.unmappedPlaceholders.length : 0} unmapped)`.replace(
-        `${result.version.extractedPlaceholders.length > 0 ? result.unmappedPlaceholders.length : 0} unmapped`,
-        `${result.unmappedPlaceholders.length} unmapped`,
-      ),
-      byId: user.id,
-    });
-
-    return result;
+  return createOrUploadDraftTemplateVersion({
+    ctx,
+    repo,
+    storage,
+    engine,
+    catalogue,
+    actor,
+    config,
+    input: {
+      templateId: input.templateId,
+      code: input.code,
+      name: input.name,
+      description: input.description,
+      category: input.category,
+      tags: input.tags,
+      outputDocumentType: input.outputDocumentType,
+      filenamePattern: input.filenamePattern,
+      availabilityRules: input.availabilityRules,
+      fileName: input.fileName,
+      docxBytes,
+      fieldMappings: input.fieldMappings,
+      promptedFields: input.promptedFields,
+      changeNote: input.changeNote,
+    },
+    onBeforeCommitInTx: async (_tx, result) => {
+      await appendDocGenAuditInTransaction(ctx, {
+        recordType: 'matter',
+        recordId: result.template.id,
+        action: 'create',
+        field: `Document Template Draft Uploaded (${result.template.code} v${result.version.versionNumber})`,
+        oldValue: null,
+        newValue: `${result.template.name} · ${result.version.extractedPlaceholders.length} placeholders (${result.unmappedPlaceholders.length} unmapped)`,
+        byId: user.id,
+      });
+    },
   });
 }
 
@@ -1585,29 +1588,26 @@ export async function importTemplatePackageService(
     maxTemplateSizeMb: config.documentGeneration.maxTemplateSizeMb,
   });
 
-  return repo.withTenantTransaction(ctx, async () => {
-    const result = await importTemplatePackage({
-      ctx,
-      repo,
-      storage,
-      engine,
-      catalogue,
-      actor,
-      config,
-      pkg,
-    });
-
-    await appendDocGenAuditInTransaction(ctx, {
-      recordType: 'matter',
-      recordId: result.template.id,
-      action: 'create',
-      field: `Template Package Imported as Draft (${result.template.code} v${result.version.versionNumber})`,
-      oldValue: null,
-      newValue: result.template.name,
-      byId: user.id,
-    });
-
-    return result;
+  return importTemplatePackage({
+    ctx,
+    repo,
+    storage,
+    engine,
+    catalogue,
+    actor,
+    config,
+    pkg,
+    onBeforeCommitInTx: async (_tx, result) => {
+      await appendDocGenAuditInTransaction(ctx, {
+        recordType: 'matter',
+        recordId: result.template.id,
+        action: 'create',
+        field: `Template Package Imported as Draft (${result.template.code} v${result.version.versionNumber})`,
+        oldValue: null,
+        newValue: result.template.name,
+        byId: user.id,
+      });
+    },
   });
 }
 
@@ -2168,89 +2168,86 @@ export async function deleteGeneratedDocumentService(
     await getInitializedDocGenContext(userId, session);
   const actor = buildDocumentActorFromPerson(user, ctx);
 
-  const existingDoc = await repo.getDocumentById(ctx, documentId);
-  const existingLinks = existingDoc
-    ? await repo.listLinksForDocument(ctx, existingDoc.id)
-    : [];
-  const referencedMatterIds = Array.from(
-    new Set([
-      ...(existingDoc?.primaryMatterId ? [existingDoc.primaryMatterId] : []),
-      ...existingLinks
-        .filter((l) => l.entityType === 'matter')
-        .map((l) => l.entityId),
-    ]),
-  );
-  const referencedMatters =
-    referencedMatterIds.length > 0
-      ? await getMatterRepository().listMattersByIds<Matter>(
-          ctx,
-          referencedMatterIds,
-          { includeRestricted: true },
-        )
-      : [];
-  const untypedDelClients = Array.from(
-    new Set(
-      [existingDoc?.primaryClientId, existingDoc?.recipientPartyId]
-        .map((x) => x?.trim())
-        .filter(Boolean) as string[],
-    ),
-  );
-  const delPersonIds = Array.from(
-    new Set([
-      ...untypedDelClients,
-      ...existingLinks
-        .filter((l) => l.entityType === 'person')
-        .map((l) => l.entityId),
-    ]),
-  );
-  const delOrgIds = Array.from(
-    new Set([
-      ...untypedDelClients,
-      ...existingLinks
-        .filter((l) => l.entityType === 'organisation')
-        .map((l) => l.entityId),
-    ]),
-  );
-  const deleteBarrierContext = await hydrateViewerBarrierContextForRecords(
+  // R968: All DB reads (FOR UPDATE + barriers), soft-delete write, and audit entry run inside ONE TX before storage deletion post-commit.
+  return deleteGeneratedDocument({
     ctx,
-    actor.id,
-    {
-      matters: referencedMatters,
-      documents: existingDoc ? [existingDoc] : [],
-      documentLinks: existingLinks,
-      matterIds: referencedMatterIds,
-      documentIds: [documentId],
-      personIds: delPersonIds,
-      organisationIds: delOrgIds,
+    repo,
+    storage,
+    actor,
+    config,
+    documentId,
+    resolveAccessAndBarriersInTx: async (_tx, existingDoc, existingLinks) => {
+      const referencedMatterIds = Array.from(
+        new Set([
+          ...(existingDoc.primaryMatterId ? [existingDoc.primaryMatterId] : []),
+          ...existingLinks
+            .filter((l) => l.entityType === 'matter')
+            .map((l) => l.entityId),
+        ]),
+      );
+      const referencedMatters =
+        referencedMatterIds.length > 0
+          ? await getMatterRepository().listMattersByIds<Matter>(
+              ctx,
+              referencedMatterIds,
+              { includeRestricted: true },
+            )
+          : [];
+      const untypedDelClients = Array.from(
+        new Set(
+          [existingDoc.primaryClientId, existingDoc.recipientPartyId]
+            .map((x) => x?.trim())
+            .filter(Boolean) as string[],
+        ),
+      );
+      const delPersonIds = Array.from(
+        new Set([
+          ...untypedDelClients,
+          ...existingLinks
+            .filter((l) => l.entityType === 'person')
+            .map((l) => l.entityId),
+        ]),
+      );
+      const delOrgIds = Array.from(
+        new Set([
+          ...untypedDelClients,
+          ...existingLinks
+            .filter((l) => l.entityType === 'organisation')
+            .map((l) => l.entityId),
+        ]),
+      );
+      const barrierContext = await hydrateViewerBarrierContextForRecords(
+        ctx,
+        actor.id,
+        {
+          matters: referencedMatters,
+          documents: [existingDoc],
+          documentLinks: [...existingLinks],
+          matterIds: referencedMatterIds,
+          documentIds: [existingDoc.id],
+          personIds: delPersonIds,
+          organisationIds: delOrgIds,
+        },
+      );
+      return {
+        barrierContext,
+        resolveMatterSubject: (matterId) => {
+          const m = referencedMatters.find((x) => x.id === matterId);
+          return m ? toMatterAccessSubject(m) : null;
+        },
+      };
     },
-  );
-
-  return repo.withTenantTransaction(ctx, async () => {
-    const deleted = await deleteGeneratedDocument({
-      ctx,
-      repo,
-      storage,
-      actor,
-      config,
-      documentId,
-      barrierContext: deleteBarrierContext,
-      resolveMatterSubject: (matterId) => {
-        const m = referencedMatters.find((x) => x.id === matterId);
-        return m ? toMatterAccessSubject(m) : null;
-      },
-    });
-
-    await appendDocGenAuditInTransaction(ctx, {
-      recordType: deleted.primaryMatterId ? 'matter' : 'organisation',
-      recordId: deleted.primaryMatterId ?? deleted.primaryClientId ?? deleted.id,
-      action: 'delete',
-      field: 'Generated Document Deleted',
-      oldValue: deleted.fileName,
-      newValue: 'Deleted',
-      byId: user.id,
-    });
-
-    return deleted;
+    onBeforeCommitInTx: async (_tx, deleted) => {
+      await appendDocGenAuditInTransaction(ctx, {
+        recordType: deleted.primaryMatterId ? 'matter' : 'organisation',
+        recordId: deleted.primaryMatterId ?? deleted.primaryClientId ?? deleted.id,
+        action: 'delete',
+        field: 'Generated Document Deleted',
+        oldValue: deleted.fileName,
+        newValue: 'Deleted',
+        byId: user.id,
+      });
+    },
   });
 }
 

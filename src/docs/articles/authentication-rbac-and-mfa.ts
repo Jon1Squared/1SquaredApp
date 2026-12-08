@@ -6,7 +6,7 @@ export const authenticationRbacAndMfaArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'How Microsoft Entra ID OIDC sign-in and sign-out work in 1Squared, how role-based access control (RBAC) and Entra identity mapping are configured, and which administrative actions require multi-factor authentication (MFA).',
-  updated: '2026-12-02',
+  updated: '2026-12-08',
   body: `
 1Squared authenticates every user through **Microsoft Entra ID (OpenID Connect with PKCE)** and evaluates access on every server action and API route through the central **Role-Based Access Control (RBAC)** engine in \`@platform/core\`.
 
@@ -81,6 +81,8 @@ In **Admin → RBAC & Entra ID**, administrators holding \`rbac:manage_user_over
 2. **No Granting Unheld Permissions**: A user cannot grant a permission or assign a role containing a permission that the acting user does not themselves hold.
 3. **Dedicated RBAC Actions Only**: Security and role fields (\`roles\`, \`permissionOverrides\`, \`appRole\`, \`employeePermissions\`, \`documentPermissions\`, \`supportsIds\`, \`showsWorkOfId\`, \`demo\`, and \`entraObjectId\`) can only be changed through the dedicated RBAC administration screens and actions (\`updateEmployeeRoleSetting\`, \`updateEmployeeRolesAndSupports\`, and \`updatePersonPermissionOverrides\`). Any attempt to set or change these fields through the general person save form (\`savePersonAction\` / \`savePersonRecord\`) is rejected with \`ActionDenied\`, and existing values (including \`entraObjectId\`) are preserved.
 4. **Before/After Audit Trail**: Every change to employee roles, \`appRole\`, \`permissionOverrides\`, or tenant RBAC configuration writes a structured before/after JSON audit entry.
+
+Changing an employee’s role type in a way that gives or removes information barrier access requires a barrier manager with multi-factor authentication.
 
 ## 4. Multi-factor authentication (MFA) enforcement
 

@@ -40,6 +40,16 @@ export type VisibilityDocumentLinkRecord = Pick<
   'documentId' | 'entityType' | 'entityId'
 >;
 
+/**
+ * Builds record-visibility predicates for matters, enquiries, quotes, documents and tasks.
+ *
+ * Input contract: callers must supply every matter, enquiry and quote referenced by the
+ * records being checked (converted matters, linked enquiries and task links), loaded via
+ * unfiltered by-ID queries rather than a filtered or paginated list.
+ *
+ * Any linked record absent from `opts.matters`, `opts.enquiries` or `opts.quotes` is
+ * treated as hidden (fail closed, R976).
+ */
 export function buildRecordVisibility(
   store: { teams?: readonly Team[] } | null | undefined,
   user: Person | null | undefined,
@@ -65,6 +75,7 @@ export function buildRecordVisibility(
   const allQuotes = opts.quotes ?? [];
   const matterById = new Map<string, Matter>(allMatters.map((m) => [m.id, m]));
   const enquiryById = new Map<string, Enquiry>(allEnquiries.map((e) => [e.id, e]));
+  const quoteById = new Map<string, Quote>(allQuotes.map((q) => [q.id, q]));
   const docById = new Map<string, VisibilityDocumentRecord>(
     (opts.documents ?? []).map((d) => [d.id, d]),
   );
@@ -130,7 +141,11 @@ export function buildRecordVisibility(
     ) {
       return false;
     }
-    if (e.convertedMatterId && hiddenMatterIds.has(e.convertedMatterId)) {
+    if (
+      e.convertedMatterId &&
+      (!matterById.has(e.convertedMatterId) ||
+        hiddenMatterIds.has(e.convertedMatterId))
+    ) {
       return false;
     }
     if (hiddenMatterSourceEnquiryIds.has(e.id)) {
@@ -164,10 +179,18 @@ export function buildRecordVisibility(
     ) {
       return false;
     }
-    if (q.convertedMatterId && hiddenMatterIds.has(q.convertedMatterId)) {
+    if (
+      q.convertedMatterId &&
+      (!matterById.has(q.convertedMatterId) ||
+        hiddenMatterIds.has(q.convertedMatterId))
+    ) {
       return false;
     }
-    if (q.linkedEnquiryId && hiddenEnquiryIds.has(q.linkedEnquiryId)) {
+    if (
+      q.linkedEnquiryId &&
+      (!enquiryById.has(q.linkedEnquiryId) ||
+        hiddenEnquiryIds.has(q.linkedEnquiryId))
+    ) {
       return false;
     }
     if (hiddenMatterSourceQuoteIds.has(q.id)) {
@@ -274,9 +297,14 @@ export function buildRecordVisibility(
     }
     const linksToHidden = t.linkedRecords.some(
       (lr) =>
-        (lr.recordType === 'matter' && hiddenMatterIds.has(lr.recordId)) ||
-        (lr.recordType === 'enquiry' && hiddenEnquiryIds.has(lr.recordId)) ||
-        (lr.recordType === 'quote' && hiddenQuoteIds.has(lr.recordId)) ||
+        (lr.recordType === 'matter' &&
+          (!matterById.has(lr.recordId) ||
+            hiddenMatterIds.has(lr.recordId))) ||
+        (lr.recordType === 'enquiry' &&
+          (!enquiryById.has(lr.recordId) ||
+            hiddenEnquiryIds.has(lr.recordId))) ||
+        (lr.recordType === 'quote' &&
+          (!quoteById.has(lr.recordId) || hiddenQuoteIds.has(lr.recordId))) ||
         (lr.recordType === 'person' &&
           !canPersonAccessBarrierTarget(
             'person',
@@ -311,4 +339,23 @@ export function buildRecordVisibility(
     hiddenEnquiryIds,
     hiddenQuoteIds,
   };
+}
+
+/**
+ * Excludes other users' personal `Draft` enquiries prior to conflict matching (`R974`),
+ * while retaining barriered enquiries so conflict checks still detect them as redacted hits (`D8`).
+ */
+export function excludeOtherUsersDraftEnquiries<
+  T extends {
+    readonly status: string;
+    readonly createdById?: string | null;
+    readonly takenById?: string | null;
+  },
+>(enquiries: readonly T[], actorId: string): T[] {
+  return enquiries.filter(
+    (e) =>
+      e.status !== 'Draft' ||
+      e.createdById === actorId ||
+      e.takenById === actorId,
+  );
 }

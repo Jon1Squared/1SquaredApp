@@ -176,7 +176,7 @@ abstract class BaseTenantStorageProvider implements DocumentStorageProvider {
       this.tokenSigningKey = explicitKey;
     } else if (
       !isLive &&
-      Boolean(process.env.VITEST || process.env.NODE_ENV === 'test')
+      process.env.NODE_ENV === 'test'
     ) {
       this.tokenSigningKey = 'test-only-ephemeral-blob-signing-key-not-for-prod';
     } else {

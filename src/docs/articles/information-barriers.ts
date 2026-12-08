@@ -6,7 +6,7 @@ export const informationBarriersArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'How matter, client (person or organisation), and generated-document information barriers protect confidential work, how client barriers cascade across matters and quotes, who can preview, create, and lift barriers with multi-factor authentication, and what happens to conflict checks, folders, notifications, and leavers.',
-  updated: '2026-12-01',
+  updated: '2026-12-07',
   body: `
 Information barriers (also known as ethical walls) restrict access to confidential matters, clients (people and organisations), and generated documents so that only explicitly approved colleagues in the firm can see the protected records and their related tasks, key dates, documents, financial figures, notifications, and audit history.
 
@@ -63,7 +63,7 @@ Saving the conflict decision creates or updates the active matter barrier at the
 
 ## 6. Conflict checks, duplicate checks, and merging protected records
 
-- **Redacted matches for excluded staff:** If a colleague who is excluded from a protected person or organisation runs a conflict check or a duplicate check that matches that client, 1Squared flags the match only as **Restricted record — refer to Risk & Compliance** without revealing the protected client's name, address, email address, phone number, or record link. Excluded colleagues cannot dismiss the warning or merge the record.
+- **Redacted matches for excluded staff:** If a colleague who is excluded from a protected person or organisation runs a duplicate check that matches that client, 1Squared displays **"Possible duplicate: restricted record, refer to Risk & Compliance"**; on a conflict check, 1Squared still finds the match and shows it only as **Restricted client: refer to Risk** (or **Restricted matter: refer to Risk** or **Restricted enquiry: refer to Risk**), without revealing names, references, dates, contact details, or record links. Excluded colleagues cannot dismiss the warning or merge the record.
 - **Merging protected clients or contacts:** Merging duplicate people or organisations that are subject to an active information barrier (whether as the duplicate or the surviving record) requires barrier-management authority and verified MFA, and transfers active barrier targets cleanly onto the surviving record.
 
 ## 7. Lifting an information barrier
@@ -74,7 +74,7 @@ When a conflict or separation requirement ends, an MFA-verified Risk & Complianc
 
 - **SharePoint matter folders and uploaded files:** While an information barrier is active on a matter (either directly or cascaded from an active barrier on its primary or joint client), its SharePoint folder breaks permission inheritance and grants access only to the barrier's allowed users, omitting general firm oversight groups. Generated-document barriers apply only to generated documents created in 1Squared; to restrict a single uploaded file, put a barrier on the matter.
 - **Queued emails and alerts:** Automated digests, reminders, and queued outbound notifications re-check active matter, client, and document barriers right before delivery so a colleague placed behind a barrier after an alert was queued never receives restricted details.
-- **Leaver reassignments:** Reassigning a leaver's work to a new owner **never** automatically adds that colleague to an active barrier's allow-list. Every open task, open enquiry, matter, and client owned by the leaver moves to the replacement colleague (with team assignments left unchanged), and any protected records remain hidden from them until Risk & Compliance acts. This applies across active matter, client (person or organisation), and generated-document barriers, including open tasks on matters owned by someone else. For each blocking barrier, 1Squared creates one count-only review task for **Risk & Compliance** showing only the counts of affected records (never confidential titles or client names). If no eligible Risk & Compliance reviewer is available, Risk & Compliance barrier managers are alerted first (and firm administrators only as a fallback). Staff matters without an active barrier keep the normal direct handover.
+- **Leaver reassignments:** Reassigning a leaver's work to a new owner **never** automatically adds that colleague to an active barrier's allow-list. Every open task, open enquiry, matter, and client owned by the leaver moves to the replacement colleague (with team assignments left unchanged), and any protected records remain hidden from them until Risk & Compliance acts. This applies across active matter, client (person or organisation), and generated-document barriers, including open tasks on matters owned by someone else. For each blocking barrier, 1Squared creates one count-only review task for **Risk & Compliance** showing only the counts of affected records (never confidential titles or client names). If no eligible Risk & Compliance reviewer is available, alerts go first to colleagues who manage barriers (**Risk & Compliance** and **Managing Partners**), and to people with access to **Administration** only as a last resort. Staff matters without an active barrier keep the normal direct handover.
 
 ## Related guides
 
