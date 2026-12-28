@@ -3655,6 +3655,12 @@ export function HomeClient({
                     const linkedMatter = rec.matterId ? matterById.get(rec.matterId) : undefined;
                     const isStage1 = rec.status === 'pending_partner';
                     const transitionKey = isStage1 ? 'partner_approve' : 'compliance_approve';
+                    const isBlockedLeadOrResponsible = Boolean(
+                      linkedMatter &&
+                        currentUser.id &&
+                        (currentUser.id === linkedMatter.leadFeeEarnerId ||
+                          currentUser.id === linkedMatter.responsiblePartnerId),
+                    );
                     return (
                       <li
                         key={rec.id}
@@ -3695,46 +3701,58 @@ export function HomeClient({
                           >
                             Reject
                           </button>
-                          <button
-                            type="button"
-                            className="btn btn--primary btn--sm"
-                            data-testid={`home-hro-approve-${rec.id}`}
-                            disabled={submittingHroId === rec.id || !canApproveReg}
-                            onClick={async () => {
-                              setSubmittingHroId(rec.id);
-                              try {
-                                const res = await transitionRegisterRecordAction({
-                                  recordId: rec.id,
-                                  transitionKey,
-                                  expectedRowVersion: rec.rowVersion,
-                                });
-                                if (isActionDenied(res) || !res.ok) {
+                          {canApproveReg && isBlockedLeadOrResponsible ? (
+                            <span
+                              className="muted"
+                              data-testid={`home-hro-blocked-${rec.id}`}
+                              style={{ fontSize: 12.5 }}
+                            >
+                              {isStage1
+                                ? "You're the lead fee earner or responsible partner on this matter, so a different Partner must approve it."
+                                : "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it."}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn--primary btn--sm"
+                              data-testid={`home-hro-approve-${rec.id}`}
+                              disabled={submittingHroId === rec.id || !canApproveReg}
+                              onClick={async () => {
+                                setSubmittingHroId(rec.id);
+                                try {
+                                  const res = await transitionRegisterRecordAction({
+                                    recordId: rec.id,
+                                    transitionKey,
+                                    expectedRowVersion: rec.rowVersion,
+                                  });
+                                  if (isActionDenied(res) || !res.ok) {
+                                    showToast(
+                                      formatOpeningGateActionError(
+                                        res,
+                                        'Could not approve High-risk opening.',
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  const HRO_STATUS_LABELS: Record<string, string> = {
+                                    pending_partner: 'Pending Partner approval',
+                                    pending_compliance: 'Pending Risk & Compliance approval',
+                                    approved: 'Approved',
+                                    rejected: 'Rejected',
+                                    withdrawn: 'Withdrawn',
+                                  };
                                   showToast(
-                                    formatOpeningGateActionError(
-                                      res,
-                                      'Could not approve High-risk opening.',
-                                    ),
+                                    `${rec.reference} updated (${HRO_STATUS_LABELS[res.record.status] ?? 'Updated'})`,
                                   );
-                                  return;
+                                  router.refresh();
+                                } finally {
+                                  setSubmittingHroId(null);
                                 }
-                                const HRO_STATUS_LABELS: Record<string, string> = {
-                                  pending_partner: 'Pending Partner approval',
-                                  pending_compliance: 'Pending Risk & Compliance approval',
-                                  approved: 'Approved',
-                                  rejected: 'Rejected',
-                                  withdrawn: 'Withdrawn',
-                                };
-                                showToast(
-                                  `${rec.reference} updated (${HRO_STATUS_LABELS[res.record.status] ?? 'Updated'})`,
-                                );
-                                router.refresh();
-                              } finally {
-                                setSubmittingHroId(null);
-                              }
-                            }}
-                          >
-                            {isStage1 ? 'Approve (Partner)' : 'Approve (Risk & Compliance)'}
-                          </button>
+                              }}
+                            >
+                              {isStage1 ? 'Approve (Partner)' : 'Approve (Risk & Compliance)'}
+                            </button>
+                          )}
                         </div>
                       </li>
                     );
