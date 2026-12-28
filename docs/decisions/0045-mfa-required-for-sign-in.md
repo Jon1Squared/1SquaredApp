@@ -37,13 +37,12 @@ Previously, `/api/auth/callback/microsoft-entra-id` created an HMAC-signed sessi
    - `POST /api/auth/logout` clears cookies regardless of session MFA state.
    - Unattended Container Apps jobs (`guardedJob`) authenticate via workload/system context, not user session cookies.
 
-## 3. Invented Test Client Overrides (`test` and `demo` Only)
+## 3. Invented Test Client Configuration (`test` and `demo`)
 
 In `client-not-a-law-firm/config/base.json`, `authentication.requireMfaForSignIn` is omitted so it defaults to **`true`**.
 
-Temporary environment overrides set `"authentication": { "requireMfaForSignIn": false }` in two non-live files only:
-- `client-not-a-law-firm/config/environments/test.json`: keeps existing unit, integration, and Playwright role-journey tests that mint non-MFA fixture sessions for non-admin roles passing cleanly.
-- `client-not-a-law-firm/config/environments/demo.json`: keeps the staging demo accessible until the owner enables compulsory MFA for demo accounts in Microsoft Entra ID (see Rollout Order below).
+- `client-not-a-law-firm/config/environments/demo.json`: explicitly sets `"authentication": { "requireMfaForSignIn": true }` so the demo requires MFA on every sign-in (enabled on 28 December 2026 after the owner confirmed all 8 mapped demo accounts show **Enforced** in Microsoft Entra ID and were signed in to with MFA).
+- `client-not-a-law-firm/config/environments/test.json`: remains the only non-live override setting `"authentication": { "requireMfaForSignIn": false }`, keeping existing unit, integration, and Playwright role-journey tests that mint non-MFA fixture sessions for non-admin roles passing cleanly.
 
 ## 4. Lockout Risk & Mandatory Rollout Order
 

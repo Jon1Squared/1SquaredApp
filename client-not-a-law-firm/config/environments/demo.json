@@ -2,7 +2,7 @@
   "environment": "demo",
   "hostingMode": "multi_tenant",
   "authentication": {
-    "requireMfaForSignIn": false
+    "requireMfaForSignIn": true
   },
   "featureFlags": {
     "enableDemoMode": true

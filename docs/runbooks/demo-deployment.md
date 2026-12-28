@@ -332,17 +332,17 @@ Execute the rollback steps in this exact newest-first order (replace `<placehold
    - Sign out (`POST /api/auth/logout`) and sign in as the Fee Earner demo user (`Rhian Morgan`, `P-000001`). Confirm that the persona switcher only offers personas whose permissions are a subset of Fee Earner and never offers Admin, Managing Partner, Partner, or Risk & Compliance.
 4. **In-App Reset Demo Data (`R326`):**
    Sign back in as `Huw Pritchard` (Admin with MFA), open **Administration → Demo data** (`/admin/demo-data`), and trigger **Load demo dataset**. Confirm that the reset completes, audit reference numbers restart from the demo sequence with a new `data-reset` audit entry, and all 8 Entra Object ID bindings (`entraObjectId`) are preserved so demo users can continue signing in without re-running `caj-seed-demo-demo`.
-5. **Enabling Compulsory MFA on Every Sign-In (`ADR 0045`, `R1014`):**
-   `client-not-a-law-firm/config/environments/demo.json` temporarily sets `authentication.requireMfaForSignIn: false` until MFA is compulsory in Microsoft Entra ID for the demo accounts. Ways to enforce MFA in Microsoft Entra ID:
+5. **Compulsory MFA on Every Sign-In (`ADR 0045`, `R1014`):**
+   `client-not-a-law-firm/config/environments/demo.json` now sets `authentication.requireMfaForSignIn: true`, so every demo sign-in requires MFA (`mfaVerified === true`). This was turned on after the owner confirmed all 8 mapped demo accounts show **Enforced** in Microsoft Entra ID and were signed in to with MFA. Ways to enforce MFA in Microsoft Entra ID:
    - **Conditional Access:** requires Microsoft Entra ID P1 or higher. This is the usual route for a client firm that has it.
    - **Per-user MFA (`Enabled`, then `Enforced`):** the owner's choice for the demo, whose directory is on Microsoft Entra ID Free. It is set account by account, so new accounts must be added by hand. The owner tested it with Bethan Rees's account (`P-000003`) on 28 December 2026 and was prompted at both sign-ins.
    - **Security defaults:** not enough on their own, because they do not prompt every user at every sign-in. They stay on in the demo directory.
 
-   Enable the demo setting strictly in this order to avoid locking users out:
+   When onboarding new demo accounts or enabling compulsory MFA on another environment, follow this order to avoid locking users out:
    1. Ensure compulsory MFA enforcement is configured in Microsoft Entra ID (for the demo on Entra ID Free, set per-user MFA to **Enabled** then **Enforced** on each mapped account; Conditional Access requires P1+ and security defaults alone are not enough) and confirm the `amr` optional claim is emitted on ID tokens.
-   2. Check **all 8 mapped demo accounts** (`P-000001`, `P-000002`, `P-000003`, `P-000004`, `P-000009`, `P-000010`, `P-000038`, `P-000042`): confirm each shows **Enforced** in Microsoft Entra ID and is prompted for MFA in a new private browser window. An account that is missed cannot use the demo once the setting is on.
-   3. Remove `"requireMfaForSignIn": false` (or set `"requireMfaForSignIn": true`) in `client-not-a-law-firm/config/environments/demo.json` and redeploy. Verify that a non-MFA sign-in redirects to `/login?authErrorCode=mfa_required` with no session created.
-   4. **Rollback:** set `"requireMfaForSignIn": false` in `client-not-a-law-firm/config/environments/demo.json` and redeploy.
+   2. Check **all 8 mapped demo accounts** (`P-000001`, `P-000002`, `P-000003`, `P-000004`, `P-000009`, `P-000010`, `P-000038`, `P-000042`): confirm each shows **Enforced** in Microsoft Entra ID and is prompted for MFA in a new private browser window. An account that is missed cannot use the demo while the setting is on.
+   3. Confirm `"requireMfaForSignIn": true` (or omit it so `base.json` defaults to `true`) in the environment configuration file and redeploy. Verify that a non-MFA sign-in redirects to `/login?authErrorCode=mfa_required` with no session created.
+   4. **Rollback:** the quickest way back from a lockout is to redeploy the previous web image (for example `onesquared-web:demo-e2794dd`). Alternatively, set `"requireMfaForSignIn": false` in `client-not-a-law-firm/config/environments/demo.json` and redeploy.
 
 ---
 

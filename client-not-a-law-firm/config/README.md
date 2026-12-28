@@ -11,6 +11,7 @@ This directory holds the schema-validated tenant configuration for the invented 
 
 | Setting | `base.json` value | Schema default | Runtime behaviour |
 |---|---|---|---|
+| `authentication.requireMfaForSignIn` | omitted (defaults to `true`; `true` in `environments/demo.json`; `false` in `environments/test.json`) | `true` | Deployed-only sign-in policy (never editable in Admin UI or database; schema-rejected if `false` in `live` or omitted environments). When `true`, refuses non-MFA Entra OIDC callbacks (zero PII logs, no employee linking or provisioning, redirects to `/login?authErrorCode=mfa_required`) and treats any non-MFA session cookie as unauthenticated (ADR 0045) |
 | `featureFlags.enableMatterCostsGovernance` | `true` | `true` | Gates the Administration **Rates & matter costs** tab, the matter form partner cost sign-off UI, `saveMatterCostsConfigAction`, `signOffMatterCostsAction`, and the `beforeMatterCostsCalculate` / `beforeMatterOpen` governance hooks |
 | `featureFlags.enablePmsLiveRateSync` | `true` | `true` | Gates the **Pull / Sync Rates from PMS** button and `syncMatterCostsRatesFromPmsAction` |
 | `featureFlags.enableAiMatterExtraction` | `true` | `false` | Gates `POST /api/matters/extract` and the AI extraction panel (requires `integrations.aiProviderChoice === "anthropic"`) |
