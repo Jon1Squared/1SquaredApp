@@ -989,7 +989,7 @@ describe('S0-22: Departments & Work Types (Schema-Driven Auto-Tasks, Risk Scorin
       const gatedClose = await updateMatterLifecycleStatusRecord(
         'M-000001',
         'close',
-        { closedAt: '2026-11-15', reason: 'Attempt premature close' },
+        { closedAt: new Date().toISOString().slice(0, 10), reason: 'Attempt premature close' },
         'P-000001',
       );
       expect(gatedClose.matter).toBeNull();

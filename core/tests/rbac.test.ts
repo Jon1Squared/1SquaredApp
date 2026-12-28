@@ -1712,18 +1712,22 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
       }
 
       // R61: Under token_only, a person who signs in with 1Squared.Admin and then again with no roles loses admin
-      await runAsTestActor('P-000004', () =>
-        updateTenantRbacConfig(
-          {
-            identityMapping: {
-              ...getDefaultTenantRbacConfig().identityMapping,
-              authorityMode: 'token_only',
+      const tokenOnlyUpdate = await runAsTestActor(
+        'P-000004',
+        () =>
+          updateTenantRbacConfig(
+            {
+              identityMapping: {
+                ...getDefaultTenantRbacConfig().identityMapping,
+                authorityMode: 'token_only',
+              },
             },
-          },
-          'P-000004',
-          { mfaVerified: true },
-        ),
+            'P-000004',
+            { mfaVerified: true },
+          ),
+        { roles: ['admin', 'risk_compliance'], mfaVerified: true },
       );
+      expect(tokenOnlyUpdate.ok).toBe(true);
       const firstTokenSignIn = await resolveOrProvisionEntraEmployee({
         oid: '00000000-0000-4000-8000-000000000601',
         tid: '00000000-0000-4000-8000-000000000099',
@@ -1752,18 +1756,22 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
 
       // R61 (hybrid mode): Under hybrid authorityMode, token-derived roles apply for the current session
       // without mutating the stored person.roles on the employee record.
-      await runAsTestActor('P-000004', () =>
-        updateTenantRbacConfig(
-          {
-            identityMapping: {
-              ...getDefaultTenantRbacConfig().identityMapping,
-              authorityMode: 'hybrid',
+      const hybridUpdate = await runAsTestActor(
+        'P-000004',
+        () =>
+          updateTenantRbacConfig(
+            {
+              identityMapping: {
+                ...getDefaultTenantRbacConfig().identityMapping,
+                authorityMode: 'hybrid',
+              },
             },
-          },
-          'P-000004',
-          { mfaVerified: true },
-        ),
+            'P-000004',
+            { mfaVerified: true },
+          ),
+        { roles: ['admin', 'risk_compliance'], mfaVerified: true },
       );
+      expect(hybridUpdate.ok).toBe(true);
       await runWithActiveActorSession(
         {
           tenantId: 'not-a-law-firm',
