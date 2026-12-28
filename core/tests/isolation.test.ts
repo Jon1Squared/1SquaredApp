@@ -14388,7 +14388,9 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       const regRepo = new TenantRegisterRepository({ poolManager });
       const evidenceRepo = new TenantEvidenceArtifactRepository({ poolManager });
 
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const alphaStart = await runAsTestActor(
         'P-000002',
         () =>
@@ -14431,7 +14433,9 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       const upJson = (await upRes.json()) as { downloadUrl: string };
 
       // Bravo actor cannot inspect, edit, or complete Alpha's CDD record ID, nor use Alpha's download token
-      setActiveTenantConfigForTesting(bravoRaw, {});
+      setActiveTenantConfigForTesting(bravoRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const crossDetail = await runAsTestActor(
         'P-000002',
         () =>
@@ -14478,7 +14482,9 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       expect(crossDl.status).toBe(404);
 
       // Forged tenant claim (session claims tenant-bravo while active config is tenant-alpha)
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       setTestActorSession('P-000002', { tenantId: 'tenant-bravo', roles: ['fee_earner'], mfaVerified: false });
       await expect(
         runAsTestActor(
@@ -14598,7 +14604,9 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       const regRepo = new TenantRegisterRepository({ poolManager });
 
       // Seed prospective High-Risk litigation matters & override inside Tenant Alpha ONLY
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       setTestActorSession('P-000002', { tenantId: 'tenant-alpha', roles: ['fee_earner'], mfaVerified: true });
       const alphaSaveA = await runAsTestActor(
         'P-000002',
@@ -14721,7 +14729,9 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       expect(crossMatterRevoke).toMatchObject({ ok: false, code: 'NOT_FOUND' });
 
       // Bravo actor cannot open, record engagement, revoke override, or approve Alpha's HRO record
-      setActiveTenantConfigForTesting(bravoRaw, {});
+      setActiveTenantConfigForTesting(bravoRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       setTestActorSession('P-000001', { tenantId: 'tenant-bravo', roles: ['partner'], mfaVerified: true });
       const bravoOpen = await runAsTestActor(
         'P-000001',
@@ -14767,7 +14777,9 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       expect(bravoHro).toMatchObject({ ok: false, code: 'NOT_FOUND' });
 
       // Forged tenant claim while active config is Alpha
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       setTestActorSession('P-000001', { tenantId: 'tenant-bravo', roles: ['partner'], mfaVerified: true });
       await expect(
         runAsTestActor(
@@ -15032,4 +15044,98 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       await poolManager.closeAllPools();
     }
   }, 45_000);
+
+  it('R1014 (ADR 0045): two-tenant requireMfaForSignIn enforces per-tenant policy (Tenant A on, Tenant B off) and refuses forged tenant claims', async () => {
+    const {
+      getEntraSession,
+      setTestEntraSessionOverride,
+      createSignedEntraSessionCookie,
+      verifySignedEntraSessionCookie,
+      createVerifiedSessionActorFromEntraSession,
+    } = await import('../../src/server/entraAuth');
+
+    const baseAlpha: Record<string, unknown> = {
+      ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+      tenantId: 'tenant-alpha',
+      displayName: 'Alpha Legal LLP',
+      environment: 'test',
+      authentication: { requireMfaForSignIn: true },
+    };
+    const baseBravo: Record<string, unknown> = {
+      ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+      tenantId: 'tenant-bravo',
+      displayName: 'Bravo Legal LLP',
+      environment: 'test',
+      authentication: { requireMfaForSignIn: false },
+    };
+
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+    const alphaNoMfa = {
+      personId: 'P-000001',
+      tenantId: 'tenant-alpha',
+      oid: '00000000-0000-4000-8000-00000000a001',
+      tid: '11111111-2222-3333-4444-555555555555',
+      sub: 'P-000001',
+      email: 'a@tenant-alpha.example',
+      displayName: 'Alpha User',
+      entraRoles: [],
+      mappedRoles: ['fee_earner'],
+      entraGroups: [],
+      mfaVerified: false,
+      amr: ['pwd'],
+      authenticatedAt: nowIso,
+      expiresAt,
+    };
+    const bravoNoMfa = {
+      ...alphaNoMfa,
+      tenantId: 'tenant-bravo',
+      oid: '00000000-0000-4000-8000-00000000b001',
+      email: 'b@tenant-bravo.example',
+      displayName: 'Bravo User',
+    };
+
+    try {
+      // Tenant A (requireMfaForSignIn: true) refuses non-MFA session
+      setActiveTenantConfigForTesting(baseAlpha, {
+        environment: 'test',
+        authentication: { requireMfaForSignIn: true },
+      });
+      setTestEntraSessionOverride(alphaNoMfa);
+      expect(await getEntraSession()).toBeNull();
+
+      // Tenant A also refuses a forged Tenant B claim even when MFA is true
+      const forgedBravoUnderAlpha = verifySignedEntraSessionCookie(
+        createSignedEntraSessionCookie({ ...bravoNoMfa, mfaVerified: true }),
+      )!;
+      expect(() =>
+        resolveCurrentTenantContext(
+          createVerifiedSessionActorFromEntraSession(forgedBravoUnderAlpha),
+        ),
+      ).toThrow(/TENANCY_FORGERY_DETECTED/);
+
+      // Tenant B (requireMfaForSignIn: false) allows non-MFA session
+      setActiveTenantConfigForTesting(baseBravo, {
+        environment: 'test',
+        authentication: { requireMfaForSignIn: false },
+      });
+      setTestEntraSessionOverride(bravoNoMfa);
+      const acceptedBravo = await getEntraSession();
+      expect(acceptedBravo?.tenantId).toBe('tenant-bravo');
+      expect(acceptedBravo?.mfaVerified).toBe(false);
+
+      // Tenant B refuses a forged Tenant A claim
+      const forgedAlphaUnderBravo = verifySignedEntraSessionCookie(
+        createSignedEntraSessionCookie({ ...alphaNoMfa, mfaVerified: true }),
+      )!;
+      expect(() =>
+        resolveCurrentTenantContext(
+          createVerifiedSessionActorFromEntraSession(forgedAlphaUnderBravo),
+        ),
+      ).toThrow(/TENANCY_FORGERY_DETECTED/);
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      setActiveTenantConfigForTesting(null);
+    }
+  });
 });

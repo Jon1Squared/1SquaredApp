@@ -60,7 +60,12 @@ export function buildRouteReturnTo(
   if (!searchParams) return sanitizeReturnToPath(pathname);
   const qs = new URLSearchParams();
   for (const [key, rawVal] of Object.entries(searchParams)) {
-    if (key === 'authError' || key === 'signedOut' || key === 'authSuccess') {
+    if (
+      key === 'authError' ||
+      key === 'authErrorCode' ||
+      key === 'signedOut' ||
+      key === 'authSuccess'
+    ) {
       continue;
     }
     const val = Array.isArray(rawVal) ? rawVal[0] : rawVal;

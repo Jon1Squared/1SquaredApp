@@ -18,6 +18,16 @@ import {
   verifySignedEntraSessionCookie,
 } from '../../src/server/entraAuth';
 import {
+  AUTH_ERROR_CODE_MFA_REQUIRED,
+  resolveAuthErrorMessage,
+} from '../../src/domain/authErrors';
+import {
+  getActiveTenantRawBaseConfig,
+  setActiveTenantConfigForTesting,
+} from '../../src/platform/tenantRuntime';
+import { guardedJob } from '../../src/server/authorize';
+import {
+  getPartyRepository,
   getCurrentUserId,
   requireAuthenticatedActor,
   resetAllDemoData,
@@ -865,6 +875,225 @@ describe('Microsoft Entra ID OIDC Authentication, JWT Verification & Cookie Secu
         header?.includes('Expires=Thu, 01 Jan 1970 00:00:00 GMT') ||
           header?.includes('Max-Age=0'),
       ).toBe(true);
+    }
+  });
+
+  it('R1014 (ADR 0045): enforces authentication.requireMfaForSignIn in callback (zero PII, zero DB rows), getEntraSession (page/action/route), tampered cookies, logout, and unattended jobs', async () => {
+    await resetAllDemoData('P-000001', testDataResetContext());
+    const rawBase = getActiveTenantRawBaseConfig();
+    const partyRepo = getPartyRepository();
+    const sysCtx = createSignInActorFromVerifiedOidcToken(
+      {
+        __verifiedByOidcMiddleware: true,
+        sub: 'P-000001',
+        tenantId: 'not-a-law-firm',
+        name: 'System Test',
+        email: 'rhian.morgan@notalawfirm.example',
+        roles: ['admin'],
+        mfaVerified: true,
+      },
+      {
+        oid: '00000000-0000-4000-8000-000000000001',
+        email: 'rhian.morgan@notalawfirm.example',
+      },
+    );
+    void sysCtx;
+
+    const invokeOidcCallback = async (amr: string[], oid: string, email: string, name: string) => {
+      const { signedCookieValue } = createPkceChallenge('/matters');
+      const [encodedPart] = signedCookieValue.split('.');
+      const pkceDecoded = JSON.parse(
+        Buffer.from(encodedPart, 'base64url').toString('utf8'),
+      ) as { state: string; nonce: string };
+      const idToken = signTestJwt(
+        { alg: 'RS256', kid: TEST_KID, typ: 'JWT' },
+        makeValidPayload({
+          nonce: pkceDecoded.nonce,
+          oid,
+          preferred_username: email,
+          email,
+          name,
+          amr,
+        }),
+      );
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/oauth2/v2.0/token')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ id_token: idToken, access_token: 'opaque-token' }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ keys: [publicJwk] }) };
+        }),
+      );
+      const req = new NextRequest(
+        `https://app.notalawfirm.example/api/auth/callback/microsoft-entra-id?code=code-r1014&state=${encodeURIComponent(pkceDecoded.state)}`,
+        {
+          headers: {
+            cookie: `${ENTRA_PKCE_COOKIE}=${signedCookieValue}`,
+            'x-correlation-id': 'corr-r1014-test',
+          },
+        },
+      );
+      return callbackGet(req);
+    };
+
+    // Exact sign-in error message mapping
+    expect(resolveAuthErrorMessage(AUTH_ERROR_CODE_MFA_REQUIRED, null)).toBe(
+      'Your firm requires multi-factor authentication. Set it up on your Microsoft account, then sign in again. If you need help, contact your system administrator.',
+    );
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const newOid = '00000000-0000-4000-8000-000000009914';
+    const newEmail = 'nomfa.newperson@notalawfirm.example';
+    const newName = 'NoMfa InventedPerson';
+
+    try {
+      // --- SETTING ON ---
+      setActiveTenantConfigForTesting(
+        { ...rawBase, authentication: { requireMfaForSignIn: true } },
+        { environment: 'test', authentication: { requireMfaForSignIn: true } },
+      );
+
+      const { resolveCurrentTenantContext } = await import('../../src/platform/tenantRuntime');
+      const countCtx = resolveCurrentTenantContext(
+        createSignInActorFromVerifiedOidcToken(
+          {
+            __verifiedByOidcMiddleware: true,
+            sub: 'P-000001',
+            tenantId: 'not-a-law-firm',
+            name: 'Rhian Morgan',
+            email: 'rhian.morgan@notalawfirm.example',
+            roles: ['admin'],
+            mfaVerified: true,
+          },
+          {
+            oid: '00000000-0000-4000-8000-000000000001',
+            email: 'rhian.morgan@notalawfirm.example',
+          },
+        ),
+      );
+      const countBefore = await partyRepo.countAllTenantPartyRows(countCtx);
+      const auditMark = await markAuditPosition();
+
+      // 1. Callback without MFA sets NO session cookie, clears PKCE cookie, logs zero PII, writes NO person/link row
+      const noMfaCbRes = await invokeOidcCallback(['pwd'], newOid, newEmail, newName);
+      expect(noMfaCbRes.status).toBe(307);
+      const loc = new URL(noMfaCbRes.headers.get('location')!);
+      expect(loc.pathname).toBe('/login');
+      expect(loc.searchParams.get('authErrorCode')).toBe(AUTH_ERROR_CODE_MFA_REQUIRED);
+      expect(noMfaCbRes.cookies.get(ENTRA_SESSION_COOKIE)?.value).toBeUndefined();
+      const setCookieRaw = noMfaCbRes.headers.getSetCookie().join('\n');
+      expect(setCookieRaw).toContain(`${ENTRA_PKCE_COOKIE}=;`);
+
+      const loggedPayload = warnSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(loggedPayload).toContain('ENTRA_SIGN_IN_MFA_REQUIRED_REFUSED');
+      expect(loggedPayload).toContain('not-a-law-firm');
+      expect(loggedPayload).toContain('corr-r1014-test');
+      expect(loggedPayload).not.toContain(newEmail);
+      expect(loggedPayload).not.toContain(newName);
+      expect(loggedPayload).not.toContain(newOid);
+
+      const countAfterRefusal = await partyRepo.countAllTenantPartyRows(countCtx);
+      expect(countAfterRefusal).toEqual(countBefore);
+      const refusalAudit = await auditEntriesSince(auditMark);
+      expect(refusalAudit.filter((a) => a.action === 'entra-link')).toEqual([]);
+
+      // 2. Callback WITH MFA succeeds and issues a signed session cookie
+      const mfaCbRes = await invokeOidcCallback(
+        ['pwd', 'mfa'],
+        '00000000-0000-4000-8000-000000000002',
+        'dafydd.evans@notalawfirm.example',
+        'Dafydd Evans',
+      );
+      expect(mfaCbRes.status).toBe(307);
+      expect(mfaCbRes.cookies.get(ENTRA_SESSION_COOKIE)?.value).toBeTruthy();
+
+      // 3. Valid signed cookie with mfaVerified: false is refused by getEntraSession, page, server action, and API route
+      const nonMfaPayload = {
+        personId: 'P-000002',
+        tenantId: 'not-a-law-firm',
+        oid: '00000000-0000-4000-8000-000000000002',
+        tid: TEST_TENANT_ID,
+        sub: 'P-000002',
+        email: 'dafydd.evans@notalawfirm.example',
+        displayName: 'Dafydd Evans',
+        entraRoles: [],
+        mappedRoles: ['fee_earner'],
+        entraGroups: [],
+        mfaVerified: false,
+        amr: ['pwd'],
+        authenticatedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      };
+      setTestEntraSessionOverride(nonMfaPayload);
+      expect(await getEntraSession()).toBeNull();
+      await expect(
+        AdminCatchAllPage({
+          params: Promise.resolve({ slug: ['lists'] }),
+          searchParams: Promise.resolve({}),
+        }),
+      ).rejects.toThrow(/NEXT_REDIRECT/);
+      await expect(switchUserAction('P-000001')).rejects.toThrow(/Authentication is required/i);
+      const apiRes = await extractMatterPost(
+        new NextRequest('http://localhost:3000/api/matters/extract', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+      );
+      expect(apiRes.status).toBe(401);
+
+      // 4. Tampering cookie payload to mfaVerified: true without valid signature is refused
+      const validNonMfaCookie = createSignedEntraSessionCookie(nonMfaPayload);
+      const [, origSig] = validNonMfaCookie.split('.');
+      const tamperedEncoded = Buffer.from(
+        JSON.stringify({ ...nonMfaPayload, mfaVerified: true }),
+        'utf8',
+      ).toString('base64url');
+      expect(verifySignedEntraSessionCookie(`${tamperedEncoded}.${origSig}`)).toBeNull();
+
+      // 5. Logout still works
+      const logoutRes = await logoutPost(
+        new NextRequest('http://localhost:3000/api/auth/logout', { method: 'POST' }),
+      );
+      expect(logoutRes.status).toBe(303);
+
+      // 6. Unattended background job via guardedJob is unaffected by user session MFA policy
+      setTestEntraSessionOverride(null);
+      const jobResult = await guardedJob(
+        'quote-expiry',
+        'not-a-law-firm',
+        async (jobCtx) => ({ ok: true, tenantId: jobCtx.tenantContext.tenantId }),
+        { correlationId: 'corr-r1014-job' },
+      );
+      expect(jobResult).toEqual({ ok: true, tenantId: 'not-a-law-firm' });
+
+      // --- SETTING OFF ---
+      setActiveTenantConfigForTesting(
+        { ...rawBase, authentication: { requireMfaForSignIn: false } },
+        { environment: 'test', authentication: { requireMfaForSignIn: false } },
+      );
+      const offCbRes = await invokeOidcCallback(
+        ['pwd'],
+        '00000000-0000-4000-8000-000000000002',
+        'dafydd.evans@notalawfirm.example',
+        'Dafydd Evans',
+      );
+      expect(offCbRes.status).toBe(307);
+      expect(offCbRes.cookies.get(ENTRA_SESSION_COOKIE)?.value).toBeTruthy();
+
+      setTestEntraSessionOverride(nonMfaPayload);
+      expect((await getEntraSession())?.personId).toBe('P-000002');
+    } finally {
+      warnSpy.mockRestore();
+      setTestEntraSessionOverride(undefined);
+      setActiveTenantConfigForTesting(null);
+      await resetAllDemoData('P-000001', testDataResetContext());
     }
   });
 });

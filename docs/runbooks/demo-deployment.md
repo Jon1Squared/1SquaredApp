@@ -332,6 +332,11 @@ Execute the rollback steps in this exact newest-first order (replace `<placehold
    - Sign out (`POST /api/auth/logout`) and sign in as the Fee Earner demo user (`Rhian Morgan`, `P-000001`). Confirm that the persona switcher only offers personas whose permissions are a subset of Fee Earner and never offers Admin, Managing Partner, Partner, or Risk & Compliance.
 4. **In-App Reset Demo Data (`R326`):**
    Sign back in as `Huw Pritchard` (Admin with MFA), open **Administration → Demo data** (`/admin/demo-data`), and trigger **Load demo dataset**. Confirm that the reset completes, audit reference numbers restart from the demo sequence with a new `data-reset` audit entry, and all 8 Entra Object ID bindings (`entraObjectId`) are preserved so demo users can continue signing in without re-running `caj-seed-demo-demo`.
+5. **Enabling Compulsory MFA on Every Sign-In (`ADR 0045`, `R1014`):**
+   `client-not-a-law-firm/config/environments/demo.json` temporarily sets `authentication.requireMfaForSignIn: false` until MFA is compulsory in Microsoft Entra ID for the demo accounts. Enable it strictly in this order to avoid locking users out:
+   1. Enable compulsory MFA enforcement in Microsoft Entra ID (Conditional Access or Security Defaults) for all users of the 1Squared App Registration, confirming the `amr` optional claim is emitted on ID tokens.
+   2. Test sign-in with **at least two accounts** (for example, `Huw Pritchard` and `Dafydd Evans`) in private browser windows and confirm both are prompted for MFA and sign in cleanly.
+   3. Remove `"requireMfaForSignIn": false` (or set `"requireMfaForSignIn": true`) in `client-not-a-law-firm/config/environments/demo.json` and redeploy. Verify that a non-MFA sign-in redirects to `/login?authErrorCode=mfa_required` with no session created.
 
 ---
 

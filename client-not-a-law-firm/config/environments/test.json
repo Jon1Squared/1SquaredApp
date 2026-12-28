@@ -1,6 +1,9 @@
 {
   "environment": "test",
   "hostingMode": "multi_tenant",
+  "authentication": {
+    "requireMfaForSignIn": false
+  },
   "integrations": {
     "pmsConnectionSecretVaultRef": "kv://kv-notalawfirm-test/pms-connection-string",
     "companiesHouseApiKeyVaultRef": "kv://kv-notalawfirm-test/companies-house-api-key",

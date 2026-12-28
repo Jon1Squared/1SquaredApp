@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { AUTH_ERROR_CODE_MFA_REQUIRED } from '@/domain/authErrors';
+import { isEntraMfaVerified } from '@/domain/rbac';
+import { getActiveTenantConfiguration } from '@/platform/tenantRuntime';
 import { guardedRoute } from '@/server/authorize';
 import { resolveRequestCorrelationId } from '@/server/correlationId';
 import {
@@ -7,6 +10,7 @@ import {
   ENTRA_PKCE_COOKIE,
   ENTRA_SESSION_COOKIE,
   exchangeCodeForVerifiedEntraClaims,
+  isSignInMfaRequired,
   resolvePublicAppOrigin,
   sanitizeReturnToPath,
   shouldUseSecureCookies,
@@ -51,6 +55,25 @@ export const GET = guardedRoute(
           request.headers.get('x-request-id'),
         'corr-rte',
       );
+      const activeTenantConfig = getActiveTenantConfiguration();
+      const mfaVerified = isEntraMfaVerified(rawClaims, {
+        allowAcrsC1: activeTenantConfig.rbac?.identityMapping?.allowAcrsC1AsMfa === true,
+      });
+      if (isSignInMfaRequired(activeTenantConfig) && !mfaVerified) {
+        console.warn(
+          JSON.stringify({
+            event: 'ENTRA_SIGN_IN_MFA_REQUIRED_REFUSED',
+            tenantId: activeTenantConfig.tenantId,
+            correlationId: requestCorrelationId,
+          }),
+        );
+        const errUrl = new URL('/login', appOrigin);
+        errUrl.searchParams.set('authErrorCode', AUTH_ERROR_CODE_MFA_REQUIRED);
+        const response = NextResponse.redirect(errUrl);
+        response.cookies.delete(ENTRA_PKCE_COOKIE);
+        return response;
+      }
+
       const { person, verifiedToken, rbacConfig } =
         await resolveOrProvisionEntraEmployee(rawClaims, {
           correlationId: requestCorrelationId,

@@ -1261,7 +1261,7 @@ export const MoneyOnAccountConfigSchema = z
   })
   .strict();
 
-export const TenantConfigurationSchema = z
+const TenantConfigurationObjectSchema = z
   .object({
     schemaVersion: z
       .string()
@@ -1280,8 +1280,22 @@ export const TenantConfigurationSchema = z
       ),
     environment: z
       .enum(['dev', 'test', 'training', 'demo', 'live'])
-      .default('dev')
+      .optional()
       .describe('Target deployment environment'),
+    authentication: z
+      .object({
+        requireMfaForSignIn: z
+          .boolean()
+          .default(true)
+          .describe(
+            'Require multi-factor authentication (MFA) on every Microsoft Entra ID sign-in and active session. Owned exclusively by deployed tenant configuration; cannot be false in live or when environment is omitted (ADR 0045).',
+          ),
+      })
+      .strict()
+      .default({ requireMfaForSignIn: true })
+      .describe(
+        'Deployed tenant authentication policy. Owned exclusively by deployed configuration files and never overridable at runtime (ADR 0045).',
+      ),
     timeZone: z
       .string()
       .min(1)
@@ -3188,6 +3202,19 @@ export const TenantConfigurationSchema = z
   })
   .strict()
   .superRefine((cfg, ctx) => {
+    const resolvedEnv = cfg.environment ?? 'dev';
+    const envForSignInMfa = cfg.environment ?? 'live';
+    if (
+      envForSignInMfa === 'live' &&
+      cfg.authentication?.requireMfaForSignIn === false
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['authentication', 'requireMfaForSignIn'],
+        message:
+          'authentication.requireMfaForSignIn cannot be false when environment is "live" or omitted.',
+      });
+    }
     if (cfg.environment === 'live' && cfg.featureFlags.enableDemoMode) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -3211,8 +3238,8 @@ export const TenantConfigurationSchema = z
     // 0. Validate per-tenant Key Vault secret-reference ownership (ADR 0024 AG3, R411, R413)
     const configVaultContext = {
       tenantId: cfg.tenantId,
-      environment: cfg.environment,
-      keyVaultSecretPrefix: `kv-${cfg.tenantId}-${cfg.environment}`,
+      environment: resolvedEnv,
+      keyVaultSecretPrefix: `kv-${cfg.tenantId}-${resolvedEnv}`,
       configuredKeyVault: cfg.keyVault,
     };
     const secretRefChecks: Array<{
@@ -4016,9 +4043,24 @@ export function loadAndValidateTenantConfig(
     mergedFeeArrangementCaps = Array.from(byCategory.values());
   }
 
+  const baseAuthentication = baseConfig.authentication as
+    | Record<string, unknown>
+    | undefined;
+  const overlayAuthentication = environmentOverlay.authentication as
+    | Record<string, unknown>
+    | undefined;
+
   const merged: Record<string, unknown> = {
     ...baseConfig,
     ...environmentOverlay,
+    ...(baseAuthentication || overlayAuthentication
+      ? {
+          authentication: {
+            ...(baseAuthentication ?? {}),
+            ...(overlayAuthentication ?? {}),
+          },
+        }
+      : {}),
     branding: {
       ...(baseConfig.branding as Record<string, unknown> | undefined),
       ...(environmentOverlay.branding as Record<string, unknown> | undefined),
@@ -4893,21 +4935,40 @@ export function loadAndValidateTenantConfig(
   return TenantConfigurationSchema.parse(merged);
 }
 
-export const KeyDatesConfigSubSchema = TenantConfigurationSchema.shape.keyDates;
-export const RegistersConfigSubSchema = TenantConfigurationSchema.shape.registers;
-export const CddConfigSubSchema = TenantConfigurationSchema.shape.cdd;
+export const TenantConfigurationSchema = TenantConfigurationObjectSchema.transform(
+  (cfg) => ({
+    ...cfg,
+    environment: cfg.environment ?? ('dev' as const),
+  }),
+);
+
+export function isSignInMfaRequiredForConfig(
+  config?: {
+    readonly environment?: PlatformEnvironment | null;
+    readonly authentication?: { readonly requireMfaForSignIn?: boolean } | null;
+  } | null,
+): boolean {
+  if (!config?.environment || config.environment === 'live') {
+    return true;
+  }
+  return config.authentication?.requireMfaForSignIn !== false;
+}
+
+export const KeyDatesConfigSubSchema = TenantConfigurationObjectSchema.shape.keyDates;
+export const RegistersConfigSubSchema = TenantConfigurationObjectSchema.shape.registers;
+export const CddConfigSubSchema = TenantConfigurationObjectSchema.shape.cdd;
 export const MatterNumberingConfigSubSchema =
-  TenantConfigurationSchema.shape.matterNumbering;
-export const ChasingConfigSubSchema = TenantConfigurationSchema.shape.chasing;
-export const EngagementConfigSubSchema = TenantConfigurationSchema.shape.engagement;
-export const MoneyOnAccountConfigSubSchema = TenantConfigurationSchema.shape.moneyOnAccount;
-export const RbacConfigSubSchema = TenantConfigurationSchema.shape.rbac;
+  TenantConfigurationObjectSchema.shape.matterNumbering;
+export const ChasingConfigSubSchema = TenantConfigurationObjectSchema.shape.chasing;
+export const EngagementConfigSubSchema = TenantConfigurationObjectSchema.shape.engagement;
+export const MoneyOnAccountConfigSubSchema = TenantConfigurationObjectSchema.shape.moneyOnAccount;
+export const RbacConfigSubSchema = TenantConfigurationObjectSchema.shape.rbac;
 export const ConflictReviewConfigSubSchema =
-  TenantConfigurationSchema.shape.conflictReview;
-export const FirmConfigSubSchema = TenantConfigurationSchema.shape.firm;
+  TenantConfigurationObjectSchema.shape.conflictReview;
+export const FirmConfigSubSchema = TenantConfigurationObjectSchema.shape.firm;
 export const WorkTypesConfigSubSchema = WorkTypesConfigSchema;
 export const DocumentStoreConfigSubSchema =
-  TenantConfigurationSchema.shape.documentStores.unwrap().element;
+  TenantConfigurationObjectSchema.shape.documentStores.unwrap().element;
 
 export function validateChasingConfig(rawChasingConfig: unknown): ChasingConfiguration {
   if (
