@@ -117,14 +117,21 @@ describe('Role-based Home pages & configuration', () => {
     expect(martha?.showsWorkOfId).toBeTruthy();
     expect(martha?.roles).toEqual(['managing_partner', 'partner']);
 
-    // Adam Admin has all roles
+    // Adam Admin holds the six non-barrier roles (ADR 0044 Decision 7, R1009)
     const adam = demoUsers.find(
       (d) => primaryEmail(d) === 'adam.admin@notalawfirm.example',
     );
     expect(adam?.showsWorkOfId).toBeNull();
-    expect(adam?.roles).toContain('admin');
-    expect(adam?.roles).toContain('fee_earner');
-    expect(adam?.roles).toContain('managing_partner');
+    expect(adam?.roles).toEqual([
+      'admin',
+      'fee_earner',
+      'partner',
+      'legal_secretary',
+      'enquiries_coordinator',
+      'finance',
+    ]);
+    expect(adam?.roles).not.toContain('risk_compliance');
+    expect(adam?.roles).not.toContain('managing_partner');
 
     // Simone Secretary supports Rhian Morgan (P-000001) and Dafydd Evans (P-000002)
     const simone = demoUsers.find(

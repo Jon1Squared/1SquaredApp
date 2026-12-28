@@ -92,7 +92,7 @@ import {
   listAuditEntriesForRecord,
   listFirmAuditEntriesPage,
 } from '@/server/informationBarrierServices';
-import { loadAdminPageData, loadBarriersPageData } from '@/server/pageLoaders';
+import { loadAdminPageData, loadBarriersPageData, loadShellContext } from '@/server/pageLoaders';
 import {
   canPersonAccessMatter,
   resolvePersonPermissionSet,
@@ -111,6 +111,7 @@ import {
   saveEnquiryRecord,
   saveMatterRecord,
   saveTaskRecord,
+  switchUserInDemoMode,
   updateMatterConflictRecord,
 } from '@/server/services';
 import {
@@ -4945,5 +4946,151 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
       },
       { roles: ['admin', 'partner'], mfaVerified: true },
     );
+  });
+
+  it('R1009: unmodified seeded P-000004 (Huw) with MFA is refused barrier page/mutations, sees no barriers rail item, sees count only in Admin, can load Admin & reset demo, and persona switcher enforces barrier subset', async () => {
+    await resetAllDemoData('P-000004', testDataResetContext());
+    const partyRepo = new TenantPartyRepository();
+    const sysCtx = testTenantCtx('P-000003');
+    const huw = await partyRepo.getPersonById<Person>(sysCtx, 'P-000004');
+    const adam = await partyRepo.getPersonById<Person>(sysCtx, 'P-000051');
+    const rita = (await partyRepo.listAllPeople<Person>(sysCtx)).find(
+      (p) => p.demo && p.roles?.includes('risk_compliance'),
+    )!;
+    const martha = (await partyRepo.listAllPeople<Person>(sysCtx)).find(
+      (p) => p.demo && p.roles?.includes('managing_partner'),
+    )!;
+
+    expect(huw?.roles).toEqual([
+      'admin',
+      'fee_earner',
+      'partner',
+      'legal_secretary',
+      'enquiries_coordinator',
+      'finance',
+    ]);
+    expect(adam?.roles).toEqual([
+      'admin',
+      'fee_earner',
+      'partner',
+      'legal_secretary',
+      'enquiries_coordinator',
+      'finance',
+    ]);
+    expect(rita).toBeDefined();
+    expect(martha).toBeDefined();
+
+    // Seed one active barrier as Bethan so Admin count is non-zero
+    let seededBarrierId = '';
+    let seededBarrierVersion = 0;
+    await runAsActionActor(
+      'P-000003',
+      async () => {
+        const created = await createInformationBarrierAction({
+          name: 'R1009 Unmodified Seed Barrier',
+          reason: 'Verify seeded admin cannot inspect or lift barriers',
+          approvedByPersonId: 'P-000038',
+          targets: [{ targetType: 'matter', targetId: 'M-000001' }],
+          principals: [{ personId: 'P-000003', effect: 'allow' }],
+        });
+        if (!('ok' in created) || !created.ok) {
+          throw new Error(`Expected setup barrier creation to succeed: ${JSON.stringify(created)}`);
+        }
+        seededBarrierId = created.barrier.id;
+        seededBarrierVersion = created.barrier.rowVersion;
+      },
+      { roles: ['risk_compliance', 'fee_earner', 'partner'], mfaVerified: true },
+    );
+
+    const rawBase = notALawFirmConfig as unknown as Record<string, unknown>;
+    setActiveTenantConfigForTesting(
+      {
+        ...rawBase,
+        featureFlags: {
+          ...((rawBase.featureFlags as Record<string, unknown>) ?? {}),
+          enableDemoMode: true,
+        },
+      },
+      { environment: 'demo', featureFlags: { enableDemoMode: true } },
+    );
+
+    try {
+      await runAsActionActor(
+        'P-000004',
+        async () => {
+          const shell = await loadShellContext('P-000004');
+          expect(shell.leftRailVisibility.barriers).toBe(false);
+
+          const barriersPage = await loadBarriersPageData('P-000004', { mfaVerified: true });
+          expect(barriersPage.status).toBe(403);
+          expect(isActionDenied(barriersPage.data)).toBe(true);
+
+          const createRes = await createInformationBarrierAction({
+            name: 'R1009 Huw Attempt Create',
+            reason: 'Should be refused',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: 'M-000002' }],
+            principals: [{ personId: 'P-000003', effect: 'allow' }],
+          });
+          expect(isActionDenied(createRes)).toBe(true);
+          expect((createRes as { code?: string }).code).toBe('FORBIDDEN');
+
+          const updateRes = await updateInformationBarrierAction({
+            barrierId: seededBarrierId,
+            expectedRowVersion: seededBarrierVersion,
+            name: 'R1009 Huw Attempt Edit',
+            reason: 'Should be refused',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: 'M-000001' }],
+            principals: [{ personId: 'P-000003', effect: 'allow' }],
+          });
+          expect(isActionDenied(updateRes)).toBe(true);
+          expect((updateRes as { code?: string }).code).toBe('FORBIDDEN');
+
+          const liftRes = await liftInformationBarrierAction({
+            barrierId: seededBarrierId,
+            expectedRowVersion: seededBarrierVersion,
+            liftReason: 'Should be refused',
+          });
+          expect(isActionDenied(liftRes)).toBe(true);
+          expect((liftRes as { code?: string }).code).toBe('FORBIDDEN');
+
+          const adminPage = await loadAdminPageData('P-000004', { mfaVerified: true });
+          if ('redirectTo' in adminPage) {
+            throw new Error(`Expected admin page load, got redirect to ${adminPage.redirectTo}`);
+          }
+          expect(adminPage.activeBarrierCount).toBe(1);
+          expect(JSON.stringify(adminPage)).not.toContain('R1009 Unmodified Seed Barrier');
+          expect(JSON.stringify(adminPage)).not.toContain(seededBarrierId);
+
+          await expect(switchUserInDemoMode(rita.id)).rejects.toThrow(/permission/i);
+          await expect(switchUserInDemoMode(martha.id)).rejects.toThrow(/permission/i);
+        },
+        { roles: huw!.roles!, mfaVerified: true },
+      );
+
+      // Bethan Rees (P-000003) can switch to Rita Risk; Gethin Lloyd (P-000038) can switch to Martha Managing-Partner
+      await runAsActionActor(
+        'P-000003',
+        async () => {
+          const res = await switchUserInDemoMode(rita.id);
+          expect(res).toEqual({ ok: true, personId: rita.id });
+        },
+        { roles: ['risk_compliance', 'fee_earner', 'partner'], mfaVerified: true },
+      );
+      await runAsActionActor(
+        'P-000038',
+        async () => {
+          const res = await switchUserInDemoMode(martha.id);
+          expect(res).toEqual({ ok: true, personId: martha.id });
+        },
+        { roles: ['managing_partner', 'partner'], mfaVerified: true },
+      );
+
+      // Huw can still load the demo dataset via resetAllDemoData
+      await expect(resetAllDemoData('P-000004', testDataResetContext())).resolves.toBeUndefined();
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
   });
 });

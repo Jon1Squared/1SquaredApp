@@ -399,17 +399,44 @@ describe('S0-11b: Demo tenant configuration, clean store fallback, and seed:demo
         logger: () => {},
       });
 
+      const partyRepo = getPartyRepository();
+      const seededP4 = (await partyRepo.getPersonById(demoCtx, 'P-000004'))!;
+      const seededP51 = (await partyRepo.getPersonById(demoCtx, 'P-000051'))!;
+      const expectedDemoAdminRoles = [
+        'admin',
+        'fee_earner',
+        'partner',
+        'legal_secretary',
+        'enquiries_coordinator',
+        'finance',
+      ];
+      expect(seededP4.roles).toEqual(expectedDemoAdminRoles);
+      expect(seededP51.roles).toEqual(expectedDemoAdminRoles);
+
+      // Simulate legacy DB rows still carrying risk_compliance & managing_partner before reset/re-seed
+      await partyRepo.putPerson(demoCtx, {
+        ...seededP4,
+        roles: [...expectedDemoAdminRoles, 'risk_compliance', 'managing_partner'],
+      });
+      await partyRepo.putPerson(demoCtx, {
+        ...seededP51,
+        roles: [...expectedDemoAdminRoles, 'risk_compliance', 'managing_partner'],
+      });
+
       vi.stubEnv('PLATFORM_ENVIRONMENT', 'demo');
       setActiveTenantConfigForTesting(null);
 
       await resetAllDemoData('P-000004', demoCtx);
 
-      const peopleAfterReset = await getPartyRepository().listAllPeople(demoCtx);
+      const peopleAfterReset = await partyRepo.listAllPeople(demoCtx);
       const p1 = peopleAfterReset.find((p) => p.id === 'P-000001');
       const p4 = peopleAfterReset.find((p) => p.id === 'P-000004');
+      const p51 = peopleAfterReset.find((p) => p.id === 'P-000051');
       const p2 = peopleAfterReset.find((p) => p.id === 'P-000002');
       expect(p1?.entraObjectId).toBe('22222222-3333-4444-8555-666666666601');
       expect(p4?.entraObjectId).toBe('22222222-3333-4444-8555-666666666604');
+      expect(p4?.roles).toEqual(expectedDemoAdminRoles);
+      expect(p51?.roles).toEqual(expectedDemoAdminRoles);
       expect(p2?.entraObjectId).toBeUndefined();
     } finally {
       vi.unstubAllEnvs();

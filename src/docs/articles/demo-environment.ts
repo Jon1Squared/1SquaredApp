@@ -6,7 +6,7 @@ export const demoEnvironmentArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'How the standalone Not A Law Firm LLP demo environment is configured, how persona switching and sample document seeding work, and how the demo dataset is seeded and reset.',
-  updated: '2026-11-26',
+  updated: '2026-12-28',
   body: `
 The **Demo environment** (\`environment: "demo"\`) provides a standalone, isolated deployment of **Not A Law Firm LLP** (\`tenantId: "not-a-law-firm"\`) for product walkthroughs and role demonstrations without putting any demo logic, fallback strings, or auto-seeding into live client deployments (ADR 0026, ADR 0028).
 
@@ -23,7 +23,7 @@ In accordance with Platform Architecture Standard Rule 6, the exact same product
 When \`isNonLiveDemoEnvironment()\` is \`true\` (as configured in \`client-not-a-law-firm/config/environments/demo.json\` and \`dev.json\`):
 
 - The account menu displays the **Demo persona switcher**, listing seeded demo employees (\`demo: true\`) across the eight built-in Home roles (Fee Earner, Partner, Legal Secretary, Enquiries Coordinator, Finance, Risk & Compliance, Managing Partner, and Admin).
-- **Least-privilege switching guard**: A signed-in user may only switch to a demo persona whose effective permissions are a subset of the signed-in user’s own permissions, and who does not hold access to any restricted or staff matter (\`restrictedAccessUserIds\`) that the signed-in user cannot access.
+- **Least-privilege switching guard**: A signed-in user may only switch to a demo persona whose effective permissions are a subset of the signed-in user’s own permissions, and who does not hold access to any restricted or staff matter (\`restrictedAccessUserIds\`) that the signed-in user cannot access. Because System Administrators do not hold information barrier permissions, the System Administrator demo user cannot switch to **Rita Risk** or **Martha Managing-Partner**; to try those two personas, sign in as **Bethan Rees** (for Rita Risk) or **Gethin Lloyd** (for Martha Managing-Partner).
 - When \`featureFlags.enableDemoMode\` is \`false\` (or in \`live\`), the persona switcher is hidden and \`switchActiveUser\` returns \`ActionDenied\`.
 
 ## 3. Seeding and resetting the demo dataset
