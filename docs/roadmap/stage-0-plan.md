@@ -67,6 +67,13 @@ Stage 0 delivers everything listed under "What’s missing" for items 28 to 32, 
 - automated dependency vulnerability scanning and static analysis in CI (standard §12)
 - runbooks, per-tenant Cost Management budgets, and per-tenant operational dashboards (standard §13)
 - an independent penetration test (8)
+- confirmation of the compliance defaults (wording and checklists) and client bank details before the first live client (Stage 1 exit decision D2)
+- `B26` (sign-out that also ends the Microsoft Entra ID session)
+- `B27` (5-year post-relationship CDD evidence retention and disposal job)
+- `B29` (non-draft `matter_number` unique constraint)
+- `B32` (remaining deferred Stage 1 pre-hosted-client hardening recorded in `feature-list.md`)
+- `B34` (Release N+1 contract migration dropping the 20 deprecated float PMS columns)
+- an install, upgrade and rollback runbook for single-tenant (client Azure) deployments
 
 ## 4. Decisions to make before building
 
