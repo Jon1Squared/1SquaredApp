@@ -1526,7 +1526,7 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
     }
   });
 
-  test('1b. Risk & Compliance responsible partner sees Stage 2 blocked message on matter page and Partner Home view (R1012)', async ({
+  test('1b. Risk & Compliance responsible partner sees Stage 2 blocked message on matter page, Partner Home view, and Risk & Compliance Home view (R1012, R1018)', async ({
     browser,
   }) => {
     const ctx = e2eS105TenantContext();
@@ -1607,6 +1607,19 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
       await expect(stage2HomeRow.locator('[data-testid^="home-hro-blocked-"]')).toContainText(
         "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it.",
       );
+
+      // R1018: Risk & Compliance Home view (`high_risk_matters_and_pep_register`) also hides the approve button
+      // and shows the blocked explanation while keeping the Review link.
+      await rcCheckPage.goto('/?view=risk_compliance');
+      const riskHomeRow = rcCheckPage
+        .locator('[data-testid^="risk-hro-row-"]')
+        .filter({ hasText: stage2MatterNumber });
+      await expect(riskHomeRow).toHaveCount(1, { timeout: 15_000 });
+      await expect(riskHomeRow.locator('[data-testid^="risk-hro-approve-"]')).toHaveCount(0);
+      await expect(riskHomeRow.locator('[data-testid^="risk-hro-blocked-"]')).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it.",
+      );
+      await expect(riskHomeRow.getByRole('link', { name: 'Review' })).toBeVisible();
       expect(rcCheckErrors).toEqual([]);
     } finally {
       await rcCheckContext.close();
