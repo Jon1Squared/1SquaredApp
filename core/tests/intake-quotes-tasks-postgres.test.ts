@@ -3716,4 +3716,28 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
       await resetAllDemoData('P-000001', testDataResetContext());
     }
   });
+
+  it('R1010: saveQuoteRecord refuses empty and whitespace-only practiceAreaId', async () => {
+    const sessionA = makeActorSession('P-000001');
+    await runWithActiveActorSession(sessionA, async () => {
+      for (const badPracticeAreaId of ['', '   ']) {
+        const res = await saveQuoteRecord(
+          {
+            clientType: 'prospect',
+            prospectName: 'R1010 Missing Practice Area Prospect',
+            prospectEmail: 'r1010@invented.example',
+            practiceAreaId: badPracticeAreaId,
+            scope: 'Should be rejected for missing practice area',
+            feeBasis: 'Fixed fee',
+            feeAmountExVat: 950,
+            disbursements: [],
+            feeEarnerId: 'P-000001',
+          },
+          { byId: 'P-000001', markAsSent: false },
+        );
+        expect(res.quote).toBeUndefined();
+        expect(res.error).toMatch(/practice area/i);
+      }
+    });
+  });
 });

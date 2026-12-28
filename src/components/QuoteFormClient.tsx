@@ -230,8 +230,12 @@ export function QuoteFormClient({
   const [practiceAreaId, setPracticeAreaId] = useState<string>(() => {
     if (existing?.practiceAreaId) return existing.practiceAreaId;
     if (initialEnquiry?.practiceAreaId) return initialEnquiry.practiceAreaId;
-    return practiceAreas[0]?.id ?? '';
+    return '';
   });
+  const [practiceAreaError, setPracticeAreaError] = useState<string | null>(null);
+  const practiceAreaSelectRef = useRef<HTMLSelectElement | null>(null);
+  const [prospectEmailError, setProspectEmailError] = useState<string | null>(null);
+  const prospectEmailInputRef = useRef<HTMLInputElement | null>(null);
 
   const subcategories = useMemo(
     () => allWorkTypes.filter((v) => v.parentId === practiceAreaId),
@@ -719,6 +723,7 @@ export function QuoteFormClient({
       }
       if (!prospectEmail.trim() && enq.email) {
         setProspectEmail(enq.email);
+        setProspectEmailError(null);
       }
       if (!prospectPhone.trim() && enq.phone) {
         setProspectPhone(enq.phone);
@@ -729,6 +734,7 @@ export function QuoteFormClient({
 
     if (enq.practiceAreaId) {
       setPracticeAreaId(enq.practiceAreaId);
+      setPracticeAreaError(null);
     }
     if (enq.workTypeSubcategoryId) {
       setWorkTypeSubcategoryId(enq.workTypeSubcategoryId);
@@ -782,7 +788,10 @@ export function QuoteFormClient({
     setSurname(p.surname);
     const pEmail = primaryEmail(p);
     const pPhone = primaryPhone(p);
-    if (pEmail) setProspectEmail(pEmail);
+    if (pEmail) {
+      setProspectEmail(pEmail);
+      setProspectEmailError(null);
+    }
     if (pPhone) setProspectPhone(pPhone);
 
     const orgsList: Array<Organisation | EntityPickerOrganisationSummary> =
@@ -829,7 +838,10 @@ export function QuoteFormClient({
     setSelectedOrgsById((prev) => ({ ...prev, [o.id]: o }));
     setLinkedOrganisationId(o.id);
     setProspectOrganisationName(o.legalName);
-    if (!prospectEmail.trim() && o.generalEmail) setProspectEmail(o.generalEmail);
+    if (!prospectEmail.trim() && o.generalEmail) {
+      setProspectEmail(o.generalEmail);
+      setProspectEmailError(null);
+    }
     if (!prospectPhone.trim() && o.mainPhone) setProspectPhone(o.mainPhone);
     setContactSearchDismissed(true);
     const pObj = linkedPersonId ? peopleById.get(linkedPersonId) ?? null : null;
@@ -930,10 +942,19 @@ export function QuoteFormClient({
       (linkedOrgRec && 'generalEmail' in linkedOrgRec ? String(linkedOrgRec.generalEmail ?? '') : '');
     const effectiveRecipientEmail = (prospectEmail.trim() || linkedEmailFallback).trim();
 
-    if (markAsSent && sendMode === 'email' && !effectiveRecipientEmail) {
-      showToast('Please enter a client email address before sending the quote by email, or save and record it as sent offline.');
+    if (!practiceAreaId.trim()) {
+      setPracticeAreaError('Please select a practice area.');
+      practiceAreaSelectRef.current?.focus();
       return;
     }
+    setPracticeAreaError(null);
+
+    if (markAsSent && sendMode === 'email' && !effectiveRecipientEmail) {
+      setProspectEmailError('Please enter an email address to send this quote by email.');
+      prospectEmailInputRef.current?.focus();
+      return;
+    }
+    setProspectEmailError(null);
 
     const executeSave = async (idempotencyKey?: string) => {
       setQuoteFeeCapError(null);
@@ -1410,13 +1431,43 @@ export function QuoteFormClient({
                 </label>
                 <input
                   id="qte-prospect-email"
+                  ref={prospectEmailInputRef}
                   type="email"
                   className="field-input"
                   placeholder="name@example.com"
+                  aria-invalid={Boolean(prospectEmailError)}
+                  aria-describedby={
+                    prospectEmailError
+                      ? 'qte-prospect-email-error qte-prospect-email-hint'
+                      : 'qte-prospect-email-hint'
+                  }
                   value={prospectEmail}
-                  onChange={(e) => setProspectEmail(e.target.value)}
+                  onChange={(e) => {
+                    setProspectEmail(e.target.value);
+                    if (prospectEmailError) setProspectEmailError(null);
+                  }}
                   onBlur={triggerConflictCheck}
                 />
+                <p
+                  id="qte-prospect-email-hint"
+                  className="muted"
+                  style={{ margin: '4px 0 0', fontSize: 12 }}
+                >
+                  Needed to send the quote by email.
+                </p>
+                {prospectEmailError ? (
+                  <p
+                    id="qte-prospect-email-error"
+                    role="alert"
+                    style={{
+                      margin: '4px 0 0',
+                      fontSize: 12.5,
+                      color: 'var(--status-alert, #dc2626)',
+                    }}
+                  >
+                    {prospectEmailError}
+                  </p>
+                ) : null}
               </div>
 
               <div className="field-group">
@@ -1561,11 +1612,15 @@ export function QuoteFormClient({
                 </label>
                 <select
                   id="qte-practice-area"
+                  ref={practiceAreaSelectRef}
                   className="field-select"
+                  aria-invalid={Boolean(practiceAreaError)}
+                  aria-describedby={practiceAreaError ? 'qte-practice-area-error' : undefined}
                   value={practiceAreaId}
                   onChange={(e) => {
                     const nextPa = e.target.value;
                     setPracticeAreaId(nextPa);
+                    if (nextPa && practiceAreaError) setPracticeAreaError(null);
                     const firstSub = allWorkTypes.find((w) => w.parentId === nextPa);
                     setWorkTypeSubcategoryId(firstSub?.id ?? '');
                   }}
@@ -1577,6 +1632,19 @@ export function QuoteFormClient({
                     </option>
                   ))}
                 </select>
+                {practiceAreaError ? (
+                  <p
+                    id="qte-practice-area-error"
+                    role="alert"
+                    style={{
+                      margin: '4px 0 0',
+                      fontSize: 12.5,
+                      color: 'var(--status-alert, #dc2626)',
+                    }}
+                  >
+                    {practiceAreaError}
+                  </p>
+                ) : null}
               </div>
 
               <div className="field-group">
@@ -1589,7 +1657,11 @@ export function QuoteFormClient({
                   value={workTypeSubcategoryId}
                   onChange={(e) => setWorkTypeSubcategoryId(e.target.value)}
                 >
-                  <option value="">General {resolveLabel(values, practiceAreaId)}</option>
+                  <option value="">
+                    {practiceAreaId
+                      ? `General ${resolveLabel(values, practiceAreaId)}`
+                      : 'Select work type…'}
+                  </option>
                   {subcategories.map((sub) => (
                     <option key={sub.id} value={sub.id}>
                       {sub.label}

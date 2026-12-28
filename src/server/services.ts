@@ -22039,7 +22039,7 @@ export async function saveQuoteRecord(
   if (clientType === 'prospect' && !prospectName && !prospectOrganisationName) {
     return { error: 'Please enter the prospect name or organisation.' };
   }
-  if (!input.practiceAreaId) {
+  if (!input.practiceAreaId?.trim()) {
     return { error: 'Please select a practice area / work type.' };
   }
   if (!input.scope?.trim()) {
