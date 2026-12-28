@@ -231,6 +231,7 @@ function makeMoaTestConfig(overrides?: {
             },
           }
         : baseMoa,
+    authentication: { requireMfaForSignIn: false },
   };
   return { raw };
 }
@@ -2611,7 +2612,9 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
       await resetAllDemoData('P-000004', testDataResetContext());
       const { raw } = makeMoaTestConfig();
       moaRawConfig = raw;
-      setActiveTenantConfigForTesting(moaRawConfig, {});
+      setActiveTenantConfigForTesting(moaRawConfig, {
+        authentication: { requireMfaForSignIn: false },
+      });
 
       // Upgrade O-000001 CDD to High-risk completed once up front so both Low-risk and High-risk gate paths never fail on CDD
       await runAsActionActor(
@@ -2655,7 +2658,9 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
 
     beforeEach(() => {
       // Re-apply active test config after the outer afterEach clears it between tests
-      setActiveTenantConfigForTesting(moaRawConfig, {});
+      setActiveTenantConfigForTesting(moaRawConfig, {
+        authentication: { requireMfaForSignIn: false },
+      });
     });
 
     async function runGateMatrixForCase(gateCase: {
@@ -3269,7 +3274,9 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
         clearFirst: true,
       });
 
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
 
       // Create unrestricted control matter & request FIRST in Alpha so the restricted staff matter & its
       // request/receipt/chase get strictly distinct sequence IDs that do NOT exist in Bravo.
@@ -3566,7 +3573,9 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
       expect(staffProofControlDl.status).toBe(200);
 
       // Cross-tenant setup in Bravo for tampered TX/artifact tests + cross-tenant isolation
-      setActiveTenantConfigForTesting(bravoRaw, {});
+      setActiveTenantConfigForTesting(bravoRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const bravoMatterSave = await runAsActionActor(
         'P-000001',
         () =>
@@ -3715,7 +3724,9 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
       expect(crossDlRes.status).toBe(404);
 
       // Also check Alpha trying Bravo's pmsTransactionId -> NOT_FOUND
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const alphaUsingBravoPms = await runAsActionActor(
         'P-000009',
         () =>
@@ -3726,7 +3737,9 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
         { tenantId: 'tenant-alpha', roles: ['finance'], mfaVerified: false },
       );
       expect(alphaUsingBravoPms).toMatchObject({ ok: false, code: 'NOT_FOUND' });
-      setActiveTenantConfigForTesting(bravoRaw, {});
+      setActiveTenantConfigForTesting(bravoRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
 
       // Bank details config isolation: saving Bravo MOA config does not mutate Alpha
       const bravoCfgSave = await runAsActionActor(
@@ -3745,7 +3758,9 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
       expect(alphaStoredMod?.paymentReferencePrefix).not.toBe('BRAVO1');
 
       // Forged tenant claim: active config is Alpha, token claims tenant-bravo -> TENANCY_FORGERY_DETECTED & zero writes
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const alphaBeforeReqs = await new TenantMoneyOnAccountRepository().listRequestsForMatter(
         ctxAlpha,
         alphaMatterId,

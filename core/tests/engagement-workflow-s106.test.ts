@@ -288,7 +288,9 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
         email: { provider: 'disabled' },
       },
     };
-    setActiveTenantConfigForTesting(disabledCfg, {});
+    setActiveTenantConfigForTesting(disabledCfg, {
+      authentication: { requireMfaForSignIn: false },
+    });
 
     // 1(a). 3 MB PDF cap fails BEFORE any outbox/dispatch/status mutation (S1-D11)
     expect(MAX_EMAIL_TOTAL_ATTACHMENT_BYTES).toBe(3_000_000);
@@ -1682,7 +1684,9 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
       });
 
       // Alpha partner creates & sends Client Care letter + uploads signed artifact
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       let alphaMatterId = '';
       await runAsActionActor(
         'P-000001',
@@ -1729,7 +1733,9 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
       if (!alphaSignedUp.ok) return;
 
       // Switch active config to Bravo and verify ZERO leakage / tampering succeeds
-      setActiveTenantConfigForTesting(bravoRaw, {});
+      setActiveTenantConfigForTesting(bravoRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
 
       const bravoOpenOutbox = await runAsActionActor(
         'P-000001',
@@ -1764,7 +1770,9 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
       expect(bravoStopChase).toMatchObject({ ok: false, code: 'NOT_FOUND' });
 
       // Alpha records remain untouched in Alpha DB
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const alphaChasing = await new TenantChasingRepository({ poolManager }).getChaseById(
         ctxAlpha,
         alphaSend.chase!.id,
@@ -3773,7 +3781,9 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
         },
       },
     };
-    setActiveTenantConfigForTesting(chaseEnabledRaw, {});
+    setActiveTenantConfigForTesting(chaseEnabledRaw, {
+      authentication: { requireMfaForSignIn: false },
+    });
 
     try {
       // Seed accessible matter + Client Care dispatch + active chase + signed artifact,
@@ -4391,7 +4401,9 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
       },
       'test',
     );
-    setActiveTenantConfigForTesting(chaseCfgRaw, {});
+    setActiveTenantConfigForTesting(chaseCfgRaw, {
+      authentication: { requireMfaForSignIn: false },
+    });
 
     const direct = await createDirectMigrationClient({ ctx });
     try {
@@ -4840,7 +4852,9 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
           },
         },
       };
-      setActiveTenantConfigForTesting(engRaw, {});
+      setActiveTenantConfigForTesting(engRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
 
       try {
         const created = await runAsActionActor(

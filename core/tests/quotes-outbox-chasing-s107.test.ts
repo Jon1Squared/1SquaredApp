@@ -164,6 +164,7 @@ function makeQuoteChasingConfig(overrides?: {
   const raw = {
     ...baseObj,
     tenantId: 'not-a-law-firm',
+    authentication: { requireMfaForSignIn: false },
     integrations: {
       ...baseIntegrations,
       ...(overrides?.emailDisabled === false ? {} : { email: { provider: 'disabled' } }),
@@ -1140,7 +1141,9 @@ describe('S1-07: Quote PDFs, outbox dispatch across send flows, POA, Price Trans
       });
 
       // WorkTypes MFA check & Price Transparency save in Alpha
-      setActiveTenantConfigForTesting(alphaRaw, {});
+      setActiveTenantConfigForTesting(alphaRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const effectiveAlpha = resolveEffectiveWorkTypesConfig(alphaCfg, null);
       const alphaBespokePt = {
         enabled: true,
@@ -1248,7 +1251,9 @@ describe('S1-07: Quote PDFs, outbox dispatch across send flows, POA, Price Trans
       );
 
       // Bravo cannot access Alpha's quote PDF -> 404
-      setActiveTenantConfigForTesting(bravoRaw, {});
+      setActiveTenantConfigForTesting(bravoRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const bravoCrossPdf = await runAsActionActor(
         'P-000001',
         () =>
@@ -1261,7 +1266,9 @@ describe('S1-07: Quote PDFs, outbox dispatch across send flows, POA, Price Trans
       expect(bravoCrossPdf.status).toBe(404);
 
       // Forged tenant-bravo claim against active not-a-law-firm session throws TENANCY_FORGERY_DETECTED
-      setActiveTenantConfigForTesting(baseRaw, {});
+      setActiveTenantConfigForTesting(baseRaw, {
+        authentication: { requireMfaForSignIn: false },
+      });
       const expectForged = async (fn: () => Promise<unknown>) => {
         await expect(
           runAsActionActor('P-000001', fn, {

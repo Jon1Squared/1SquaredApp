@@ -2079,6 +2079,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         ...notALawFirmConfig,
         tenantId: 'tenant-alpha',
         hostingMode: 'multi_tenant',
+        authentication: { requireMfaForSignIn: false },
       },
       undefined,
       'test',
@@ -2338,6 +2339,7 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
         ...notALawFirmConfig,
         tenantId: 'tenant-bravo',
         hostingMode: 'multi_tenant',
+        authentication: { requireMfaForSignIn: false },
       },
       undefined,
       'test',
@@ -7613,7 +7615,9 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       'test',
       'multi_tenant',
     );
-    setActiveTenantConfigForTesting(moaTestCfg as unknown as Record<string, unknown>);
+    setActiveTenantConfigForTesting(moaTestCfg as unknown as Record<string, unknown>, {
+      authentication: { requireMfaForSignIn: false },
+    });
     try {
       await runAsActionActor(
         'P-000004',

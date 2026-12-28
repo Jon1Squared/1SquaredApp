@@ -2069,85 +2069,109 @@ export function MatterProfileClient({
                       <div className="worklist-right" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         {openingGateState.highRiskRecord &&
                         isPartnerOrMpRole &&
-                        !isMatterLeadOrResponsible &&
                         openingGateState.highRiskRecord.status === 'pending_partner' ? (
-                          <button
-                            type="button"
-                            className="btn btn--primary btn--sm"
-                            data-testid="hro-partner-approve-btn"
-                            disabled={openingBusy}
-                            onClick={async () => {
-                              setOpeningBusy(true);
-                              try {
-                                const res = await transitionRegisterRecordAction({
-                                  recordId: openingGateState.highRiskRecord!.id,
-                                  transitionKey: 'partner_approve',
-                                  expectedRowVersion: openingGateState.highRiskRecord!.rowVersion,
-                                });
-                                if (isActionDenied(res) || !res.ok) {
+                          isMatterLeadOrResponsible ? (
+                            <span
+                              className="muted"
+                              data-testid="hro-partner-approve-blocked-reason"
+                              style={{ fontSize: 12.5 }}
+                            >
+                              You&apos;re the lead fee earner or responsible partner on this matter,
+                              so a different Partner must approve it.
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn--primary btn--sm"
+                              data-testid="hro-partner-approve-btn"
+                              disabled={openingBusy}
+                              onClick={async () => {
+                                setOpeningBusy(true);
+                                try {
+                                  const res = await transitionRegisterRecordAction({
+                                    recordId: openingGateState.highRiskRecord!.id,
+                                    transitionKey: 'partner_approve',
+                                    expectedRowVersion:
+                                      openingGateState.highRiskRecord!.rowVersion,
+                                  });
+                                  if (isActionDenied(res) || !res.ok) {
+                                    showToast(
+                                      formatOpeningGateActionError(
+                                        res,
+                                        'Could not complete Stage 1 Partner approval.',
+                                      ),
+                                    );
+                                    return;
+                                  }
                                   showToast(
-                                    formatOpeningGateActionError(
-                                      res,
-                                      'Could not complete Stage 1 Partner approval.',
-                                    ),
+                                    'Stage 1 Partner approval recorded. Sent to Risk & Compliance.',
                                   );
-                                  return;
+                                  router.refresh();
+                                } finally {
+                                  setOpeningBusy(false);
                                 }
-                                showToast('Stage 1 Partner approval recorded. Sent to Risk & Compliance.');
-                                router.refresh();
-                              } finally {
-                                setOpeningBusy(false);
-                              }
-                            }}
-                          >
-                            Approve Stage 1 (Partner)
-                          </button>
+                              }}
+                            >
+                              Approve Stage 1 (Partner)
+                            </button>
+                          )
                         ) : null}
                         {openingGateState.highRiskRecord &&
                         isRiskComplianceRole &&
-                        !isMatterLeadOrResponsible &&
                         openingGateState.highRiskRecord.status === 'pending_compliance' ? (
-                          <button
-                            type="button"
-                            className="btn btn--primary btn--sm"
-                            data-testid="hro-compliance-approve-btn"
-                            disabled={
-                              openingBusy ||
-                              openingGateState.evaluation.highRisk.partnerApproverId ===
-                                currentUserId
-                            }
-                            title={
-                              openingGateState.evaluation.highRisk.partnerApproverId ===
-                              currentUserId
-                                ? 'Requires a different Risk & Compliance approver from Stage 1'
-                                : undefined
-                            }
-                            onClick={async () => {
-                              setOpeningBusy(true);
-                              try {
-                                const res = await transitionRegisterRecordAction({
-                                  recordId: openingGateState.highRiskRecord!.id,
-                                  transitionKey: 'compliance_approve',
-                                  expectedRowVersion: openingGateState.highRiskRecord!.rowVersion,
-                                });
-                                if (isActionDenied(res) || !res.ok) {
-                                  showToast(
-                                    formatOpeningGateActionError(
-                                      res,
-                                      'Could not complete Stage 2 Risk & Compliance approval.',
-                                    ),
-                                  );
-                                  return;
-                                }
-                                showToast('Stage 2 Risk & Compliance approval recorded.');
-                                router.refresh();
-                              } finally {
-                                setOpeningBusy(false);
+                          isMatterLeadOrResponsible ? (
+                            <span
+                              className="muted"
+                              data-testid="hro-compliance-approve-blocked-reason"
+                              style={{ fontSize: 12.5 }}
+                            >
+                              You&apos;re the lead fee earner or responsible partner on this matter,
+                              so a different Risk &amp; Compliance officer must approve it.
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn--primary btn--sm"
+                              data-testid="hro-compliance-approve-btn"
+                              disabled={
+                                openingBusy ||
+                                openingGateState.evaluation.highRisk.partnerApproverId ===
+                                  currentUserId
                               }
-                            }}
-                          >
-                            Approve Stage 2 (Risk &amp; Compliance)
-                          </button>
+                              title={
+                                openingGateState.evaluation.highRisk.partnerApproverId ===
+                                currentUserId
+                                  ? 'Requires a different Risk & Compliance approver from Stage 1'
+                                  : undefined
+                              }
+                              onClick={async () => {
+                                setOpeningBusy(true);
+                                try {
+                                  const res = await transitionRegisterRecordAction({
+                                    recordId: openingGateState.highRiskRecord!.id,
+                                    transitionKey: 'compliance_approve',
+                                    expectedRowVersion:
+                                      openingGateState.highRiskRecord!.rowVersion,
+                                  });
+                                  if (isActionDenied(res) || !res.ok) {
+                                    showToast(
+                                      formatOpeningGateActionError(
+                                        res,
+                                        'Could not complete Stage 2 Risk & Compliance approval.',
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  showToast('Stage 2 Risk & Compliance approval recorded.');
+                                  router.refresh();
+                                } finally {
+                                  setOpeningBusy(false);
+                                }
+                              }}
+                            >
+                              Approve Stage 2 (Risk &amp; Compliance)
+                            </button>
+                          )
                         ) : null}
                         {openingGateState.highRiskRecord &&
                         ((openingGateState.highRiskRecord.status === 'pending_partner' &&

@@ -136,9 +136,9 @@ const EXPECTED_ROLE_RAIL_VISIBILITY: Readonly<
     contacts: true,
     finance: true,
     risk: true,
-    // Seed P-000004 holds `risk_compliance` + `managing_partner` in e2e/global-setup.ts `mappedRoles`;
-    // pure `['admin']` receives `barriers: false` per Decision 7 (verified in home.test.ts and Commit 5 E2E).
-    barriers: true,
+    // Seed P-000004 no longer holds `risk_compliance` or `managing_partner` (ADR 0044 Decision 7, R1009),
+    // so the admin persona receives `barriers: false` in the left navigation rail.
+    barriers: false,
     admin: true,
   },
 };
@@ -550,6 +550,18 @@ test.describe('S0-27: Role journey smoke tests (8 seeded roles)', () => {
           .click();
         await expect(page).toHaveURL(/\/admin\/lists$/);
         await expect(page.locator('.main-area')).toContainText(/Admin/i);
+
+        // 4. R1009: Huw (with MFA) is refused /barriers with "Access denied" and has no /barriers rail link
+        await expect(
+          page.locator('aside.left-rail a.rail-item[href="/barriers"]'),
+        ).toHaveCount(0);
+        await page.goto('/barriers');
+        await expect(page.getByTestId('barriers-access-denied')).toBeVisible({
+          timeout: 15_000,
+        });
+        await expect(page.getByTestId('barriers-access-denied')).toContainText(
+          'Access denied',
+        );
         expect(pageErrors).toEqual([]);
       } finally {
         await context.close();
@@ -1350,6 +1362,7 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
     const ctx = e2eS105TenantContext();
     const matterRepo = new TenantMatterRepository();
     let matterId = '';
+    let matterNumber = '';
 
     const feContext = await browser.newContext({
       storageState: storageStatePathFor('fee_earner'),
@@ -1377,9 +1390,10 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
       expect(storedAfterSubmit?.responsiblePartnerId).toBe('P-000038');
       expect(storedAfterSubmit?.matterStatusId).toBe('matter_status.prospective_enquiry');
       expect(storedAfterSubmit?.matterNumber).toMatch(/^[A-Z0-9_-]+-\d{4}$/);
+      matterNumber = storedAfterSubmit!.matterNumber;
       await fePage.getByRole('tab', { name: /^Record/ }).click();
       await expect(fePage.locator('.main-area')).toContainText(
-        storedAfterSubmit!.matterNumber,
+        matterNumber,
         { timeout: 10_000 },
       );
       expect(feErrors).toEqual([]);
@@ -1387,7 +1401,8 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
       await feContext.close();
     }
 
-    // R764: Responsible partner (Gethin Lloyd, P-000038) must NOT see Stage 1 Partner approve
+    // R764 / R1012: Responsible partner (Gethin Lloyd, P-000038) must NOT see Stage 1 Partner approve,
+    // and sees the explanation line in place of the button on both the matter page and Home.
     const mpContext = await browser.newContext({
       storageState: storageStatePathFor('managing_partner'),
     });
@@ -1399,6 +1414,20 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
         timeout: 15_000,
       });
       await expect(mpPage.getByTestId('hro-partner-approve-btn')).toHaveCount(0);
+      await expect(
+        mpPage.getByTestId('hro-partner-approve-blocked-reason'),
+      ).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Partner must approve it.",
+      );
+      await mpPage.goto('/');
+      const hroHomeRow = mpPage
+        .locator('[data-testid^="home-hro-row-"]')
+        .filter({ hasText: matterNumber });
+      await expect(hroHomeRow).toHaveCount(1, { timeout: 15_000 });
+      await expect(hroHomeRow.locator('[data-testid^="home-hro-approve-"]')).toHaveCount(0);
+      await expect(hroHomeRow.locator('[data-testid^="home-hro-blocked-"]')).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Partner must approve it.",
+      );
       expect(mpErrors).toEqual([]);
     } finally {
       await mpContext.close();
@@ -1411,7 +1440,11 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
     const partnerPage = await partnerContext.newPage();
     const partnerErrors = attachPageErrorCollector(partnerPage);
     try {
+      // Stage 1: Independent Partner (Rhian Morgan, P-000001) approves; no blocked message is shown
       await partnerPage.goto(`/matters/${matterId}`);
+      await expect(
+        partnerPage.getByTestId('hro-partner-approve-blocked-reason'),
+      ).toHaveCount(0);
       const partnerApproveBtn = partnerPage.getByTestId('hro-partner-approve-btn');
       await expect(partnerApproveBtn).toBeVisible({ timeout: 15_000 });
       await partnerApproveBtn.click();
@@ -1489,6 +1522,107 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
       expect(riskErrors).toEqual([]);
     } finally {
       await riskContext.close();
+      await getGlobalTenantPostgresPoolManager().closeAllPools();
+    }
+  });
+
+  test('1b. Risk & Compliance responsible partner sees Stage 2 blocked message on matter page, Partner Home view, and Risk & Compliance Home view (R1012, R1018)', async ({
+    browser,
+  }) => {
+    const ctx = e2eS105TenantContext();
+    const matterRepo = new TenantMatterRepository();
+    let stage2MatterId = '';
+    let stage2MatterNumber = '';
+
+    const feCreateContext = await browser.newContext({
+      storageState: storageStatePathFor('fee_earner'),
+    });
+    const feCreatePage = await feCreateContext.newPage();
+    const feCreateErrors = attachPageErrorCollector(feCreatePage);
+    try {
+      stage2MatterId = await submitNewMatterAsFeeEarner(feCreatePage, {
+        clientId: 'O-000001',
+        instructingSearch: 'Alun Davies',
+        instructingPersonId: 'P-000017',
+        title: `S1-05 R1012 Stage 2 Self-Approval Blocked ${Date.now()}`,
+        practiceAreaId: 'work_type.regulatory_and_compliance',
+        workTypeSubcategoryId:
+          'work_type.regulatory_and_compliance_regulatory_investigations',
+        responsiblePartnerId: 'P-000003',
+        highRisk: true,
+      });
+      const storedStage2 = await matterRepo.getMatterById<Matter>(ctx, stage2MatterId, {
+        includeRestricted: true,
+      });
+      expect(storedStage2?.responsiblePartnerId).toBe('P-000003');
+      stage2MatterNumber = storedStage2!.matterNumber;
+      expect(feCreateErrors).toEqual([]);
+    } finally {
+      await feCreateContext.close();
+    }
+
+    const partnerContext = await browser.newContext({
+      storageState: storageStatePathFor('partner'),
+    });
+    const partnerPage = await partnerContext.newPage();
+    const partnerErrors = attachPageErrorCollector(partnerPage);
+    try {
+      await partnerPage.goto(`/matters/${stage2MatterId}`);
+      const partnerApproveBtn = partnerPage.getByTestId('hro-partner-approve-btn');
+      await expect(partnerApproveBtn).toBeVisible({ timeout: 15_000 });
+      await partnerApproveBtn.click();
+      await expect(partnerPage.getByTestId('matter-opening-gate-panel')).toContainText(
+        'Pending Risk & Compliance approval',
+        { timeout: 15_000 },
+      );
+      expect(partnerErrors).toEqual([]);
+    } finally {
+      await partnerContext.close();
+    }
+
+    const rcCheckContext = await browser.newContext({
+      storageState: storageStatePathFor('risk_compliance'),
+    });
+    const rcCheckPage = await rcCheckContext.newPage();
+    const rcCheckErrors = attachPageErrorCollector(rcCheckPage);
+    try {
+      await rcCheckPage.goto(`/matters/${stage2MatterId}`);
+      const gatePanel = rcCheckPage.getByTestId('matter-opening-gate-panel');
+      await expect(gatePanel).toBeVisible({ timeout: 15_000 });
+      await expect(gatePanel).toContainText('Pending Risk & Compliance approval');
+      await expect(rcCheckPage.getByTestId('hro-compliance-approve-btn')).toHaveCount(0);
+      await expect(
+        rcCheckPage.getByTestId('hro-compliance-approve-blocked-reason'),
+      ).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it.",
+      );
+
+      // Bethan holds `partner` + `risk_compliance`, so her Partner Home view renders `sign_offs_and_approvals`
+      await rcCheckPage.goto('/?view=partner');
+      const stage2HomeRow = rcCheckPage
+        .locator('[data-testid^="home-hro-row-"]')
+        .filter({ hasText: stage2MatterNumber });
+      await expect(stage2HomeRow).toHaveCount(1, { timeout: 15_000 });
+      await expect(stage2HomeRow.locator('[data-testid^="home-hro-approve-"]')).toHaveCount(0);
+      await expect(stage2HomeRow.locator('[data-testid^="home-hro-blocked-"]')).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it.",
+      );
+
+      // R1018: Risk & Compliance Home view (`high_risk_matters_and_pep_register`) also hides the approve button
+      // and shows the blocked explanation while keeping the Review link.
+      await rcCheckPage.goto('/?view=risk_compliance');
+      const riskHomeRow = rcCheckPage
+        .locator('[data-testid^="risk-hro-row-"]')
+        .filter({ hasText: stage2MatterNumber });
+      await expect(riskHomeRow).toHaveCount(1, { timeout: 15_000 });
+      await expect(riskHomeRow.locator('[data-testid^="risk-hro-approve-"]')).toHaveCount(0);
+      await expect(riskHomeRow.locator('[data-testid^="risk-hro-blocked-"]')).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it.",
+      );
+      await expect(riskHomeRow.getByRole('link', { name: 'Review' })).toBeVisible();
+      expect(rcCheckErrors).toEqual([]);
+    } finally {
+      await rcCheckContext.close();
       await getGlobalTenantPostgresPoolManager().closeAllPools();
     }
   });
@@ -1888,9 +2022,26 @@ test.describe.serial('S1-07: Quote POA, Price Transparency, PDF download, email 
     try {
       const uniqueEmail = `s107.quote.e2e.${Date.now()}@example.test`;
       await fePage.goto('/quotes/new');
+      // R1010: New quote starts with practice area unselected
+      await expect(fePage.locator('#qte-practice-area')).toHaveValue('');
+      await expect(fePage.locator('#qte-prospect-email-hint')).toContainText(
+        'Needed to send the quote by email.',
+      );
       await fePage.locator('#qte-first-name').fill('Nia');
       await fePage.locator('#qte-surname').fill('Tomos');
-      await fePage.locator('#qte-prospect-email').fill(uniqueEmail);
+      await fePage
+        .locator('#qte-scope')
+        .fill('Freehold residential purchase and Land Registry registration.');
+      await fePage.locator('#qte-fee-amount').fill('1650');
+
+      // R1010: Saving without a practice area shows inline error and focuses the select
+      await fePage.getByRole('button', { name: 'Save as draft' }).click();
+      await expect(fePage.locator('#qte-practice-area-error')).toContainText(
+        'Please select a practice area.',
+      );
+      await expect(fePage.locator('#qte-practice-area')).toBeFocused();
+      await expect(fePage).toHaveURL(/\/quotes\/new$/);
+
       await fePage
         .locator('#qte-practice-area')
         .selectOption('work_type.real_estate_and_property');
@@ -1901,10 +2052,22 @@ test.describe.serial('S1-07: Quote POA, Price Transparency, PDF download, email 
         'conveyancing',
         { timeout: 10_000 },
       );
-      await fePage
-        .locator('#qte-scope')
-        .fill('Freehold residential purchase and Land Registry registration.');
-      await fePage.locator('#qte-fee-amount').fill('1650');
+
+      // R1011: Sending by email with no address shows aria-invalid field error, focuses input, and sends nothing
+      await fePage.getByTestId('quote-form-send-email-btn').click();
+      await expect(fePage.locator('#qte-prospect-email-error')).toBeVisible();
+      await expect(fePage.locator('#qte-prospect-email')).toHaveAttribute(
+        'aria-invalid',
+        'true',
+      );
+      const emailDescribedBy = await fePage
+        .locator('#qte-prospect-email')
+        .getAttribute('aria-describedby');
+      expect(emailDescribedBy).toContain('qte-prospect-email-error');
+      await expect(fePage.locator('#qte-prospect-email')).toBeFocused();
+      await expect(fePage).toHaveURL(/\/quotes\/new$/);
+
+      await fePage.locator('#qte-prospect-email').fill(uniqueEmail);
       await fePage.getByTestId('quote-poa-toggle').check();
       await fePage.getByTestId('quote-poa-amount-input').fill('500');
       await fePage
@@ -1938,13 +2101,35 @@ test.describe.serial('S1-07: Quote POA, Price Transparency, PDF download, email 
         'Includes gifted deposit verification.',
       );
 
-      // Offline dispatch flow creates Sent status with zero automated follow-up chase
+      // Offline dispatch flow creates Sent status with zero automated follow-up chase, even without an email address (R1011)
       await fePage.goto('/quotes/new');
+      await expect(fePage.locator('#qte-practice-area')).toHaveValue('');
       await fePage.locator('#qte-first-name').fill('Bryn');
       await fePage.locator('#qte-surname').fill('Madoc');
-      await fePage.locator('#qte-prospect-email').fill(`offline.${Date.now()}@example.test`);
+      await fePage
+        .locator('#qte-practice-area')
+        .selectOption('work_type.corporate_and_commercial');
       await fePage.locator('#qte-scope').fill('Standalone commercial contract advice.');
       await fePage.locator('#qte-fee-amount').fill('950');
+      await fePage.getByTestId('quote-form-save-offline-btn').click();
+      await expect(fePage).toHaveURL(/\/quotes\/(QTE-\d{4}-\d+)$/, { timeout: 20_000 });
+      await expect(fePage.getByTestId('quote-chase-summary')).toHaveCount(0, {
+        timeout: 10_000,
+      });
+
+      // Earlier draft-then-mark-offline flow on the quote detail page also records Sent with no chase summary (R1017)
+      await fePage.goto('/quotes/new');
+      await expect(fePage.locator('#qte-practice-area')).toHaveValue('');
+      await fePage.locator('#qte-first-name').fill('Sian');
+      await fePage.locator('#qte-surname').fill('Pritchard');
+      await fePage.locator('#qte-prospect-email').fill(`offline.${Date.now()}@example.test`);
+      await fePage
+        .locator('#qte-practice-area')
+        .selectOption('work_type.corporate_and_commercial');
+      await fePage
+        .locator('#qte-scope')
+        .fill('Standalone commercial contract advice (draft to offline).');
+      await fePage.locator('#qte-fee-amount').fill('850');
       await fePage.getByRole('button', { name: 'Save as draft' }).click();
       await expect(fePage).toHaveURL(/\/quotes\/(QTE-\d{4}-\d+)$/, { timeout: 20_000 });
 
@@ -1954,6 +2139,7 @@ test.describe.serial('S1-07: Quote POA, Price Transparency, PDF download, email 
       await expect(fePage.getByTestId('quote-chase-summary')).toHaveCount(0, {
         timeout: 10_000,
       });
+      await expect(fePage.locator('main')).toContainText('Sent', { timeout: 10_000 });
       expect(feErrors).toEqual([]);
     } finally {
       await feContext.close();
@@ -2603,6 +2789,151 @@ test.describe('S1-09a: Information barriers E2E journey', () => {
       expect(rcErrors).toEqual([]);
     } finally {
       await rcContext.close();
+    }
+  });
+
+  test('R1013: Bethan creates an organisation client barrier with visible label and cascade preview, hiding client matters from Dafydd', async ({
+    browser,
+  }) => {
+    // Pre-barrier positive control: Dafydd can see BAY001-0001 on /matters and open /matters/M-000014
+    const preFeContext = await browser.newContext({
+      storageState: storageStatePathFor('fee_earner'),
+    });
+    const preFePage = await preFeContext.newPage();
+    const preFeErrors = attachPageErrorCollector(preFePage);
+    try {
+      await preFePage.goto('/matters');
+      await expect(preFePage.locator('body')).toContainText('BAY001-0001', {
+        timeout: 15_000,
+      });
+      const preMatterResp = await preFePage.goto('/matters/M-000014');
+      expect(preMatterResp?.status()).toBe(200);
+      await expect(preFePage.locator('main')).toContainText(
+        'New café lease - Mermaid Quay',
+        { timeout: 15_000 },
+      );
+      await preFePage.getByRole('tab', { name: /^Record/ }).click();
+      await expect(preFePage.locator('main')).toContainText('BAY001-0001', {
+        timeout: 15_000,
+      });
+      expect(preFeErrors).toEqual([]);
+    } finally {
+      await preFeContext.close();
+    }
+
+    const uniqueName = `E2E Client Barrier ${Date.now().toString(36)}`;
+    const rcActor = findActor('risk_compliance');
+    const rcContext = await browser.newContext();
+    await rcContext.addCookies([
+      buildSignedCookieForActor(rcActor, { mfaVerified: true }),
+    ]);
+    const rcPage = await rcContext.newPage();
+    const rcErrors = attachPageErrorCollector(rcPage);
+    let createdCardTestId: string | null = null;
+    let primaryError: unknown = null;
+
+    try {
+      await rcPage.goto('/barriers');
+      await expect(rcPage.getByTestId('new-barrier-button')).toBeVisible({
+        timeout: 15_000,
+      });
+      await rcPage.getByTestId('new-barrier-button').click();
+      await expect(rcPage.getByTestId('barrier-form-drawer')).toBeVisible();
+
+      await expect(rcPage.getByTestId('barrier-protected-targets-guidance')).toContainText(
+        'You can protect a matter, a client (person or organisation) or a generated document. A barrier on a client also covers their matters, enquiries and quotes.',
+      );
+      await expect(rcPage.getByLabel('What do you want to protect?')).toBeVisible();
+
+      await rcPage.locator('#barrier-name-input').fill(uniqueName);
+      await rcPage.locator('#barrier-approver-select').selectOption('P-000003');
+      await rcPage
+        .locator('#barrier-reason-input')
+        .fill('Automated Playwright client barrier separation check');
+
+      await rcPage
+        .getByLabel('What do you want to protect?')
+        .selectOption('organisation');
+      await rcPage.getByTestId('barrier-target-search-input').fill('Bay Cafés Ltd');
+      const orgHit = rcPage
+        .getByTestId('barrier-target-search-results')
+        .getByRole('button', { name: /Bay Cafés Ltd/ })
+        .first();
+      await expect(orgHit).toBeVisible({ timeout: 10_000 });
+      await orgHit.click();
+
+      await expect(rcPage.getByTestId('client-cascade-preview-banner')).toBeVisible({
+        timeout: 10_000,
+      });
+      await expect(rcPage.getByTestId('client-cascade-preview-banner')).toContainText(
+        /1\s+matter/,
+      );
+
+      // Remove Dafydd Evans from the pre-filled allow-list so he is excluded from the client's matters
+      const removeDafyddBtn = rcPage.getByRole('button', {
+        name: 'Remove Dafydd Evans from allow-list',
+      });
+      if ((await removeDafyddBtn.count()) > 0) {
+        await removeDafyddBtn.click();
+      }
+      await expect(
+        rcPage.getByRole('button', { name: 'Remove Dafydd Evans from allow-list' }),
+      ).toHaveCount(0);
+
+      await rcPage
+        .getByRole('button', { name: 'Create information barrier', exact: true })
+        .click();
+
+      const createdCard = rcPage
+        .locator('[data-testid^="barrier-card-"]')
+        .filter({ hasText: uniqueName });
+      await expect(createdCard).toHaveCount(1, { timeout: 15_000 });
+      createdCardTestId = await createdCard.getAttribute('data-testid');
+
+      // Dafydd (not on allow-list) cannot see Bay Cafés Ltd's matter (BAY001-0001 / M-000014)
+      const feContext = await browser.newContext({
+        storageState: storageStatePathFor('fee_earner'),
+      });
+      const fePage = await feContext.newPage();
+      const feErrors = attachPageErrorCollector(fePage);
+      try {
+        await fePage.goto('/matters');
+        await expect(fePage.locator('body')).not.toContainText('BAY001-0001');
+        const matterResp = await fePage.goto('/matters/M-000014');
+        expect(matterResp?.status()).toBe(404);
+        await expect(fePage.locator('body')).toContainText(/404|could not be found|not found/i);
+        await expect(fePage.locator('body')).not.toContainText('BAY001-0001');
+        expect(feErrors).toEqual([]);
+      } finally {
+        await feContext.close();
+      }
+      expect(rcErrors).toEqual([]);
+    } catch (err) {
+      primaryError = err;
+      throw err;
+    } finally {
+      try {
+        if (createdCardTestId) {
+          await rcPage.goto('/barriers');
+          const card = rcPage.getByTestId(createdCardTestId);
+          await expect(card).toHaveCount(1, { timeout: 15_000 });
+          await card.getByRole('button', { name: 'Lift barrier' }).click();
+          await rcPage
+            .locator('#barrier-lift-reason-input')
+            .fill('Cleanup after R1013 Playwright check');
+          await rcPage
+            .getByRole('button', { name: 'Confirm lift barrier', exact: true })
+            .click();
+          await expect(card).toContainText('Lifted', { timeout: 15_000 });
+        }
+      } catch (cleanupErr) {
+        if (!primaryError) {
+          throw cleanupErr;
+        }
+        console.error('R1013 barrier cleanup failed after primary test error:', cleanupErr);
+      } finally {
+        await rcContext.close();
+      }
     }
   });
 });

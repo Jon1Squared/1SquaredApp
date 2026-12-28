@@ -222,6 +222,7 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
     setActiveTenantConfigForTesting(
       {
         ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+        authentication: { requireMfaForSignIn: false },
         featureFlags: {
           ...(notALawFirmBaseConfig.featureFlags as Record<string, unknown>),
           enableMatterCostsGovernance: false,
@@ -1418,7 +1419,10 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
       ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
       tenantId: 'tenant-alpha',
     };
-    setActiveTenantConfigForTesting(alphaRaw, { tenantId: 'tenant-alpha' });
+    setActiveTenantConfigForTesting(alphaRaw, {
+      tenantId: 'tenant-alpha',
+      authentication: { requireMfaForSignIn: false },
+    });
     await runAsActionActor(
       'P-000004',
       async () => {
@@ -1567,7 +1571,10 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
       ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
       tenantId: 'tenant-bravo',
     };
-    setActiveTenantConfigForTesting(bravoRaw, { tenantId: 'tenant-bravo' });
+    setActiveTenantConfigForTesting(bravoRaw, {
+      tenantId: 'tenant-bravo',
+      authentication: { requireMfaForSignIn: false },
+    });
     const crossOvr = await runAsActionActor(
       'P-000001',
       () =>
@@ -2662,6 +2669,7 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
     setActiveTenantConfigForTesting(
       {
         ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+        authentication: { requireMfaForSignIn: false },
         workTypes: {
           ...baseWorkTypes,
           items: [
@@ -3025,6 +3033,7 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
     setActiveTenantConfigForTesting(
       {
         ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+        authentication: { requireMfaForSignIn: false },
         rbac: {
           ...baseRawRbac,
           roles: {
@@ -3577,6 +3586,7 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
     setActiveTenantConfigForTesting(
       {
         ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
+        authentication: { requireMfaForSignIn: false },
         featureFlags: {
           ...(notALawFirmBaseConfig.featureFlags as Record<string, unknown>),
           enableMatterCostsGovernance: false,

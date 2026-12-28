@@ -53,6 +53,21 @@
       "default": "dev",
       "description": "Target deployment environment"
     },
+    "authentication": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Deployed tenant authentication policy. Owned exclusively by deployed configuration files and never overridable at runtime (ADR 0045).",
+      "default": {
+        "requireMfaForSignIn": true
+      },
+      "properties": {
+        "requireMfaForSignIn": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require multi-factor authentication (MFA) on every Microsoft Entra ID sign-in and active session. Cannot be false when environment is 'live' or omitted (ADR 0045)."
+        }
+      }
+    },
     "timeZone": {
       "type": "string",
       "minLength": 1,
@@ -2774,5 +2789,49 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {
+            "not": {
+              "required": [
+                "environment"
+              ]
+            }
+          },
+          {
+            "properties": {
+              "environment": {
+                "const": "live"
+              }
+            },
+            "required": [
+              "environment"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "not": {
+          "properties": {
+            "authentication": {
+              "properties": {
+                "requireMfaForSignIn": {
+                  "const": false
+                }
+              },
+              "required": [
+                "requireMfaForSignIn"
+              ]
+            }
+          },
+          "required": [
+            "authentication"
+          ]
+        }
+      }
+    }
+  ]
 }

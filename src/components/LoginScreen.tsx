@@ -3,6 +3,7 @@
 import React, { Suspense } from 'react';
 import { usePathname, useSearchParams } from 'next/navigation';
 import { ShieldCheck } from 'lucide-react';
+import { resolveAuthErrorMessage } from '@/domain/authErrors';
 import { sanitizeReturnToPath } from '@/domain/authReturnTo';
 import type { EntraEnvStatus } from '@/server/entraAuth';
 
@@ -16,6 +17,7 @@ function buildReturnToFromLocation(
   }
   const filteredParams = new URLSearchParams(searchParams.toString());
   filteredParams.delete('authError');
+  filteredParams.delete('authErrorCode');
   filteredParams.delete('signedOut');
   filteredParams.delete('authSuccess');
   const qs = filteredParams.toString();
@@ -31,7 +33,9 @@ function LoginCard({
 }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  const authErrorCode = searchParams.get('authErrorCode');
   const authError = searchParams.get('authError');
+  const displayedAuthError = resolveAuthErrorMessage(authErrorCode, authError);
   const signedOut = searchParams.get('signedOut') === '1';
 
   const returnTo = buildReturnToFromLocation(
@@ -108,7 +112,7 @@ function LoginCard({
           </p>
         </div>
 
-        {signedOut && !authError ? (
+        {signedOut && !displayedAuthError ? (
           <div
             role="status"
             style={{
@@ -126,7 +130,7 @@ function LoginCard({
           </div>
         ) : null}
 
-        {authError ? (
+        {displayedAuthError ? (
           <div
             role="alert"
             style={{
@@ -141,7 +145,7 @@ function LoginCard({
               lineHeight: 1.45,
             }}
           >
-            <strong>Sign-in error:</strong> {authError}
+            <strong>Sign-in error:</strong> {displayedAuthError}
           </div>
         ) : null}
 

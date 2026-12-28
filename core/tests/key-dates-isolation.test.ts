@@ -659,8 +659,11 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
     });
     expect(exceptions.some((e) => e.keyDateId === orphanKd.id)).toBe(false);
 
+    const adminViewer = store.people.find(
+      (p) => p.isEmployee && p.roles?.includes('admin'),
+    )!;
     const adminExceptions = computeKeyDateExceptions({
-      viewer: staffPartner,
+      viewer: adminViewer,
       todayIso: '2026-11-01',
       config: { enabled: true },
       keyDates: allKeyDates,
@@ -669,7 +672,7 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
       teams: store.teams,
       barrierContext: createViewerBarrierContextInternal({
         tenantId: staffCtx.tenantId,
-        viewerId: staffPartner.id,
+        viewerId: adminViewer.id,
         coveredTargetKeys: coveredKdKeys,
       }),
     });

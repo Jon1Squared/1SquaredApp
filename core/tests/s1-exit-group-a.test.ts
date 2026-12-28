@@ -114,13 +114,13 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
     await runner.applyUp(ctxBravo);
 
     const cfgAlpha = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',
     );
     const cfgBravo = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',
@@ -512,13 +512,13 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
     await runner.applyUp(ctxBravo);
 
     const cfgAlpha = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',
     );
     const cfgBravo = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',
@@ -952,13 +952,13 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
     await runner.applyUp(ctxBravo);
 
     const cfgAlpha = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',
     );
     const cfgBravo = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',
@@ -1224,13 +1224,13 @@ describe('Stage 1 exit review — Group A (two-tenant PG16)', () => {
     await runner.applyUp(ctxBravo);
 
     const cfgAlpha = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantAlpha, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',
     );
     const cfgBravo = loadAndValidateTenantConfig(
-      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant' },
+      { ...notALawFirmConfig, tenantId: tenantBravo, hostingMode: 'multi_tenant', authentication: { requireMfaForSignIn: false } },
       { environment: 'test' },
       'test',
       'multi_tenant',

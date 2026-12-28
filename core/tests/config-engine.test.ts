@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import tenantConfigJsonSchema from '../schemas/tenant-config.schema.json';
 import {
+  isSignInMfaRequiredForConfig,
   loadAndValidateTenantConfig,
   RESERVED_TENANT_CONFIG_SETTINGS,
   TenantConfigurationSchema,
@@ -353,5 +354,107 @@ describe('S0-18: Tenant Configuration Engine — integrations.pmsSync Deep-Merge
       standard: 36,
       high: 12,
     });
+  });
+
+  it('R1014 (ADR 0045): defaults authentication.requireMfaForSignIn to true, allows false in dev/test/demo, and rejects false in live or when environment is omitted', () => {
+    const omittedAuth = loadAndValidateTenantConfig(SAMPLE_BASE_CONFIG, {
+      environment: 'dev',
+    });
+    expect(omittedAuth.authentication?.requireMfaForSignIn).toBe(true);
+    expect(isSignInMfaRequiredForConfig(omittedAuth)).toBe(true);
+
+    for (const env of ['dev', 'test', 'demo'] as const) {
+      const cfgFalse = loadAndValidateTenantConfig(SAMPLE_BASE_CONFIG, {
+        environment: env,
+        authentication: { requireMfaForSignIn: false },
+      });
+      expect(cfgFalse.authentication?.requireMfaForSignIn).toBe(false);
+      expect(isSignInMfaRequiredForConfig(cfgFalse)).toBe(false);
+    }
+
+    const liveTrue = loadAndValidateTenantConfig(SAMPLE_BASE_CONFIG, {
+      environment: 'live',
+      integrations: {
+        pmsConnectionSecretVaultRef: 'kv://kv-tenant-alpha-live/pms-db-conn',
+        companiesHouseApiKeyVaultRef: 'kv://kv-tenant-alpha-live/companies-house-api-key',
+      },
+      authentication: { requireMfaForSignIn: true },
+    });
+    expect(liveTrue.authentication?.requireMfaForSignIn).toBe(true);
+    expect(isSignInMfaRequiredForConfig(liveTrue)).toBe(true);
+
+    // Rejected in live (safeParse and loadAndValidateTenantConfig)
+    const liveFalseParsed = TenantConfigurationSchema.safeParse({
+      ...SAMPLE_BASE_CONFIG,
+      environment: 'live',
+      integrations: {
+        ...((SAMPLE_BASE_CONFIG.integrations as Record<string, unknown>) ?? {}),
+        pmsConnectionSecretVaultRef: 'kv://kv-tenant-alpha-live/pms-db-conn',
+        companiesHouseApiKeyVaultRef: 'kv://kv-tenant-alpha-live/companies-house-api-key',
+      },
+      authentication: { requireMfaForSignIn: false },
+    });
+    expect(liveFalseParsed.success).toBe(false);
+    if (!liveFalseParsed.success) {
+      expect(
+        liveFalseParsed.error.issues.some(
+          (issue) =>
+            issue.path.join('.') === 'authentication.requireMfaForSignIn' &&
+            /live/i.test(issue.message),
+        ),
+      ).toBe(true);
+    }
+
+    expect(() =>
+      loadAndValidateTenantConfig(SAMPLE_BASE_CONFIG, {
+        environment: 'live',
+        integrations: {
+          pmsConnectionSecretVaultRef: 'kv://kv-tenant-alpha-live/pms-db-conn',
+          companiesHouseApiKeyVaultRef: 'kv://kv-tenant-alpha-live/companies-house-api-key',
+        },
+        authentication: { requireMfaForSignIn: false },
+      }),
+    ).toThrow(/authentication\.requireMfaForSignIn.*live/i);
+
+    // Rejected when environment is omitted (safeParse and loadAndValidateTenantConfig)
+    const { environment: _envOmitted, ...baseWithoutEnv } = SAMPLE_BASE_CONFIG;
+    void _envOmitted;
+    const omittedEnvFalseParsed = TenantConfigurationSchema.safeParse({
+      ...baseWithoutEnv,
+      authentication: { requireMfaForSignIn: false },
+    });
+    expect(omittedEnvFalseParsed.success).toBe(false);
+    if (!omittedEnvFalseParsed.success) {
+      expect(
+        omittedEnvFalseParsed.error.issues.some(
+          (issue) =>
+            issue.path.join('.') === 'authentication.requireMfaForSignIn' &&
+            /omitted/i.test(issue.message),
+        ),
+      ).toBe(true);
+    }
+
+    expect(() =>
+      loadAndValidateTenantConfig(baseWithoutEnv, {
+        authentication: { requireMfaForSignIn: false },
+      }),
+    ).toThrow(/authentication\.requireMfaForSignIn.*omitted/i);
+
+    expect(isSignInMfaRequiredForConfig({ environment: undefined, authentication: { requireMfaForSignIn: false } })).toBe(true);
+
+    // Overlay overrides base cleanly
+    const overridden = loadAndValidateTenantConfig(
+      { ...SAMPLE_BASE_CONFIG, authentication: { requireMfaForSignIn: true } },
+      { environment: 'test', authentication: { requireMfaForSignIn: false } },
+    );
+    expect(overridden.authentication?.requireMfaForSignIn).toBe(false);
+
+    // JSON schema exposes authentication.requireMfaForSignIn default true and root allOf constraint
+    const rootSchema = tenantConfigJsonSchema as unknown as {
+      properties: { authentication: { properties: { requireMfaForSignIn: { default: boolean } } } };
+      allOf?: unknown[];
+    };
+    expect(rootSchema.properties.authentication.properties.requireMfaForSignIn.default).toBe(true);
+    expect(Array.isArray(rootSchema.allOf) && rootSchema.allOf.length > 0).toBe(true);
   });
 });

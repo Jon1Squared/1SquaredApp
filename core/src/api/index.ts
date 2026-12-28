@@ -883,6 +883,10 @@ export interface DocumentGenerationConfig {
   }>;
 }
 
+export interface TenantAuthenticationConfiguration {
+  readonly requireMfaForSignIn: boolean;
+}
+
 export interface TenantConfiguration {
   schemaVersion: string;
   tenantId: string;
@@ -890,6 +894,7 @@ export interface TenantConfiguration {
   hostingMode: HostingMode;
   environment: PlatformEnvironment;
   timeZone: string;
+  authentication?: TenantAuthenticationConfiguration;
   branding: {
     primaryDomain: string;
     accentColorHex: string;

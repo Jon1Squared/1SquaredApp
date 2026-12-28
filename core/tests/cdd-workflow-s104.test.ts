@@ -991,8 +991,8 @@ describe('S1-04 (ADR 0039): Client Due Diligence (CDD) workflow, evidence securi
     const ctxBravo3 = makeVerifiedTenantCtx('tenant-bravo', 'P-000004', ['admin', 'legal_secretary', 'fee_earner']);
     await runner3.applyUp(ctxAlpha3, CORE_TENANT_MIGRATIONS);
     await runner3.applyUp(ctxBravo3, CORE_TENANT_MIGRATIONS);
-    const alphaRaw3 = { ...(notALawFirmBaseConfig as unknown as Record<string, unknown>), tenantId: 'tenant-alpha' };
-    const bravoRaw3 = { ...(notALawFirmBaseConfig as unknown as Record<string, unknown>), tenantId: 'tenant-bravo' };
+    const alphaRaw3 = { ...(notALawFirmBaseConfig as unknown as Record<string, unknown>), tenantId: 'tenant-alpha', authentication: { requireMfaForSignIn: false } };
+    const bravoRaw3 = { ...(notALawFirmBaseConfig as unknown as Record<string, unknown>), tenantId: 'tenant-bravo', authentication: { requireMfaForSignIn: false } };
     const alphaCfg3 = loadAndValidateTenantConfig(alphaRaw3, { tenantId: 'tenant-alpha', environment: 'test' }, 'test', 'multi_tenant');
     const bravoCfg3 = loadAndValidateTenantConfig(bravoRaw3, { tenantId: 'tenant-bravo', environment: 'test' }, 'test', 'multi_tenant');
     await importFirmStoreModulesToPostgres({ ctx: ctxAlpha3, tenantConfig: alphaCfg3, clearFirst: true, store: createSeedStore(new Date()) });
@@ -1498,7 +1498,9 @@ describe('S1-04 (ADR 0039): Client Due Diligence (CDD) workflow, evidence securi
       ...(notALawFirmBaseConfig as unknown as Record<string, unknown>),
       tenantId: 'tenant-alpha',
     };
-    setActiveTenantConfigForTesting(alphaRaw, {});
+    setActiveTenantConfigForTesting(alphaRaw, {
+      authentication: { requireMfaForSignIn: false },
+    });
     try {
       const mergeRes = await runAsActionActor(
         'P-000003',

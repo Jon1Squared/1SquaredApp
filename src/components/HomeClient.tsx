@@ -176,6 +176,18 @@ const EMPTY_DEPARTMENT_FINANCIALS: {
   },
 };
 
+function isUserBlockedFromHroApproval(
+  linkedMatter: Matter | undefined,
+  userId: string | undefined,
+): boolean {
+  return Boolean(
+    linkedMatter &&
+      userId &&
+      (userId === linkedMatter.leadFeeEarnerId ||
+        userId === linkedMatter.responsiblePartnerId),
+  );
+}
+
 export function HomeClient({
   currentUser,
   effectiveWorkPerson,
@@ -3655,6 +3667,10 @@ export function HomeClient({
                     const linkedMatter = rec.matterId ? matterById.get(rec.matterId) : undefined;
                     const isStage1 = rec.status === 'pending_partner';
                     const transitionKey = isStage1 ? 'partner_approve' : 'compliance_approve';
+                    const isBlockedLeadOrResponsible = isUserBlockedFromHroApproval(
+                      linkedMatter,
+                      currentUser.id,
+                    );
                     return (
                       <li
                         key={rec.id}
@@ -3695,46 +3711,58 @@ export function HomeClient({
                           >
                             Reject
                           </button>
-                          <button
-                            type="button"
-                            className="btn btn--primary btn--sm"
-                            data-testid={`home-hro-approve-${rec.id}`}
-                            disabled={submittingHroId === rec.id || !canApproveReg}
-                            onClick={async () => {
-                              setSubmittingHroId(rec.id);
-                              try {
-                                const res = await transitionRegisterRecordAction({
-                                  recordId: rec.id,
-                                  transitionKey,
-                                  expectedRowVersion: rec.rowVersion,
-                                });
-                                if (isActionDenied(res) || !res.ok) {
+                          {canApproveReg && isBlockedLeadOrResponsible ? (
+                            <span
+                              className="muted"
+                              data-testid={`home-hro-blocked-${rec.id}`}
+                              style={{ fontSize: 12.5 }}
+                            >
+                              {isStage1
+                                ? "You're the lead fee earner or responsible partner on this matter, so a different Partner must approve it."
+                                : "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it."}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn--primary btn--sm"
+                              data-testid={`home-hro-approve-${rec.id}`}
+                              disabled={submittingHroId === rec.id || !canApproveReg}
+                              onClick={async () => {
+                                setSubmittingHroId(rec.id);
+                                try {
+                                  const res = await transitionRegisterRecordAction({
+                                    recordId: rec.id,
+                                    transitionKey,
+                                    expectedRowVersion: rec.rowVersion,
+                                  });
+                                  if (isActionDenied(res) || !res.ok) {
+                                    showToast(
+                                      formatOpeningGateActionError(
+                                        res,
+                                        'Could not approve High-risk opening.',
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  const HRO_STATUS_LABELS: Record<string, string> = {
+                                    pending_partner: 'Pending Partner approval',
+                                    pending_compliance: 'Pending Risk & Compliance approval',
+                                    approved: 'Approved',
+                                    rejected: 'Rejected',
+                                    withdrawn: 'Withdrawn',
+                                  };
                                   showToast(
-                                    formatOpeningGateActionError(
-                                      res,
-                                      'Could not approve High-risk opening.',
-                                    ),
+                                    `${rec.reference} updated (${HRO_STATUS_LABELS[res.record.status] ?? 'Updated'})`,
                                   );
-                                  return;
+                                  router.refresh();
+                                } finally {
+                                  setSubmittingHroId(null);
                                 }
-                                const HRO_STATUS_LABELS: Record<string, string> = {
-                                  pending_partner: 'Pending Partner approval',
-                                  pending_compliance: 'Pending Risk & Compliance approval',
-                                  approved: 'Approved',
-                                  rejected: 'Rejected',
-                                  withdrawn: 'Withdrawn',
-                                };
-                                showToast(
-                                  `${rec.reference} updated (${HRO_STATUS_LABELS[res.record.status] ?? 'Updated'})`,
-                                );
-                                router.refresh();
-                              } finally {
-                                setSubmittingHroId(null);
-                              }
-                            }}
-                          >
-                            {isStage1 ? 'Approve (Partner)' : 'Approve (Risk & Compliance)'}
-                          </button>
+                              }}
+                            >
+                              {isStage1 ? 'Approve (Partner)' : 'Approve (Risk & Compliance)'}
+                            </button>
+                          )}
                         </div>
                       </li>
                     );
@@ -4838,8 +4866,16 @@ export function HomeClient({
                   {hroRecords.map((rec) => {
                     const linkedMatter = rec.matterId ? matterById.get(rec.matterId) : undefined;
                     const isStage2 = rec.status === 'pending_compliance';
+                    const isBlockedLeadOrResponsible = isUserBlockedFromHroApproval(
+                      linkedMatter,
+                      currentUser.id,
+                    );
                     return (
-                      <li key={`hro-${rec.id}`} className="worklist-row">
+                      <li
+                        key={`hro-${rec.id}`}
+                        className="worklist-row"
+                        data-testid={`risk-hro-row-${rec.id}`}
+                      >
                         <div className="worklist-main">
                           <div className="worklist-title">
                             <StatusPill
@@ -4864,36 +4900,47 @@ export function HomeClient({
                         </div>
                         <div className="worklist-right">
                           {isStage2 && canApproveReg && (isRiskRole || userRoles.length === 0) ? (
-                            <button
-                              type="button"
-                              className="btn btn--primary btn--sm"
-                              data-testid={`risk-hro-approve-${rec.id}`}
-                              disabled={submittingHroId === rec.id}
-                              onClick={async () => {
-                                setSubmittingHroId(rec.id);
-                                try {
-                                  const res = await transitionRegisterRecordAction({
-                                    recordId: rec.id,
-                                    transitionKey: 'compliance_approve',
-                                    expectedRowVersion: rec.rowVersion,
-                                  });
-                                  if (isActionDenied(res) || !res.ok) {
-                                    showToast(
-                                      res.message ||
-                                        ('error' in res ? res.error : undefined) ||
-                                        'Could not approve High-risk opening.',
-                                    );
-                                    return;
+                            isBlockedLeadOrResponsible ? (
+                              <span
+                                className="muted"
+                                data-testid={`risk-hro-blocked-${rec.id}`}
+                                style={{ fontSize: 12.5 }}
+                              >
+                                You&apos;re the lead fee earner or responsible partner on this matter,
+                                so a different Risk &amp; Compliance officer must approve it.
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn--primary btn--sm"
+                                data-testid={`risk-hro-approve-${rec.id}`}
+                                disabled={submittingHroId === rec.id}
+                                onClick={async () => {
+                                  setSubmittingHroId(rec.id);
+                                  try {
+                                    const res = await transitionRegisterRecordAction({
+                                      recordId: rec.id,
+                                      transitionKey: 'compliance_approve',
+                                      expectedRowVersion: rec.rowVersion,
+                                    });
+                                    if (isActionDenied(res) || !res.ok) {
+                                      showToast(
+                                        res.message ||
+                                          ('error' in res ? res.error : undefined) ||
+                                          'Could not approve High-risk opening.',
+                                      );
+                                      return;
+                                    }
+                                    showToast(`${rec.reference} approved by Risk & Compliance.`);
+                                    router.refresh();
+                                  } finally {
+                                    setSubmittingHroId(null);
                                   }
-                                  showToast(`${rec.reference} approved by Risk & Compliance.`);
-                                  router.refresh();
-                                } finally {
-                                  setSubmittingHroId(null);
-                                }
-                              }}
-                            >
-                              Approve (Risk &amp; Compliance)
-                            </button>
+                                }}
+                              >
+                                Approve (Risk &amp; Compliance)
+                              </button>
+                            )
                           ) : null}
                           <Link
                             href={

@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
+  isSignInMfaRequiredForConfig,
   loadAndValidateTenantConfig,
   quotePgIdentifier,
   resolvePostgresMigrateUser,
@@ -62,6 +64,9 @@ import { getDocumentGenerationSnapshotForUser } from '@/server/documentGeneratio
 import { runWithActiveActorSession } from '@/domain/rbac';
 import {
   createSignedEntraSessionCookie,
+  getEntraSession,
+  isSignInMfaRequired,
+  setTestEntraSessionOverride,
   verifySignedEntraSessionCookie,
 } from '@/server/entraAuth';
 import {
@@ -399,17 +404,44 @@ describe('S0-11b: Demo tenant configuration, clean store fallback, and seed:demo
         logger: () => {},
       });
 
+      const partyRepo = getPartyRepository();
+      const seededP4 = (await partyRepo.getPersonById(demoCtx, 'P-000004'))!;
+      const seededP51 = (await partyRepo.getPersonById(demoCtx, 'P-000051'))!;
+      const expectedDemoAdminRoles = [
+        'admin',
+        'fee_earner',
+        'partner',
+        'legal_secretary',
+        'enquiries_coordinator',
+        'finance',
+      ];
+      expect(seededP4.roles).toEqual(expectedDemoAdminRoles);
+      expect(seededP51.roles).toEqual(expectedDemoAdminRoles);
+
+      // Simulate legacy DB rows still carrying risk_compliance & managing_partner before reset/re-seed
+      await partyRepo.putPerson(demoCtx, {
+        ...seededP4,
+        roles: [...expectedDemoAdminRoles, 'risk_compliance', 'managing_partner'],
+      });
+      await partyRepo.putPerson(demoCtx, {
+        ...seededP51,
+        roles: [...expectedDemoAdminRoles, 'risk_compliance', 'managing_partner'],
+      });
+
       vi.stubEnv('PLATFORM_ENVIRONMENT', 'demo');
       setActiveTenantConfigForTesting(null);
 
       await resetAllDemoData('P-000004', demoCtx);
 
-      const peopleAfterReset = await getPartyRepository().listAllPeople(demoCtx);
+      const peopleAfterReset = await partyRepo.listAllPeople(demoCtx);
       const p1 = peopleAfterReset.find((p) => p.id === 'P-000001');
       const p4 = peopleAfterReset.find((p) => p.id === 'P-000004');
+      const p51 = peopleAfterReset.find((p) => p.id === 'P-000051');
       const p2 = peopleAfterReset.find((p) => p.id === 'P-000002');
       expect(p1?.entraObjectId).toBe('22222222-3333-4444-8555-666666666601');
       expect(p4?.entraObjectId).toBe('22222222-3333-4444-8555-666666666604');
+      expect(p4?.roles).toEqual(expectedDemoAdminRoles);
+      expect(p51?.roles).toEqual(expectedDemoAdminRoles);
       expect(p2?.entraObjectId).toBeUndefined();
     } finally {
       vi.unstubAllEnvs();
@@ -1406,4 +1438,60 @@ describe('S0-11b: Demo tenant configuration, clean store fallback, and seed:demo
       setActiveTenantConfigForTesting(null);
     }
   }, 30_000);
+
+  it('R1014 (ADR 0045): real demo configuration requires MFA on every sign-in and refuses non-MFA sessions', async () => {
+    const configDir = path.join(process.cwd(), 'client-not-a-law-firm', 'config');
+    const baseRaw = JSON.parse(
+      fs.readFileSync(path.join(configDir, 'base.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const demoOverlay = JSON.parse(
+      fs.readFileSync(path.join(configDir, 'environments', 'demo.json'), 'utf8'),
+    ) as Record<string, unknown>;
+
+    const validated = loadAndValidateTenantConfig(
+      baseRaw,
+      demoOverlay,
+      'demo',
+      'multi_tenant',
+    );
+    expect(validated.authentication?.requireMfaForSignIn).toBe(true);
+    expect(isSignInMfaRequiredForConfig(validated)).toBe(true);
+
+    setActiveTenantConfigForTesting(null);
+    vi.stubEnv('PLATFORM_ENVIRONMENT', 'demo');
+    vi.stubEnv('AUTH_SECRET', crypto.randomBytes(32).toString('hex'));
+    try {
+      expect(isSignInMfaRequired()).toBe(true);
+      setTestEntraSessionOverride({
+        personId: 'P-000002',
+        tenantId: 'not-a-law-firm',
+        oid: '00000000-0000-4000-8000-000000000002',
+        tid: '00000000-0000-4000-8000-000000000099',
+        sub: 'P-000002',
+        email: 'dafydd.evans@notalawfirm.example',
+        displayName: 'Dafydd Evans',
+        entraRoles: [],
+        mappedRoles: ['fee_earner'],
+        entraGroups: [],
+        mfaVerified: false,
+        amr: ['pwd'],
+        authenticatedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      });
+      expect(await getEntraSession()).toBeNull();
+    } finally {
+      setTestEntraSessionOverride(undefined);
+      vi.unstubAllEnvs();
+      setActiveTenantConfigForTesting(null);
+    }
+
+    vi.stubEnv('PLATFORM_ENVIRONMENT', 'demo');
+    vi.stubEnv('NODE_ENV', 'production');
+    try {
+      expect(isSignInMfaRequired()).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      setActiveTenantConfigForTesting(null);
+    }
+  });
 });

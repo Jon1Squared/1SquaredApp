@@ -369,8 +369,6 @@ export function buildDemoData(
       'legal_secretary',
       'enquiries_coordinator',
       'finance',
-      'risk_compliance',
-      'managing_partner',
     ],
   });
   employee(5, 'Ms', 'Siân', 'Llewellyn', 'Partner', 'Private Client', 'Partner, Private Client', 'Bristol', {
@@ -2351,8 +2349,6 @@ export function buildDemoData(
       'legal_secretary',
       'enquiries_coordinator',
       'finance',
-      'risk_compliance',
-      'managing_partner',
     ],
     demo: true,
     showsWorkOfId: null,

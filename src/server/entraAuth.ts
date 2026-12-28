@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { cookies } from 'next/headers';
+import { isSignInMfaRequiredForConfig } from '@platform/core';
+import type { TenantConfiguration } from '@platform/core-api';
 import { sanitizeReturnToPath } from '@/domain/authReturnTo';
 import {
   isEntraMfaVerified,
@@ -518,17 +520,39 @@ export function verifySignedEntraSessionCookie(
   return markAsVerifiedEntraSession(session);
 }
 
+export function isSignInMfaRequired(
+  config?: Pick<TenantConfiguration, 'environment' | 'authentication'> | null,
+): boolean {
+  const activeTenantConfig = config ?? getActiveTenantConfiguration();
+  const requireMfaForSignIn =
+    activeTenantConfig.authentication?.requireMfaForSignIn;
+  return isSignInMfaRequiredForConfig({
+    environment: activeTenantConfig.environment,
+    authentication:
+      requireMfaForSignIn === undefined
+        ? undefined
+        : { requireMfaForSignIn },
+  });
+}
+
 export async function getEntraSession(): Promise<VerifiedEntraSessionPayload | null> {
+  let session: VerifiedEntraSessionPayload | null = null;
   if (process.env.NODE_ENV === 'test' && testEntraSessionOverride !== undefined) {
-    return testEntraSessionOverride;
+    session = testEntraSessionOverride;
+  } else {
+    try {
+      const jar = await cookies();
+      const raw = jar.get(ENTRA_SESSION_COOKIE)?.value;
+      session = verifySignedEntraSessionCookie(raw);
+    } catch {
+      return null;
+    }
   }
-  try {
-    const jar = await cookies();
-    const raw = jar.get(ENTRA_SESSION_COOKIE)?.value;
-    return verifySignedEntraSessionCookie(raw);
-  } catch {
+  if (!session) return null;
+  if (isSignInMfaRequired() && session.mfaVerified !== true) {
     return null;
   }
+  return session;
 }
 
 export function buildEntraSessionPayload(params: {
