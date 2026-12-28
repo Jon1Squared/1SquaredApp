@@ -1,7 +1,7 @@
 # ADR 0045: Require Multi-Factor Authentication (MFA) on Every Sign-In (`R1014`)
 
 - **Date:** 2026-12-28
-- **Status:** Proposed (pending owner approval at review)
+- **Status:** Accepted (owner approved, 28 December 2026)
 - **Roadmap:** Stage 1 exit fixes, round 4 (`R1014`)
 - **Builds on:** [ADR 0011](./0011-configuration-driven-role-mapping-and-grants.md) (`rbac.identityMapping`), [ADR 0025](./0025-central-action-and-route-guards.md) (`guardedAction` / `guardedRoute`), [ADR 0026](./0026-separate-demo-tenant.md) (demo tenant configuration)
 
@@ -47,11 +47,16 @@ Temporary environment overrides set `"authentication": { "requireMfaForSignIn": 
 
 ## 4. Lockout Risk & Mandatory Rollout Order
 
-If `authentication.requireMfaForSignIn` is enabled before Microsoft Entra ID challenges users for MFA, users whose accounts do not yet have MFA registered (or are not covered by Conditional Access / Security Defaults) will be unable to sign in to 1Squared.
+If `authentication.requireMfaForSignIn` is enabled before Microsoft Entra ID challenges users for MFA, users whose accounts do not yet have MFA registered (or are not covered by compulsory MFA enforcement) will be unable to sign in to 1Squared.
+
+**Ways to enforce MFA in Microsoft Entra ID:**
+- **Conditional Access:** requires **Microsoft Entra ID P1** or higher. This is the usual route for a client firm licensed for it.
+- **Per-user MFA (`Enabled`, then `Enforced`):** the owner's chosen method for the demo directory, which is on **Microsoft Entra ID Free**. It is configured account by account, so any new account added later must be enabled and enforced by hand. The owner tested per-user MFA with Bethan Rees's account (`P-000003`) on 28 December 2026 and was prompted for MFA at both sign-ins.
+- **Security defaults:** not sufficient on their own, because they do not prompt every user at every sign-in. They remain turned on in the demo directory.
 
 **Mandatory rollout sequence for every environment (including demo):**
-1. Enable compulsory MFA enforcement in Microsoft Entra ID first (Conditional Access policy or Security Defaults covering all users of the 1Squared App Registration). Ensure optional claim `amr` is emitted on ID tokens.
-2. Verify sign-in with **at least two user accounts** (e.g. an administrator and a standard fee earner) in a private browser window, confirming both are prompted for MFA and receive an MFA-verified session.
+1. Enable compulsory MFA enforcement in Microsoft Entra ID first (Conditional Access on Entra ID P1+, or per-user MFA set to **Enabled** then **Enforced** on Entra ID Free; security defaults alone are not enough). Ensure optional claim `amr` is emitted on ID tokens.
+2. Verify sign-in in a new private browser window, confirming users are prompted for MFA and receive an MFA-verified session. For the **demo environment**, check **all 8 mapped accounts** (`P-000001`, `P-000002`, `P-000003`, `P-000004`, `P-000009`, `P-000010`, `P-000038`, `P-000042`): confirm each shows **Enforced** in Microsoft Entra ID and is prompted for MFA in a new private browser window. An account that is missed cannot use the demo once the setting is on.
 3. Confirm an emergency break-glass account procedure exists in Microsoft Entra ID (outside 1Squared) in case MFA policy changes lock administrators out.
 4. Remove `"requireMfaForSignIn": false` (or explicitly set `"requireMfaForSignIn": true`) in the environment's deployed configuration file and redeploy.
 5. Verify that a session lacking `mfaVerified` is refused immediately and redirects to `/login?authErrorCode=mfa_required`.
@@ -60,7 +65,7 @@ If `authentication.requireMfaForSignIn` is enabled before Microsoft Entra ID cha
 
 Microsoft Entra ID documents the standard OpenID Connect `claims` request parameter (for requesting an Authentication Context Class Reference, `acrs`, tied to a Conditional Access policy) on the `/authorize` endpoint — see Microsoft Learn: [Configure Authentication Context with Conditional Access](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-conditional-access-cloud-apps#authentication-context) and [OpenID Connect on the Microsoft identity platform (`claims` parameter)](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc#send-the-sign-in-request).
 
-This ADR intentionally **does not** add a `claims` or `prompt` query parameter in code: enforcing MFA via Microsoft Entra ID Conditional Access (or Security Defaults) requires no custom authorize parameter and works consistently across all identity plans. If a firm later requests step-up prompting for a specific Conditional Access authentication context, that should be evaluated as a separate opt-in configuration option.
+This ADR intentionally **does not** add a `claims` or `prompt` query parameter in code: enforcing MFA in Microsoft Entra ID (via Conditional Access on Entra ID P1+ plans, or per-user MFA on Entra ID Free) requires no custom `/authorize` parameter. Note that Conditional Access itself requires Microsoft Entra ID P1 or higher. If a firm later requests step-up prompting for a specific Conditional Access authentication context, that should be evaluated as a separate opt-in configuration option.
 
 ## 6. Consequences
 
