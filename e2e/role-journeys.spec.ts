@@ -1362,6 +1362,7 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
     const ctx = e2eS105TenantContext();
     const matterRepo = new TenantMatterRepository();
     let matterId = '';
+    let matterNumber = '';
 
     const feContext = await browser.newContext({
       storageState: storageStatePathFor('fee_earner'),
@@ -1389,9 +1390,10 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
       expect(storedAfterSubmit?.responsiblePartnerId).toBe('P-000038');
       expect(storedAfterSubmit?.matterStatusId).toBe('matter_status.prospective_enquiry');
       expect(storedAfterSubmit?.matterNumber).toMatch(/^[A-Z0-9_-]+-\d{4}$/);
+      matterNumber = storedAfterSubmit!.matterNumber;
       await fePage.getByRole('tab', { name: /^Record/ }).click();
       await expect(fePage.locator('.main-area')).toContainText(
-        storedAfterSubmit!.matterNumber,
+        matterNumber,
         { timeout: 10_000 },
       );
       expect(feErrors).toEqual([]);
@@ -1400,7 +1402,7 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
     }
 
     // R764 / R1012: Responsible partner (Gethin Lloyd, P-000038) must NOT see Stage 1 Partner approve,
-    // and sees the explanation line in place of the button.
+    // and sees the explanation line in place of the button on both the matter page and Home.
     const mpContext = await browser.newContext({
       storageState: storageStatePathFor('managing_partner'),
     });
@@ -1415,6 +1417,15 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
       await expect(
         mpPage.getByTestId('hro-partner-approve-blocked-reason'),
       ).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Partner must approve it.",
+      );
+      await mpPage.goto('/');
+      const hroHomeRow = mpPage
+        .locator('[data-testid^="home-hro-row-"]')
+        .filter({ hasText: matterNumber });
+      await expect(hroHomeRow).toHaveCount(1, { timeout: 15_000 });
+      await expect(hroHomeRow.locator('[data-testid^="home-hro-approve-"]')).toHaveCount(0);
+      await expect(hroHomeRow.locator('[data-testid^="home-hro-blocked-"]')).toContainText(
         "You're the lead fee earner or responsible partner on this matter, so a different Partner must approve it.",
       );
       expect(mpErrors).toEqual([]);
@@ -1511,6 +1522,94 @@ test.describe.serial('S1-05: High-risk opening sign-off, opening gate & override
       expect(riskErrors).toEqual([]);
     } finally {
       await riskContext.close();
+      await getGlobalTenantPostgresPoolManager().closeAllPools();
+    }
+  });
+
+  test('1b. Risk & Compliance responsible partner sees Stage 2 blocked message on matter page and Partner Home view (R1012)', async ({
+    browser,
+  }) => {
+    const ctx = e2eS105TenantContext();
+    const matterRepo = new TenantMatterRepository();
+    let stage2MatterId = '';
+    let stage2MatterNumber = '';
+
+    const feCreateContext = await browser.newContext({
+      storageState: storageStatePathFor('fee_earner'),
+    });
+    const feCreatePage = await feCreateContext.newPage();
+    const feCreateErrors = attachPageErrorCollector(feCreatePage);
+    try {
+      stage2MatterId = await submitNewMatterAsFeeEarner(feCreatePage, {
+        clientId: 'O-000001',
+        instructingSearch: 'Alun Davies',
+        instructingPersonId: 'P-000017',
+        title: `S1-05 R1012 Stage 2 Self-Approval Blocked ${Date.now()}`,
+        practiceAreaId: 'work_type.regulatory_and_compliance',
+        workTypeSubcategoryId:
+          'work_type.regulatory_and_compliance_regulatory_investigations',
+        responsiblePartnerId: 'P-000003',
+        highRisk: true,
+      });
+      const storedStage2 = await matterRepo.getMatterById<Matter>(ctx, stage2MatterId, {
+        includeRestricted: true,
+      });
+      expect(storedStage2?.responsiblePartnerId).toBe('P-000003');
+      stage2MatterNumber = storedStage2!.matterNumber;
+      expect(feCreateErrors).toEqual([]);
+    } finally {
+      await feCreateContext.close();
+    }
+
+    const partnerContext = await browser.newContext({
+      storageState: storageStatePathFor('partner'),
+    });
+    const partnerPage = await partnerContext.newPage();
+    const partnerErrors = attachPageErrorCollector(partnerPage);
+    try {
+      await partnerPage.goto(`/matters/${stage2MatterId}`);
+      const partnerApproveBtn = partnerPage.getByTestId('hro-partner-approve-btn');
+      await expect(partnerApproveBtn).toBeVisible({ timeout: 15_000 });
+      await partnerApproveBtn.click();
+      await expect(partnerPage.getByTestId('matter-opening-gate-panel')).toContainText(
+        'Pending Risk & Compliance approval',
+        { timeout: 15_000 },
+      );
+      expect(partnerErrors).toEqual([]);
+    } finally {
+      await partnerContext.close();
+    }
+
+    const rcCheckContext = await browser.newContext({
+      storageState: storageStatePathFor('risk_compliance'),
+    });
+    const rcCheckPage = await rcCheckContext.newPage();
+    const rcCheckErrors = attachPageErrorCollector(rcCheckPage);
+    try {
+      await rcCheckPage.goto(`/matters/${stage2MatterId}`);
+      const gatePanel = rcCheckPage.getByTestId('matter-opening-gate-panel');
+      await expect(gatePanel).toBeVisible({ timeout: 15_000 });
+      await expect(gatePanel).toContainText('Pending Risk & Compliance approval');
+      await expect(rcCheckPage.getByTestId('hro-compliance-approve-btn')).toHaveCount(0);
+      await expect(
+        rcCheckPage.getByTestId('hro-compliance-approve-blocked-reason'),
+      ).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it.",
+      );
+
+      // Bethan holds `partner` + `risk_compliance`, so her Partner Home view renders `sign_offs_and_approvals`
+      await rcCheckPage.goto('/?view=partner');
+      const stage2HomeRow = rcCheckPage
+        .locator('[data-testid^="home-hro-row-"]')
+        .filter({ hasText: stage2MatterNumber });
+      await expect(stage2HomeRow).toHaveCount(1, { timeout: 15_000 });
+      await expect(stage2HomeRow.locator('[data-testid^="home-hro-approve-"]')).toHaveCount(0);
+      await expect(stage2HomeRow.locator('[data-testid^="home-hro-blocked-"]')).toContainText(
+        "You're the lead fee earner or responsible partner on this matter, so a different Risk & Compliance officer must approve it.",
+      );
+      expect(rcCheckErrors).toEqual([]);
+    } finally {
+      await rcCheckContext.close();
       await getGlobalTenantPostgresPoolManager().closeAllPools();
     }
   });
@@ -2004,6 +2103,30 @@ test.describe.serial('S1-07: Quote POA, Price Transparency, PDF download, email 
       await expect(fePage.getByTestId('quote-chase-summary')).toHaveCount(0, {
         timeout: 10_000,
       });
+
+      // Earlier draft-then-mark-offline flow on the quote detail page also records Sent with no chase summary (R1017)
+      await fePage.goto('/quotes/new');
+      await expect(fePage.locator('#qte-practice-area')).toHaveValue('');
+      await fePage.locator('#qte-first-name').fill('Sian');
+      await fePage.locator('#qte-surname').fill('Pritchard');
+      await fePage.locator('#qte-prospect-email').fill(`offline.${Date.now()}@example.test`);
+      await fePage
+        .locator('#qte-practice-area')
+        .selectOption('work_type.corporate_and_commercial');
+      await fePage
+        .locator('#qte-scope')
+        .fill('Standalone commercial contract advice (draft to offline).');
+      await fePage.locator('#qte-fee-amount').fill('850');
+      await fePage.getByRole('button', { name: 'Save as draft' }).click();
+      await expect(fePage).toHaveURL(/\/quotes\/(QTE-\d{4}-\d+)$/, { timeout: 20_000 });
+
+      await fePage.getByTestId('quote-mark-offline-open-btn').click();
+      await fePage.getByTestId('quote-mark-offline-note-input').fill('Posted in envelope');
+      await fePage.getByTestId('quote-mark-offline-submit-btn').click();
+      await expect(fePage.getByTestId('quote-chase-summary')).toHaveCount(0, {
+        timeout: 10_000,
+      });
+      await expect(fePage.locator('main')).toContainText('Sent', { timeout: 10_000 });
       expect(feErrors).toEqual([]);
     } finally {
       await feContext.close();
@@ -2659,6 +2782,32 @@ test.describe('S1-09a: Information barriers E2E journey', () => {
   test('R1013: Bethan creates an organisation client barrier with visible label and cascade preview, hiding client matters from Dafydd', async ({
     browser,
   }) => {
+    // Pre-barrier positive control: Dafydd can see BAY001-0001 on /matters and open /matters/M-000014
+    const preFeContext = await browser.newContext({
+      storageState: storageStatePathFor('fee_earner'),
+    });
+    const preFePage = await preFeContext.newPage();
+    const preFeErrors = attachPageErrorCollector(preFePage);
+    try {
+      await preFePage.goto('/matters');
+      await expect(preFePage.locator('body')).toContainText('BAY001-0001', {
+        timeout: 15_000,
+      });
+      const preMatterResp = await preFePage.goto('/matters/M-000014');
+      expect(preMatterResp?.status()).toBe(200);
+      await expect(preFePage.locator('main')).toContainText(
+        'New café lease - Mermaid Quay',
+        { timeout: 15_000 },
+      );
+      await preFePage.getByRole('tab', { name: /^Record/ }).click();
+      await expect(preFePage.locator('main')).toContainText('BAY001-0001', {
+        timeout: 15_000,
+      });
+      expect(preFeErrors).toEqual([]);
+    } finally {
+      await preFeContext.close();
+    }
+
     const uniqueName = `E2E Client Barrier ${Date.now().toString(36)}`;
     const rcActor = findActor('risk_compliance');
     const rcContext = await browser.newContext();
@@ -2668,6 +2817,7 @@ test.describe('S1-09a: Information barriers E2E journey', () => {
     const rcPage = await rcContext.newPage();
     const rcErrors = attachPageErrorCollector(rcPage);
     let createdCardTestId: string | null = null;
+    let primaryError: unknown = null;
 
     try {
       await rcPage.goto('/barriers');
@@ -2736,33 +2886,41 @@ test.describe('S1-09a: Information barriers E2E journey', () => {
       try {
         await fePage.goto('/matters');
         await expect(fePage.locator('body')).not.toContainText('BAY001-0001');
-        await fePage.goto('/matters/M-000014');
+        const matterResp = await fePage.goto('/matters/M-000014');
+        expect(matterResp?.status()).toBe(404);
+        await expect(fePage.locator('body')).toContainText(/404|could not be found|not found/i);
         await expect(fePage.locator('body')).not.toContainText('BAY001-0001');
         expect(feErrors).toEqual([]);
       } finally {
         await feContext.close();
       }
       expect(rcErrors).toEqual([]);
+    } catch (err) {
+      primaryError = err;
+      throw err;
     } finally {
-      if (createdCardTestId) {
-        try {
+      try {
+        if (createdCardTestId) {
           await rcPage.goto('/barriers');
           const card = rcPage.getByTestId(createdCardTestId);
-          if ((await card.count()) > 0) {
-            await card.getByRole('button', { name: 'Lift barrier' }).click();
-            await rcPage
-              .locator('#barrier-lift-reason-input')
-              .fill('Cleanup after R1013 Playwright check');
-            await rcPage
-              .getByRole('button', { name: 'Confirm lift barrier', exact: true })
-              .click();
-            await expect(card).toContainText('Lifted', { timeout: 15_000 });
-          }
-        } catch {
-          // Best-effort cleanup
+          await expect(card).toHaveCount(1, { timeout: 15_000 });
+          await card.getByRole('button', { name: 'Lift barrier' }).click();
+          await rcPage
+            .locator('#barrier-lift-reason-input')
+            .fill('Cleanup after R1013 Playwright check');
+          await rcPage
+            .getByRole('button', { name: 'Confirm lift barrier', exact: true })
+            .click();
+          await expect(card).toContainText('Lifted', { timeout: 15_000 });
         }
+      } catch (cleanupErr) {
+        if (!primaryError) {
+          throw cleanupErr;
+        }
+        console.error('R1013 barrier cleanup failed after primary test error:', cleanupErr);
+      } finally {
+        await rcContext.close();
       }
-      await rcContext.close();
     }
   });
 });
