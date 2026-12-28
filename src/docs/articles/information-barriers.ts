@@ -6,7 +6,7 @@ export const informationBarriersArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'How matter, client (person or organisation), and generated-document information barriers protect confidential work, how client barriers cascade across matters and quotes, who can preview, create, and lift barriers with multi-factor authentication, and what happens to conflict checks, folders, notifications, and leavers.',
-  updated: '2026-12-07',
+  updated: '2026-12-28',
   body: `
 Information barriers (also known as ethical walls) restrict access to confidential matters, clients (people and organisations), and generated documents so that only explicitly approved colleagues in the firm can see the protected records and their related tasks, key dates, documents, financial figures, notifications, and audit history.
 
@@ -34,6 +34,15 @@ Before saving a **Person** or **Organisation** barrier, Risk & Compliance office
 - a suggested **Allow-list** pre-filled with the eligible firm colleagues currently working on those open matters (excluding anyone already blocked on the deny-list).
 
 The preview never reveals restricted titles, client names, or matters hidden from the reviewer by another barrier.
+
+### How to place a barrier on a client
+
+1. Open **Information barriers** from the left menu and select **New barrier**.
+2. Enter a non-confidential barrier name, pick a compliance approver, and record the compliance reason.
+3. Under **Protected targets**, choose **Client (person)** or **Client (organisation)** in the **What do you want to protect?** drop-down.
+4. Search for the client and select them from the results. A summary shows how many linked matters, enquiries and quotes the barrier will cover, and the allow-list is pre-filled with colleagues currently working on those open matters.
+5. Review the allow-list and remove anyone who should not have access. Add anyone who must be blocked across overlapping barriers to the deny-list if needed.
+6. Select **Create information barrier** to save. The barrier immediately covers the client profile along with their matters, enquiries and quotes.
 
 ## 3. Keeping barrier names and reasons non-confidential
 

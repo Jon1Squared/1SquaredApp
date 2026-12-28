@@ -766,6 +766,14 @@ export function BarriersClient({
               </div>
               <p
                 className="muted"
+                data-testid="barrier-protected-targets-guidance"
+                style={{ fontSize: 12.5, marginTop: 0, marginBottom: 6 }}
+              >
+                You can protect a matter, a client (person or organisation) or a generated
+                document. A barrier on a client also covers their matters, enquiries and quotes.
+              </p>
+              <p
+                className="muted"
                 data-testid="barrier-document-scope-note"
                 style={{ fontSize: 12.5, marginTop: 0, marginBottom: 10 }}
               >
@@ -863,28 +871,33 @@ export function BarriersClient({
                 style={{
                   display: 'flex',
                   gap: 8,
-                  alignItems: 'center',
+                  alignItems: 'flex-end',
                   flexWrap: 'wrap',
                   marginBottom: 8,
                 }}
               >
-                <select
-                  aria-label="Target type"
-                  data-testid="barrier-target-type-select"
-                  className="field-select"
-                  style={{ minWidth: 190 }}
-                  value={targetTypeToAdd}
-                  onChange={(e) => {
-                    setTargetTypeToAdd(e.target.value as InformationBarrierTargetType);
-                    setTargetSearchQuery('');
-                  }}
-                >
-                  {TARGET_TYPE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <label className="field-label" htmlFor="barrier-target-type-select">
+                    What do you want to protect?
+                  </label>
+                  <select
+                    id="barrier-target-type-select"
+                    data-testid="barrier-target-type-select"
+                    className="field-select"
+                    style={{ minWidth: 190 }}
+                    value={targetTypeToAdd}
+                    onChange={(e) => {
+                      setTargetTypeToAdd(e.target.value as InformationBarrierTargetType);
+                      setTargetSearchQuery('');
+                    }}
+                  >
+                    {TARGET_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
                   <input
                     type="search"
