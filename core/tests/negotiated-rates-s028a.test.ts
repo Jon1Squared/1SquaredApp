@@ -1242,6 +1242,7 @@ describe('S0-28a: Negotiated Client & Parent-Group Rates + 4-Tier Lookup (ADR 00
       displayName: 'Alpha Legal LLP',
       environment: 'test' as const,
       hostingMode: 'multi_tenant' as const,
+      authentication: { requireMfaForSignIn: false },
     };
     const bravoRaw = {
       ...getActiveTenantRawBaseConfig(),

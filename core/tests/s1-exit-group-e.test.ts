@@ -52,6 +52,7 @@ function buildTenantConfigs(
   const raw: Record<string, unknown> = {
     ...baseObj,
     tenantId,
+    authentication: { requireMfaForSignIn: false },
     integrations: {
       ...baseIntegrations,
       email: {
