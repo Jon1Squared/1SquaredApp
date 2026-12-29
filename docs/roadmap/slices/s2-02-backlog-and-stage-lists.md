@@ -30,13 +30,7 @@
 
 Stages (`listKey: 'matter_stage'`, `parentId: null`) link to their group via `meta.stageGroupId`. Milestones have `parentId: <stage.id>`.
 
-**Work-type mapping:** Administration already saves a work type's stage group in `choice_values.metadata_json.meta.matterStageId` (`src/components/AdminClient.tsx:410, 676-677, 1104-1135`). The dropdown allows selecting a `matter_stage_group` ID or an individual `matter_stage` stage/milestone ID, defaulting visually to `matter_stage_group.default_group`. **Currently zero seeded `work_type` values set `meta.matterStageId`** (`src/seed/lists.ts:518-541`, `data/seed-not-a-law-firm.json`). `workTypes` tenant config (`core/schemas/tenant-config.schema.json`) has no stage-group mapping field.
-
-**Existing matters and database columns:**
-- `public.matters` already has `stage_group_id TEXT NULL` and `current_stage_id TEXT NOT NULL DEFAULT ''` (`core/src/tenancy/migrations/index.ts:975-976`).
-- `TenantMatterRepository` (`core/src/tenancy/matterRepository.ts:792`) hard-codes `stageGroupId: null` on every write and ignores `row.stage_group_id` on read.
-- `Matter` (`src/domain/types.ts:1029-1031`) has `stageId: string` and `milestoneId: string | null`, with no `stageGroupId`.
-- All **16** seeded matters in `data/seed-not-a-law-firm.json` store canonical `matter_stage.*` choice value IDs from `Default Group` (including `stage_7_file_closure`, currently clamped down to 6). None store raw labels or numeric strings.
+**Work-type mapping and existing matters:** Admin saves a work type's stage group in `choice_values.metadata_json.meta.matterStageId` (`src/components/AdminClient.tsx:410, 676-677, 1104-1135`, defaulting visually to `default_group`). **Zero seeded `work_type` values set `meta.matterStageId`** (`src/seed/lists.ts:518-541`). `public.matters` has `stage_group_id` and `current_stage_id` (`migrations/index.ts:975-976`), though `MatterRepository` writes `stageGroupId: null` (`matterRepository.ts:792`). All **16** seeded matters store canonical `Default Group` `matter_stage.*` IDs (including `stage_7_file_closure`, clamped to 6 today).
 
 **Every place a stage number or label is compared, clamped or hard-coded:**
 
@@ -114,59 +108,45 @@ Applied **after `S2-01` and `S2-02` are merged**. Every still-true fact (PR numb
 - **Row 10 (*What exists*):** unchanged.
 - **Row 10 (*What’s missing* — replace entire cell):** `Live SharePoint Graph connection (confirming the three ADR 0023 §3 Microsoft 365 Sites.Selected items on a live dev tenant, moving the per-(tenantId, storeId) SharePoint store health cache out of MockSharePointGraphBackend per R206, and replacing the stubbed delegated user bearer token in core/src/domain/documents/index.ts:68 with server-side encrypted per-user tokens; S2-16a/S2-16b). Generated-document version history (only templates are versioned today; S2-13). Email filing and permanent correspondence log (S2-09).`
 
-### 4. Permissions, tenant isolation and barriers
+### 4. Permissions, isolation, migrations and hosting models
 
-- No new permissions or routes. Existing `matter:edit` / `matter:create` checks and `canPersonAccessMatter` / barrier rules stay intact.
-- Stage resolution reads only the authenticated tenant's `choice_values` (`TenantCatalogueRepository`). Cross-tenant tampered `stageId` values are rejected on change validation.
-
-### 5. Migrations, rollback and existing data
-
-- **No database migration** and no `stage_group_id` writes (`R1026`).
+- No new permissions, routes or migrations (`R1026`: no `stage_group_id` writes). Existing `matter:edit` / `matter:create` checks and barrier rules stay intact.
+- Stage resolution reads only the authenticated tenant's `choice_values` (`TenantCatalogueRepository`); cross-tenant tampered `stageId` values are rejected on change validation. Identical in single-tenant and multi-tenant modes.
 - **Rollback:** Reverting the code leaves existing `current_stage_id` values untouched.
 
-### 6. Hosting models
+### 5. Help and backlog changes
 
-Identical in single-tenant and multi-tenant modes; stage lists are per-tenant configuration stored in each tenant's database.
+- **`src/docs/articles/matters-enquiries-tasks-and-navigation.ts`** and **`data-administration-and-retention.ts`**: Explain in plain British English how a matter's stage list follows its work type (default fallback), renamed/archived/cross-group behaviour, and how admins map a work type to a stage group.
+- **Backlog:** Apply §3 edits to `feature-list.md`.
 
-### 7. Help and backlog changes
+### 6. Tests
 
-- **`src/docs/articles/matters-enquiries-tasks-and-navigation.ts`**: Explain in plain British English how a matter's stage list follows its work type (with the firm's default list as fallback), and what happens if a stage is renamed, archived or belongs to a previous list.
-- **`src/docs/articles/data-administration-and-retention.ts`**: Explain how administrators map a work type to a stage group.
-- **Backlog:** Apply the approved row 7–14 text above.
+- **New `src/domain/__tests__/matterStages.test.ts`**: All 9 groups, fallback chain, renamed/inactive/cross-group/empty/unknown stages, progress %, and `reorder()` scoped by `meta.stageGroupId`.
+- **New `core/tests/matter-stages-s202.test.ts`** (two-tenant PG16): Tenant A mapped (11 stages) vs Tenant B unmapped (7-stage default); cross-tenant tampered `stageId` rejected; unchanged archived/cross-group `stageId` preserved; barriers/staff-matter visibility unchanged.
+- **Update:** `src/domain/domain.test.ts:214-218, 1133-1147` and `src/domain/__tests__/matterUndertakingDiscoverability.test.ts`.
 
-### 8. Tests
+### 7. Out of scope
 
-- **New `src/domain/__tests__/matterStages.test.ts`**: All 9 groups (3 to 11 stages), subcategory → practice area → stage/milestone parent → `default_group` fallback, renamed stage, inactive stage, cross-group stage, empty `stageId`, unknown legacy ID, progress % calculation, and `lists.ts` `reorder()` staying within `meta.stageGroupId`.
-- **New `core/tests/matter-stages-s202.test.ts`** (two-tenant PostgreSQL 16):
-  - Tenant A maps a work type to an 11-stage group; Tenant B leaves it unmapped (gets 7-stage default) — zero cross-tenant bleed.
-  - Cross-tenant tampered `stageId` rejected.
-  - Saving a matter with an archived or cross-group stage preserves the existing `stageId` when unchanged and rejects invalid new values.
-  - Active barrier / staff-matter visibility unaffected when rendering stage bars.
-- **Update:** `src/domain/domain.test.ts:214-218, 1133-1147` (variable-length stage lists), `src/domain/__tests__/matterUndertakingDiscoverability.test.ts` (verify `MatterProfileClient` renders 7 stages cleanly and never shows Stage 4 of 6 for custom/empty stages).
+- Phase plans/budgets (`S2-08`), immutable estimate history (`S2-07`), undertakings/handover (`S2-05`, `S2-06`).
+- Mapping demo `work_type` seed entries (Decision 6: left unmapped for the owner's live check).
+- Wiring `isFieldRequiredAtStage` closure field rules (item `21`).
 
-### 9. Out of scope
+### 8. Commits in order
 
-- Building phase plans/budgets (`S2-08`), immutable estimate history (`S2-07`), or closing undertakings/handover gaps (`S2-05`, `S2-06`).
-- Mapping demo `work_type` seed entries to stage groups (Decision 6: left unmapped; product owner maps one in Administration during the live check).
-- Wiring `isFieldRequiredAtStage` closure field rules (Stage 4 item `21`).
-
-### 10. Commits in order
-
-1. `src/domain/matterStages.ts` + `src/domain/lists.ts` `reorder()` fix + `src/domain/matters.ts` `CORE-060` scoping + unit tests.
-2. `src/server/matterStageHelpers.ts` + `saveMatterRecord` default/validation (no `stage_group_id` persistence).
+1. `src/domain/matterStages.ts`, `lists.ts` `reorder()` fix, `matters.ts` `CORE-060` scoping, unit tests.
+2. `src/server/matterStageHelpers.ts` + `saveMatterRecord` default/validation (no `stage_group_id` writes).
 3. Update `MatterProfileClient`, `MatterFormClient`, `OrganisationProfileClient`, `PersonProfileClient` and `globals.css`.
-4. `core/tests/matter-stages-s202.test.ts` + Help articles + approved `feature-list.md` rows 7–14 + release notes.
+4. `core/tests/matter-stages-s202.test.ts`, Help articles, §3 `feature-list.md` edits and release notes.
 
-### 11. Risks
+### 9. Risks
 
 | Risk | Mitigation |
 |---|---|
-| 11-stage bar overflows narrower panels | Use CSS grid with `var(--stage-count)` + compact wrapping/tooltip on small screens |
-| Unmapped work types all show 7-stage default | Intended fallback; documented in Help and flagged for optional demo seed mapping |
-| Changing a matter's work type silently clears its stage | Saved `stageId` is preserved with a clear notice until a user moves it |
+| 11-stage bar overflows narrow panels | CSS grid `var(--stage-count)` with compact wrapping/tooltips |
+| Changing work type clears saved stage | Saved `stageId` preserved with clear notice until moved |
 
-### 12. Owner spot check (after WP1 deploy)
+### 10. Owner spot check (after WP1 deploy)
 
-1. Open a seeded matter at Stage 7 (*File Closure*): confirm it displays **Stage 7 of 7**, not Stage 6 of 6.
-2. Map one demo work type in Administration to **Debt recovery** (4 stages) or **Civil litigation** (11 stages), create a new matter of that type, and confirm the form and profile show the exact 4 or 11 stages.
-3. Confirm an older matter on that work type keeps its saved stage with a clear notice instead of changing silently.
+1. Open a seeded Stage 7 matter (*File Closure*): confirm it shows **Stage 7 of 7**, not Stage 6 of 6.
+2. Map one demo work type in Administration to **Debt recovery** (4 stages) or **Civil litigation** (11 stages), create a new matter, and confirm the exact 4 or 11 stages appear.
+3. Confirm an older matter on that work type keeps its saved stage with a clear notice.
