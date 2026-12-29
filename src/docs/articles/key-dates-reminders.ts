@@ -6,7 +6,7 @@ export const keyDatesRemindersArticle: DocArticle = {
   section: 'key-dates-limitation',
   summary:
     'How the daily tenant reminder scheduler updates a single linked task through countdown stages (180d to 1d), resets acknowledgements, and escalates unacknowledged reminders without stacking duplicate tasks.',
-  updated: '2026-11-21',
+  updated: '2026-12-29',
   body: `
 Traditional practice management systems often generate a brand-new reminder task at 180 days, another at 90 days, another at 60 days, and so on. That "task stacking" creates clutter and makes it dangerous when someone ticks off an old 90-day task thinking the deadline itself has been handled.
 
@@ -49,7 +49,9 @@ If a stage requires acknowledgement and remains unacknowledged after \`escalatio
 
 ## Delivery cadence (In-app, digests & Microsoft Teams)
 
-- **Daily & weekly digests (\`S4\` defaults)**: Reminder tasks raised for key dates follow each assignee’s \`task_assigned\` preference (delivering an **Immediate email** when outbound email is enabled, subject to matter-restriction / ethical-wall verification before queueing). The separate \`key_date_approaching\` preference category remains reserved and hidden from the self-service preferences panel until dedicated approaching-stage notifications are wired directly to that category.
-- **Microsoft Teams activity alerts**: When a user opts in to Teams notifications and \`integrations.teams.provider\` is enabled, Teams delivers only generic redacted category notices and relative deep links—never confidential matter titles, client names, or limitation notes.
+- **Dedicated key date categories & mandatory alerts (\`S2-01\`, \`B44\`, \`S2-D20\`)**: Key date stage reminders emit **\`key_date_approaching\`** (in-app locked **on**, default email **Immediate**, editable to Daily digest, Weekly digest or Off) and unacknowledged escalations emit **\`key_date_escalation\`** (in-app locked **on** and email locked to **Immediate**). Every permitted responsible person or escalation target receives the reminder—never only the first person listed.
+- **No duplicate emails on linked reminder tasks**: The scheduled \`task-reminders\` job skips tasks linked to a key date (\`linkedKeyDateId\`), so one key date never produces both a key date reminder email and a task reminder email.
+- **Transactional delivery & barrier checks**: Notifications, immediate emails, and Teams activity alerts are queued in the same database transaction and sent only after the transaction commits. Escalations carry both matter and enquiry links so a barrier added after queueing and before sending drops the alert cleanly (\`dropped_barrier\`).
+- **Microsoft Teams activity alerts**: When a user opts in to Teams notifications and \`integrations.teams.provider\` is enabled, Teams delivers only generic redacted category notices and relative deep links—never confidential matter titles, client names, or limitation notes. (Live \`keyDateEscalated\` alerts require re-uploading the updated Teams app package in the Teams Admin Center.)
 `,
 };
