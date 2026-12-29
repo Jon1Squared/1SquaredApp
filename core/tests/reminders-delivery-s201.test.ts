@@ -27,7 +27,6 @@ import {
   drainTeamsOutboxForTenant,
   hasActiveTenantTransaction,
   resolveTenantFromVerifiedToken,
-  resolveVerifiedTenantConfiguration,
   type EmailSender,
   type TeamsNotifier,
   type TenantConfiguration,
@@ -43,6 +42,7 @@ import {
   getOutboxRepository,
   getPartyRepository,
   getTaskWorkflowRepository,
+  resolveVerifiedTenantConfiguration,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { runTenantKeyDateReminderJob } from '@/domain/keyDateReminders';
@@ -1588,7 +1588,7 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
             ],
           },
           'P-000001',
-          { tenantCtx: ctx1, tenantConfig: cfg1 },
+          { tenantCtx: ctx1 },
         );
         expect(b.ok).toBe(true);
       },
@@ -1706,7 +1706,7 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
             ],
           },
           'P-000001',
-          { tenantCtx: ctx3, tenantConfig: cfg3 },
+          { tenantCtx: ctx3 },
         );
         expect(b.ok).toBe(true);
       },
@@ -1811,7 +1811,7 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
 
     const shell = await runAsTestActor(
       'P-000001',
-      () => loadShellContext('P-000001', { tenantCtx: ctx, tenantConfig: cfg }),
+      () => loadShellContext('P-000001', { tenantCtx: ctx }),
       { roles: ['partner', 'fee_earner', 'risk_compliance', 'admin'], mfaVerified: true, tenantId: 'not-a-law-firm' },
     );
     const ids = shell.notifications.map((n) => n.id);
