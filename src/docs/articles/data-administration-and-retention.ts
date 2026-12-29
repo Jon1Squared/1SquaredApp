@@ -6,7 +6,7 @@ export const dataAdministrationAndRetentionArticle: DocArticle = {
   section: 'architecture-security',
   summary:
     'How non-live demo data reset and clean-deployment clear operations are protected by admin-only MFA permissions and audited, and how scheduled and manual unconverted enquiry retention anonymisation is enforced.',
-  updated: '2026-12-02',
+  updated: '2026-12-29',
   body: `
 1Squared separates destructive environment data administration from routine firm configuration and enforces strict retention eligibility rules before personal data on closed enquiries can be anonymised.
 
@@ -33,7 +33,7 @@ Unconverted closed enquiries retain personal contact details only until the firm
 
 All administrative configuration mutations in the \`/admin\` console require multi-factor authentication (\`mfaVerified === true\`) and are enforced at the server action boundary (\`enforcedBy: 'action'\`):
 
-- **Choice lists & matter stage groups (\`admin:access\` + MFA)**: Adding, editing, deactivating, or reordering picklist values (\`addChoiceValueAction\`, \`updateChoiceValueAction\`, \`reorderChoiceValueAction\`) and creating matter stage groups (\`createMatterStageGroupAction\`) require \`admin:access\` with MFA, persisting picklists and choices in the tenant’s store in the same transaction as the firm audit log.
+- **Choice lists & matter stage groups (\`admin:access\` + MFA)**: Adding, editing, deactivating, or reordering picklist values (\`addChoiceValueAction\`, \`updateChoiceValueAction\`, \`reorderChoiceValueAction\`) and creating matter stage groups (\`createMatterStageGroupAction\`) require \`admin:access\` with MFA, persisting picklists and choices in the tenant’s store in the same transaction as the firm audit log. Reordering matter stages is scoped strictly to each stage group so moving a stage in one work type’s list never affects another group. Administrators map a work type (or parent practice area) to a stage group in **Admin → Work types**; unmapped work types fall back to the firm’s **Default Group** (7 stages).
 - **Custom fields (\`admin:access\` + MFA)**: Creating, updating, or reordering custom field definitions (\`saveCustomFieldAction\`, \`reorderCustomFieldAction\`) across People, Organisations, Matters, and Enquiries requires \`admin:access\` with MFA and merges persisted tenant custom field definitions at runtime with declarative \`tenantConfig.customFields\`.
 - **Teams & self-escalation guard (\`admin:access\` + MFA)**: Creating or updating operational teams (\`saveTeamAction\`) requires \`admin:access\` with MFA. Because team leadership (\`leadIds\`) grants relationship permissions (including \`employee:edit_core\`), \`saveTeamRecord\` also enforces the self-modification rule (\`SELF_MODIFICATION_FORBIDDEN\`): an administrator cannot add themselves as a team lead.
 - **Firm settings, organisation structure, party taxonomy & matter costs (\`admin:access\` + MFA)**: Saving enquiry settings, automatic task templates, the organisation structure catalogue, matter party relationships/capacities/work-type profiles, Home page layouts, and matter costs rate cards (or syncing rates from the PMS) all require \`admin:access\` with MFA and persist atomically to the tenant’s configuration store.
