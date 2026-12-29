@@ -69,20 +69,6 @@ export interface ExecuteTaskRemindersForTenantOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface ScheduledTaskRemindersSweepSummary {
-  readonly exitCode: 0 | 1;
-  readonly succeededTenants: string[];
-  readonly skippedTenants: Array<{
-    readonly tenantId: string;
-    readonly status: 'skipped' | 'already_running';
-    readonly reason?: string;
-  }>;
-  readonly failedTenants: Array<{
-    readonly tenantId: string;
-    readonly errorCode?: string;
-  }>;
-}
-
 function resolveTaskDueSoonDays(tenantConfig: TenantConfiguration): number {
   const raw = tenantConfig.notifications?.reminderDueSoonDays;
   if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 14) {
@@ -249,6 +235,7 @@ export async function executeTaskRemindersForTenant(
               : `Task "${task.title}" is due on ${dueDate}.`;
 
           let sentForTask = 0;
+          let alreadyNotifiedForTask = 0;
           for (const recipientId of candidateIds) {
             const candidateNotif: NotificationItem = {
               id: 'NTF-CHECK',
@@ -288,6 +275,7 @@ export async function executeTaskRemindersForTenant(
             });
             if (!inserted) {
               skippedAlreadyNotified += 1;
+              alreadyNotifiedForTask += 1;
               continue;
             }
 
@@ -315,7 +303,7 @@ export async function executeTaskRemindersForTenant(
             }
           }
 
-          if (sentForTask === 0 && skippedAlreadyNotified === 0) {
+          if (sentForTask === 0 && alreadyNotifiedForTask === 0) {
             skippedNoEligibleRecipients += 1;
           }
         }

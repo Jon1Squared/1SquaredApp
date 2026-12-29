@@ -5192,6 +5192,13 @@ export function HomeClient({
                                 showToast(res.message);
                                 return;
                               }
+                              if (!res.ok) {
+                                showToast(
+                                  res.message ??
+                                    `Could not send compliance reminder for ${team.name}.`,
+                                );
+                                return;
+                              }
                               showToast(`Sent compliance reminder for ${team.name}.`);
                             }}
                           >

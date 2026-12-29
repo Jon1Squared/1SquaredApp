@@ -19254,7 +19254,7 @@ export async function flagMatterWriteOff(
 export async function remindTeamLeadOverdueCompliance(
   teamId: string,
   byId: string,
-): Promise<{ ok: boolean } | ActionDenied> {
+): Promise<{ ok: boolean; message?: string } | ActionDenied> {
   return runWithAuditStagingScope(async () => {
   const ctx = resolveDefaultServiceTenantContext(null, byId);
   const [people, teams] = await Promise.all([
@@ -19294,7 +19294,10 @@ export async function remindTeamLeadOverdueCompliance(
         teamId: team.id,
       }),
     );
-    return { ok: false };
+    return {
+      ok: false,
+      message: 'No active team lead is configured for this team.',
+    };
   }
   const nowIso = new Date().toISOString();
   const taskRepo = getTaskWorkflowRepository();
@@ -19322,27 +19325,34 @@ export async function remindTeamLeadOverdueCompliance(
       },
     );
 
-    writeAudit(null, {
-      recordType: 'team',
-      recordId: team.id,
-      action: 'update',
-      field: 'Compliance reminder',
-      oldValue: null,
-      newValue: `Sent overdue compliance task reminder to team lead (${leadId})`,
-      byId,
-      at: nowIso,
-    });
+    if (complianceNotifQueued) {
+      writeAudit(null, {
+        recordType: 'team',
+        recordId: team.id,
+        action: 'update',
+        field: 'Compliance reminder',
+        oldValue: null,
+        newValue: `Sent overdue compliance task reminder to team lead (${leadId})`,
+        byId,
+        at: nowIso,
+      });
 
-    await flushStagedAuditEntries(ctx);
+      await flushStagedAuditEntries(ctx);
+    }
   });
 
-  if (complianceNotifQueued) {
-    await drainNotificationOutboxesBestEffort(
-      ctx,
-      getActiveTenantConfiguration(),
-      byId,
-    );
+  if (!complianceNotifQueued) {
+    return {
+      ok: false,
+      message: 'No reminder was sent because the team lead cannot receive notifications.',
+    };
   }
+
+  await drainNotificationOutboxesBestEffort(
+    ctx,
+    getActiveTenantConfiguration(),
+    byId,
+  );
 
   return { ok: true };
   });
@@ -33568,6 +33578,8 @@ export async function executeRegisterRemindersForTenant(
     statementTimeoutMs?: number;
     signal?: AbortSignal;
     tenantConfig?: TenantConfiguration;
+    emailSender?: EmailSender;
+    teamsNotifier?: TeamsNotifier;
   },
 ): Promise<ControlledJobRunOutcome<{ summary: RegisterRemindersJobSummary }>> {
   const tenantConfig = resolveVerifiedTenantConfiguration(ctx, options.tenantConfig);
@@ -34058,6 +34070,10 @@ export async function executeRegisterRemindersForTenant(
       ctx,
       tenantConfig,
       options.triggeredById,
+      {
+        emailSender: options.emailSender,
+        teamsNotifier: options.teamsNotifier,
+      },
     );
   }
 
