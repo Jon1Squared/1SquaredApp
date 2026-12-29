@@ -1,12 +1,12 @@
 # 1Squared feature list and status
 
-This is the master backlog for 1Squared. The Word document is a copy for sharing; when the two differ, this file wins. Last updated 28 December 2026.
+This is the master backlog for 1Squared. The Word document is a copy for sharing; when the two differ, this file wins. Last updated 29 December 2026.
 
 Stage 0 exit signed off on 22 November 2026; see [`stage-0-exit-report.md`](stage-0-exit-report.md). Stage 1 exit signed off by the product owner on 28 December 2026; see [`stage-1-exit-report.md`](stage-1-exit-report.md) and [`stage-1-fix-id-register.md`](stage-1-fix-id-register.md).
 
 ## How to maintain this file (people and AI tools)
 
-- **Never renumber.** IDs (1–46, F1–F27, P1–P14, B1–B42, E1–E9, Q1–Q2) are stable references used in plans, branches and pull requests. New items take the next free number in their series.
+- **Never renumber.** IDs (1–46, F1–F27, P1–P14, B1–B43, E1–E9, Q1–Q2) are stable references used in plans, branches and pull requests. New items take the next free number in their series.
 - **Update statuses in the same pull request** that changes the code, and add the PR number to the item's "What exists" text where useful.
 - **Use the strict bar.** Completed means the item works end to end, with server-side permission checks, tests (including two-tenant tests where it touches data) and a help article. Otherwise use Partly built.
 - **Statuses:** Completed · Partly built · Built differently (exists in another form, often read-only from the PMS) · Not started · Suggested (future idea, not agreed) · Open (questions).
@@ -136,6 +136,7 @@ Fix the High items in stage 0, before any real client data goes in.
 | B40 | Remaining unbounded visible-list loaders | B15 | Five residual `UNBOUNDED_VISIBLE_LIST_CALLEES` loaders remain on `B15_TAIL_ALLOW_LIST` (`src/server/__tests__/noWholeTenantLoadInRequestPaths.test.ts`): `loadHomePageData` (`src/server/pageLoaders.ts`: `listVisibleMatters`, `listVisibleEnquiries`, `listVisibleTasks`, `listVisibleSignOffs`), `resolveKeyDatesActorAndData` (`src/server/services.ts`: `listVisibleMatters`), `queryKeyDatesTeamDiaryRecord` (`src/server/services.ts`: `listVisibleEnquiries`), `listRegistersWorkspaceDataRecord` (`src/server/services.ts`: `listVisibleMatters`), and `getInitializedDocGenContext` (`src/server/documentGenerationServices.ts`: `listVisibleMatters`). | Scope or page each of the five loaders and remove it from `B15_TAIL_ALLOW_LIST`. | Medium | 2 | Not started |
 | B41 | PDF converter ran with the web app's identity (R982) | 46, E9 | Fixed in PR #94 (`e2794dd`): the PDF converter Container App (`ca-pdf`) now has its own user-assigned managed identity with image-pull rights only, deployed to the demo on 8 December 2026. | None. | Medium | 1 | Completed |
 | B42 | Stage 1 exit review suggestions | 1–6, 33, 46 | Smaller non-Blocking suggestions recorded during the Stage 1 exit review (verified still true at `fb22eff`). | (1) Show dropped saved conflict hits as one redacted entry (`R1008`); (2) make the outbox barrier check block an empty or missing row; (3) write chase stop, skip and fail audits through the transaction; (4) let `barrier:manage` holders lift an ethical wall through `liftMatterRestrictionAction`; (5) replace label matching in the due diligence prefill, billing basis and quick-assignee hint with stable keys; (6) move test helpers out of `api/matters/extract/route.ts` and delete unused `keyDateRepository.isMatterRestricted`; (7) limit the growth of `scanStatuses` and the mock SharePoint `callLog`; (8) add a combined two-tenant and active-barrier test for matter lists and the firm PMS totals; (9) set `enablePdfConverterContainerApp` in `demo.bicepparam` (it is `false`, so a deployment without the command-line override would remove the demo converter); (10) amend ADR 0025: health routes are public, and document `{allOf}`. | Low | Later stage (after Stage 1) | Not started |
+| B43 | Set PostgreSQL JIT to off explicitly in Azure | B38, E9 | JIT is off on the demo's Azure server through Azure's default. Nothing in `core/infra` sets it. | Add a `jit` = `off` server configuration for the shared server (`platform.bicep`) and the dedicated server (`tenant.bicep`), with an infrastructure contract test, so a changed default can't turn it on. Check the what-if result before deploying. | Low | Before first hosted client | Not started |
 
 ## Platform-wide gaps
 

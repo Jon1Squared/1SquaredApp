@@ -74,6 +74,7 @@ Stage 0 delivers everything listed under "What’s missing" for items 28 to 32, 
 - `B32` (remaining deferred Stage 1 pre-hosted-client hardening recorded in `feature-list.md`)
 - `B34` (Release N+1 contract migration dropping the 20 deprecated float PMS columns)
 - an install, upgrade and rollback runbook for single-tenant (client Azure) deployments
+- `B43` (set PostgreSQL JIT to off explicitly in the Azure templates)
 
 ## 4. Decisions to make before building
 

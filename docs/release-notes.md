@@ -1,5 +1,14 @@
 # 1Squared — Release Notes
 
+## CI stall fix (R1016) and register wording (R1020), 29 December 2026
+
+**Change class:** Test infrastructure and documentation; no change to product behaviour. **Hosting models:** The same for both (`single_tenant` and `multi_tenant`), with no runtime change. **Migrations:** None. **Rollback:** Revert the merge commit. An existing local test cluster keeps JIT off until someone runs `ALTER SYSTEM RESET jit`, `ALTER ROLE runtime_login RESET jit` and `ALTER ROLE migrate_login RESET jit`, then `SELECT pg_reload_conf()`. This is harmless.
+
+- **Cause (`R1016`):** PostgreSQL's just-in-time compiler (JIT) was on in the CI test database and spent seconds compiling the tests' own large comparison queries. With JIT on, 21 of 40 test loops failed; with it off, none of 40 did.
+- **Fix (`R1016`):** JIT is off on the local and CI test cluster only, matching the Azure demo server. A new test, `core/tests/b38-test-cluster-jit-off.test.ts`, guards it.
+- **Product effect:** None found, measured with test-sized data.
+- **Register wording (`R1020`):** Seven descriptions corrected in the Stage 1 fix-ID register ([stage-1-fix-id-register.md](roadmap/stage-1-fix-id-register.md)).
+
 ## Stage 1 complete (28 December 2026)
 
 **Change classification:** Documentation only (plus one JSON schema `description` string clarification for `properties.environment`, `R1019`, in `core/schemas/tenant-config.schema.json`). **Hosting models:** Applies identically to Model A (`single_tenant`) and Model B (`multi_tenant`); no runtime behaviour or configuration values changed. **Migration and rollback:** No database migrations. Rollback: revert the merge commit.
