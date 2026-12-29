@@ -77,6 +77,9 @@ param enableEnquiryAnonymisationJob bool = true
 @description('Enable the hourly register-reminders scheduled Container Apps job (S0-24)')
 param enableRegisterRemindersJob bool = true
 
+@description('Enable the hourly task-reminders scheduled Container Apps job (S2-01)')
+param enableTaskRemindersJob bool = true
+
 @description('Enable the 5-minute outbox-drain scheduled Container Apps job (S0-26)')
 param enableOutboxDrainJob bool = true
 
@@ -194,6 +197,7 @@ var keyDateRemindersJobName = take('caj-kd-rem-${environment}', 32)
 var usagePurgeJobName = take('caj-doc-prg-${environment}', 32)
 var enquiryAnonymiseJobName = take('caj-enq-anon-${environment}', 32)
 var registerRemindersJobName = take('caj-reg-rem-${environment}', 32)
+var taskRemindersJobName = take('caj-task-rem-${environment}', 32)
 var outboxDrainJobName = take('caj-outbox-drain-${environment}', 32)
 var notificationDigestsJobName = take('caj-ntf-dig-${environment}', 32)
 var quoteExpiryJobName = take('caj-quo-exp-${environment}', 32)
@@ -601,7 +605,7 @@ resource jobFailureAlertRule 'Microsoft.Insights/scheduledQueryRules@2026-03-01'
     appInsights
   ]
   properties: {
-    description: 'Raises an alert whenever a 1Squared Container Apps job (provision, migrate, seed-demo, key-date-reminders, usage-retention-purge, enquiry-retention-anonymise, register-reminders, outbox-drain, notification-digests, quote-expiry, communication-chases) fails, times out, or emits a permanent outbox delivery failure (ADR 0027 §6.4, ADR 0030 §7, ADR 0032, ADR 0035, ADR 0042).'
+    description: 'Raises an alert whenever a 1Squared Container Apps job (provision, migrate, seed-demo, key-date-reminders, usage-retention-purge, enquiry-retention-anonymise, register-reminders, task-reminders, outbox-drain, notification-digests, quote-expiry, communication-chases) fails, times out, or emits a permanent outbox delivery failure (ADR 0027 §6.4, ADR 0030 §7, ADR 0032, ADR 0035, ADR 0042).'
     enabled: true
     evaluationFrequency: 'PT5M'
     scopes: [
@@ -1622,6 +1626,64 @@ resource registerRemindersJob 'Microsoft.App/jobs@2025-07-01' = if (deployApps &
             'node'
             'dist/jobs/run-job.mjs'
             'register-reminders'
+          ]
+          env: concat(runtimeCommonEnv, pdfConverterEnv)
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+        }
+      ]
+    }
+  }
+  dependsOn: [
+    runtimePlatformKvSecretsUserRole
+    runtimeAcrPullRole
+    runtimeAppInsightsMetricsPublisherRole
+    pgMinTlsVersion
+    pgBouncerPoolMode
+  ]
+}
+
+resource taskRemindersJob 'Microsoft.App/jobs@2025-07-01' = if (deployApps && enableSchedulerJobs && enableTaskRemindersJob) {
+  name: taskRemindersJobName
+  location: location
+  tags: platformTags
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${runtimeIdentity.id}': {}
+    }
+  }
+  properties: {
+    environmentId: containerAppsEnv.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Schedule'
+      replicaTimeout: 1800
+      replicaRetryLimit: 1
+      scheduleTriggerConfig: {
+        cronExpression: '0 * * * *'
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      registries: [
+        {
+          server: acrLoginServer
+          identity: runtimeIdentity.id
+        }
+      ]
+      secrets: runtimeKeyVaultSecrets
+    }
+    template: {
+      containers: [
+        {
+          name: 'task-reminders'
+          image: appContainerImage
+          command: [
+            'node'
+            'dist/jobs/run-job.mjs'
+            'task-reminders'
           ]
           env: concat(runtimeCommonEnv, pdfConverterEnv)
           resources: {

@@ -1154,6 +1154,15 @@ export const JOB_PERMISSIONS = {
     description:
       'Dispatch due and periodic review reminders for active firm register records and undertakings once per stage.',
   },
+  'task-reminders': {
+    kind: 'job',
+    permission: 'task:run_reminders',
+    jobOnly: true,
+    timeoutMs: 120_000,
+    defaultRunHourLocal: 7,
+    description:
+      'Dispatch due-soon and overdue reminders for open non-key-date tasks once per due-date snapshot.',
+  },
   'outbox-drain': {
     kind: 'job',
     permission: 'notification:drain_outbox',

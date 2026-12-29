@@ -2377,6 +2377,7 @@ export interface UserNotificationPreference {
 
 export interface TenantNotificationsConfig {
   digestHourLocal?: number;
+  reminderDueSoonDays?: number;
 }
 
 export type TeamsIntegrationProviderId = 'disabled' | 'dev_catcher' | 'graph';

@@ -217,6 +217,7 @@ describe('S0-13: Azure Container Apps & PostgreSQL Bicep infrastructure contract
     expect(platformBicep).toContain("'usage-retention-purge'");
     expect(platformBicep).toContain("'enquiry-retention-anonymise'");
     expect(platformBicep).toContain("'register-reminders'");
+    expect(platformBicep).toContain("'task-reminders'");
     expect(platformBicep).toContain("'quote-expiry'");
     expect(platformBicep).toContain("'communication-chases'");
     expect(platformBicep).toContain('param enableSchedulerJobs bool = true');
@@ -224,6 +225,7 @@ describe('S0-13: Azure Container Apps & PostgreSQL Bicep infrastructure contract
     expect(platformBicep).toContain('param enableUsageRetentionPurgeJob bool = true');
     expect(platformBicep).toContain('param enableEnquiryAnonymisationJob bool = true');
     expect(platformBicep).toContain('param enableRegisterRemindersJob bool = true');
+    expect(platformBicep).toContain('param enableTaskRemindersJob bool = true');
     expect(platformBicep).toContain('param enableOutboxDrainJob bool = true');
     expect(platformBicep).toContain('param enableNotificationDigestsJob bool = true');
     expect(platformBicep).toContain('param enableQuoteExpiryJob bool = true');
