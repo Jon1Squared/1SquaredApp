@@ -131,6 +131,7 @@ describe('S0-19: Tenant-aware background job scheduler (ADR 0030)', () => {
         'notification:send_digests',
         'quote:run_expiry',
         'communication:run_chases',
+        'task:run_reminders',
       ]);
       expect(ALL_PERMISSION_KEYS.length).toBe(
         ALL_USER_PERMISSION_KEYS.length + ALL_JOB_ONLY_PERMISSION_KEYS.length,
@@ -1075,6 +1076,7 @@ describe('S0-19: Tenant-aware background job scheduler (ADR 0030)', () => {
         'usage-retention-purge',
         'enquiry-retention-anonymise',
         'register-reminders',
+        'task-reminders',
         'outbox-drain',
         'notification-digests',
         'quote-expiry',

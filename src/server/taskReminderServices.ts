@@ -29,30 +29,24 @@ import {
 } from '@platform/core';
 import { addDays } from '@/domain/dates';
 import type {
-  Enquiry,
-  Matter,
   NotificationItem,
   Person,
-  Quote,
   Task,
   Team,
 } from '@/domain/types';
 import {
   getHrAndRbacRepository,
-  getIntakeQuoteRepository,
   getJobRunRepository,
-  getMatterRepository,
   getTaskWorkflowRepository,
   resolveVerifiedTenantConfiguration,
 } from '@/platform/tenantRuntime';
 import {
-  buildNotificationAccessContext,
   canRecipientReceiveNotification,
   drainNotificationOutboxesBestEffort,
   enqueueNotificationInTx,
   isEligibleNotificationRecipient,
 } from './notificationDeliveryServices';
-import { loadEffectiveTenantRbacConfig, loadStaffPeople } from './serviceSupport';
+import { loadStaffPeople } from './serviceSupport';
 
 export interface TaskRemindersJobSummary extends Record<string, number> {
   readonly candidatesEvaluated: number;
@@ -185,8 +179,6 @@ export async function executeTaskRemindersForTenant(
     signal: options.signal,
     work: async ({ tx, localDate, nowIso }) => {
       const taskRepo = getTaskWorkflowRepository();
-      const matterRepo = getMatterRepository();
-      const intakeRepo = getIntakeQuoteRepository();
       const hrRepo = getHrAndRbacRepository();
 
       const rolloutStartDate = await taskRepo.getOrInitReminderRolloutDate(
@@ -211,25 +203,12 @@ export async function executeTaskRemindersForTenant(
       let skippedNoEligibleRecipients = 0;
 
       if (candidateTasks.length > 0) {
-        const [people, teams, effectiveRbac, matters, enquiries, quotes] =
-          await Promise.all([
-            loadStaffPeople(ctx),
-            hrRepo.listAllTeams<Team>(ctx),
-            loadEffectiveTenantRbacConfig(ctx, undefined, tenantConfig),
-            matterRepo.listAllMattersUnfiltered<Matter>(ctx),
-            intakeRepo.listAllEnquiriesUnfiltered<Enquiry>(ctx),
-            intakeRepo.listAllQuotesUnfiltered<Quote>(ctx),
-          ]);
+        const [people, teams] = await Promise.all([
+          loadStaffPeople(ctx),
+          hrRepo.listAllTeams<Team>(ctx),
+        ]);
         const personById = new Map(people.map((p) => [p.id, p]));
         const teamById = new Map(teams.map((t) => [t.id, t]));
-        const preloaded = buildNotificationAccessContext({
-          people,
-          teams,
-          effectiveRbac,
-          matters,
-          enquiries,
-          quotes,
-        });
 
         for (const task of candidateTasks) {
           const dueDate = (task.dueAt ?? '').slice(0, 10);
@@ -293,7 +272,6 @@ export async function executeTaskRemindersForTenant(
                 knownMatterIds:
                   links.matterIds.length > 0 ? links.matterIds : undefined,
                 knownTask: task,
-                preloaded,
                 suppressLog: true,
               },
             );
@@ -326,7 +304,6 @@ export async function executeTaskRemindersForTenant(
                   ? access.matterIds
                   : links.matterIds,
               knownTask: task,
-              preloaded,
               recipientPerson: access.recipient,
               accessAlreadyVerified: true,
               targetPersonId: access.targetPersonId ?? null,
