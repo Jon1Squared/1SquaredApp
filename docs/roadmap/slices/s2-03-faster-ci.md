@@ -1,0 +1,201 @@
+# S2-03: Faster CI (`B38`)
+
+| | |
+|---|---|
+| Backlog | `B38` (*CI test-suite headroom follow-ups*) |
+| Decision | No ADR needed. Preserves identical test coverage, PgBouncer transaction pooling and Azure parity |
+| Stage plan | WP1, third slice ([stage-2-plan.md](../stage-2-plan.md)) |
+| Branch | `s2-03-faster-ci`, from `develop` (`c3bd5a4`), targeting `develop` |
+| Change class | CI workflow + test harness refactor |
+| Layer | `.github/workflows/ci.yml`, `vitest.config.ts`, `src/test/`, `scripts/`, `core/tests/`, `src/docs/articles/development-process.ts`, `docs/development-process-and-governance-guide.md` |
+| Size | **M** (2–3 days) |
+| Depends on | – |
+| Blocking manual tasks | Verify/configure GitHub branch protection required status checks on `main` and `develop` (currently **not configured** — API returns HTTP 404 `"Branch not protected"`). Keeping the gate job display name `TypeScript, Isolation Tests & Build` means no rename is needed if protection is enabled later. |
+
+### 1. What exists today (`develop` at `c3bd5a4`, measured from run `52530573252`)
+
+Real Platform CI run `52530573252` (`develop` push, `c3bd5a4`, green, `0` stalls):
+
+| Job / step | Duration | Notes |
+|---|---:|---|
+| **`TypeScript, Isolation Tests & Build` (`verify`)** | **1,781 s (29.7 m)** | Total wall-clock critical path |
+| — Initialize containers + checkout + gitleaks + Bicep + Node + `npm ci` + gen ext | 118 s (2.0 m) | `npm ci` = 70 s, Bicep = 22 s |
+| — PgBouncer + `setup-test-postgres.mjs` (31 DBs) | 36 s | **Run a second time** inside `vitest.global-setup.ts:293-305` |
+| — `tsc --noEmit` + `npm run lint` + fixture/literal/registry guards | 165 s (2.8 m) | ESLint = 130 s, `tsc` = 32 s |
+| — **`npm test` (Vitest serial, 116 files)** | **1,201 s (20.0 m)** | 115 passed + 1 skipped = **116 files**; 1,254 passed + 1 skipped = **1,255 tests** |
+| — `npm run build` + API key check | 56 s | Next.js production build |
+| — Web Docker image + `/api/health/ready` smoke | 150 s (2.5 m) | `onesquared-ci:test` |
+| — PDF converter Docker image + smoke | 47 s (0.8 m) | `onesquared-pdf:test` |
+| **`Role Journey Smoke Tests (Playwright)` (`e2e`)** | **281 s (4.7 m)** | Parallel to `verify` |
+| **Total per CI run** | **29.7 m wall-clock** | **34.4 machine-minutes** |
+
+**Why Vitest takes 20 minutes:**
+1. `vitest.config.ts:36` sets `fileParallelism: false` and `src/test/vitest.setup.ts:122-141` unconditionally re-seeds the entire PostgreSQL store (`importFirmStoreModulesToPostgres({ clearFirst: true })`) before **every** test file — including **43 pure/non-DB files** (AST guards, unit math, Bicep contract, config engine).
+2. `vitest.global-setup.ts:293-305` spawns `scripts/setup-test-postgres.mjs` a second time even though `ci.yml:120` already provisioned and migrated all 31 tenant databases.
+3. From the `b37-ci-diagnostics` artifact (`summary.json` of run `52530573252`): `sum(fileDurationMs)` across 115 files is **1,146.4 s**. The two largest files are `core/tests/isolation.test.ts` (**15,141 lines, 72 tests, 94.0 s**) and `core/tests/rbac.test.ts` (**9,818 lines, 74 tests, 82.7 s**).
+4. **All 14 nested connection acquisitions in run `52530573252`** (8 distinct test-only sites, 0 stalls):
+
+| Repository | Method | Reason | Count | File(s) |
+|---|---|---|---:|---|
+| `TenantIntakeQuoteRepository` | `getQuoteById` | `different_pool_manager` | 4 | `core/tests/scoped-queries-s102a.test.ts` |
+| `TenantIntakeQuoteRepository` | `putQuote` | `different_pool_manager` | 3 | `core/tests/scoped-queries-s102a.test.ts` |
+| `TenantMatterRepository` | `allocateNextMatterNumberWithConfig` | `autonomous` | 2 | `core/tests/b37-diagnostics.test.ts`, `core/tests/parties-matters-postgres.test.ts` |
+| `DiagnosticProbeRepository` | `withTenantReadTransaction` | `different_pool_manager` | 1 | `core/tests/b37-diagnostics.test.ts` |
+| `DiagnosticProbeRepository` | `withTenantTransaction` | `write_in_read_only_scope` | 1 | `core/tests/b37-diagnostics.test.ts` |
+| `TenantCatalogueRepository` | `withAutonomousTenantTransaction` | `autonomous` | 1 | `core/tests/departments-work-types-s022.test.ts` |
+| `TenantJobRunRepository` | `executeControlledTenantJobRun` | `different_pool_manager` | 1 | `core/tests/scoped-queries-s102a.test.ts` |
+| `TenantKeyDateRepository` | `withAutonomousTenantTransaction` | `autonomous` | 1 | `core/tests/departments-work-types-s022.test.ts` |
+
+*(No static allow-list file exists yet; CI only uploads `summary.json` and never fails on regressions.)*
+
+**No `concurrency` block** exists in `.github/workflows/ci.yml` or `claude-review.yml`. Every PR push triggers **two** full CI runs (`push` + `pull_request`) within seconds of each other.
+
+### 2. Design: 3 PostgreSQL test shards + parallel jobs
+
+Splitting into **6 jobs** (3 DB shards + `checks` + `build-and-containers` + `verify` gate, alongside existing `e2e`) hits the 15-minute exit criterion with comfortable headroom and minimal extra machine time:
+
+| Job | Postgres? | Key work | Est. duration |
+|---|---|---|---:|
+| `checks` | No | Checkout, gitleaks, Bicep, `npm ci`, `tsc`, ESLint, fixture/literal/registry guards, **43 pure unit/AST tests** (`--project unit`) | ~4.5 m |
+| `test-db` (`shard: 1/3..3/3`) | Yes (1 per shard) | Checkout, `npm ci`, PgBouncer + `setup-test-postgres.mjs` (36 s, **skip duplicate in globalSetup**), `--project postgres --shard=i/3` (~345–360 s test time each), upload shard report + diagnostics | ~8.2 m × 3 (24.6 machine-min) |
+| `build-and-containers` | Yes (ready smoke) | Checkout, `npm ci`, `npm run build`, key check, web Docker + `/api/health/ready`, PDF converter Docker + smoke | ~6.5 m |
+| `verify` (`TypeScript, Isolation Tests & Build`) | No | `if: always()` gate checking all upstream jobs, merging B37 diagnostics, verifying **0 missing / 0 duplicate tests** and nested-tx/stall gates | ~0.5 m |
+| `e2e` (`Role Journey Smoke Tests (Playwright)`) | Yes | Unchanged | ~4.7 m |
+
+**Total per run comparison:**
+
+| Configuration | Wall-clock time | Machine-minutes/run | Delta vs today |
+|---|---:|---:|---:|
+| Today (1 serial `verify` + `e2e`) | 29.7 m | 34.4 min | baseline |
+| **Proposed: 3 DB shards** | **~8.7–10.0 m** | **~40.8 min** | **−66% wall-clock, +18.6% machine-min** |
+| Alternative: 4 DB shards | ~7.0–7.8 m | ~43.5 min | −74% wall-clock, +26.5% machine-min |
+
+**Why 3 shards (not 4):** 3 shards already brings wall-clock well below the 15-minute Stage 2 exit criterion (~9–10 min including runner queueing) while saving ~2.7 machine-minutes per run and requiring one fewer Postgres container boot + `npm ci`.
+
+### 3. Monthly CI minutes (if minutes become limited)
+
+Measured from real `Platform CI` history (`gh run list`):
+- **Last 30 days (29 Nov – 29 Dec 2026):** **55 runs** (43 `push` [33 feature, 10 `develop`/`main`], 12 `pull_request`).
+  - Today: `55 × 34.4` ≈ **1,892 machine-min/month**.
+  - 3 DB shards (same triggers): `55 × 40.8` ≈ **2,244 machine-min/month**.
+- **Active Stage 1 build pace (22 Nov – 29 Dec 2026, 37 days):** **125 runs** ≈ **101 runs/month**.
+  - Today: `101 × 34.4` ≈ **3,475 machine-min/month**.
+  - 3 DB shards (same triggers): `101 × 40.8` ≈ **4,121 machine-min/month**.
+
+**Cheaper option (recommended for the product owner to approve):**
+1. **Drop feature-branch `push` triggers** in `ci.yml` so CI runs only on `pull_request` (branches `main`, `develop`) and `push` to `main`/`develop` (keeping `workflow_dispatch` for ad-hoc runs). Today every push to a branch with an open PR starts two identical runs 4–12 seconds apart. Eliminating duplicate pushes cuts runs by ~35–45%:
+   - 30-day rate drops from `55` to ~`32–35` runs (**~1,306–1,428 machine-min/month** with 3 shards — **less than today**).
+   - Active build rate drops from `101` to ~`56–65` runs (**~2,285–2,652 machine-min/month** with 3 shards — saving ~1,500 min/month).
+2. **Add `concurrency` cancellation** on non-`main`/`develop` branches:
+   ```yaml
+   concurrency:
+     group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+     cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' }}
+   ```
+
+### 4. Final gate job & required status check names
+
+Keep job display names unchanged: `TypeScript, Isolation Tests & Build` (`verify`) and `Role Journey Smoke Tests (Playwright)` (`e2e`). The gate job uses `if: always()` and explicitly fails unless every upstream job succeeded (catching `failure`, `cancelled` and `skipped`):
+
+```yaml
+verify:
+  name: TypeScript, Isolation Tests & Build
+  needs: [checks, test-db, build-and-containers]
+  if: always()
+  runs-on: ubuntu-latest
+  steps:
+    - name: Fail if any upstream job did not succeed
+      run: |
+        for r in "${{ needs.checks.result }}" "${{ needs.test-db.result }}" "${{ needs.build-and-containers.result }}"; do
+          if [ "$r" != "success" ]; then
+            echo "Upstream job result was '$r' (expected 'success')." >&2
+            exit 1
+          fi
+        done
+```
+
+**Manual task for the product owner:** GitHub currently reports no branch protection on `main` or `develop`. Confirm whether branch protection / rulesets should require `TypeScript, Isolation Tests & Build` and `Role Journey Smoke Tests (Playwright)`.
+
+### 5. Proving no test is lost or run twice (vs today's 1,255)
+
+1. Split `vitest.config.ts` into two projects sharing the same `include` universe:
+   - **`unit`**: explicit list of the **43** non-DB test files (no `vitest.setup.ts` PG re-seed, no `vitest.global-setup.ts`).
+   - **`postgres`**: `src/**/*.test.ts` and `core/tests/**/*.test.ts` minus `exclude: UNIT_TEST_FILES` (uses PG `globalSetup` + `setupFiles`, with `PLATFORM_SKIP_POSTGRES_SETUP=1` respected in CI after step 7 so 31 DBs are provisioned once per shard, not twice).
+2. Each job writes Vitest JSON reporter output (`--reporter=json --outputFile=test-results/vitest-<project>-<shard>.json`) and uploads it.
+3. The `verify` gate downloads all 4 JSON reports and runs **`scripts/verify-ci-shards.mjs`**, which asserts:
+   - every `.test.ts` file on disk matching `vitest.config.ts` appears **exactly once** across `unit` + shards `1..3` (**0 missing, 0 duplicates**);
+   - total executed test count equals the baseline (**`1,255`** before splitting `isolation`/`rbac`; still **`1,255`** after verbatim split, and updated only when new tests are added).
+
+### 6. Stall and nested-connection diagnostics across shards
+
+- Each `test-db` shard uploads `b37-ci-diagnostics-shard-${{ matrix.shard }}` (`if: always()`).
+- The `verify` gate downloads all 3 shard artifacts and runs **`scripts/merge-b37-diagnostics.mjs`**, merging `files/*.json` and `stalls.ndjson` into one combined `b37-ci-diagnostics` artifact (`summary.json` + `summary.md`).
+- **New CI gate (`scripts/check-b37-diagnostics.mjs`):** fails `verify` if:
+  - `totalStallSnapshots > 0` (any test > 10 s stall snapshot); OR
+  - any nested connection acquisition appears outside the explicit 8-site / 14-count test-only allow-list listed in §1 (or exceeds the recorded count for an allowed site).
+
+### 7. Splitting `isolation.test.ts` and `rbac.test.ts` (zero change to tests)
+
+Both files have clean boundaries with zero altered assertions (verified by comparing total count = `1,255`):
+
+- **`core/tests/isolation.test.ts` (15,141 lines, 72 tests, zero inner hooks, only `tenantAToken`/`tenantBToken` shared):**
+  Split verbatim into 4 files, **all keeping `isolation` in their filename** so `npx vitest run isolation` continues to run all of them (plus `key-dates-isolation.test.ts`):
+  1. `core/tests/isolation-core-and-jobs.test.ts` (L239–1448, 6 tests)
+  2. `core/tests/isolation-matters-and-conflicts.test.ts` (L1449–7186, 35 tests)
+  3. `core/tests/isolation-actions-and-finance.test.ts` (L7187–10650, 13 tests)
+  4. `core/tests/isolation-stage1-and-hardening.test.ts` (L10651–15141, 18 tests)
+- **`core/tests/rbac.test.ts` (9,818 lines, 74 tests, 19 nested `describe` blocks, shared `makeBaseTenantConfig`/`makeTestPerson`/`auditSinceTestStart` moved to `core/tests/rbacTestSupport.ts`):**
+  Split verbatim into 4 files, **all keeping `rbac` in their filename** so `npx vitest run rbac` picks up all of them:
+  1. `core/tests/rbac-core-and-overrides.test.ts` (describes `1.`–`10.`)
+  2. `core/tests/rbac-records-and-conflicts.test.ts` (describes `12.`, `S0-04`, `20.`, `21.`)
+  3. `core/tests/rbac-merge-and-finance.test.ts` (`S0-09`, `S0-10`, Exit Round 1, `R532`)
+  4. `core/tests/rbac-identity-binding.test.ts` (`S0-30`)
+
+### 8. PostgreSQL tuning (optional) and Azure parity
+
+Do **not** change PostgreSQL settings in the first commit. Measure sharded timings first; if checkpoint syncs (`269 s` observed in `52530573252`'s PG stop logs) or `/dev/shm` pressure cause shard slowness, apply **throwaway CI container-only** flags (`--shm-size=512m`, `-c synchronous_commit=off`). **Never** change `jit = off`, `scram-sha-256`, PgBouncer `pool_mode = transaction` (`default_pool_size = 5`), locking timeouts or isolation levels, so the test database cannot diverge from Azure Flexible Server in any way that hides a fault.
+
+### 9. Permissions, isolation, migrations and hosting models
+
+- No application code, permissions, schema, or database migrations change.
+- No impact on single-tenant or multi-tenant hosting models.
+
+### 10. Help and documentation
+
+- **`src/docs/articles/development-process.ts:51-60`**: Update CI description (parallel checks, 3 DB shards, shard coverage check, B37 stall/nested gate).
+- **`docs/development-process-and-governance-guide.md`**, **`AGENTS.md`** and **`CLAUDE.md`**: Update `npx vitest run isolation` file list and CI description.
+- **`docs/roadmap/feature-list.md`**: Update `B38` (`R957` moves to `S2-05`; `includeRestrictedGuard` cap remains on backlog).
+
+### 11. Verification tests
+
+- `verify-ci-shards.mjs` unit test (detects missing file, duplicate file, and count drop).
+- `check-b37-diagnostics.mjs` unit test (passes on the 8 allowed sites / 14 count; fails on any new site or stall).
+- Full green sharded CI run on the PR branch showing: wall-clock **< 15 min**, total tests **`1,255` (0 missing, 0 duplicates)**, **`0` stalls**, **`14` nested acquisitions** matching the allow-list.
+
+### 12. Out of scope
+
+- `R957` hidden key-date opening gate check (moves to `S2-05`).
+- Lowering `includeRestrictedGuard.test.ts` cap (152 uncommented bypasses stay on backlog).
+- Explicit Azure Bicep `jit = off` (`B43`, before first hosted client).
+- Optional splitting of `b37-visibility-cte-parity.test.ts` `it` blocks (`R954`).
+
+### 13. Commits in order
+
+1. Split `isolation.test.ts` and `rbac.test.ts` verbatim into 4 files each (+ `rbacTestSupport.ts`); confirm `1,255` tests unchanged.
+2. Add Vitest `unit` / `postgres` projects + `PLATFORM_SKIP_POSTGRES_SETUP=1` support in `vitest.global-setup.ts`.
+3. Add `scripts/verify-ci-shards.mjs`, `scripts/merge-b37-diagnostics.mjs`, `scripts/check-b37-diagnostics.mjs` + unit tests.
+4. Update `.github/workflows/ci.yml` (`checks`, `test-db` × 3 shards, `build-and-containers`, `verify` gate; optional trigger/concurrency change if approved).
+5. Update `development-process.ts`, `development-process-and-governance-guide.md`, `AGENTS.md`, `CLAUDE.md`, `feature-list.md` (`B38`) and release notes.
+
+### 14. Risks
+
+| Risk | Mitigation |
+|---|---|
+| A pure unit file secretly touches Postgres | Verified by running `--project unit` with zero Postgres env/service in CI |
+| GitHub Actions concurrent runner cap delays shards | Free/public repos allow 20 concurrent jobs; watch queue times on first run |
+| A file moves without matching `verify-ci-shards.mjs` | Gate fails immediately on missing or duplicate file |
+| Splitting `isolation`/`rbac` drops a test | Exact count assertion (`1,255`) checked by `verify-ci-shards.mjs` |
+
+### 15. Owner spot check
+
+None needed in the app. Confirm the CI run on the PR completes in under 15 minutes with `TypeScript, Isolation Tests & Build` green and `1,255` tests reported in the gate summary.
