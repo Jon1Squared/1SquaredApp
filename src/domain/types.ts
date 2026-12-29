@@ -1512,6 +1512,7 @@ export interface NotificationItem {
   href: string;
   recordId: string;
   matterId?: string | null;
+  enquiryId?: string | null;
   digestSentAt?: string | null;
   createdAt: string;
   read: boolean;
