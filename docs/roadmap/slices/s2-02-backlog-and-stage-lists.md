@@ -7,7 +7,7 @@
 | Stage plan | WP1, second slice ([stage-2-plan.md](../stage-2-plan.md)) |
 | Branch | `s2-02-backlog-and-stage-lists`, from `develop` (`c3bd5a4`), targeting `develop` |
 | Change class | Host application + domain logic + documentation |
-| Layer | `src/domain/`, `src/components/`, `src/server/` (extracted helper if needed; keep `services.ts` under ceiling), `src/app/globals.css`, `core/src/tenancy/matterRepository.ts`, `src/docs/articles/`, `docs/roadmap/feature-list.md` |
+| Layer | `src/domain/`, `src/components/`, `src/server/` (new `matterStageHelpers.ts`; keep `services.ts` under ceiling), `src/app/globals.css`, `src/docs/articles/`, `docs/roadmap/feature-list.md` |
 | Size | **M** (2–3 days) |
 | Depends on | – |
 | Blocking manual tasks | None |
@@ -67,7 +67,7 @@ Stages (`listKey: 'matter_stage'`, `parentId: null`) link to their group via `me
   - `progressPct`: when `currentIndex >= 0`, `Math.round(((currentIndex + 1) / stages.length) * 100)`; when unset/unknown/cross-group, `null` (rendered neutrally without inventing a percentage).
 
 **Edge cases handled explicitly:**
-- **Unmapped work type:** Resolves cleanly to `default_group` (7 stages). Note: `0` seeded work types have `meta.matterStageId` set today; the report asks the product owner whether to also map demo work types in seed data (optional, non-breaking).
+- **Unmapped work type:** Resolves cleanly to `default_group` (7 stages). Demo `work_type` entries stay **unmapped** in seed data (Decision 6); the product owner maps one in Administration during the live check.
 - **Edited / renamed stage:** Matched by `id`, so renaming `"Stage 1 — Inception & Onboarding"` or custom labels never breaks positioning, selection or saving.
 - **Inactive stage:** Excluded from selectable new stages, but if a matter's saved `stageId` points to an inactive value, it is **kept visible** as `"<Label> (archived stage)"` without losing data or jumping to another stage.
 - **Stage from another list** (e.g. work type changed after stage was set): The saved `stageId` is **kept intact**. The bar shows the matter's current work-type stage list plus a clear notice: `"Current saved stage is '<Label>' (from <Other Group>). Select a stage below to move it."` No automatic overwrite happens.
@@ -82,37 +82,47 @@ Stages (`listKey: 'matter_stage'`, `parentId: null`) link to their group via `me
 - `src/domain/matters.ts`: scope `CORE-060` options to the matter's resolved stage group (keeping any saved inactive/cross-group value selectable as current). Keep `stageNumberFrom` only as a backwards-compatible helper returning `1`-based index from `resolveMatterStageList` when `values` are supplied (no regex when ID matches).
 - `src/domain/lists.ts:144-155`: scope `reorder()` siblings for `matter_stage` by `meta.stageGroupId` as well as `(listKey, parentId)`.
 
-**3. Server validation & `stage_group_id` persistence (zero migration).**
-- Create a small helper `src/server/matterStageHelpers.ts` (keeping `services.ts` under its 40,977-line ceiling).
+**3. Server validation (no `stage_group_id` write, zero migration).**
+- Create `src/server/matterStageHelpers.ts` (keeping `services.ts` under its 40,977-line ceiling).
 - In `saveMatterRecord` (`services.ts:7813`): when creating a non-draft matter with no `stageId`, default to the resolved group's first active stage ID (instead of Default Group Stage 1). When `input.stageId` changes, validate it is an active `matter_stage` belonging to the resolved group (returning a validation error otherwise); keep unchanged existing `stageId`s untouched even if archived or cross-group.
-- Persist `stageGroupId` on `TenantMatterRepository` reads/writes (`matterRepository.ts:792`, using the existing `public.matters.stage_group_id` column from migration `0009`).
+- Do **not** write `public.matters.stage_group_id` in `S2-02` (`R1026`). The stage group is always resolved live from the work type, so it can never go stale when an administrator edits a mapping. If `S2-08` needs persisted group snapshots, `S2-08` can add them.
 
 **4. Existing matters after deployment.**
 No existing matter loses or changes its saved `stageId`. All 16 seeded matters hold valid `matter_stage.*` IDs from `Default Group` and immediately render their true 7-stage list (e.g. `Stage 7 — File Closure` renders as 7 of 7 instead of clamping to 6 of 6).
 
-### 3. Exact replacement text for `docs/roadmap/feature-list.md` rows 7–14 (for owner approval)
+### 3. Exact post-`S2-01` + `S2-02` edits for `docs/roadmap/feature-list.md` rows 7–14
 
-| No. | Proposed status | Proposed "What exists" | Proposed "What’s missing" |
+Applied **after `S2-01` and `S2-02` are merged**. Every still-true fact (PR numbers, test files, permissions, Help slugs) is preserved.
+
+**Full replacement cells (rows 7, 11, 12, 13, 14):**
+
+| No. | Status | Exact "What exists" | Exact "What’s missing" |
 |---|---|---|---|
-| 7 | Partly built | Work-type-linked matter stage lists and milestones across all 9 seeded `matter_stage_group`s (7-stage default plus 8 work-type groups of 3–11 stages), matched by stable ID (`S2-02`). Fee estimate and cap, rate cards, disbursement presets, minor-unit VAT/disbursement breakdown and matter costs snapshots (`core/tests/rates-charging-s023.test.ts`, `S0-23`, though editing `matterCosts` overwrites the stored snapshot in place rather than keeping history). Partner cost sign-off extension using live per-tenant `partnerSignOffThresholdGbp`. | Phase or task plan and budget by phase (`S2-08`); immutable estimate/costs snapshot revision history (`S2-07`). |
-| 8 | Partly built | Keep existing technical summary of `S0-15`, `S0-16`, `S0-19`, `S0-20`, `0022` sync-lease hardening, and add: **Known bug `B44` (High):** key date reminder and escalation notifications are saved in-app only and never emailed on default settings. | Fix `B44` and add a separate key date notification setting (`S2-01`, `S2-D20`); resolve the five `R639` Outlook sync-lease gaps and implement the live Microsoft Graph calendar adapter (`S2-15`); work-type-level key dates deferred to `B45` (`S2-D16`). |
-| 9 | Partly built | Keep existing task/queue/permission summary (`B9`, `S0-05`, `S0-17a`, `S0-22`, `TenantTaskWorkflowRepository`). Note `task_overdue` currently fires only from the manual MLRO/COLP button (`remindTeamLeadOverdueCompliance`, which also hits `B44`), not on a schedule. | Automated `task_due_soon` and `task_overdue` reminders (`S2-01`); appointments, diary and supervisor task view (`S2-12`). |
-| 10 | Partly built | Keep existing document generation, template versioning, mock SharePoint store, PostgreSQL persistence (`S0-14`, `S0-20`) and `usage-retention-purge` (`S0-19`). | Live SharePoint Graph connection (`ADR 0023 §3` trial and `R206` health cache move, `S2-16a`/`S2-16b`), real delegated per-user sign-in tokens (currently stubbed in `core/src/domain/documents/index.ts:68`), correspondence log (`S2-09`) and generated-document version history (`S2-13`; only templates are versioned today). |
-| 11 | Built differently | Matter party capacities (`CAP_BARRISTER_COUNSEL`, `CAP_AGENT_SOLICITOR`, `CAP_EXPERT_WITNESS`, `CAP_AGENT_BROKER`) and counsel/expert disbursement presets (`src/domain/matterCosts.ts`). | Instruction workflow: letter of instruction, fee terms, cost approval above firm limit and tracked deliverables (`S2-11`). |
-| 12 | **Partly built** *(was Not started)* | Central `undertaking` register type (`UND-` prefix, `core/src/domain/registers/index.ts:189-303`) with `undertaking:manage` permission, matter header/card/tab UI (`MatterProfileClient.tsx`), configured `register-reminders` schedule, and live Risk & Compliance Home panel (`undertakings_and_file_reviews`). | Matter closure/abort gate blocking on open undertakings (`S2-05`, `S2-D7`, `S2-D15`), required uploaded discharge evidence, automatic `overdue` status transition, owner transfer (`givenByPersonId` kept immutable), catch-up reminders including lead fee earner, and fee earner/supervisor/partner Home panel (`S2-D19`). |
-| 13 | Partly built | Fee earner, partner, team and department changes, plus `reassignLeaverOwnedRecords` (`S0-05`, `S0-16`, `S0-17a`, `S1-09a`) which already respects active information barriers and raises count-only Risk & Compliance review tasks without widening barriers. | Formal handover workflow with acceptance, audit and `S2-D10`/`S2-D14` permission checks on opened matters (`S2-06`); moving register records (including undertakings), key date responsibility, team membership and quotes; leaving closed matters alone; blocking party/client collisions on restricted/walled matters; re-permissioning SharePoint folders on ordinary moved matters. |
-| 14 | Partly built | Finance tab and overview show PMS `estimate_used_pct`, alert threshold, read-only PMS estimate history and WIP (`S0-10`, `S0-18`). Estimates can already be edited in-app, but editing overwrites the old figure with no specific revision audit. | Kept estimate revision history in pence with who/when/why and PMS comparison (`S2-07`); threshold prompts and permanent record of costs updates sent to the client (`S2-10`, `S2-D11`). |
+| 7 | Partly built | Work-type-linked matter stage lists and milestones across all 9 seeded `matter_stage_group`s (7-stage default plus 8 work-type groups of 3–11 stages), matched by stable ID (`S2-02`, `src/domain/__tests__/matterStages.test.ts`, `core/tests/matter-stages-s202.test.ts`). Fee estimate and cap, rate cards, disbursement presets, minor-unit VAT/disbursement breakdown and matter costs snapshots (`vatRatePercent`, rates, totals and `capturedAt`, tested in `core/tests/rates-charging-s023.test.ts` and documented in `finance-data-and-permissions`, S0-23; note editing `matterCosts` overwrites the stored snapshot in place rather than keeping history). Partner cost sign-off with the client extension using the live per-tenant `partnerSignOffThresholdGbp`. | Phase or task plan and budget by phase (`S2-08`); immutable estimate and costs snapshot revision history (`S2-07`). |
+| 11 | Built differently | Counsel, experts and agents exist as matter party capacities (`CAP_BARRISTER_COUNSEL`, `CAP_AGENT_SOLICITOR`, `CAP_EXPERT_WITNESS`, `CAP_AGENT_BROKER`; tested), with counsel and expert disbursement presets (`src/domain/matterCosts.ts`). | Instruction workflow: letter of instruction, fee terms, cost approval above firm limit and tracked deliverables (`S2-11`). |
+| 12 | **Partly built** *(was Not started)* | Central `undertaking` register type (`UND-` prefix, `core/src/domain/registers/index.ts:189-303`, `S0-24`, `core/tests/registers-engine-s024.test.ts`, `src/domain/__tests__/matterUndertakingDiscoverability.test.ts`, `registers-engine` Help) with `undertaking:manage` permission, matter header/card/tab UI (`MatterProfileClient.tsx`), configured `register-reminders` schedule, and live Risk & Compliance Home panel (`undertakings_and_file_reviews`). | Matter closure/abort check blocking on open undertakings (`S2-05`, `S2-D7`, `S2-D15`), required uploaded discharge evidence, automatic `overdue` status transition, owner transfer (`givenByPersonId` kept immutable), catch-up reminders including lead fee earner, and fee earner/supervisor/partner Home panel (`S2-D19`). |
+| 13 | Partly built | Fee earner, partner, team and department changes (permission-checked, synced to the document store). Safe bulk leaver reassignment (`reassignLeaverOwnedRecords` requires both `employee:edit_core` and `matter:reassign_ownership`, verifies `isLeaverPerson`, updates `restrictedAccessUserIds` and `syncMatterLifecycleOnSaveSync` on restricted matters, respects active information barriers by raising count-only Risk & Compliance review tasks without widening barriers (`S1-09a`), updates `assignedPersonIds` on open tasks, reassigns open enquiries only, and writes per-record audit entries in the same PostgreSQL transaction across `matters`, `tasks`, `enquiries` and `audit_entries` in S0-16/S0-17a; unit, forged-claim/tampered-ID and two-tenant PostgreSQL tested with `leavers-and-reassignment` Help in S0-05). | Formal handover workflow with acceptance, audit and `S2-D10`/`S2-D14` permission checks on opened matters (`S2-06`); moving register records (including undertakings), key date responsibility, team membership and quotes; leaving closed matters alone; blocking party/client collisions on restricted/walled matters; re-permissioning SharePoint folders for ordinary moved matters. |
+| 14 | Partly built | Finance tab and overview Financials panel show estimate used %, alert threshold, read-only PMS estimate history and WIP from per-tenant PostgreSQL PMS tables (`TenantPmsRepository`, `getTenantPmsSource`, `0013_pms_per_tenant_expand`, S0-18), gated on `finance:view_matter` and matter access (`getMatterPmsViewBundle`, `getMatterFinanceRows`, S0-10). Over-estimate alerts gated on `finance:view_matter` (`attentionList`, tested). Estimates can be edited in-app (`MatterFormClient`), but editing overwrites the old figure with no revision history or specific revision audit. | Kept estimate revision history in pence with who/when/why and PMS comparison (`S2-07`); threshold prompts and permanent record of costs updates sent to the client (`S2-10`, `S2-D11`). |
+
+**Exact sentence-level edits (rows 8, 9, 10):**
+
+- **Row 8 (*What exists* — append sentence):** `S2-01 (B44, ADR 0035 amendment S2-D20): key date reminders and escalations emit dedicated key_date_approaching and key_date_escalation notifications to all permitted responsible and escalated recipients, queue immediate email and Teams outbox rows inside the transaction with matterId and enquiryId barrier attribution, drain post-commit, and enforce mandatory in-app and escalation emails on the server.`
+- **Row 8 (*What’s missing* — remove sentence):** `Reserved notification category \`key_date_approaching\` remains hidden in the UI until approaching-stage alerts are wired directly to it (\`R646\`).`
+- **Row 8 (*What’s missing* — replace sentence):** `Live Azure deployment awaits a manual task (stage plan section 8).` → `Live Microsoft Graph calendar sync awaits tenant licences and consent (stage plan section 9) and S2-15; work-type-level key dates are tracked under B45 (S2-D16).`
+- **Row 9 (*What exists* — append sentence):** `S2-01 (B44): scheduled hourly task-reminders job (task:run_reminders, caj-task-rem-<env>) dispatches due-soon (task_due_soon) and overdue (task_overdue) reminders for eligible assignees and team leads with a per-tenant rollout start date, barrier and staff-matter filtering, and transactional email/Teams outbox delivery.`
+- **Row 9 (*What’s missing* — replace entire cell):** `Appointments, personal and team diary, and supervisor task view (S2-12).`
+- **Row 10 (*What exists*):** unchanged.
+- **Row 10 (*What’s missing* — replace entire cell):** `Live SharePoint Graph connection (confirming the three ADR 0023 §3 Microsoft 365 Sites.Selected items on a live dev tenant, moving the per-(tenantId, storeId) SharePoint store health cache out of MockSharePointGraphBackend per R206, and replacing the stubbed delegated user bearer token in core/src/domain/documents/index.ts:68 with server-side encrypted per-user tokens; S2-16a/S2-16b). Generated-document version history (only templates are versioned today; S2-13). Email filing and permanent correspondence log (S2-09).`
 
 ### 4. Permissions, tenant isolation and barriers
 
 - No new permissions or routes. Existing `matter:edit` / `matter:create` checks and `canPersonAccessMatter` / barrier rules stay intact.
-- Stage resolution reads only the authenticated tenant's `choice_values` (`TenantCatalogueRepository`). `stage_group_id` writes go strictly through `TenantMatterRepository` inside the matter transaction.
-- Cross-tenant tampered `stageId` values are rejected on change validation.
+- Stage resolution reads only the authenticated tenant's `choice_values` (`TenantCatalogueRepository`). Cross-tenant tampered `stageId` values are rejected on change validation.
 
 ### 5. Migrations, rollback and existing data
 
-- **No database migration.** `public.matters.stage_group_id` already exists (`0009`).
-- **Rollback:** Reverting the code leaves existing `current_stage_id` values intact; any populated `stage_group_id` values are harmlessly ignored by older code.
+- **No database migration** and no `stage_group_id` writes (`R1026`).
+- **Rollback:** Reverting the code leaves existing `current_stage_id` values untouched.
 
 ### 6. Hosting models
 
@@ -137,13 +147,13 @@ Identical in single-tenant and multi-tenant modes; stage lists are per-tenant co
 ### 9. Out of scope
 
 - Building phase plans/budgets (`S2-08`), immutable estimate history (`S2-07`), or closing undertakings/handover gaps (`S2-05`, `S2-06`).
-- Changing `work_type` stage-group mappings in production tenants (admins choose their own).
+- Mapping demo `work_type` seed entries to stage groups (Decision 6: left unmapped; product owner maps one in Administration during the live check).
 - Wiring `isFieldRequiredAtStage` closure field rules (Stage 4 item `21`).
 
 ### 10. Commits in order
 
 1. `src/domain/matterStages.ts` + `src/domain/lists.ts` `reorder()` fix + `src/domain/matters.ts` `CORE-060` scoping + unit tests.
-2. `TenantMatterRepository` `stage_group_id` read/write + `src/server/matterStageHelpers.ts` + `saveMatterRecord` default/validation.
+2. `src/server/matterStageHelpers.ts` + `saveMatterRecord` default/validation (no `stage_group_id` persistence).
 3. Update `MatterProfileClient`, `MatterFormClient`, `OrganisationProfileClient`, `PersonProfileClient` and `globals.css`.
 4. `core/tests/matter-stages-s202.test.ts` + Help articles + approved `feature-list.md` rows 7–14 + release notes.
 
