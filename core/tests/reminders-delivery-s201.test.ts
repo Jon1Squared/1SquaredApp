@@ -27,6 +27,7 @@ import {
   drainTeamsOutboxForTenant,
   hasActiveTenantTransaction,
   resolveTenantFromVerifiedToken,
+  resolveVerifiedTenantConfiguration,
   type EmailSender,
   type TeamsNotifier,
   type TenantConfiguration,
@@ -34,8 +35,9 @@ import {
 } from '@platform/core';
 import {
   getActiveTenantConfiguration,
-  getHrAndRbacRepository,
+  getAuditRepository,
   getIntakeQuoteRepository,
+  getJobRunRepository,
   getKeyDateRepository,
   getMatterRepository,
   getOutboxRepository,
@@ -48,16 +50,19 @@ import type { Enquiry, Matter, Person, Task, Team } from '@/domain/types';
 import { loadCommittedSeedStore } from '@/seed/seedSnapshot';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
+import { loadShellContext } from '@/server/pageLoaders';
 import {
   enqueueNotificationInTx,
   notifyUnassignedLeaverBarrierReviews,
   pushNotification,
 } from '@/server/notificationDeliveryServices';
 import {
+  createRegisterRecordService,
   enqueueNotificationEmailIfImmediate,
   enqueueNotificationTeamsActivityIfEnabled,
   executeKeyDateRemindersForTenant,
   executeNotificationDigestsForTenant,
+  executeRegisterRemindersForTenant,
   remindTeamLeadOverdueCompliance,
   savePersonRecord,
   updateMyNotificationPreferences,
@@ -223,9 +228,6 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
         seed.matters.some((m) => !m.isStaffMatter && m.clientId === p.id),
     );
     expect(hirePerson).toBeDefined();
-    const openMatter = seed.matters.find(
-      (m) => !m.isStaffMatter && m.clientId === hirePerson!.id,
-    )!;
     const saveRes = await runAsTestActor(
       'P-000001',
       () =>
@@ -1081,8 +1083,791 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
       { tenantConfig: disabledCfg, drainImmediately: false, accessAlreadyVerified: true },
     );
     expect(immDisabled).toBeNull();
-    void (getHrAndRbacRepository as unknown);
-    void (getMatterRepository as unknown);
     void ({} as Enquiry | Matter | Person | Team);
+  });
+
+  it('R1033: remindTeamLeadOverdueCompliance returns ok:false with no audit entry when team lead is a leaver', async () => {
+    const ctx = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg = makeTenantCfg('not-a-law-firm', originalCfg);
+    setCfg(cfg);
+    const seed = await seedTenant(ctx, cfg);
+
+    const partyRepo = getPartyRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+    const auditRepo = getAuditRepository();
+
+    const targetTeam = seed.teams.find((t) => (t.leadIds ?? []).length > 0)!;
+    const leadPerson = seed.people.find((p) => p.id === targetTeam.leadIds[0]!)!;
+    await partyRepo.putPerson(ctx, {
+      ...leadPerson,
+      employment: {
+        ...(leadPerson.employment ?? ({} as NonNullable<Person['employment']>)),
+        status: 'Leaver',
+        leaveDate: '2026-10-01',
+      },
+      recordStatusId: 'person_record_status.inactive',
+    });
+
+    const beforeAudit = await auditRepo.listAuditEntriesForRecord(
+      ctx,
+      'team',
+      targetTeam.id,
+    );
+    const beforeCount = beforeAudit.filter((a) => a.field === 'Compliance reminder').length;
+
+    const res = await runAsTestActor(
+      'P-000001',
+      () => remindTeamLeadOverdueCompliance(targetTeam.id, 'P-000001'),
+      { roles: ['risk_compliance', 'partner', 'admin'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    expect('code' in res).toBe(false);
+    expect(res).toMatchObject({ ok: false, message: expect.any(String) });
+
+    const notifs = (await taskRepo.listAllNotificationsUnfiltered<{ recipientId: string; title: string }>(ctx)).filter(
+      (n) => n.recipientId === leadPerson.id && n.title.includes('Compliance reminder'),
+    );
+    expect(notifs).toHaveLength(0);
+    const emails = (await outboxRepo.listOutboxRecords(ctx, { limit: 50 })).filter(
+      (r) => r.recipientPersonId === leadPerson.id && r.templateKey === 'notification.task_overdue',
+    );
+    expect(emails).toHaveLength(0);
+
+    const afterAudit = await auditRepo.listAuditEntriesForRecord(
+      ctx,
+      'team',
+      targetTeam.id,
+    );
+    const afterCount = afterAudit.filter((a) => a.field === 'Compliance reminder').length;
+    expect(afterCount).toBe(beforeCount);
+  });
+
+  it('R1034 #1 & R1037: task-reminders drops leaver, outsider on restricted matter, and barred colleague while delivering to permitted colleague', async () => {
+    const ctx = makeCtx('tenant-alpha', 'P-000001');
+    const cfg = makeTenantCfg('tenant-alpha', originalCfg, { reminderDueSoonDays: 2 });
+    setCfg(cfg);
+    const seed = await seedTenant(ctx, cfg);
+
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+
+    const activeEmps = seed.people.filter(
+      (p) =>
+        p.isEmployee &&
+        !p.mergedIntoId &&
+        (p.emails ?? []).length > 0 &&
+        p.id !== 'P-000001',
+    );
+    // Use plain fee_earner-style employees without partner/admin/restricted bypass
+    const nonAdminEmps = activeEmps.filter(
+      (p) => !(p.roles ?? []).includes('admin') && !(p.roles ?? []).includes('risk_compliance'),
+    );
+    const leaver = nonAdminEmps[0]!;
+    const outsider = nonAdminEmps[1]!;
+    const barred = nonAdminEmps[2]!;
+    const permitted = nonAdminEmps[3]!;
+
+    await partyRepo.putPerson(ctx, {
+      ...leaver,
+      employment: {
+        ...(leaver.employment ?? ({} as NonNullable<Person['employment']>)),
+        status: 'Leaver',
+        leaveDate: '2026-10-01',
+      },
+      recordStatusId: 'person_record_status.inactive',
+    });
+
+    const restrictedMatter = seed.matters.find((m) => !m.isStaffMatter)!;
+    await matterRepo.putMatter(
+      ctx,
+      {
+        ...restrictedMatter,
+        isStaffMatter: true,
+        restrictedAccessUserIds: [permitted.id, barred.id, 'P-000001'],
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        leadFeeEarnerId: permitted.id,
+        teamMemberIds: [barred.id],
+      },
+      { expectedRowVersion: restrictedMatter.rowVersion },
+    );
+
+    const bOpts = { tenantCtx: ctx, tenantConfig: cfg };
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const bRes = await createInformationBarrierRecord(
+          {
+            name: 'R1034 #1 task-reminders barrier',
+            reason: 'Conflict screening',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: restrictedMatter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: permitted.id, effect: 'allow' },
+              { personId: barred.id, effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          bOpts,
+        );
+        expect(bRes.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx.tenantId },
+    );
+
+    for (const p of [leaver, outsider, barred, permitted]) {
+      await outboxRepo.upsertNotificationPreference(ctx, {
+        personId: p.id,
+        notificationKind: 'task_due_soon',
+        inAppEnabled: true,
+        emailFrequency: 'immediate',
+        teamsEnabled: true,
+        digestDayOfWeek: 1,
+      });
+    }
+
+    const baseTask: Task = {
+      id: 'TSK-R1034-FILTER',
+      reference: 'TSK-R1034-FILTER',
+      title: 'Restricted barrier task',
+      description: '',
+      status: 'To do',
+      priorityId: 'task_priority.normal',
+      taskTypeId: 'task_type.general',
+      assignedTeamId: null,
+      assignedPersonIds: [leaver.id, outsider.id, barred.id, permitted.id],
+      assignedPersonId: permitted.id,
+      linkedRecords: [{ recordType: 'matter', recordId: restrictedMatter.id }],
+      comments: [],
+      dueAt: '2026-12-21',
+      createdById: 'P-000001',
+      createdAt: '2026-12-01T09:00:00Z',
+      updatedById: 'P-000001',
+      updatedAt: '2026-12-01T09:00:00Z',
+    } as unknown as Task;
+    await taskRepo.putTask(ctx, baseTask);
+    // R1037 check: second task with only ineligible leaver after an already-notified run
+    await taskRepo.putTask(ctx, {
+      ...baseTask,
+      id: 'TSK-R1037-ONLY-LEAVER',
+      reference: 'TSK-R1037-ONLY-LEAVER',
+      title: 'Only leaver task',
+      assignedPersonIds: [leaver.id],
+      assignedPersonId: leaver.id,
+      createdById: leaver.id,
+      linkedRecords: [],
+    });
+
+    const sentEmails: Array<{ to: string[]; subject: string; inTx: boolean }> = [];
+    const sentTeams: Array<{ recipientPersonId: string; activityType: string; inTx: boolean }> = [];
+    const run1 = await executeTaskRemindersForTenant(ctx, {
+      triggerSource: 'manual',
+      triggeredById: 'P-000001',
+      tenantConfig: cfg,
+      localDateOverride: '2026-12-20',
+      emailSender: makeRecordingEmailSender(ctx, sentEmails),
+      teamsNotifier: makeRecordingTeamsNotifier(ctx, sentTeams),
+    });
+    expect(run1.outcome).toBe('executed');
+
+    const notifs = (await taskRepo.listAllNotificationsUnfiltered<{ recipientId: string; recordId: string }>(ctx)).filter(
+      (n) => n.recordId === 'TSK-R1034-FILTER',
+    );
+    expect(notifs.map((n) => n.recipientId)).toEqual([permitted.id]);
+
+    const emailRows = (await outboxRepo.listOutboxRecords(ctx, { limit: 100 })).filter(
+      (r) => r.templateKey === 'notification.task_due_soon',
+    );
+    const teamsRows = await outboxRepo.listTeamsOutboxRecords(ctx, { limit: 100 });
+    for (const excluded of [leaver, outsider, barred]) {
+      expect(emailRows.filter((r) => r.recipientPersonId === excluded.id)).toHaveLength(0);
+      expect(teamsRows.filter((r) => r.recipientPersonId === excluded.id)).toHaveLength(0);
+    }
+    expect(emailRows.filter((r) => r.recipientPersonId === permitted.id && r.status === 'sent')).toHaveLength(1);
+    expect(teamsRows.filter((r) => r.recipientPersonId === permitted.id && r.status === 'sent')).toHaveLength(1);
+    expect(sentEmails.every((s) => s.inTx === false)).toBe(true);
+    expect(sentTeams.every((s) => s.inTx === false)).toBe(true);
+
+    // Repeat run: TSK-R1034-FILTER increments skippedAlreadyNotified, while TSK-R1037-ONLY-LEAVER MUST still increment skippedNoEligibleRecipients
+    const run2 = await executeTaskRemindersForTenant(ctx, {
+      triggerSource: 'manual',
+      triggeredById: 'P-000001',
+      tenantConfig: cfg,
+      localDateOverride: '2026-12-20',
+    });
+    expect(run2.outcome).toBe('executed');
+    if (run2.outcome === 'executed') {
+      expect(run2.result.summary.skippedAlreadyNotified).toBeGreaterThanOrEqual(1);
+      expect(run2.result.summary.skippedNoEligibleRecipients).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it('R1034 #2: task-reminders rejects forged tenant claims and isolates tampered task/person IDs across two tenants', async () => {
+    const ctxA = makeCtx('tenant-alpha', 'P-000001');
+    const ctxB = makeCtx('tenant-bravo', 'P-000001');
+    const cfgA = makeTenantCfg('tenant-alpha', originalCfg, { reminderDueSoonDays: 2 });
+    const cfgB = makeTenantCfg('tenant-bravo', originalCfg, { reminderDueSoonDays: 2 });
+    await seedTenant(ctxA, cfgA);
+    await seedTenant(ctxB, cfgB);
+
+    // Forged unverified token claim rejected
+    expect(() =>
+      resolveTenantFromVerifiedToken({
+        verifiedToken: {
+          __verifiedByOidcMiddleware: false,
+          sub: 'P-000001',
+          tenantId: 'tenant-alpha',
+          roles: ['admin'],
+          mfaVerified: true,
+        } as never,
+        correlationId: 'corr-forged-r1034',
+        environment: 'test',
+        hostingMode: 'multi_tenant',
+      }),
+    ).toThrow();
+
+    // Mismatched/forged tenantConfig tenantId rejected
+    expect(() => resolveVerifiedTenantConfiguration(ctxB, cfgA)).toThrow();
+
+    const taskRepo = getTaskWorkflowRepository();
+    const alphaEmp = (await getPartyRepository().listAllPeople<Person>(ctxA)).find(
+      (p) => p.isEmployee && !p.mergedIntoId && (p.emails ?? []).length > 0,
+    )!;
+    await taskRepo.putTask(ctxA, {
+      id: 'TSK-ALPHA-R1034',
+      reference: 'TSK-ALPHA-R1034',
+      title: 'Alpha confidential task',
+      description: '',
+      status: 'To do',
+      priorityId: 'task_priority.normal',
+      taskTypeId: 'task_type.general',
+      assignedTeamId: null,
+      assignedPersonIds: [alphaEmp.id],
+      assignedPersonId: alphaEmp.id,
+      linkedRecords: [],
+      comments: [],
+      dueAt: '2026-12-21',
+      createdById: alphaEmp.id,
+      createdAt: '2026-12-01T09:00:00Z',
+      updatedById: alphaEmp.id,
+      updatedAt: '2026-12-01T09:00:00Z',
+    } as unknown as Task);
+
+    await executeTaskRemindersForTenant(ctxA, {
+      triggerSource: 'manual',
+      triggeredById: 'P-000001',
+      tenantConfig: cfgA,
+      localDateOverride: '2026-12-20',
+    });
+
+    // From tenant-bravo: cannot see alpha's task or overwrite alpha's rollout_start_date
+    const bravoVisible = await taskRepo.listOpenTasksDueForReminders<Task>(ctxB, {
+      dueSoonUpperIso: '2026-12-31',
+    });
+    expect(bravoVisible.some((t) => t.id === 'TSK-ALPHA-R1034')).toBe(false);
+    const bravoRollout = await taskRepo.getOrInitReminderRolloutDate(ctxB, '2026-12-30');
+    expect(bravoRollout).toBe('2026-12-30');
+    expect(await taskRepo.getOrInitReminderRolloutDate(ctxA, '2026-12-30')).toBe('2026-12-20');
+
+    // Tampered write in tenant-bravo using alpha task/person IDs does not alter alpha state
+    const insertedInB = await taskRepo.recordTaskReminderState(ctxB, {
+      taskId: 'TSK-ALPHA-R1034',
+      reminderKind: 'task_overdue',
+      recipientPersonId: alphaEmp.id,
+      dueAtSnapshot: '2026-12-21',
+      notifiedAtIso: '2026-12-22T09:00:00Z',
+    });
+    expect(insertedInB).toBe(true);
+    const alphaStates = await taskRepo.withTenantTransaction(ctxA, async (tx) => {
+      const res = await tx.query<{ reminder_kind: string; task_id: string }>(
+        `SELECT task_id, reminder_kind FROM public.task_reminder_states WHERE tenant_id = $1 AND task_id = 'TSK-ALPHA-R1034'`,
+        [ctxA.tenantId],
+      );
+      return res.rows;
+    });
+    expect(alphaStates).toEqual([
+      { task_id: 'TSK-ALPHA-R1034', reminder_kind: 'task_due_soon' },
+    ]);
+  });
+
+  it('R1034 #3: register-reminders email is SENT strictly after commit (!hasActiveTenantTransaction)', async () => {
+    const ctx = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg = makeTenantCfg('not-a-law-firm', originalCfg);
+    setCfg(cfg);
+    await seedTenant(ctx, cfg);
+
+    const outboxRepo = getOutboxRepository();
+    const twRepo = getTaskWorkflowRepository();
+    await outboxRepo.upsertNotificationPreference(ctx, {
+      personId: 'P-000002',
+      notificationKind: 'register_reminder',
+      inAppEnabled: true,
+      emailFrequency: 'immediate',
+      teamsEnabled: false,
+      digestDayOfWeek: 1,
+    });
+
+    const dueTomorrowIso =
+      new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10) + 'T17:00:00.000Z';
+    const created = await runAsTestActor(
+      'P-000002',
+      () =>
+        createRegisterRecordService(
+          {
+            registerTypeKey: 'undertaking',
+            title: 'R1034 #3 Post-Commit Email Check',
+            matterId: 'M-000001',
+            dueAt: dueTomorrowIso,
+            fieldValues: {
+              recipientName: 'Post Commit Test Bank',
+              undertakingTerms: 'Confirm post-commit delivery.',
+              givenByPersonId: 'P-000002',
+            },
+          },
+          'P-000002',
+          { tenantConfig: cfg },
+        ),
+      { roles: ['fee_earner'], mfaVerified: false, tenantId: 'not-a-law-firm' },
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error(created.message);
+
+    await getJobRunRepository().clearTenantJobRuns(ctx);
+    const sentEmails: Array<{ to: string[]; subject: string; inTx: boolean }> = [];
+    const sweep = await executeRegisterRemindersForTenant(ctx, {
+      triggerSource: 'scheduled',
+      triggeredById: 'system:register-reminders',
+      defaultRunHourLocal: 0,
+      tenantConfig: cfg,
+      emailSender: makeRecordingEmailSender(ctx, sentEmails),
+    });
+    expect(sweep.outcome).toBe('executed');
+
+    const p2Notifs = (await twRepo.listNotificationsForUser(ctx, 'P-000002')).filter(
+      (n) => n.kind === 'register_reminder' && n.recordId === created.record.id,
+    );
+    expect(p2Notifs).toHaveLength(1);
+    const emailRow = (await outboxRepo.listOutboxRecords(ctx, { limit: 50 })).find(
+      (r) => r.idempotencyKey === `notification:${ctx.tenantId}:${p2Notifs[0]!.id}`,
+    );
+    expect(emailRow?.status).toBe('sent');
+    expect(sentEmails.length).toBeGreaterThanOrEqual(1);
+    expect(sentEmails.every((s) => s.inTx === false)).toBe(true);
+  });
+
+  it('R1034 #4: real active barrier excluding Risk reviewer still allows count-only barrier review notice (in-app, email, Teams)', async () => {
+    const ctx = makeCtx('tenant-alpha', 'P-000001');
+    const cfg = makeTenantCfg('tenant-alpha', originalCfg);
+    setCfg(cfg);
+    const seed = await seedTenant(ctx, cfg);
+
+    const outboxRepo = getOutboxRepository();
+    const reviewer = seed.people.find(
+      (p) => p.isEmployee && !p.mergedIntoId && (p.roles ?? []).includes('risk_compliance'),
+    )!;
+    const matter = seed.matters.find((m) => !m.isStaffMatter)!;
+
+    // Create a REAL active barrier that explicitly excludes `reviewer`
+    const bOpts = { tenantCtx: ctx, tenantConfig: cfg };
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const b = await createInformationBarrierRecord(
+          {
+            name: 'R1034 #4 excludes reviewer',
+            reason: 'Conflict wall',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: matter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: reviewer.id, effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          bOpts,
+        );
+        expect(b.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx.tenantId },
+    );
+
+    await outboxRepo.upsertNotificationPreference(ctx, {
+      personId: reviewer.id,
+      notificationKind: 'general',
+      inAppEnabled: true,
+      emailFrequency: 'immediate',
+      teamsEnabled: true,
+      digestDayOfWeek: 1,
+    });
+
+    const sentEmails: Array<{ to: string[]; subject: string; inTx: boolean }> = [];
+    const sentTeams: Array<{ recipientPersonId: string; activityType: string; inTx: boolean }> = [];
+    await notifyUnassignedLeaverBarrierReviews({
+      ctx,
+      people: seed.people,
+      teams: seed.teams,
+      rbacConfig: cfg.rbac!,
+      tenantConfig: cfg,
+      unassignedCount: 2,
+      affectedRecordCount: 1,
+      byId: 'system:leaver-handover',
+      nowIso: '2026-12-20T09:00:00Z',
+      emailSender: makeRecordingEmailSender(ctx, sentEmails),
+      teamsNotifier: makeRecordingTeamsNotifier(ctx, sentTeams),
+    });
+
+    const notifs = (
+      await getTaskWorkflowRepository().listAllNotificationsUnfiltered<Record<string, unknown>>(ctx)
+    ).filter((n) => n.recordId === 'ADMIN-BARRIER-REVIEW' && n.recipientId === reviewer.id);
+    expect(notifs).toHaveLength(1);
+    expect(notifs[0]!.matterId ?? null).toBeNull();
+    expect(notifs[0]!.enquiryId ?? null).toBeNull();
+
+    const emailRow = (await outboxRepo.listOutboxRecords(ctx, { limit: 50 })).find(
+      (r) => r.templateKey === 'notification.general' && r.recipientPersonId === reviewer.id,
+    );
+    expect(emailRow?.status).toBe('sent');
+    const teamsRow = (await outboxRepo.listTeamsOutboxRecords(ctx, { limit: 50 })).find(
+      (r) => r.recipientPersonId === reviewer.id,
+    );
+    expect(teamsRow?.status).toBe('sent');
+    expect(sentEmails.some((e) => e.inTx === false)).toBe(true);
+    expect(sentTeams.some((t) => t.inTx === false)).toBe(true);
+  });
+
+  it('R1034 #5: moved sites drop barred recipients while delivering to permitted recipients', async () => {
+    // Note: Site 2 (remindTeamLeadOverdueCompliance) targets a team with no matter/client link
+    // (leaver drop tested in R1033; permitted delivery in Point 1).
+    // Site 4 (notifyUnassignedLeaverBarrierReviews) intentionally has no matter/client link per R1024
+    // (excluding barrier delivery tested in R1034 #4).
+
+    // Site 1 (conflictCheckOnHire): real active person barrier on hirePerson denying the chosen riskOfficer
+    const ctx1 = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg1 = makeTenantCfg('not-a-law-firm', originalCfg);
+    setCfg(cfg1);
+    const seed1 = await seedTenant(ctx1, cfg1);
+
+    const hirePerson = seed1.people.find(
+      (p) =>
+        !p.isEmployee &&
+        !p.mergedIntoId &&
+        seed1.matters.some((m) => !m.isStaffMatter && m.clientId === p.id),
+    )!;
+    const chosenRiskOfficer =
+      seed1.people.find(
+        (p) =>
+          p.isEmployee &&
+          !p.mergedIntoId &&
+          ((p.roles ?? []).includes('risk_compliance') ||
+            p.employeeRoleId === 'employee_role.risk_and_compliance'),
+      ) ?? seed1.people.find((p) => p.id === 'P-000001')!;
+    const outboxRepo = getOutboxRepository();
+    await outboxRepo.upsertNotificationPreference(ctx1, {
+      personId: chosenRiskOfficer.id,
+      notificationKind: 'task_assigned',
+      inAppEnabled: true,
+      emailFrequency: 'immediate',
+      teamsEnabled: true,
+      digestDayOfWeek: 1,
+    });
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const b = await createInformationBarrierRecord(
+          {
+            name: 'R1034 #5 Site 1 person barrier',
+            reason: 'Conflict screening',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'person', targetId: hirePerson.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: chosenRiskOfficer.id, effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          { tenantCtx: ctx1, tenantConfig: cfg1 },
+        );
+        expect(b.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx1.tenantId },
+    );
+
+    const hireSave = await runAsTestActor(
+      'P-000001',
+      () =>
+        savePersonRecord(
+          {
+            firstName: hirePerson.firstName,
+            surname: hirePerson.surname,
+            dateOfBirth: '1990-05-14',
+          },
+          {
+            id: hirePerson.id,
+            byId: 'P-000001',
+            mfaVerified: true,
+            worksAtFirm: true,
+            employmentSubmitted: {
+              engagementType: 'Employee',
+              status: 'Pre-start',
+              employeeNumber: 'EMP-R1034-S1',
+              employingEntityId: 'LE-PV-LLP',
+              jobTitle: 'Solicitor',
+              gradeOrBand: 'Band 3',
+              roleType: 'Fee earner',
+              divisionId: 'DIV-LEGAL',
+              departmentId: 'DEPT-RE',
+              teamOrPracticeGroupId: 'TEAM-RE-COMM',
+              officeId: 'OFF-CDF',
+              costCentreId: 'CC-RE',
+              profitCentreId: 'PC-RE',
+              isTopOfHierarchy: false,
+              lineManagerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              timesheetApproverId: 'P-000001',
+              holidayApproverId: 'P-000001',
+              onboardingBuddyId: null,
+              effectiveFrom: '2026-12-20',
+            } as never,
+          },
+        ),
+      { roles: ['admin', 'partner', 'risk_compliance'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    expect(hireSave.errors).toBeUndefined();
+    const s1Notifs = (
+      await getTaskWorkflowRepository().listAllNotificationsUnfiltered<{ recipientId: string; title: string }>(ctx1)
+    ).filter(
+      (n) =>
+        n.recipientId === chosenRiskOfficer.id &&
+        n.title.includes('Information barrier review required'),
+    );
+    expect(s1Notifs).toHaveLength(0);
+    const s1Emails = (await outboxRepo.listOutboxRecords(ctx1, { limit: 50 })).filter(
+      (r) =>
+        r.recipientPersonId === chosenRiskOfficer.id &&
+        (r.subject ?? '').includes('Information barrier review required'),
+    );
+    expect(s1Emails).toHaveLength(0);
+    const s1Teams = (await outboxRepo.listTeamsOutboxRecords(ctx1, { limit: 50 })).filter(
+      (r) => r.recipientPersonId === chosenRiskOfficer.id,
+    );
+    expect(s1Teams).toHaveLength(0);
+
+    // Site 3 (commitKeyDateDomainWritesInPostgres / executeKeyDateRemindersForTenant):
+    // key date linked to matter with active barrier excluding barred, permitting allowed
+    const ctx3 = makeCtx('tenant-alpha', 'P-000001');
+    const cfg3 = makeTenantCfg('tenant-alpha', originalCfg);
+    setCfg(cfg3);
+    const seed3 = await seedTenant(ctx3, cfg3);
+    const nonAdmin = seed3.people.filter(
+      (p) =>
+        p.isEmployee &&
+        !p.mergedIntoId &&
+        (p.emails ?? []).length > 0 &&
+        p.id !== 'P-000001' &&
+        !(p.roles ?? []).includes('admin') &&
+        !(p.roles ?? []).includes('risk_compliance'),
+    );
+    const barred = nonAdmin[0]!;
+    const permitted = nonAdmin[1]!;
+    const matter =
+      seed3.matters.find(
+        (m) =>
+          !m.isStaffMatter &&
+          !(seed3.keyDates ?? []).some((kd) => kd.matterId === m.id),
+      ) ?? seed3.matters.find((m) => !m.isStaffMatter)!;
+    const kdRepo = getKeyDateRepository();
+    await kdRepo.putKeyDate(
+      ctx3,
+      {
+        ...(seed3.keyDates![0]!),
+        id: 'KD-R1034-S3',
+        matterId: matter.id,
+        dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+        responsiblePersonIds: [barred.id, permitted.id],
+      },
+      { expectedVersion: null },
+    );
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const b = await createInformationBarrierRecord(
+          {
+            name: 'R1034 #5 Site 3 matter barrier',
+            reason: 'Conflict wall',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: matter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: permitted.id, effect: 'allow' },
+              { personId: barred.id, effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          { tenantCtx: ctx3, tenantConfig: cfg3 },
+        );
+        expect(b.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx3.tenantId },
+    );
+    for (const p of [barred, permitted]) {
+      await outboxRepo.upsertNotificationPreference(ctx3, {
+        personId: p.id,
+        notificationKind: 'key_date_approaching',
+        inAppEnabled: true,
+        emailFrequency: 'immediate',
+        teamsEnabled: true,
+        digestDayOfWeek: 1,
+      });
+    }
+    const kdEmails: Array<{ to: string[]; subject: string; inTx: boolean }> = [];
+    const kdTeams: Array<{ recipientPersonId: string; activityType: string; inTx: boolean }> = [];
+    const kdRes = await executeKeyDateRemindersForTenant(ctx3, {
+      triggerSource: 'manual',
+      triggeredById: 'P-000001',
+      tenantConfig: cfg3,
+      emailSender: makeRecordingEmailSender(ctx3, kdEmails),
+      teamsNotifier: makeRecordingTeamsNotifier(ctx3, kdTeams),
+    });
+    expect(kdRes.outcome).toBe('executed');
+    const s3Notifs = (
+      await getTaskWorkflowRepository().listAllNotificationsUnfiltered<{ recipientId: string; kind: string; matterId?: string | null }>(ctx3)
+    ).filter((n) => n.kind === 'key_date_approaching' && n.matterId === matter.id);
+    expect(s3Notifs.map((n) => n.recipientId)).toEqual([permitted.id]);
+    const s3Emails = (await outboxRepo.listOutboxRecords(ctx3, { limit: 100 })).filter(
+      (r) => r.templateKey === 'notification.key_date_approaching' && r.matterId === matter.id,
+    );
+    const s3Teams = (await outboxRepo.listTeamsOutboxRecords(ctx3, { limit: 100 })).filter(
+      (r) => r.matterId === matter.id,
+    );
+    expect(s3Emails.filter((r) => r.recipientPersonId === barred.id)).toHaveLength(0);
+    expect(s3Teams.filter((r) => r.recipientPersonId === barred.id)).toHaveLength(0);
+    expect(s3Emails.filter((r) => r.recipientPersonId === permitted.id && r.status === 'sent')).toHaveLength(1);
+    expect(s3Teams.filter((r) => r.recipientPersonId === permitted.id && r.status === 'sent')).toHaveLength(1);
+  });
+
+  it('R1034 #6: loadShellContext ignores stored in_app_enabled=FALSE for locked key date kinds while hiding unlocked general', async () => {
+    const ctx = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg = makeTenantCfg('not-a-law-firm', originalCfg);
+    setCfg(cfg);
+    await seedTenant(ctx, cfg);
+
+    const taskRepo = getTaskWorkflowRepository();
+    const client = await createDirectMigrationClient({ ctx });
+    try {
+      for (const kind of ['key_date_approaching', 'key_date_escalation', 'general']) {
+        await client.query(
+          `INSERT INTO public.user_notification_preferences
+             (tenant_id, person_id, notification_kind, in_app_enabled, email_frequency, teams_enabled, digest_day_of_week, updated_at)
+           VALUES ($1, 'P-000001', $2, FALSE, 'daily_digest', FALSE, 1, NOW())
+           ON CONFLICT (tenant_id, person_id, notification_kind) DO UPDATE
+             SET in_app_enabled = FALSE`,
+          [ctx.tenantId, kind],
+        );
+      }
+    } finally {
+      await client.end();
+    }
+
+    const nowIso = new Date().toISOString();
+    await taskRepo.putNotification(ctx, {
+      id: 'NTF-R1034-APP',
+      recipientId: 'P-000001',
+      kind: 'key_date_approaching',
+      title: 'Locked approaching',
+      detail: 'Must remain visible',
+      href: '/key-dates',
+      recordId: 'KD-R1034-APP',
+      createdAt: nowIso,
+      read: false,
+      byId: 'system:key-date-reminders',
+    });
+    await taskRepo.putNotification(ctx, {
+      id: 'NTF-R1034-ESC',
+      recipientId: 'P-000001',
+      kind: 'key_date_escalation',
+      title: 'Locked escalation',
+      detail: 'Must remain visible',
+      href: '/key-dates',
+      recordId: 'KD-R1034-ESC',
+      createdAt: nowIso,
+      read: false,
+      byId: 'system:key-date-reminders',
+    });
+    await taskRepo.putNotification(ctx, {
+      id: 'NTF-R1034-GEN',
+      recipientId: 'P-000001',
+      kind: 'general',
+      title: 'Unlocked general',
+      detail: 'Should be hidden',
+      href: '/tasks',
+      recordId: 'GEN-R1034-HIDE',
+      createdAt: nowIso,
+      read: false,
+      byId: 'system:test',
+    });
+
+    const shell = await runAsTestActor(
+      'P-000001',
+      () => loadShellContext('P-000001', { tenantCtx: ctx, tenantConfig: cfg }),
+      { roles: ['partner', 'fee_earner', 'risk_compliance', 'admin'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    const ids = shell.notifications.map((n) => n.id);
+    expect(ids).toContain('NTF-R1034-APP');
+    expect(ids).toContain('NTF-R1034-ESC');
+    expect(ids).not.toContain('NTF-R1034-GEN');
+  });
+
+  it('R1034 #7: with email provider disabled, executeNotificationDigestsForTenant still queues pending digest rows', async () => {
+    const ctx = makeCtx('tenant-bravo', 'P-000001');
+    const disabledCfg = makeTenantCfg('tenant-bravo', originalCfg, { emailProvider: 'disabled' });
+    setCfg(disabledCfg);
+    const seed = await seedTenant(ctx, disabledCfg);
+
+    const recipient = seed.people.find(
+      (p) => p.isEmployee && !p.mergedIntoId && (p.emails ?? []).length > 0,
+    )!;
+    const outboxRepo = getOutboxRepository();
+    await outboxRepo.upsertNotificationPreference(ctx, {
+      personId: recipient.id,
+      notificationKind: 'general',
+      inAppEnabled: true,
+      emailFrequency: 'daily_digest',
+      teamsEnabled: false,
+      digestDayOfWeek: 1,
+    });
+    await getTaskWorkflowRepository().putNotification(ctx, {
+      id: 'NTF-R1034-DIG-DISABLED',
+      recipientId: recipient.id,
+      kind: 'general',
+      title: 'Digest queued when email disabled',
+      detail: 'Should stay pending for S2-14 review',
+      href: '/tasks',
+      recordId: 'GEN-R1034-DIG',
+      createdAt: '2026-12-21T07:00:00Z',
+      read: false,
+      byId: 'system:test',
+    });
+
+    const weekday = new Date('2026-12-21T08:05:00Z'); // Monday
+    const outcome = await executeNotificationDigestsForTenant(ctx, {
+      triggerSource: 'manual',
+      triggeredById: 'P-000001',
+      tenantConfig: disabledCfg,
+      now: weekday,
+    });
+    expect(outcome.outcome).toBe('executed');
+    if (outcome.outcome === 'executed') {
+      expect(outcome.result.digestEmailsQueued).toBeGreaterThanOrEqual(1);
+    }
+    const digestRow = (await outboxRepo.listOutboxRecords(ctx, { limit: 50 })).find(
+      (r) =>
+        r.recipientPersonId === recipient.id &&
+        r.templateKey === 'notification-digest-daily',
+    );
+    expect(digestRow).toBeDefined();
+    expect(digestRow?.status).toBe('pending');
   });
 });
