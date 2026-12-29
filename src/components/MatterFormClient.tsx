@@ -66,6 +66,10 @@ import {
 } from '@/domain/employment';
 import { resolveLabel, valueBySystemKey } from '@/domain/lists';
 import {
+  formatMatterStageStatusText,
+  resolveMatterStageList,
+} from '@/domain/matterStages';
+import {
   formatConversionConflictWarningsNotice,
   normaliseConversionConflictWarnings,
 } from '@/domain/matterConflicts';
@@ -2149,26 +2153,34 @@ export function MatterFormClient({
     }
   }, [riskAssessmentSummary.overallRisk, values, riskRatingId]);
 
-  // Progress / Stage state (0-indexed: Stage 1 = 0 .. Stage 6 = 5)
-  const [stageIdx, setStageIdx] = useState<number>(() => {
-    if (existing?.stageId) {
-      const lbl = resolveLabel(values, existing.stageId);
-      const m = lbl.match(/Stage\s+(\d+)/i);
-      if (m) return Math.min(6, Math.max(1, Number(m[1]))) - 1;
-    }
-    return isEditingExistingMatter ? 3 : 0;
-  });
-
-  const stageSteps = useMemo(() => {
-    return [
-      { name: 'Intake', meta: 'Done' },
-      { name: 'Matter opening', meta: 'Completed' },
-      { name: 'Due diligence', meta: 'Completed' },
-      { name: 'Drafting & negotiation', meta: 'Current' },
-      { name: 'Execution / completion', meta: 'Upcoming' },
-      { name: 'Close', meta: '—' },
-    ];
-  }, []);
+  // Progress / Stage state resolved strictly by stable ID from the work type's stage group
+  const [selectedStageIdState, setSelectedStageIdState] = useState<string>(
+    () => existing?.stageId ?? '',
+  );
+  const resolvedStageList = useMemo(
+    () =>
+      resolveMatterStageList(values, {
+        workTypeSubcategoryId,
+        practiceAreaId,
+        stageId: selectedStageIdState,
+      }),
+    [values, workTypeSubcategoryId, practiceAreaId, selectedStageIdState],
+  );
+  const stageIdx = resolvedStageList.currentIndex;
+  const stageSteps = useMemo(
+    () => resolvedStageList.stages.map((st) => ({ id: st.id, name: st.label })),
+    [resolvedStageList.stages],
+  );
+  const stageStatusSummary = useMemo(
+    () => formatMatterStageStatusText(resolvedStageList),
+    [resolvedStageList],
+  );
+  const setStageIdx = (updater: number | ((i: number) => number)) => {
+    const nextIdx = typeof updater === 'function' ? updater(stageIdx) : updater;
+    const bounded = Math.max(0, Math.min(stageSteps.length - 1, nextIdx));
+    const target = stageSteps[bounded];
+    if (target) setSelectedStageIdState(target.id);
+  };
 
   // Matter facts state (Client ref, Claim value, Responsible office, Source of work)
   const [clientReference, setClientReference] = useState<string>(
@@ -5134,12 +5146,7 @@ export function MatterFormClient({
     const matterParties: MatterParty[] = finalOtherParties.map(toMatterParty);
 
     const selectedStageId =
-      values.find(
-        (v) =>
-          v.listKey === 'matter_stage' &&
-          !v.parentId &&
-          v.label.toLowerCase().startsWith(`stage ${stageIdx + 1}`),
-      )?.id ?? existing?.stageId;
+      selectedStageIdState || existing?.stageId || undefined;
 
     const matchedSize = values.find(
       (v) =>
@@ -5312,14 +5319,12 @@ export function MatterFormClient({
         updatedFieldValues,
       } = resolveSavePayloadExtras();
 
-      // Intake stage complete → Stage 1 or Stage 2
+      // Intake stage complete → first active stage of the resolved work-type stage group
       const intakeCompleteStageId =
-        values.find(
-          (v) =>
-            v.listKey === 'matter_stage' &&
-            !v.parentId &&
-            v.label.startsWith('Stage 1'),
-        )?.id ?? '';
+        selectedStageIdState ||
+        existing?.stageId ||
+        resolvedStageList.stages[0]?.id ||
+        '';
 
       const cmiIncompleteStatusId =
         valueBySystemKey(values, 'matter_status', 'cmi_incomplete')?.id ?? undefined;
@@ -5726,7 +5731,7 @@ export function MatterFormClient({
                   }}
                 >
                   {isEditingExistingMatter
-                    ? `${clientDisplayName || 'Client'} · Stage ${stageIdx + 1} of ${stageSteps.length} (${stageSteps[stageIdx]?.name})`
+                    ? `${clientDisplayName || 'Client'} · ${stageStatusSummary}`
                     : workflowState === 'referred_readonly' || isReviewerMode
                       ? 'Matter status: Pending conflict review · Reference assigned when matter opens'
                       : workflowState === 'approved'
@@ -9314,7 +9319,7 @@ export function MatterFormClient({
             >
               <div className="new-enquiry-card__top">
                 <h2 id="card-stage-heading" className="new-enquiry-card__label">
-                  PROGRESS · STAGE {stageIdx + 1} OF {stageSteps.length} ({stageSteps[stageIdx]?.name})
+                  PROGRESS · {stageStatusSummary.toUpperCase()}
                 </h2>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
                   <button
@@ -9336,17 +9341,23 @@ export function MatterFormClient({
                   <button
                     type="button"
                     className="panel-link"
-                    disabled={stageIdx >= stageSteps.length - 1}
+                    disabled={stageSteps.length === 0 || (stageIdx >= 0 && stageIdx >= stageSteps.length - 1)}
                     style={{
                       background: 'transparent',
                       border: 'none',
                       padding: 0,
-                      cursor: stageIdx < stageSteps.length - 1 ? 'pointer' : 'default',
-                      opacity: stageIdx < stageSteps.length - 1 ? 1 : 0.45,
+                      cursor:
+                        stageSteps.length > 0 && (stageIdx < 0 || stageIdx < stageSteps.length - 1)
+                          ? 'pointer'
+                          : 'default',
+                      opacity:
+                        stageSteps.length > 0 && (stageIdx < 0 || stageIdx < stageSteps.length - 1)
+                          ? 1
+                          : 0.45,
                       fontWeight: 600,
                     }}
                     onClick={() =>
-                      setStageIdx((i) => Math.min(stageSteps.length - 1, i + 1))
+                      setStageIdx((i) => (i < 0 ? 0 : Math.min(stageSteps.length - 1, i + 1)))
                     }
                   >
                     Move to next stage →
@@ -9354,22 +9365,59 @@ export function MatterFormClient({
                 </div>
               </div>
 
-              <div className="matter-stage-grid" style={{ marginTop: 4 }}>
+              {resolvedStageList.isCrossGroup && resolvedStageList.currentStage ? (
+                <div
+                  role="note"
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    marginBottom: 8,
+                  }}
+                >
+                  Current saved stage is &lsquo;{resolvedStageList.currentStage.label}&rsquo;
+                  {resolvedStageList.currentStageGroupLabel
+                    ? ` (from ${resolvedStageList.currentStageGroupLabel})`
+                    : ''}
+                  . Select a stage below to move it.
+                </div>
+              ) : resolvedStageList.isInactive && resolvedStageList.currentStage ? (
+                <div
+                  role="note"
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    marginBottom: 8,
+                  }}
+                >
+                  Current saved stage is &lsquo;{resolvedStageList.currentStage.label}&rsquo;
+                  (archived stage). Select an active stage below to move it.
+                </div>
+              ) : null}
+
+              <div
+                className="matter-stage-grid"
+                style={{
+                  marginTop: 4,
+                  ['--stage-count' as string]: Math.max(1, stageSteps.length),
+                }}
+              >
                 {stageSteps.map((st, idx) => {
-                  const isFilled = idx <= stageIdx;
-                  const isCurrent = idx === stageIdx;
-                  const isUpcoming = idx > stageIdx;
+                  const isFilled = stageIdx >= 0 && idx <= stageIdx;
+                  const isCurrent = stageIdx >= 0 && idx === stageIdx;
+                  const isUpcoming = stageIdx < 0 || idx > stageIdx;
                   const metaText = isCurrent
                     ? 'Current'
-                    : idx < stageIdx && st.meta === 'Current'
+                    : stageIdx >= 0 && idx < stageIdx
                       ? 'Completed'
-                      : st.meta;
+                      : stageIdx < 0
+                        ? 'Select'
+                        : 'Upcoming';
                   return (
                     <div
-                      key={st.name}
+                      key={st.id}
                       className="matter-stage-col"
                       style={{ cursor: 'pointer' }}
-                      onClick={() => setStageIdx(idx)}
+                      onClick={() => setSelectedStageIdState(st.id)}
                     >
                       <div
                         className={`matter-stage-col__bar ${

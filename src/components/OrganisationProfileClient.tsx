@@ -8,6 +8,10 @@ import { formatDate } from '@/domain/dates';
 import { enquiryDisplayName } from '@/domain/enquiries';
 import { formatAddress } from '@/domain/fieldRegistry';
 import { resolveLabel, resolveLabels, systemKeyOf } from '@/domain/lists';
+import {
+  formatMatterStageStatusText,
+  resolveMatterStageList,
+} from '@/domain/matterStages';
 import { personDisplayName, primaryEmail } from '@/domain/names';
 import { formatGbp, formatPmsAsAtLabel, formatWholePct, resolvePmsPence } from '@/domain/pms';
 import type { ClientCddSummary } from '@/domain/cdd';
@@ -108,8 +112,12 @@ interface OrgMatterDisplayItem {
   href: string;
   badge: string;
   subtitle: string;
-  stageNum: number;
+  stageCurrentIdx: number;
+  stageTotal: number;
+  stageStatusText: string;
   stageName: string;
+  isUnlinkedPms: boolean;
+  pmsStatusLabel?: string;
   keyDateText: string;
   keyDateOverdue: boolean;
   isClientRole: boolean;
@@ -376,10 +384,9 @@ export function OrganisationProfileClient({
 
   const displayMatters = useMemo<OrgMatterDisplayItem[]>(() => {
     const mapped1Sq: OrgMatterDisplayItem[] = linked1SqMatters.map((m) => {
-      const stLabel = resolveLabel(values, m.stageId) || 'Stage 4 — Drafting & Negotiation';
-      const stMatch = stLabel.match(/Stage\s+(\d+)/i);
-      const stageNum = stMatch ? Math.min(6, Math.max(1, Number(stMatch[1]))) : 4;
-      const stageName = stLabel.replace(/^Stage\s+\d+\s*[—–-]\s*/i, '').trim() || stLabel;
+      const stageList = resolveMatterStageList(values, m);
+      const stageStatusText = formatMatterStageStatusText(stageList);
+      const stageName = stageList.currentStage?.label ?? stageStatusText;
       const paLabel = resolveLabel(values, m.practiceAreaId);
       const subLabel = resolveLabel(values, m.workTypeSubcategoryId);
       const feName = m.leadFeeEarnerId ? nameById[m.leadFeeEarnerId] ?? m.leadFeeEarnerId : '';
@@ -400,8 +407,11 @@ export function OrganisationProfileClient({
         ]
           .filter(Boolean)
           .join(' · '),
-        stageNum,
+        stageCurrentIdx: stageList.currentIndex,
+        stageTotal: stageList.stages.length,
+        stageStatusText,
         stageName,
+        isUnlinkedPms: false,
         keyDateText: m.targetCompletionAt
           ? `Next: Target completion ${formatDate(m.targetCompletionAt)}`
           : 'Next: Review milestone',
@@ -417,6 +427,7 @@ export function OrganisationProfileClient({
       if (seenCodes.has(pm.matter_code)) continue;
       const oneSqId = pmsView?.oneSquaredMatterIdByPmsCode[pm.matter_code];
       if (oneSqId && mapped1Sq.some((m) => m.id === oneSqId)) continue;
+      const pmsStatus = pm.status === 'Closed' ? 'Closed' : 'Open';
       mapped1Sq.push({
         id: pm.matter_code,
         matterNumber: pm.matter_code,
@@ -424,8 +435,12 @@ export function OrganisationProfileClient({
         href: oneSqId ? `/matters/${oneSqId}` : `/matters/${mapped1Sq[0]?.id ?? ''}`,
         badge: shortPracticeBadge(pm.practice_area, pm.work_type),
         subtitle: `${pm.practice_area} · ${pm.work_type} · Opened ${formatDate(pm.date_opened)}`,
-        stageNum: pm.status === 'Closed' ? 6 : 3,
-        stageName: pm.status === 'Closed' ? 'Closed' : 'Active instruction',
+        stageCurrentIdx: -1,
+        stageTotal: 0,
+        stageStatusText: pmsStatus,
+        stageName: pmsStatus,
+        isUnlinkedPms: true,
+        pmsStatusLabel: pmsStatus,
         keyDateText: `Opened ${formatDate(pm.date_opened)}`,
         keyDateOverdue: false,
         isClientRole: true,
@@ -778,24 +793,44 @@ export function OrganisationProfileClient({
                         <StatusPill label={m.badge} tone="neutral" />
                       </div>
 
-                      <div
-                        className="client-stage-bars"
-                        aria-label={`Stage ${m.stageNum} of 6`}
-                      >
-                        {[1, 2, 3, 4, 5, 6].map((step) => (
-                          <div
-                            key={step}
-                            className={`client-stage-bar ${
-                              step <= m.stageNum ? 'client-stage-bar--filled' : ''
-                            }`}
+                      {m.isUnlinkedPms ? (
+                        <div style={{ margin: '10px 0 8px' }}>
+                          <StatusPill
+                            label={m.pmsStatusLabel ?? 'Open'}
+                            tone={m.pmsStatusLabel === 'Closed' ? 'neutral' : 'positive'}
                           />
-                        ))}
-                      </div>
+                        </div>
+                      ) : m.stageTotal > 0 ? (
+                        <div
+                          className="matter-stage-bars"
+                          style={{ ['--stage-count' as string]: m.stageTotal }}
+                          aria-label={m.stageStatusText}
+                        >
+                          {Array.from({ length: m.stageTotal }, (_, idx) => (
+                            <div
+                              key={idx}
+                              className={`client-stage-bar ${
+                                m.stageCurrentIdx >= 0 && idx <= m.stageCurrentIdx
+                                  ? 'client-stage-bar--filled'
+                                  : ''
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
 
                       <div className="client-matter-foot">
                         <span style={{ color: 'var(--text-secondary)' }}>
-                          Stage {m.stageNum} of 6 —{' '}
-                          <strong style={{ color: 'var(--text-primary)' }}>{m.stageName}</strong>
+                          {m.isUnlinkedPms ? (
+                            <strong style={{ color: 'var(--text-primary)' }}>PMS record</strong>
+                          ) : m.stageCurrentIdx >= 0 ? (
+                            <>
+                              {m.stageStatusText} —{' '}
+                              <strong style={{ color: 'var(--text-primary)' }}>{m.stageName}</strong>
+                            </>
+                          ) : (
+                            <strong style={{ color: 'var(--text-primary)' }}>{m.stageStatusText}</strong>
+                          )}
                         </span>
                         <span
                           style={{
@@ -1563,21 +1598,44 @@ export function OrganisationProfileClient({
                     <StatusPill label={m.badge} tone="neutral" />
                   </div>
 
-                  <div className="client-stage-bars" aria-label={`Stage ${m.stageNum} of 6`}>
-                    {[1, 2, 3, 4, 5, 6].map((step) => (
-                      <div
-                        key={step}
-                        className={`client-stage-bar ${
-                          step <= m.stageNum ? 'client-stage-bar--filled' : ''
-                        }`}
+                  {m.isUnlinkedPms ? (
+                    <div style={{ margin: '10px 0 8px' }}>
+                      <StatusPill
+                        label={m.pmsStatusLabel ?? 'Open'}
+                        tone={m.pmsStatusLabel === 'Closed' ? 'neutral' : 'positive'}
                       />
-                    ))}
-                  </div>
+                    </div>
+                  ) : m.stageTotal > 0 ? (
+                    <div
+                      className="matter-stage-bars"
+                      style={{ ['--stage-count' as string]: m.stageTotal }}
+                      aria-label={m.stageStatusText}
+                    >
+                      {Array.from({ length: m.stageTotal }, (_, idx) => (
+                        <div
+                          key={idx}
+                          className={`client-stage-bar ${
+                            m.stageCurrentIdx >= 0 && idx <= m.stageCurrentIdx
+                              ? 'client-stage-bar--filled'
+                              : ''
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
 
                   <div className="client-matter-foot">
                     <span style={{ color: 'var(--text-secondary)' }}>
-                      Stage {m.stageNum} of 6 —{' '}
-                      <strong style={{ color: 'var(--text-primary)' }}>{m.stageName}</strong>
+                      {m.isUnlinkedPms ? (
+                        <strong style={{ color: 'var(--text-primary)' }}>PMS record</strong>
+                      ) : m.stageCurrentIdx >= 0 ? (
+                        <>
+                          {m.stageStatusText} —{' '}
+                          <strong style={{ color: 'var(--text-primary)' }}>{m.stageName}</strong>
+                        </>
+                      ) : (
+                        <strong style={{ color: 'var(--text-primary)' }}>{m.stageStatusText}</strong>
+                      )}
                     </span>
                     <span
                       style={{
