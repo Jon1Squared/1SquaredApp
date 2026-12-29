@@ -346,4 +346,100 @@ describe('S2-02: Matter stage lists and server validation (two-tenant PG16)', ()
       expect(editRes.matter?.stageId, `saved stageId should be preserved for ${c.label} stage`).toBe(c.stageId);
     }
   });
+
+  it('R1036: draft stays empty, first non-draft submit defaults to first stage, already-open empty matter stays empty', async () => {
+    const ctx = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg = { ...originalCfg, tenantId: 'not-a-law-firm' };
+    setCfg(cfg);
+    const seed = loadCommittedSeedStore();
+    await importFirmStoreModulesToPostgres({ ctx, store: seed, tenantConfig: cfg, clearFirst: true });
+
+    const catRepo = getCatalogueRepository();
+    const matterRepo = getMatterRepository();
+    const values = await catRepo.listAllChoiceValues<ChoiceValue>(ctx);
+    const firstDefaultStage = values
+      .filter(
+        (v) =>
+          v.listKey === 'matter_stage' &&
+          !v.parentId &&
+          v.active &&
+          v.meta?.stageGroupId === 'matter_stage_group.default_group',
+      )
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.id.localeCompare(b.id))[0]!;
+    const template = seed.matters.find((m) => !m.isStaffMatter)!;
+
+    // 1. Save a draft with no stage -> stays ''
+    const draftRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        saveMatterRecord(
+          {
+            title: 'R1036 Draft Without Stage',
+            clientId: template.clientId,
+            practiceAreaId: template.practiceAreaId,
+            workTypeSubcategoryId: template.workTypeSubcategoryId,
+            stageId: '',
+          },
+          { byId: 'P-000001', saveMode: 'draft' },
+        ),
+      { roles: ['partner', 'fee_earner', 'admin'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    expect(draftRes.errors).toBeUndefined();
+    expect(draftRes.matter?.stageId).toBe('');
+
+    // 2. First non-draft submit of that draft with no stageId sent -> defaults to first active stage
+    const submitRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        saveMatterRecord(
+          {
+            title: 'R1036 Submitted Draft',
+            clientId: draftRes.matter!.clientId,
+            practiceAreaId: draftRes.matter!.practiceAreaId,
+            workTypeSubcategoryId: draftRes.matter!.workTypeSubcategoryId,
+            rowVersion: draftRes.matter!.rowVersion,
+          },
+          {
+            id: draftRes.matter!.id,
+            byId: 'P-000001',
+            expectedRowVersion: draftRes.matter!.rowVersion,
+            saveMode: 'submit_referred',
+          },
+        ),
+      { roles: ['partner', 'fee_earner', 'admin'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    expect(submitRes.errors).toBeUndefined();
+    expect(submitRes.matter?.stageId).toBe(firstDefaultStage.id);
+
+    // 3. Already-open matter with empty stage edited with no stageId sent -> stays ''
+    const openMatter = (await matterRepo.getMatterById<Matter>(ctx, template.id))!;
+    await matterRepo.putMatter<Matter>(
+      ctx,
+      { ...openMatter, stageId: '' },
+      { expectedRowVersion: openMatter.rowVersion },
+    );
+    const reloadedOpen = (await matterRepo.getMatterById<Matter>(ctx, template.id))!;
+    expect(reloadedOpen.stageId).toBe('');
+    const editOpenRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        saveMatterRecord(
+          {
+            title: `${reloadedOpen.title} (R1036 open edit)`,
+            clientId: reloadedOpen.clientId,
+            practiceAreaId: reloadedOpen.practiceAreaId,
+            workTypeSubcategoryId: reloadedOpen.workTypeSubcategoryId,
+            rowVersion: reloadedOpen.rowVersion,
+          },
+          {
+            id: reloadedOpen.id,
+            byId: 'P-000001',
+            expectedRowVersion: reloadedOpen.rowVersion,
+          },
+        ),
+      { roles: ['partner', 'fee_earner', 'admin'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    expect(editOpenRes.errors).toBeUndefined();
+    expect(editOpenRes.matter?.stageId).toBe('');
+  });
 });

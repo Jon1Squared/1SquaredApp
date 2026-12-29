@@ -18,6 +18,7 @@ export interface ResolveMatterStageForSaveInput {
   readonly inputStageId: string | undefined | null;
   readonly existingStageId: string | undefined | null;
   readonly isExisting: boolean;
+  readonly isExistingUnopened?: boolean;
   readonly isDraftSave: boolean;
   readonly workTypeSubcategoryId?: string | null;
   readonly practiceAreaId?: string | null;
@@ -60,9 +61,19 @@ export function validateMatterStageChange(
     params.inputStageId !== undefined && params.inputStageId !== null;
   const nextStage = hasExplicitInput ? params.inputStageId!.trim() : '';
 
-  // Existing matter: preserve saved stage unchanged unless caller explicitly changed it.
+  // Existing matter: preserve saved stage unchanged unless caller explicitly changed it,
+  // except when an unopened draft with no stage is submitted/opened for the first time (R1036).
   if (params.isExisting) {
     if (!hasExplicitInput || nextStage === existingStage) {
+      if (!existingStage && !params.isDraftSave && params.isExistingUnopened) {
+        return {
+          ok: true,
+          stageId: resolveDefaultStageIdForMatter(values, {
+            workTypeSubcategoryId: params.workTypeSubcategoryId,
+            practiceAreaId: params.practiceAreaId,
+          }),
+        };
+      }
       return { ok: true, stageId: existingStage };
     }
     if (!nextStage) {

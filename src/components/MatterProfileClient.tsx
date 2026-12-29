@@ -804,17 +804,24 @@ export function MatterProfileClient({
       return;
     }
     setStageIdOverride({ baseStageId: prevBase, value: nextStageId });
-    const res = await saveMatterAction(
-      {
-        title: matter.title,
-        clientId: matter.clientId,
-        practiceAreaId: matter.practiceAreaId,
-        workTypeSubcategoryId: matter.workTypeSubcategoryId,
-        stageId: nextStageId,
-        rowVersion: matterRowVersion,
-      },
-      { id: matter.id, expectedRowVersion: matterRowVersion },
-    );
+    let res: Awaited<ReturnType<typeof saveMatterAction>>;
+    try {
+      res = await saveMatterAction(
+        {
+          title: matter.title,
+          clientId: matter.clientId,
+          practiceAreaId: matter.practiceAreaId,
+          workTypeSubcategoryId: matter.workTypeSubcategoryId,
+          stageId: nextStageId,
+          rowVersion: matterRowVersion,
+        },
+        { id: matter.id, expectedRowVersion: matterRowVersion },
+      );
+    } catch {
+      setStageIdOverride({ baseStageId: prevBase, value: prevStageId });
+      showToast('Could not update matter stage. Please check your connection and try again.');
+      return;
+    }
     if (res.errors && Object.keys(res.errors).length > 0) {
       setStageIdOverride({ baseStageId: prevBase, value: prevStageId });
       showToast(Object.values(res.errors)[0] ?? 'Could not update matter stage.');

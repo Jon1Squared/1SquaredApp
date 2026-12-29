@@ -7709,6 +7709,7 @@ export async function saveMatterRecord(
     inputStageId: input.stageId,
     existingStageId: existing?.stageId,
     isExisting: Boolean(existing),
+    isExistingUnopened: Boolean(existing && !existingHasOpened),
     isDraftSave,
     workTypeSubcategoryId: stageWorkTypeSubcategoryId,
     practiceAreaId: stagePracticeAreaId,
