@@ -5,10 +5,12 @@ import {
   getMyNotificationPreferencesAction,
   updateMyNotificationPreferencesAction,
 } from '@/app/actions';
-import type {
-  NotificationChannelFrequency,
-  NotificationKind,
-  UserNotificationPreference,
+import {
+  clampLockedNotificationPreference,
+  getLockedNotificationPreference,
+  type NotificationChannelFrequency,
+  type NotificationKind,
+  type UserNotificationPreference,
 } from '@platform/core-api';
 
 interface NotificationKindMeta {
@@ -26,9 +28,27 @@ const NOTIFICATION_KIND_METADATA: readonly NotificationKindMeta[] = [
     defaultFrequency: 'immediate',
   },
   {
+    kind: 'task_due_soon',
+    label: 'Task due soon',
+    description: 'Scheduled reminder when an open task is approaching its due date.',
+    defaultFrequency: 'daily_digest',
+  },
+  {
     kind: 'task_overdue',
     label: 'Task overdue',
     description: 'Urgent overdue task reminders requiring immediate action.',
+    defaultFrequency: 'immediate',
+  },
+  {
+    kind: 'key_date_approaching',
+    label: 'Key date approaching',
+    description: 'Reminders when a confirmed key date enters an active reminder stage. In-app alerts cannot be turned off.',
+    defaultFrequency: 'immediate',
+  },
+  {
+    kind: 'key_date_escalation',
+    label: 'Key date escalation',
+    description: 'Escalation alerts when a key date reminder remains unacknowledged. In-app alerts and immediate email cannot be turned off.',
     defaultFrequency: 'immediate',
   },
   {
@@ -112,9 +132,13 @@ function buildRowMap(
   const byKind = new Map(prefs.map((p) => [p.notificationKind, p]));
   for (const meta of NOTIFICATION_KIND_METADATA) {
     const existing = byKind.get(meta.kind);
-    map[meta.kind] = {
+    const clamped = clampLockedNotificationPreference(meta.kind, {
       inAppEnabled: existing?.inAppEnabled ?? true,
       emailFrequency: existing?.emailFrequency ?? meta.defaultFrequency,
+    });
+    map[meta.kind] = {
+      inAppEnabled: clamped.inAppEnabled,
+      emailFrequency: clamped.emailFrequency,
       teamsEnabled: existing?.teamsEnabled ?? false,
     };
   }
@@ -311,6 +335,9 @@ export function NotificationPreferencesPanel({
             <tbody>
               {NOTIFICATION_KIND_METADATA.map((meta) => {
                 const row = rows[meta.kind];
+                const lock = getLockedNotificationPreference(meta.kind);
+                const inAppLocked = Boolean(lock?.inAppEnabled);
+                const emailLocked = lock?.emailFrequency !== undefined;
                 return (
                   <tr key={meta.kind}>
                     <td>
@@ -323,8 +350,13 @@ export function NotificationPreferencesPanel({
                       <input
                         type="checkbox"
                         aria-label={`${meta.label} in-app notifications`}
-                        checked={row.inAppEnabled}
-                        disabled={isPending || canManagePreferences === false}
+                        title={
+                          inAppLocked
+                            ? 'Required safety alert: in-app notifications cannot be turned off.'
+                            : undefined
+                        }
+                        checked={inAppLocked ? true : row.inAppEnabled}
+                        disabled={inAppLocked || isPending || canManagePreferences === false}
                         onChange={(e) => {
                           const checked = e.target.checked;
                           setRows((prev) => ({
@@ -339,8 +371,13 @@ export function NotificationPreferencesPanel({
                       <select
                         className="input"
                         aria-label={`${meta.label} email delivery frequency`}
-                        value={row.emailFrequency}
-                        disabled={isPending || canManagePreferences === false}
+                        title={
+                          emailLocked
+                            ? 'Required safety alert: email delivery is locked to immediate.'
+                            : undefined
+                        }
+                        value={lock?.emailFrequency ?? row.emailFrequency}
+                        disabled={emailLocked || isPending || canManagePreferences === false}
                         onChange={(e) => {
                           const freq = e.target.value as NotificationChannelFrequency;
                           setRows((prev) => ({

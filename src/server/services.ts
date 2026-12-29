@@ -446,11 +446,13 @@ import {
   buildSafeTeamsActivityFromNotification,
   buildValidDocxArchive,
   calculateCddNextReviewDueIso,
+  clampLockedNotificationPreference,
   CLIENT_CARE_DOCUMENT_TYPE,
   collectBarrierTargetKeysForRecords,
   createDefaultFirmFeeArrangementCaps,
   createRegisterDomainError,
   evaluateMatterBarrierAccess,
+  validateNotificationPreferenceLock,
   isViewerNamedMatterParticipant,
   DEFAULT_MATTER_NUMBERING_CONFIG,
   DEFAULT_NOTIFICATION_PREFERENCES_BY_KIND,
@@ -12560,6 +12562,16 @@ export async function updateMyNotificationPreferences(
         'NOTIFICATION_PREFERENCE_INVALID',
         `Invalid email frequency "${String(upd.emailFrequency)}".`,
       );
+    }
+    const lockViolation = validateNotificationPreferenceLock(
+      upd.notificationKind,
+      {
+        inAppEnabled: upd.inAppEnabled,
+        emailFrequency: upd.emailFrequency,
+      },
+    );
+    if (lockViolation) {
+      throw createValidationError('PREFERENCE_LOCKED', lockViolation);
     }
   }
   if (input.digestDayOfWeek !== undefined) {
@@ -34791,8 +34803,13 @@ export async function executeNotificationDigestsForTenant(
           const defaults =
             DEFAULT_NOTIFICATION_PREFERENCES_BY_KIND[item.kind] ??
             DEFAULT_NOTIFICATION_PREFERENCES_BY_KIND.general;
-          const emailFrequency =
-            storedPref?.emailFrequency ?? defaults.emailFrequency;
+          const emailFrequency = clampLockedNotificationPreference(
+            item.kind,
+            {
+              inAppEnabled: storedPref?.inAppEnabled ?? defaults.inAppEnabled,
+              emailFrequency: storedPref?.emailFrequency ?? defaults.emailFrequency,
+            },
+          ).emailFrequency;
           const digestDayOfWeek = storedPref?.digestDayOfWeek ?? 1;
 
           if (emailFrequency === 'immediate' || emailFrequency === 'none') {
