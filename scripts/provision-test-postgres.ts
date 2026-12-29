@@ -75,6 +75,8 @@ async function main(): Promise<void> {
   const { databasesProvisioned } =
     await provisionPostgresClusterRolesAndDatabases({
       tenants: TEST_CLUSTER_TENANTS,
+      // R1016 / B38: keep test cluster aligned with Azure Flexible Server (`jit = off`).
+      disableJitForTestCluster: true,
     });
 
   const runner = new TenantMigrationRunner();

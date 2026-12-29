@@ -430,24 +430,24 @@ None. Every ID from `R659` to `R1019` (`361` IDs) is defined.
 | `R957` | Suggestion | `Stage1-WP5-b39-review.md:108` | Opening gate evaluates required key dates using acting user's view instead of tenant-scoped system read | Carried forward → `B38` |
 | `R958` | Suggestion | `Stage1-WP5-b39-review.md:112` | `KeyDatesPanel` Not-applicable heading and confirmation showed raw key-date type ID instead of label | Closed (verified; `647bf79`) |
 | `R959` | Blocking | `Stage1-exit-session1.md:75` | Payroll audit read/write entries missing or incomplete across payroll paths | Closed (verified; PR #94 `e2794dd`) |
-| `R960` | Blocking | `Stage1-exit-session1.md:76` | Barriered/restricted records exposed through secondary read paths | Closed (verified; PR #94 `e2794dd`) |
+| `R960` | Blocking | `Stage1-exit-session1.md:76` | Firm audit log and per-record audit showed register rows, including titles and transition comments, when the linked register record was hidden from the viewer | Closed (verified; PR #94 `e2794dd`) |
 | `R961` | Should fix | `Stage1-exit-session1.md:77` | Re-run automatic PMS matching exposed PMS figures for barriered matters | Closed (verified; PR #94 `e2794dd`) |
-| `R962` | Should fix | `Stage1-exit-session1.md:78` | Document/storage audit staging helper gaps | Closed (verified; PR #94 `e2794dd`) |
-| `R963` | Should fix | `Stage1-exit-session1.md:79` | Logging/error hygiene in document generation, blob storage and pool manager | Closed (verified; PR #94 `e2794dd`) |
+| `R962` | Should fix | `Stage1-exit-session1.md:78` | `createVerifiedTenantContext` did not check that the claims matched the configured tenant; session-less fallbacks in document generation and document stores were too broad | Closed (verified; PR #94 `e2794dd`) |
+| `R963` | Should fix | `Stage1-exit-session1.md:79` | `VITEST` alone switched production code to the hard-coded test download-signing keys in the repository (now `NODE_ENV=test` only) | Closed (verified; PR #94 `e2794dd`) |
 | `R964` | Should fix | `Stage1-exit-session1.md:80` | Test hook `onBeforeExpireQuote` present in production quote-expiry job | Closed (verified; PR #94 `e2794dd`) |
 | `R965` | Should fix | `Stage1-exit-session1.md:81` | `emitTenantTelemetryException` risked emitting raw error message content (sibling `R1003`) | Closed (verified; PR #94 `e2794dd`) |
 | `R966` | Should fix | `Stage1-exit-session1.md:82` | Missing `correlationId` in `pmsRepository` log entries | Closed (verified; PR #94 `e2794dd`) |
 | `R967` | Should fix | `Stage1-exit-session1.md:83` | Two audit-repository sites outside transaction (finished `R945`) | Closed (verified; PR #94 `e2794dd`) |
-| `R968` | Should fix | `Stage1-exit-session1.md:84` | Document generation service audit/transaction consistency | Closed (verified; PR #94 `e2794dd`) |
+| `R968` | Should fix | `Stage1-exit-session1.md:84` | Generated document's file was deleted before its soft-delete row and audit entry were committed, so a failure could leave a live row with no file | Closed (verified; PR #94 `e2794dd`) |
 | `R969` | Should fix | `Stage1-exit-session1.md:85` | Template approval workflow locking and audit transaction gaps (follow-ups `R998`, `R999`) | Closed (verified; PR #94 `e2794dd`) |
 | `R970` | Should fix | `Stage1-exit-session2.md:83` | Queued chase emails not cancelled when a chase stops; drain-time barrier check (follow-ups `R1000`–`R1002`) | Closed (verified; PR #94 `e2794dd`) |
-| `R971` | Blocking | `Stage1-exit-session2.md:81` | Conflict checks leaked or dropped barriered targets instead of redacting | Closed (verified; PR #94 `e2794dd`) |
-| `R972` | Blocking | `Stage1-exit-session2.md:82` | Stored conflict snapshots could leak barriered details (finished by `R991`) | Closed (verified; PR #94 `e2794dd`) |
+| `R971` | Blocking | `Stage1-exit-session2.md:81` | Conflict search returned a barriered or staff matter in full when its ID was passed as `currentMatterId` | Closed (verified; PR #94 `e2794dd`) |
+| `R972` | Blocking | `Stage1-exit-session2.md:82` | Redacted conflict hits used an unkeyed hash of the record ID, so hidden IDs could be recovered, and hits were not collapsed (finished by `R991`) | Closed (verified; PR #94 `e2794dd`) |
 | `R973` | Should fix | `Stage1-exit-session2.md:84` | Only `barrier:manage` with MFA may change barrier permissions in RBAC config (D5; siblings `R992`, `R993`, `R1007`) | Closed (verified; PR #94 `e2794dd`) |
 | `R974` | Should fix | `Stage1-exit-session2.md:85` | Conflict checks dropped barriered enquiries instead of redacting (D8; finished `R900`) | Closed (verified; PR #94 `e2794dd`) |
 | `R975` | Should fix | `Stage1-exit-session2.md:86` | Inline staff-matter predicate in `visibilitySql.ts` did not COALESCE `v` | Closed (verified; PR #94 `e2794dd`) |
 | `R976` | Should fix | `Stage1-exit-session2.md:87` | Fail-closed gaps in `canViewEnquiry`, `canViewQuote` and `canViewTask` | Closed (verified; PR #94 `e2794dd`) |
-| `R977` | Should fix | `Stage1-exit-session2.md:88` | Information barrier and task workflow repository consistency | Closed (verified; PR #94 `e2794dd`) |
+| `R977` | Should fix | `Stage1-exit-session2.md:88` | Leaver review check counted completed review tasks and read outside the write transaction, so a second handover could move hidden items with no new review | Closed (verified; PR #94 `e2794dd`) |
 | `R978` | Should fix | `Stage1-exit-session2.md:89` | Server-owned enquiry fields accepted from client (sibling `R995`, `R996`) | Closed (verified; PR #94 `e2794dd`) |
 | `R979` | Should fix | `Stage1-exit-session2.md:90` | Validate `engagementLetterStatus` server-side in opening gate (edge `R997`) | Closed (verified; PR #94 `e2794dd`) |
 | `R980` | Should fix | `Stage1-exit-session2.md:91` | Closed-matter write access depended on a substring match rather than stable keys | Closed (verified; PR #94 `e2794dd`; Completed remains editable per sign-off §10) |
