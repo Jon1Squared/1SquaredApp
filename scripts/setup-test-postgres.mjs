@@ -161,6 +161,9 @@ async function run() {
     }
   }
 
+  // Test cluster provisioning also disables PostgreSQL `jit` (`ALTER SYSTEM SET jit = off` +
+  // reload + role defaults) so both CI and local test runs match Azure Flexible Server across
+  // PgBouncer transaction-mode connections (R1016 / B38).
   const args = ['tsx', '--conditions', 'react-server', 'scripts/provision-test-postgres.ts'];
   const res = isWin
     ? spawnSync([npxCmd, ...args].join(' '), {

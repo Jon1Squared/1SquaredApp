@@ -38,6 +38,13 @@ export interface ProvisionPostgresClusterOptions {
    * are still enforced. Pass `true` only when explicitly rotating cluster login passwords.
    */
   readonly rotatePasswords?: boolean;
+  /**
+   * Local/CI test cluster only (`R1016`, `B38`): disable PostgreSQL LLVM JIT so test runs match
+   * Azure Flexible Server (`jit = off` default) and avoid multi-second compilation stalls on
+   * intermediate-statistics visibility comparison queries. Ignored if `PLATFORM_ENVIRONMENT` is
+   * `'live'` and never applied on the Entra/Azure provisioning path.
+   */
+  readonly disableJitForTestCluster?: boolean;
 }
 
 function requireBootstrapEnv(name: string): string {
@@ -296,6 +303,20 @@ export async function provisionPostgresClusterRolesAndDatabases(
       await adminClient.query(
         `ALTER ROLE ${runtimeIdent} WITH LOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOSUPERUSER`,
       );
+    }
+
+    // R1016 / B38: match Azure Flexible Server's `jit = off` default on the local/CI test cluster
+    // so intermediate-statistics plans on visibility comparison queries do not trigger multi-second
+    // LLVM JIT compilation stalls. `ALTER SYSTEM` + reload propagates immediately to pooled
+    // PgBouncer transaction-mode backends; role defaults guard any newly created sessions.
+    if (
+      options.disableJitForTestCluster === true &&
+      process.env.PLATFORM_ENVIRONMENT !== 'live'
+    ) {
+      await adminClient.query('ALTER SYSTEM SET jit = off');
+      await adminClient.query('SELECT pg_reload_conf()');
+      await adminClient.query(`ALTER ROLE ${runtimeIdent} SET jit = off`);
+      await adminClient.query(`ALTER ROLE ${migrateIdent} SET jit = off`);
     }
 
     // 2. Provision per-tenant NOLOGIN roles and isolated databases
