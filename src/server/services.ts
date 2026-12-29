@@ -54,6 +54,7 @@ import {
   resolvePrimaryActiveEmailForPerson,
   type NotificationAccessContext,
 } from './notificationDeliveryServices';
+import { validateMatterStageChange } from './matterStageHelpers';
 export { enqueueNotificationEmailIfImmediate, enqueueNotificationTeamsActivityIfEnabled };
 import {
   loadTaskTargetBarrierLookup,
@@ -7696,6 +7697,29 @@ export async function saveMatterRecord(
       };
     }
   }
+  const stagePracticeAreaId =
+    input.practiceAreaId !== undefined
+      ? input.practiceAreaId
+      : existing?.practiceAreaId ?? '';
+  const stageWorkTypeSubcategoryId =
+    input.workTypeSubcategoryId !== undefined
+      ? input.workTypeSubcategoryId
+      : existing?.workTypeSubcategoryId ?? '';
+  const stageValidation = validateMatterStageChange(store.values, {
+    inputStageId: input.stageId,
+    existingStageId: existing?.stageId,
+    isExisting: Boolean(existing),
+    isExistingUnopened: Boolean(existing && !existingHasOpened),
+    isDraftSave,
+    workTypeSubcategoryId: stageWorkTypeSubcategoryId,
+    practiceAreaId: stagePracticeAreaId,
+  });
+  if (!stageValidation.ok) {
+    return {
+      matter: null,
+      errors: { stageId: stageValidation.error },
+    };
+  }
   const computedStaffStatus = computeStaffMatterStatus(
     {
       clientId: effectiveClientId,
@@ -7901,7 +7925,7 @@ export async function saveMatterRecord(
             input.retainerMoniesOnAccountPence !== null
           ? minorUnitsToPounds(input.retainerMoniesOnAccountPence)
           : existing?.retainerMoniesOnAccountGbp ?? null,
-    stageId: input.stageId ?? existing?.stageId ?? vid('matter_stage', 'Stage 1 — Inception & Onboarding'),
+    stageId: stageValidation.stageId,
     milestoneId: input.milestoneId !== undefined ? input.milestoneId : existing?.milestoneId ?? null,
     enquiryReceivedAt:
       input.enquiryReceivedAt !== undefined ? input.enquiryReceivedAt : existing?.enquiryReceivedAt ?? today,

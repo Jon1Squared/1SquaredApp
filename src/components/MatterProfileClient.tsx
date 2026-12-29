@@ -65,6 +65,10 @@ import {
 } from '@/domain/openingGate';
 import { isClosedMatterStatus, isProspectiveMatterStatus } from '@/domain/workTypeConfig';
 import { resolveLabel, resolveLabels } from '@/domain/lists';
+import {
+  formatMatterStageStatusText,
+  resolveMatterStageList,
+} from '@/domain/matterStages';
 import { resolveMatterStatusPill } from '@/domain/matterStatusDisplay';
 import {
   extractCriticalDates,
@@ -761,94 +765,102 @@ export function MatterProfileClient({
 
   const openedDisplay = formatDayMonthYear(matter.openedAt);
 
-  // Determine 6-stage progress track
-  const initialStageIdx = useMemo(() => {
-    const m = stageLabel.match(/Stage\s+(\d+)/i);
-    if (m) return Math.min(6, Math.max(1, Number(m[1]))) - 1;
-    return 3; // Stage 4 of 6 (0-indexed = 3)
-  }, [stageLabel]);
+  // Dynamic ID-based matter stage list resolved from work type / practice area
+  const stageList = useMemo(
+    () => resolveMatterStageList(values, matter),
+    [values, matter],
+  );
+  const [stageIdOverride, setStageIdOverride] = useState<{
+    baseStageId: string;
+    value: string;
+  }>({ baseStageId: matter.stageId ?? '', value: matter.stageId ?? '' });
+  const activeStageId =
+    stageIdOverride.baseStageId === (matter.stageId ?? '')
+      ? stageIdOverride.value
+      : (matter.stageId ?? '');
+  const activeStageList = useMemo(
+    () =>
+      activeStageId === (matter.stageId ?? '')
+        ? stageList
+        : resolveMatterStageList(values, { ...matter, stageId: activeStageId }),
+    [activeStageId, matter, stageList, values],
+  );
+  const currentStageIdx = activeStageList.currentIndex;
+  const stageSteps = useMemo<StageStepItem[]>(
+    () => activeStageList.stages.map((st) => ({ name: st.label })),
+    [activeStageList.stages],
+  );
+  const stageStatusSummary = useMemo(
+    () => formatMatterStageStatusText(activeStageList),
+    [activeStageList],
+  );
 
-  const [stageIdxState, setStageIdxState] = useState<{
-    baseIdx: number;
-    value: number;
-  }>({ baseIdx: initialStageIdx, value: initialStageIdx });
-  const currentStageIdx =
-    stageIdxState.baseIdx === initialStageIdx
-      ? stageIdxState.value
-      : initialStageIdx;
-  const setCurrentStageIdx = (next: number) =>
-    setStageIdxState({ baseIdx: initialStageIdx, value: next });
-
-  const stageSteps = useMemo<StageStepItem[]>(() => {
-    return [
-      {
-        name: 'Intake',
-        completedDetail:
-          formatShortDayMonth(matter.openedAt) !== '—'
-            ? `Done ${formatShortDayMonth(matter.openedAt)}`
-            : 'Done',
-      },
-      { name: 'Matter opening' },
-      { name: 'Due diligence' },
-      { name: 'Drafting & negotiation' },
-      {
-        name: 'Execution / completion',
-        upcomingDetail: matter.targetCompletionAt
-          ? `Target ${formatShortDayMonth(matter.targetCompletionAt)}`
-          : undefined,
-      },
-      { name: 'Close', upcomingDetail: '—' },
-    ];
-  }, [matter.openedAt, matter.targetCompletionAt]);
-
-  async function persistStageIdx(nextIdx: number) {
-    const prevIdx = currentStageIdx;
-    const bounded = Math.max(0, Math.min(stageSteps.length - 1, nextIdx));
-    setCurrentStageIdx(bounded);
-    const matchingStage = values.find(
-      (v) =>
-        v.listKey === 'matter_stage' &&
-        !v.parentId &&
-        v.label.toLowerCase().startsWith(`stage ${bounded + 1}`),
-    );
-    if (matchingStage) {
-      const res = await saveMatterAction(
+  async function persistStageId(nextStageId: string, nextStageLabel: string) {
+    const prevStageId = activeStageId;
+    const prevBase = matter.stageId ?? '';
+    const nextIdx = activeStageList.stages.findIndex((s) => s.id === nextStageId);
+    if (!nextStageId || nextIdx < 0) {
+      showToast('Could not update matter stage: selected stage is not available.');
+      return;
+    }
+    setStageIdOverride({ baseStageId: prevBase, value: nextStageId });
+    let res: Awaited<ReturnType<typeof saveMatterAction>>;
+    try {
+      res = await saveMatterAction(
         {
           title: matter.title,
           clientId: matter.clientId,
           practiceAreaId: matter.practiceAreaId,
           workTypeSubcategoryId: matter.workTypeSubcategoryId,
-          stageId: matchingStage.id,
+          stageId: nextStageId,
           rowVersion: matterRowVersion,
         },
         { id: matter.id, expectedRowVersion: matterRowVersion },
       );
-      if (res.errors && Object.keys(res.errors).length > 0) {
-        setCurrentStageIdx(prevIdx);
-        showToast(Object.values(res.errors)[0] ?? 'Could not update matter stage');
-        return;
-      }
-      if (res.matter?.rowVersion != null) {
-        setMatterRowVersion(res.matter.rowVersion);
-      }
-      router.refresh();
+    } catch {
+      setStageIdOverride({ baseStageId: prevBase, value: prevStageId });
+      showToast('Could not update matter stage. Please check your connection and try again.');
+      return;
     }
-    showToast(`Moved matter to Stage ${bounded + 1}: ${stageSteps[bounded].name}`);
+    if (res.errors && Object.keys(res.errors).length > 0) {
+      setStageIdOverride({ baseStageId: prevBase, value: prevStageId });
+      showToast(Object.values(res.errors)[0] ?? 'Could not update matter stage.');
+      return;
+    }
+    if (!res.matter) {
+      setStageIdOverride({ baseStageId: prevBase, value: prevStageId });
+      showToast('Could not update matter stage.');
+      return;
+    }
+    if (res.matter.rowVersion != null) {
+      setMatterRowVersion(res.matter.rowVersion);
+    }
+    router.refresh();
+    showToast(
+      `Moved matter to Stage ${nextIdx + 1} of ${activeStageList.stages.length}: ${nextStageLabel}`,
+    );
   }
 
   function handleMovePrevStage() {
     if (currentStageIdx > 0) {
-      void persistStageIdx(currentStageIdx - 1);
+      const target = activeStageList.stages[currentStageIdx - 1];
+      if (target) void persistStageId(target.id, target.label);
+    } else if (activeStageList.stages.length > 0 && currentStageIdx < 0) {
+      showToast('Select a stage below to move this matter onto the current stage list.');
     } else {
-      showToast('Matter is already at Stage 1');
+      showToast('Matter is already at the first stage.');
     }
   }
 
   function handleMoveNextStage() {
-    if (currentStageIdx < stageSteps.length - 1) {
-      void persistStageIdx(currentStageIdx + 1);
+    if (currentStageIdx >= 0 && currentStageIdx < activeStageList.stages.length - 1) {
+      const target = activeStageList.stages[currentStageIdx + 1];
+      if (target) void persistStageId(target.id, target.label);
+    } else if (activeStageList.stages.length > 0 && currentStageIdx < 0) {
+      const target = activeStageList.stages[0];
+      if (target) void persistStageId(target.id, target.label);
     } else {
-      showToast('Matter is already at the final stage');
+      showToast('Matter is already at the final stage.');
     }
   }
 
@@ -872,10 +884,10 @@ export function MatterProfileClient({
     if (!pmsFin) {
       const budget = matter.agreedFeeCapGbp ?? matter.feeEstimateGbp ?? 0;
       const clientAcct = matter.retainerMoniesOnAccountGbp ?? 0;
-      const matterProgressPct = Math.min(
-        100,
-        Math.round(((currentStageIdx + 0.48) / stageSteps.length) * 100),
-      );
+      const matterProgressPct =
+        currentStageIdx >= 0 && stageSteps.length > 0
+          ? Math.min(100, Math.round(((currentStageIdx + 1) / stageSteps.length) * 100))
+          : 0;
       return {
         budget,
         billedPaid: 0,
@@ -925,10 +937,10 @@ export function MatterProfileClient({
       minorUnitsToPounds(subtractMinorUnits(budgetPence, usedTotalPence)),
     );
     const budgetUsedPct = budget > 0 ? Math.min(100, Math.round((usedTotal / budget) * 100)) : 0;
-    const matterProgressPct = Math.min(
-      100,
-      Math.round(((currentStageIdx + 0.48) / stageSteps.length) * 100),
-    );
+    const matterProgressPct =
+      currentStageIdx >= 0 && stageSteps.length > 0
+        ? Math.min(100, Math.round(((currentStageIdx + 1) / stageSteps.length) * 100))
+        : 0;
     const clientAcct = pmsFin.client_account_balance ?? matter.retainerMoniesOnAccountGbp ?? 0;
     const footerParts = [
       billingBasisLabel || pmsFin.billing_basis || null,
@@ -2879,7 +2891,7 @@ export function MatterProfileClient({
               <div className="panel-header">
                 <div className="panel-title-group">
                   <h2 className="panel-title">
-                    Progress · Stage {currentStageIdx + 1} of {stageSteps.length}
+                    Progress · {stageStatusSummary}
                   </h2>
                 </div>
                 <div className="panel-actions" style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
@@ -2901,13 +2913,24 @@ export function MatterProfileClient({
                   <button
                     type="button"
                     className="panel-link"
-                    disabled={currentStageIdx >= stageSteps.length - 1}
+                    disabled={
+                      stageSteps.length === 0 ||
+                      (currentStageIdx >= 0 && currentStageIdx >= stageSteps.length - 1)
+                    }
                     style={{
                       background: 'transparent',
                       border: 'none',
                       padding: 0,
-                      cursor: currentStageIdx < stageSteps.length - 1 ? 'pointer' : 'default',
-                      opacity: currentStageIdx < stageSteps.length - 1 ? 1 : 0.45,
+                      cursor:
+                        stageSteps.length > 0 &&
+                        (currentStageIdx < 0 || currentStageIdx < stageSteps.length - 1)
+                          ? 'pointer'
+                          : 'default',
+                      opacity:
+                        stageSteps.length > 0 &&
+                        (currentStageIdx < 0 || currentStageIdx < stageSteps.length - 1)
+                          ? 1
+                          : 0.45,
                     }}
                     onClick={handleMoveNextStage}
                   >
@@ -2916,48 +2939,97 @@ export function MatterProfileClient({
                 </div>
               </div>
               <div className="panel-body padded">
-                <div className="matter-stage-grid">
-                  {stageSteps.map((st, idx) => {
-                    const status = stageStatus(idx, currentStageIdx);
-                    const isFilled = status === 'completed' || status === 'current';
-                    const isCurrent = status === 'current';
-                    const isUpcoming = status === 'upcoming';
-                    const metaText = formatStageStatusLabel(idx, currentStageIdx, st);
-                    return (
-                      <div
-                        key={st.name}
-                        className="matter-stage-col"
-                        style={{ cursor: 'pointer' }}
-                        title={`Move to Stage ${idx + 1}: ${st.name}`}
-                        onClick={() => void persistStageIdx(idx)}
-                      >
+                {activeStageList.isCrossGroup && activeStageList.currentStage ? (
+                  <div
+                    role="note"
+                    style={{
+                      fontSize: 12.5,
+                      color: 'var(--text-secondary)',
+                      background: 'var(--bg-subtle, rgba(0, 0, 0, 0.03))',
+                      border: '1px solid var(--border, rgba(0, 0, 0, 0.08))',
+                      borderRadius: 6,
+                      padding: '8px 10px',
+                      marginBottom: 10,
+                    }}
+                  >
+                    Current saved stage is &lsquo;{activeStageList.currentStage.label}&rsquo;
+                    {activeStageList.currentStageGroupLabel
+                      ? ` (from ${activeStageList.currentStageGroupLabel})`
+                      : ''}
+                    . Select a stage below to move it.
+                  </div>
+                ) : activeStageList.isInactive && activeStageList.currentStage ? (
+                  <div
+                    role="note"
+                    style={{
+                      fontSize: 12.5,
+                      color: 'var(--text-secondary)',
+                      background: 'var(--bg-subtle, rgba(0, 0, 0, 0.03))',
+                      border: '1px solid var(--border, rgba(0, 0, 0, 0.08))',
+                      borderRadius: 6,
+                      padding: '8px 10px',
+                      marginBottom: 10,
+                    }}
+                  >
+                    Current saved stage is &lsquo;{activeStageList.currentStage.label}&rsquo;
+                    (archived stage). Select an active stage below to move it.
+                  </div>
+                ) : null}
+                {activeStageList.stages.length > 0 ? (
+                  <div
+                    className="matter-stage-grid"
+                    style={{ ['--stage-count' as string]: activeStageList.stages.length }}
+                  >
+                    {activeStageList.stages.map((st, idx) => {
+                      const status =
+                        currentStageIdx >= 0 ? stageStatus(idx, currentStageIdx) : 'upcoming';
+                      const isFilled = status === 'completed' || status === 'current';
+                      const isCurrent = status === 'current';
+                      const isUpcoming = status === 'upcoming';
+                      const metaText =
+                        currentStageIdx >= 0
+                          ? formatStageStatusLabel(idx, currentStageIdx)
+                          : 'Select';
+                      return (
                         <div
-                          className={`matter-stage-col__bar ${
-                            isFilled ? 'matter-stage-col__bar--active' : ''
-                          }`}
-                        />
-                        <div
-                          className={`matter-stage-col__name ${
-                            isCurrent
-                              ? 'matter-stage-col__name--current'
-                              : isUpcoming
-                                ? 'matter-stage-col__name--upcoming'
-                                : ''
-                          }`}
+                          key={st.id}
+                          className="matter-stage-col"
+                          style={{ cursor: 'pointer' }}
+                          title={`Move to Stage ${idx + 1} of ${activeStageList.stages.length}: ${st.label}`}
+                          onClick={() => void persistStageId(st.id, st.label)}
                         >
-                          {st.name}
+                          <div
+                            className={`matter-stage-col__bar ${
+                              isFilled ? 'matter-stage-col__bar--active' : ''
+                            }`}
+                          />
+                          <div
+                            className={`matter-stage-col__name ${
+                              isCurrent
+                                ? 'matter-stage-col__name--current'
+                                : isUpcoming
+                                  ? 'matter-stage-col__name--upcoming'
+                                  : ''
+                            }`}
+                          >
+                            {st.label}
+                          </div>
+                          <div
+                            className={`matter-stage-col__meta ${
+                              isCurrent ? 'matter-stage-col__meta--current' : ''
+                            }`}
+                          >
+                            {metaText}
+                          </div>
                         </div>
-                        <div
-                          className={`matter-stage-col__meta ${
-                            isCurrent ? 'matter-stage-col__meta--current' : ''
-                          }`}
-                        >
-                          {metaText}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+                    No stages configured for this matter&rsquo;s work type.
+                  </p>
+                )}
               </div>
             </section>
 

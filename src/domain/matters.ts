@@ -5,6 +5,7 @@
  */
 import rawModel from '@/seed/data/matterFieldModel.json';
 import { resolveLabel, valuesForList } from './lists';
+import { resolveMatterStageList } from './matterStages';
 import type { KeyDate } from './keyDates.types';
 import { SEED_CAPACITIES, SEED_RELATIONSHIPS } from './matterParties';
 import type {
@@ -229,12 +230,26 @@ export function coreFieldsBySection(): { section: CoreSectionName; fields: Matte
   }));
 }
 
-/** Determine the numeric stage index (1..7) from a Matter Stage label or id. */
+/** Determine the 1-based stage index from a Matter Stage ID or label (using stage list resolution when values are supplied). */
 export function stageNumberFrom(
   stageLabelOrId: string | null | undefined,
   values?: ChoiceValue[],
+  context?: { workTypeSubcategoryId?: string | null; practiceAreaId?: string | null },
 ): number {
   if (!stageLabelOrId) return 1;
+  if (values && values.length > 0) {
+    const resolved = resolveMatterStageList(values, {
+      stageId: stageLabelOrId,
+      workTypeSubcategoryId: context?.workTypeSubcategoryId,
+      practiceAreaId: context?.practiceAreaId,
+    });
+    if (resolved.currentIndex >= 0) {
+      return resolved.currentIndex + 1;
+    }
+    if (resolved.currentStage) {
+      return resolved.currentStage.sortOrder || 1;
+    }
+  }
   const label = values ? resolveLabel(values, stageLabelOrId) || stageLabelOrId : stageLabelOrId;
   const m = String(label).match(/Stage\s*(\d+)/i) || String(label).match(/^(\d+)\./);
   return m ? Number(m[1]) : 1;
@@ -269,6 +284,7 @@ export function resolveFieldOptions(
   values: ChoiceValue[],
   context?: {
     practiceAreaId?: string | null;
+    workTypeSubcategoryId?: string | null;
     jurisdictionGroupId?: string | null;
     stageId?: string | null;
   },
@@ -350,11 +366,29 @@ export function resolveFieldOptions(
     return filtered.map((v) => ({ id: v.id, label: v.label }));
   }
 
-  // Axis 5 — Stage 1–7
+  // Axis 5 — Matter Stage (scoped to resolved work-type stage group, preserving any current saved stage)
   if (field.id === 'CORE-060' || src.includes('Axis 5 — Stage')) {
-    return valuesForList(values, 'matter_stage')
-      .filter((v) => !v.parentId && v.active)
-      .map((v) => ({ id: v.id, label: v.label }));
+    const resolved = resolveMatterStageList(values, {
+      workTypeSubcategoryId: context?.workTypeSubcategoryId,
+      practiceAreaId: context?.practiceAreaId,
+      stageId: context?.stageId,
+    });
+    const options = resolved.stages.map((v) => ({ id: v.id, label: v.label }));
+    if (
+      resolved.currentStage &&
+      !options.some((o) => o.id === resolved.currentStage!.id)
+    ) {
+      const suffix = resolved.isInactive
+        ? ' (archived stage)'
+        : resolved.isCrossGroup && resolved.currentStageGroupLabel
+          ? ` (from ${resolved.currentStageGroupLabel})`
+          : '';
+      options.push({
+        id: resolved.currentStage.id,
+        label: `${resolved.currentStage.label}${suffix}`,
+      });
+    }
+    return options;
   }
 
   // Axis 5 — Milestone / Task (dependent on stage)

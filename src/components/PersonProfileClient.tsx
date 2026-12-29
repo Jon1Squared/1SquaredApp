@@ -24,6 +24,10 @@ import { formatDate } from '@/domain/dates';
 import { enquiryDisplayName } from '@/domain/enquiries';
 import { formatAddress } from '@/domain/fieldRegistry';
 import { resolveLabel, resolveLabels, systemKeyOf } from '@/domain/lists';
+import {
+  formatMatterStageStatusText,
+  resolveMatterStageList,
+} from '@/domain/matterStages';
 import { summariseClientConflictState } from '@/domain/matterOpeningRecord';
 import { personDisplayName, personFullName, primaryEmail } from '@/domain/names';
 import {
@@ -471,12 +475,9 @@ export function PersonProfileClient({
   // Display cards for client matters
   const displayClientMatters = useMemo(() => {
     return clientMatters.map((m) => {
-      const stageLabel = resolveLabel(values, m.stageId) || 'Stage 4 — Drafting & negotiation';
-      const stageMatch = stageLabel.match(/Stage\s+(\d+)/i);
-      const stageNum = stageMatch ? Math.min(6, Math.max(1, Number(stageMatch[1]))) : 4;
-      const stageShort = stageLabel
-        .replace(/^Stage\s+\d+\s*[—–-]\s*/i, '')
-        .trim();
+      const stageList = resolveMatterStageList(values, m);
+      const stageStatusText = formatMatterStageStatusText(stageList);
+      const stageName = stageList.currentStage?.label ?? stageStatusText;
       const practiceArea = resolveLabel(values, m.practiceAreaId);
       const subcategory = resolveLabel(values, m.workTypeSubcategoryId);
       const feeEarner = m.leadFeeEarnerId
@@ -500,8 +501,10 @@ export function PersonProfileClient({
         ]
           .filter(Boolean)
           .join(' · '),
-        stageNum,
-        stageName: stageShort || 'Drafting & negotiation',
+        stageCurrentIdx: stageList.currentIndex,
+        stageTotal: stageList.stages.length,
+        stageStatusText,
+        stageName,
         nextStep,
         nextStepHighlight,
       };
@@ -1041,21 +1044,35 @@ export function PersonProfileClient({
                         <span className="client-pill client-pill--neutral">{m.badge}</span>
                       </div>
 
-                      <div className="client-stage-bars" aria-label={`Stage ${m.stageNum} of 6`}>
-                        {[1, 2, 3, 4, 5, 6].map((step) => (
-                          <div
-                            key={step}
-                            className={`client-stage-bar ${
-                              step <= m.stageNum ? 'client-stage-bar--filled' : ''
-                            }`}
-                          />
-                        ))}
-                      </div>
+                      {m.stageTotal > 0 ? (
+                        <div
+                          className="matter-stage-bars"
+                          style={{ ['--stage-count' as string]: m.stageTotal }}
+                          aria-label={m.stageStatusText}
+                        >
+                          {Array.from({ length: m.stageTotal }, (_, idx) => (
+                            <div
+                              key={idx}
+                              className={`client-stage-bar ${
+                                m.stageCurrentIdx >= 0 && idx <= m.stageCurrentIdx
+                                  ? 'client-stage-bar--filled'
+                                  : ''
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
 
                       <div className="client-matter-foot">
                         <span style={{ color: '#475569' }}>
-                          Stage {m.stageNum} of 6 —{' '}
-                          <strong style={{ color: '#0f172a' }}>{m.stageName}</strong>
+                          {m.stageCurrentIdx >= 0 ? (
+                            <>
+                              {m.stageStatusText} —{' '}
+                              <strong style={{ color: '#0f172a' }}>{m.stageName}</strong>
+                            </>
+                          ) : (
+                            <strong style={{ color: '#0f172a' }}>{m.stageStatusText}</strong>
+                          )}
                         </span>
                         <span
                           style={{
@@ -1594,20 +1611,34 @@ export function PersonProfileClient({
                   </div>
                   <span className="client-pill client-pill--neutral">{m.badge}</span>
                 </div>
-                <div className="client-stage-bars">
-                  {[1, 2, 3, 4, 5, 6].map((step) => (
-                    <div
-                      key={step}
-                      className={`client-stage-bar ${
-                        step <= m.stageNum ? 'client-stage-bar--filled' : ''
-                      }`}
-                    />
-                  ))}
-                </div>
+                {m.stageTotal > 0 ? (
+                  <div
+                    className="matter-stage-bars"
+                    style={{ ['--stage-count' as string]: m.stageTotal }}
+                    aria-label={m.stageStatusText}
+                  >
+                    {Array.from({ length: m.stageTotal }, (_, idx) => (
+                      <div
+                        key={idx}
+                        className={`client-stage-bar ${
+                          m.stageCurrentIdx >= 0 && idx <= m.stageCurrentIdx
+                            ? 'client-stage-bar--filled'
+                            : ''
+                        }`}
+                      />
+                    ))}
+                  </div>
+                ) : null}
                 <div className="client-matter-foot">
                   <span style={{ color: '#475569' }}>
-                    Stage {m.stageNum} of 6 —{' '}
-                    <strong style={{ color: '#0f172a' }}>{m.stageName}</strong>
+                    {m.stageCurrentIdx >= 0 ? (
+                      <>
+                        {m.stageStatusText} —{' '}
+                        <strong style={{ color: '#0f172a' }}>{m.stageName}</strong>
+                      </>
+                    ) : (
+                      <strong style={{ color: '#0f172a' }}>{m.stageStatusText}</strong>
+                    )}
                   </span>
                   <span
                     style={{
