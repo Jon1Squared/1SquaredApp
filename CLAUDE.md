@@ -12,17 +12,17 @@ Reference documents (read before any architecture decision or review; not loaded
 ## Roadmap and stages
 
 Read these first in every session, before planning or writing code:
-- `docs/roadmap/feature-list.md`: the master backlog. IDs (1–46, F1–F23, P1–P13, B1–B21, E1–E9, Q1–Q2) are stable; never renumber them, and new items take the next free number in their series.
-- The current stage plan: `docs/roadmap/stage-1-plan.md` (detailed slice plans are in `docs/roadmap/slices/`). Work only on slices in that plan, and respect each slice's dependencies.
+- `docs/roadmap/feature-list.md`: the master backlog. IDs (1–46, F1–F27, P1–P14, B1–B45, E1–E9, Q1–Q2) are stable; never renumber them, and new items take the next free number in their series.
+- The current stage plan: `docs/roadmap/stage-2-plan.md` (detailed slice plans are in `docs/roadmap/slices/`). Work only on slices in that plan, and respect each slice's dependencies.
 
 Rules:
-- One slice per branch and pull request. Name the branch `s1-NN-short-name` (for example `s1-01-quick-fixes`) and target `develop`.
+- One slice per branch and pull request. Name the branch `s2-NN-short-name` (for example `s2-01-reminders-that-arrive`) and target `develop`.
 - Update the affected `feature-list.md` rows (status, "What exists" and "What’s missing") in the same pull request, with the PR number where useful.
 - Use the strict bar. **Completed** means the item works end to end, with server-side permission checks, tests (including two-tenant tests where it touches data) and a help article. Anything less is **Partly built**.
-- Never attempt the manual setup tasks in section 8 of the stage plan (accounts, tenants, mailboxes, DNS, Azure subscriptions, key rotation). If a slice needs one, list it as a blocker in the slice plan and the PR description, and stop that part of the work.
+- Never attempt the manual setup tasks in section 9 of the stage plan (accounts, tenants, mailboxes, DNS, Azure subscriptions, key rotation). If a slice needs one, list it as a blocker in the slice plan and the PR description, and stop that part of the work.
 - If a slice needs a decision record from section 4 of the stage plan that is not yet Accepted, draft it first and ask for approval before building.
 - If the code contradicts the plan, or a slice's scope looks wrong, say so and propose a change to the plan. Never change the scope silently.
-- Slices are built in work packages (stage plan section 5b): build the package's slices in order, each on its own branch with its own commits and backlog update, then hand the whole package back for one review. Don't push or open pull requests unless asked.
+- Slices are built in work packages (stage plan section 6): build the package's slices in order, each on its own branch with its own commits and backlog update, then hand the whole package back for one review. Don't push or open pull requests unless asked.
 
 ## Architecture rules
 

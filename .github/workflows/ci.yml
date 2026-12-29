@@ -10,6 +10,7 @@ on:
       - 'fix/**'
       - 's0-*'
       - 's1-*'
+      - 's2-*'
   pull_request:
     branches:
       - main
