@@ -125,7 +125,7 @@ Amending [ADR 0027](./0027-email-sender-interface.md) point 5:
 
 ## Amendment (2026-12-29) — Key date notification kinds and non-disableable alerts (S2-D20)
 
-- **Status:** **Proposed** (awaiting product owner sign-off before building S2-01)
+- **Status:** **Accepted, 29 December 2026**
 - **Roadmap:** Stage 2 decision `S2-D20`, slice `S2-01`, backlog items `8`, `32` and `B44`.
 
 ### Context
@@ -149,9 +149,12 @@ Note on terminology: migration `0019` (`core/src/tenancy/migrations/index.ts:264
      3. `enqueueNotificationEmailIfImmediate` and `executeNotificationDigestsForTenant` clamp effective `emailFrequency` to `'immediate'` for `key_date_escalation` regardless of any stored database row.
    - `NotificationPreferencesPanel` unhides both kinds; locked controls render checked/fixed and disabled with a plain-English explanation.
 
-3. **Existing users who turned `"Task assigned to you"` off.**
-   - `public.user_notification_preferences` is keyed by `(tenant_id, person_id, notification_kind)`, and `getNotificationPreference` (`core/src/tenancy/outboxRepository.ts:1841-1925`) falls back solely to `DEFAULT_NOTIFICATION_PREFERENCES_BY_KIND[kind]` when no row exists for that exact kind.
-   - Existing users have no stored row for `key_date_approaching` (previously hidden) or `key_date_escalation` (new). They therefore start on the new key date defaults (`inAppEnabled: true`, `emailFrequency: 'immediate'`) and never inherit `'none'` or `in_app_enabled = FALSE` from `task_assigned`. No preference-table backfill is needed.
+3. **Existing users who saved settings or turned `"Task assigned to you"` off.**
+   - `public.user_notification_preferences` is keyed by `(tenant_id, person_id, notification_kind)`, and `getNotificationPreference` (`core/src/tenancy/outboxRepository.ts:1841-1925`) falls back to `DEFAULT_NOTIFICATION_PREFERENCES_BY_KIND[kind]` only when no row exists for that exact kind.
+   - `NotificationPreferencesPanel.tsx` always sends `digestDayOfWeek` when saving, and `updateMyNotificationPreferences` (`src/server/services.ts:13424-13453`) then upserts a row for **every** kind in `ALL_NOTIFICATION_KINDS`, hidden ones included. Any user who has ever saved their notification settings therefore already has a stored `key_date_approaching` row set to `'daily_digest'`.
+   - **Migration `0033` backfill:** update existing `public.user_notification_preferences` rows where `notification_kind = 'key_date_approaching'` to `in_app_enabled = TRUE, email_frequency = 'immediate', updated_at = NOW()`, keeping `digest_day_of_week` and `teams_enabled` unchanged. This is safe because the settings screen never offered `key_date_approaching`.
+   - **Rollback (`down`):** `0033`'s `down` migration drops the new tables created by `0033`, and intentionally leaves `user_notification_preferences` rows untouched because users may have edited `key_date_approaching` after upgrade and `'immediate'` is already valid under migration `0019`'s `CHECK` constraint.
+   - Users who have never saved settings have no stored row for either `key_date_approaching` or `key_date_escalation` and start on the new defaults (`inAppEnabled: true`, `emailFrequency: 'immediate'`). Users who previously turned `task_assigned` off never inherit `'none'` or `in_app_enabled = FALSE` onto key date kinds.
 
 4. **Notifications already saved under the old kind (`task_assigned`).**
    - Historical `public.notifications` rows written with `kind = 'task_assigned'` remain unchanged as audit and inbox records; no destructive rewrite is performed.
@@ -166,6 +169,7 @@ Note on terminology: migration `0019` (`core/src/tenancy/migrations/index.ts:264
      - `INTERNAL_OUTBOX_TEMPLATE_KEYS` (`core/src/tenancy/outboxRepository.ts:271-275`) derives `notification.<kind>` automatically from `ALL_NOTIFICATION_KINDS`.
      - `core/integrations/teams/app-package/manifest.json` adds the `keyDateEscalated` entry under `activityTypes` (`keyDateApproaching` is already declared). Live Graph Teams delivery for `keyDateEscalated` requires a manual Teams app package re-upload in the Microsoft Teams Admin Center; until then, `teamsEnabled` defaults to `false` and unit/mock tests cover the new activity type.
 
-6. **Public API compatibility and version bump.**
+6. **Public API compatibility, migration backfill and version bump.**
    - Adding `'key_date_escalation'` to `NotificationKind` (alongside exported locked-preference metadata and the new `task:run_reminders` job-only permission in `S2-01`) is an **additive, backward-compatible** change under Architecture Rule 7.
    - `CORE_API_VERSION` (`core/src/api/index.ts:8`) bumps from **`2.8.0` to `2.9.0`** (minor version bump; existing `^2.0.0` extension manifests remain compatible).
+   - Migration `0033` includes the targeted `key_date_approaching` preference backfill described in point 3 above.

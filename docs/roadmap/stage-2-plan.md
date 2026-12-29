@@ -119,7 +119,8 @@ One pull request each, on branch `s2-NN-short-name`. **S** is up to a day, **M**
 | [S2-02](slices/s2-02-backlog-and-stage-lists.md) | **Backlog corrections and the firm's own stages.** Correct the rows in section 2. The matter page and form use the stage list for the matter's work type, matched by ID rather than label, with the default list as the fallback. | 7, 12 | M | – |
 | [S2-03](slices/s2-03-faster-ci.md) | **Faster CI.** Split the test run across 3–4 GitHub machines, each with its own PostgreSQL and PgBouncer. One final check that needs every part to pass. Split the two largest test files. Skip database seeding for tests that don't need it. Fail CI on new nested connections. | B38 | M | – |
 | [S2-04a](slices/s2-04a-bounded-registers-documents-key-dates.md) | **Bounded page loads: registers, documents and key dates.** Four of the five loaders. Also limit the team diary itself, which loads every visible key date and isn't on the B40 list. | B40 | M | S2-03 |
-| [S2-04b](slices/s2-04b-bounded-home.md) | **Bounded page loads: Home.** The fifth loader, which feeds about 35 panels. | B40 | L | S2-04a |
+| [S2-04b-1](slices/s2-04b-1-bounded-home-tasks-enquiries-signoffs.md) | **Bounded page loads: Home (part 1 — tasks, enquiries and sign-offs).** Replace `listVisibleTasks`, `listVisibleEnquiries` and `listVisibleSignOffs` in `loadHomePageData` with SQL aggregates and bounded queries, passing tenant time zone as a parameter, with full 8-role + barrier parity and performance measurements. | B40 | M | S2-04a |
+| [S2-04b-2](slices/s2-04b-2-bounded-home-matters.md) | **Bounded page loads: Home (part 2 — matters and closing B40).** Replace `listVisibleMatters` in `loadHomePageData`, empty `B15_TAIL_ALLOW_LIST` (`0`), close B40, verify all 8 roles are no slower and update Help. | B40 | M | S2-04b-1 |
 | S2-05 | **Undertakings and closure.** One closure check, used by both routes and run inside the transaction. Covers key dates and undertakings the user can't see, with a message that doesn't reveal them. Both routes make SharePoint read-only and stop chases. Discharge evidence as its own upload type, automatic overdue status, owner transfer (who gave the undertaking never changes), catch-up reminders that include the lead fee earner, and Home panels (S2-D19). | 12 | M–L | S2-04a |
 | S2-06 | **Matter handover.** Handover note, acceptance, audit and the S2-D10 permission check. Moves undertakings and other registers, key dates, team membership and quotes. Leaves closed matters alone. **Interactive handover:** refuses a new owner who is a party or is kept out by a barrier, without revealing why. **Leaver handover:** keeps ADR 0044 decisions 13 and 15, so barriers are never widened, and Risk & Compliance gets a task for anything the new owner can't see. A staff matter never passes to the person it's about. Later slices can add their own records to the handover. | 13 | L | S2-05 |
 | S2-07 | **Estimate history.** Every revision kept in pence, with reason and approval. Existing estimates become version 1. Add the PMS comparison. | 7, 14 | M | S2-02 |
@@ -139,7 +140,7 @@ One pull request each, on branch `s2-NN-short-name`. **S** is up to a day, **M**
 
 | Package | Slices | Estimate |
 |---|---|---|
-| WP1 Foundations | S2-01, S2-02, S2-03, S2-04a, S2-04b | 6–8 days |
+| WP1 Foundations | S2-01, S2-02, S2-03, S2-04a, S2-04b-1, S2-04b-2 | 6–8 days |
 | WP2 Controls | S2-05, S2-06 | 4–5 days |
 | WP3 Planning, costs and correspondence | S2-07, S2-08, S2-09, S2-10 | 6–8 days |
 | WP4 Third parties, diary and versions | S2-11, S2-12, S2-13 | 5–7 days |
@@ -193,3 +194,4 @@ Everything else in the Stage 1 process stays: slice plans first, one review per 
 | Date | Decision |
 |---|---|
 | 29 Dec 2026 | Stage 2 plan (v3) approved by the product owner, including decisions S2-D1 to S2-D20. |
+| 29 Dec 2026 | WP1 plan-review decisions approved by the product owner: (1) ADR 0035 amendment (`S2-D20`) accepted once `R1021` (`key_date_approaching` preference backfill in `0033`) is corrected; (2) key date reminders and escalations notify all permitted responsible/escalated people, not just the first; (3) CI runs on pull requests and pushes to `main` and `develop` only (with `workflow_dispatch` for manual runs); (4) no new key date index in `S2-04a`; (5) `S2-04b` split into `S2-04b-1` (tasks, enquiries and sign-offs) and `S2-04b-2` (matters, closing `B40`); (6) demo work types stay unmapped in seed data, and the product owner maps one in Administration during the live check. |
