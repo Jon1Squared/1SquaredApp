@@ -142,9 +142,17 @@ export function nextSortOrder(values: ChoiceValue[], listKey: string): number {
 export function reorder(values: ChoiceValue[], id: string, direction: -1 | 1): ChoiceValue[] {
   const target = values.find((v) => v.id === id);
   if (!target) return [];
-  const siblings = valuesForList(values, target.listKey).filter(
-    (v) => (v.parentId ?? null) === (target.parentId ?? null),
-  );
+  const targetGroupId =
+    target.listKey === 'matter_stage' && !target.parentId
+      ? ((target.meta?.stageGroupId as string | undefined) ?? null)
+      : null;
+  const siblings = valuesForList(values, target.listKey).filter((v) => {
+    if ((v.parentId ?? null) !== (target.parentId ?? null)) return false;
+    if (target.listKey === 'matter_stage' && !target.parentId) {
+      return ((v.meta?.stageGroupId as string | undefined) ?? null) === targetGroupId;
+    }
+    return true;
+  });
   const idx = siblings.findIndex((v) => v.id === id);
   const swapIdx = idx + direction;
   if (swapIdx < 0 || swapIdx >= siblings.length) return [];
