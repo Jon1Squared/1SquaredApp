@@ -332,8 +332,8 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
   });
 
   describe('1. Permission Registry & Field Catalogue Contract (ADR-0010)', () => {
-    it('defines all 76 canonical user permissions plus 11 job-only permissions with metadata and MFA flags', () => {
-      expect(ALL_PERMISSION_KEYS.length).toBe(87);
+    it('defines all 76 canonical user permissions plus 12 job-only permissions with metadata and MFA flags', () => {
+      expect(ALL_PERMISSION_KEYS.length).toBe(88);
       expect(ALL_USER_PERMISSION_KEYS.length).toBe(76);
       expect(ALL_JOB_ONLY_PERMISSION_KEYS).toEqual([
         'tenant:provision',
@@ -347,6 +347,7 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
         'notification:send_digests',
         'quote:run_expiry',
         'communication:run_chases',
+        'task:run_reminders',
       ]);
       for (const key of ALL_PERMISSION_KEYS) {
         const entry = PERMISSION_REGISTRY[key];

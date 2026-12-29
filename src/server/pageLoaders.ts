@@ -13,6 +13,7 @@ import * as React from 'react';
 import { redirect } from 'next/navigation';
 import {
   DEFAULT_REGISTERS_CONFIG,
+  LOCKED_NOTIFICATION_PREFERENCES,
   mergeCddConfigurations,
   mergeRegistersConfigurations,
   resolveEffectiveMatterNumberingConfig,
@@ -945,7 +946,11 @@ async function loadShellContextUncached(
 
   const inAppDisabledKinds = new Set(
     userNotifPrefs
-      .filter((p) => !p.inAppEnabled)
+      .filter(
+        (p) =>
+          !p.inAppEnabled &&
+          !LOCKED_NOTIFICATION_PREFERENCES[p.notificationKind]?.inAppEnabled,
+      )
       .map((p) => p.notificationKind),
   );
   const mergedNotifMap = new Map<string, NotificationItem>();

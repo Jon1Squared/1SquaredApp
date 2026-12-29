@@ -6,7 +6,7 @@ export const keyDatesRemindersArticle: DocArticle = {
   section: 'key-dates-limitation',
   summary:
     'How the daily tenant reminder scheduler updates a single linked task through countdown stages (180d to 1d), resets acknowledgements, and escalates unacknowledged reminders without stacking duplicate tasks.',
-  updated: '2026-11-21',
+  updated: '2026-12-29',
   body: `
 Traditional practice management systems often generate a brand-new reminder task at 180 days, another at 90 days, another at 60 days, and so on. That "task stacking" creates clutter and makes it dangerous when someone ticks off an old 90-day task thinking the deadline itself has been handled.
 
@@ -49,7 +49,9 @@ If a stage requires acknowledgement and remains unacknowledged after \`escalatio
 
 ## Delivery cadence (In-app, digests & Microsoft Teams)
 
-- **Daily & weekly digests (\`S4\` defaults)**: Reminder tasks raised for key dates follow each assignee’s \`task_assigned\` preference (delivering an **Immediate email** when outbound email is enabled, subject to matter-restriction / ethical-wall verification before queueing). The separate \`key_date_approaching\` preference category remains reserved and hidden from the self-service preferences panel until dedicated approaching-stage notifications are wired directly to that category.
-- **Microsoft Teams activity alerts**: When a user opts in to Teams notifications and \`integrations.teams.provider\` is enabled, Teams delivers only generic redacted category notices and relative deep links—never confidential matter titles, client names, or limitation notes.
+- **Key date alerts and escalations**: When a key date reaches a reminder stage, every permitted responsible person receives a **Key date approaching** alert (always shown in the app; sent by email immediately by default, and changeable to a daily digest, weekly digest or off). If a stage requiring acknowledgement goes unacknowledged, every permitted escalation recipient receives a **Key date escalation** alert (always shown in the app and sent immediately by email so urgent deadlines are not missed).
+- **No duplicate emails**: Tasks linked to a key date do not send a separate task reminder email, so one key date never produces two reminder emails for the same deadline.
+- **Privacy and information barriers**: Alerts are withheld whenever a person is no longer allowed to see the related matter or enquiry, including if an information barrier is put in place after a reminder was prepared.
+- **Microsoft Teams alerts**: When Microsoft Teams alerts are enabled for the firm and you opt in, Teams sends only brief, redacted summaries with a link back to 1Squared—never confidential matter titles, client names, or limitation notes.
 `,
 };

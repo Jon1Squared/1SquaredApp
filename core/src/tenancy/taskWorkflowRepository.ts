@@ -2593,11 +2593,117 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
     });
   }
 
+  public async getOrInitReminderRolloutDate(
+    ctx: TenantContext,
+    localDateIso: string,
+  ): Promise<string> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.tenant_reminder_rollout (tenant_id, rollout_start_date, recorded_at)
+         VALUES ($1, $2::date, NOW())
+         ON CONFLICT (tenant_id) DO NOTHING`,
+        [ctx.tenantId, localDateIso],
+      );
+      const res = await tx.query<{
+        tenant_id: string;
+        rollout_start_date: string | Date;
+      }>(
+        `SELECT tenant_id, TO_CHAR(rollout_start_date, 'YYYY-MM-DD') AS rollout_start_date
+           FROM public.tenant_reminder_rollout
+          WHERE tenant_id = $1
+          LIMIT 1`,
+        [ctx.tenantId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return localDateIso;
+      }
+      this.assertRowTenant(ctx, row.tenant_id, 'tenant_reminder_rollout');
+      return String(row.rollout_start_date).slice(0, 10);
+    });
+  }
+
+  public async recordTaskReminderState(
+    ctx: TenantContext,
+    input: {
+      readonly taskId: string;
+      readonly reminderKind: 'task_due_soon' | 'task_overdue';
+      readonly recipientPersonId: string;
+      readonly dueAtSnapshot: string;
+      readonly notifiedAtIso?: string;
+    },
+  ): Promise<boolean> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ tenant_id: string }>(
+        `INSERT INTO public.task_reminder_states (
+           tenant_id, task_id, reminder_kind, recipient_person_id, due_at_snapshot, notified_at
+         ) VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()))
+         ON CONFLICT (tenant_id, task_id, reminder_kind, recipient_person_id, due_at_snapshot) DO NOTHING
+         RETURNING tenant_id`,
+        [
+          ctx.tenantId,
+          input.taskId,
+          input.reminderKind,
+          input.recipientPersonId,
+          input.dueAtSnapshot,
+          input.notifiedAtIso ?? null,
+        ],
+      );
+      if (res.rows[0]) {
+        this.assertRowTenant(ctx, res.rows[0].tenant_id, 'task_reminder_states');
+        return true;
+      }
+      return false;
+    });
+  }
+
+  public async listOpenTasksDueForReminders<T = TenantTaskRecord>(
+    ctx: TenantContext,
+    params: {
+      readonly dueSoonUpperIso: string;
+    },
+  ): Promise<T[]> {
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<TaskRow>(
+        `SELECT *
+           FROM tasks t
+          WHERE t.tenant_id = $1
+            AND t.status IN ('To do', 'In progress', 'Waiting')
+            AND t.linked_key_date_id IS NULL
+            AND t.due_at IS NOT NULL
+            AND btrim(t.due_at) <> ''
+            AND left(t.due_at, 10) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+            AND left(t.due_at, 10) <= $2
+          ORDER BY left(t.due_at, 10) ASC, t.id ASC`,
+        [ctx.tenantId, params.dueSoonUpperIso.slice(0, 10)],
+      );
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'tasks.listOpenTasksDueForReminders');
+      }
+      const linkedMap = await this.loadTaskLinkedRecordsInTx(
+        tx,
+        ctx,
+        res.rows.map((r) => r.id),
+      );
+      return res.rows.map(
+        (row) => mapRowToTask(row, linkedMap.get(row.id)) as unknown as T,
+      );
+    });
+  }
+
   public async clearTenantData(ctx: TenantContext): Promise<void> {
     await this.withTenantTransaction(ctx, async (tx) => {
       await tx.query(`DELETE FROM recently_viewed WHERE tenant_id = $1`, [
         ctx.tenantId,
       ]);
+      await tx.query(
+        `DELETE FROM public.task_reminder_states WHERE tenant_id = $1`,
+        [ctx.tenantId],
+      );
+      await tx.query(
+        `DELETE FROM public.tenant_reminder_rollout WHERE tenant_id = $1`,
+        [ctx.tenantId],
+      );
       await tx.query(
         `DELETE FROM public.register_records WHERE tenant_id = $1 AND register_type_key = 'sign_off'`,
         [ctx.tenantId],

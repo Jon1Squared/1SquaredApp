@@ -5001,6 +5001,54 @@ CREATE INDEX IF NOT EXISTS idx_email_outbox_scrub
 `.trim(),
 };
 
+export const TASK_REMINDERS_AND_ROLLOUT_MIGRATION_0033: TenantMigrationDefinition = {
+  version: '0033',
+  name: '0033_task_reminders_and_rollout_expand',
+  description:
+    'Creates empty tenant_reminder_rollout and task_reminder_states tables for scheduled task reminders (R1030) and backfills stored key_date_approaching notification preference rows to in-app on and email immediate while keeping digest_day_of_week and teams_enabled (R1021, ADR 0035 amendment S2-D20).',
+  dependsOn: ['0019', '0032'],
+  tablesChanged: [
+    'tenant_reminder_rollout',
+    'task_reminder_states',
+    'user_notification_preferences',
+  ],
+  upSql: `
+CREATE TABLE IF NOT EXISTS public.tenant_reminder_rollout (
+  tenant_id TEXT PRIMARY KEY,
+  rollout_start_date DATE NOT NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.task_reminder_states (
+  tenant_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  reminder_kind TEXT NOT NULL CHECK (reminder_kind IN ('task_due_soon', 'task_overdue')),
+  recipient_person_id TEXT NOT NULL,
+  due_at_snapshot TEXT NOT NULL,
+  notified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, task_id, reminder_kind, recipient_person_id, due_at_snapshot)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_reminder_states_tenant_task
+  ON public.task_reminder_states (tenant_id, task_id);
+
+CREATE INDEX IF NOT EXISTS idx_task_reminder_states_tenant_notified
+  ON public.task_reminder_states (tenant_id, notified_at DESC);
+
+UPDATE public.user_notification_preferences
+   SET in_app_enabled = TRUE,
+       email_frequency = 'immediate',
+       updated_at = NOW()
+ WHERE notification_kind = 'key_date_approaching';
+`.trim(),
+  downSql: `
+DROP INDEX IF EXISTS public.idx_task_reminder_states_tenant_notified;
+DROP INDEX IF EXISTS public.idx_task_reminder_states_tenant_task;
+DROP TABLE IF EXISTS public.task_reminder_states;
+DROP TABLE IF EXISTS public.tenant_reminder_rollout;
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -5034,6 +5082,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   MONEY_ON_ACCOUNT_MIGRATION_0030,
   INFORMATION_BARRIERS_MIGRATION_0031,
   EMAIL_OUTBOX_CHASE_STOPPED_MIGRATION_0032,
+  TASK_REMINDERS_AND_ROLLOUT_MIGRATION_0033,
 ];
 
 export function validateMigrationCatalogueOrder(

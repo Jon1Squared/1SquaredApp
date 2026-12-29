@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.8.0';
+export const CORE_API_VERSION = '2.9.0';
 
 import type {
   FeeArrangementCapEntry,
@@ -85,7 +85,8 @@ export type JobOnlyPermissionKey =
   | 'notification:drain_outbox'
   | 'notification:send_digests'
   | 'quote:run_expiry'
-  | 'communication:run_chases';
+  | 'communication:run_chases'
+  | 'task:run_reminders';
 
 export type PermissionKey =
   | EmployeePermission
@@ -2278,6 +2279,7 @@ export type NotificationKind =
   | 'approval_requested'
   | 'approval_decided'
   | 'key_date_approaching'
+  | 'key_date_escalation'
   | 'credit_control_escalation'
   | 'register_review_assigned'
   | 'register_reminder'
@@ -2288,6 +2290,77 @@ export type NotificationChannelFrequency =
   | 'daily_digest'
   | 'weekly_digest'
   | 'none';
+
+export interface NotificationPreferenceLock {
+  readonly inAppEnabled?: true;
+  readonly emailFrequency?: 'immediate';
+}
+
+/**
+ * Mandatory server-enforced notification channels (ADR 0035 amendment, S2-D20).
+ * Callers cannot disable locked channels through self-service updates or stale rows.
+ */
+export const LOCKED_NOTIFICATION_PREFERENCES: Readonly<
+  Partial<Record<NotificationKind, NotificationPreferenceLock>>
+> = Object.freeze({
+  key_date_approaching: Object.freeze({
+    inAppEnabled: true as const,
+  }),
+  key_date_escalation: Object.freeze({
+    inAppEnabled: true as const,
+    emailFrequency: 'immediate' as const,
+  }),
+});
+
+export function getLockedNotificationPreference(
+  kind: NotificationKind,
+): NotificationPreferenceLock | null {
+  return LOCKED_NOTIFICATION_PREFERENCES[kind] ?? null;
+}
+
+export function clampLockedNotificationPreference(
+  kind: NotificationKind,
+  pref: {
+    readonly inAppEnabled: boolean;
+    readonly emailFrequency: NotificationChannelFrequency;
+  },
+): {
+  readonly inAppEnabled: boolean;
+  readonly emailFrequency: NotificationChannelFrequency;
+} {
+  const lock = getLockedNotificationPreference(kind);
+  if (!lock) {
+    return pref;
+  }
+  return {
+    inAppEnabled: lock.inAppEnabled ?? pref.inAppEnabled,
+    emailFrequency: lock.emailFrequency ?? pref.emailFrequency,
+  };
+}
+
+export function validateNotificationPreferenceLock(
+  kind: NotificationKind,
+  patch: {
+    readonly inAppEnabled?: boolean;
+    readonly emailFrequency?: NotificationChannelFrequency;
+  },
+): string | null {
+  const lock = getLockedNotificationPreference(kind);
+  if (!lock) {
+    return null;
+  }
+  if (lock.inAppEnabled === true && patch.inAppEnabled === false) {
+    return `In-app notifications for "${kind}" cannot be turned off.`;
+  }
+  if (
+    lock.emailFrequency !== undefined &&
+    patch.emailFrequency !== undefined &&
+    patch.emailFrequency !== lock.emailFrequency
+  ) {
+    return `Email frequency for "${kind}" is locked to "${lock.emailFrequency}" and cannot be changed.`;
+  }
+  return null;
+}
 
 export interface UserNotificationPreference {
   readonly tenantId: string;
@@ -2304,6 +2377,7 @@ export interface UserNotificationPreference {
 
 export interface TenantNotificationsConfig {
   digestHourLocal?: number;
+  reminderDueSoonDays?: number;
 }
 
 export type TeamsIntegrationProviderId = 'disabled' | 'dev_catcher' | 'graph';

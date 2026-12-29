@@ -745,22 +745,25 @@ export function runTenantKeyDateReminderJob(
             { hasActiveBarrier: matterHasActiveBarrier },
           );
       if (recipients.length > 0 && synced.task) {
-        notifications.push({
-          id: nextNotificationId(),
-          recipientId: recipients[0]!,
-          kind: 'task_assigned',
-          title: synced.task.title,
-          detail: `Reminder stage (${evaluated.stageLabel}) active for ${keyDate.title}.`,
-          href: keyDate.matterId
-            ? `/matters/${keyDate.matterId}`
-            : `/enquiries`,
-          recordId: keyDate.matterId ?? keyDate.enquiryId ?? keyDate.id,
-          matterId: keyDate.matterId ?? null,
-          createdAt: nowIso,
-          read: false,
-          byId: effectiveActorId,
-        });
-        notificationsSentCount += 1;
+        for (const recipientId of recipients) {
+          notifications.push({
+            id: nextNotificationId(),
+            recipientId,
+            kind: 'key_date_approaching',
+            title: synced.task.title,
+            detail: `Reminder stage (${evaluated.stageLabel}) active for ${keyDate.title}.`,
+            href: keyDate.matterId
+              ? `/matters/${keyDate.matterId}`
+              : `/enquiries`,
+            recordId: keyDate.matterId ?? keyDate.enquiryId ?? keyDate.id,
+            matterId: keyDate.matterId ?? null,
+            enquiryId: keyDate.enquiryId ?? null,
+            createdAt: nowIso,
+            read: false,
+            byId: effectiveActorId,
+          });
+          notificationsSentCount += 1;
+        }
       } else if (
         isMissingMatter ||
         (matter &&
@@ -868,22 +871,25 @@ export function runTenantKeyDateReminderJob(
       stagesAdvancedCount += 1;
 
       if (permittedAssignees.length > 0) {
-        notifications.push({
-          id: nextNotificationId(),
-          recipientId: permittedAssignees[0]!,
-          kind: 'task_assigned',
-          title: formatReminderTaskTitle(keyDate, evaluated),
-          detail: `Key date "${keyDate.title}" entered ${evaluated.stageLabel}. Please review and acknowledge.`,
-          href: keyDate.matterId
-            ? `/matters/${keyDate.matterId}`
-            : `/enquiries`,
-          recordId: keyDate.matterId ?? keyDate.enquiryId ?? keyDate.id,
-          matterId: keyDate.matterId ?? null,
-          createdAt: nowIso,
-          read: false,
-          byId: effectiveActorId,
-        });
-        notificationsSentCount += 1;
+        for (const recipientId of permittedAssignees) {
+          notifications.push({
+            id: nextNotificationId(),
+            recipientId,
+            kind: 'key_date_approaching',
+            title: formatReminderTaskTitle(keyDate, evaluated),
+            detail: `Key date "${keyDate.title}" entered ${evaluated.stageLabel}. Please review and acknowledge.`,
+            href: keyDate.matterId
+              ? `/matters/${keyDate.matterId}`
+              : `/enquiries`,
+            recordId: keyDate.matterId ?? keyDate.enquiryId ?? keyDate.id,
+            matterId: keyDate.matterId ?? null,
+            enquiryId: keyDate.enquiryId ?? null,
+            createdAt: nowIso,
+            read: false,
+            byId: effectiveActorId,
+          });
+          notificationsSentCount += 1;
+        }
       }
       continue;
     }
@@ -955,28 +961,35 @@ export function runTenantKeyDateReminderJob(
 
           escalationsTriggeredCount += 1;
 
-          const notifyTarget = isMissingMatter
-            ? undefined
-            : (escalatedRecipients[0] ??
-              filterRecipientsForMatterRestriction(
-                keyDate.responsiblePersonIds,
-                matter,
-                people,
-                rbacOptions,
-                getRecipientBarrierContext,
-                { hasActiveBarrier: matterHasActiveBarrier },
-              )[0]);
-          if (notifyTarget) {
+          const notifyTargets = isMissingMatter
+            ? []
+            : Array.from(
+                new Set(
+                  escalatedRecipients.length > 0
+                    ? escalatedRecipients
+                    : filterRecipientsForMatterRestriction(
+                        keyDate.responsiblePersonIds,
+                        matter,
+                        people,
+                        rbacOptions,
+                        getRecipientBarrierContext,
+                        { hasActiveBarrier: matterHasActiveBarrier },
+                      ),
+                ),
+              );
+          for (const notifyTarget of notifyTargets) {
             notifications.push({
               id: nextNotificationId(),
               recipientId: notifyTarget,
-              kind: 'task_assigned',
+              kind: 'key_date_escalation',
               title: `[Escalation L${targetLevel}] ${keyDate.title}`,
               detail: `Unacknowledged key date reminder escalated to ${levelSpec}.`,
               href: keyDate.matterId
                 ? `/matters/${keyDate.matterId}`
                 : `/enquiries`,
               recordId: keyDate.matterId ?? keyDate.enquiryId ?? keyDate.id,
+              matterId: keyDate.matterId ?? null,
+              enquiryId: keyDate.enquiryId ?? null,
               createdAt: nowIso,
               read: false,
               byId: effectiveActorId,

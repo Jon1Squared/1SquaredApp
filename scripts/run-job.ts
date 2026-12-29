@@ -33,6 +33,7 @@ import {
   checkActiveTenantExtensionsReadiness,
   getActiveTenantConfiguration,
   getPlatformExtensionHost,
+  getTenantConfigurationForRegistryEntry,
 } from '../src/platform/tenantRuntime';
 import {
   runScheduledCommunicationChasesJobSweep,
@@ -44,6 +45,7 @@ import {
   runScheduledRegisterRemindersJobSweep,
   runScheduledUsageRetentionPurgeJobSweep,
 } from '../src/server/services';
+import { executeTaskRemindersForTenant } from '../src/server/taskReminderServices';
 import { runSeedDemoTenant, type SeedDemoTenantResult } from './seed-demo-tenant';
 
 export interface RegisteredCliJobDescriptor {
@@ -98,6 +100,13 @@ export const REGISTERED_CLI_JOBS: readonly RegisteredCliJobDescriptor[] =
       name: 'register-reminders',
       description:
         'Dispatch due and periodic review reminders for open firm register records and undertakings once per stage',
+      mode: 'scheduled',
+      schedule: '0 * * * *',
+    },
+    {
+      name: 'task-reminders',
+      description:
+        'Dispatch due-soon and overdue reminders for open non-key-date tasks once per tenant local day at 07:00 local time',
       mode: 'scheduled',
       schedule: '0 * * * *',
     },
@@ -987,6 +996,53 @@ export async function executeCliJobRunner(
         })}\n`,
       );
       return summary.exitCode;
+    }
+
+    if (jobName === 'task-reminders') {
+      const registry = loadActiveTenantRegistry();
+      let succeededCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      for (const entry of registry.tenants) {
+        if (!entry.enabled) continue;
+        try {
+          const outcome = await guardedJob(
+            'task-reminders',
+            entry,
+            async ({ tenantContext, tenantEntry, timeoutMs, signal }) => {
+              const tenantConfig = getTenantConfigurationForRegistryEntry(
+                tenantEntry,
+                registry.hostingMode,
+              );
+              return executeTaskRemindersForTenant(tenantContext, {
+                triggerSource: 'scheduled',
+                triggeredById: 'system:task-reminders',
+                timeZone: tenantEntry.timeZone,
+                statementTimeoutMs: timeoutMs,
+                tenantConfig,
+                signal,
+              });
+            },
+            { registry },
+          );
+          if (outcome.outcome === 'executed') {
+            succeededCount += 1;
+          } else {
+            skippedCount += 1;
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
+      writeOut(
+        `${JSON.stringify({
+          event: 'job.task-reminders.completed',
+          succeededCount,
+          skippedCount,
+          failedCount,
+        })}\n`,
+      );
+      return failedCount > 0 ? 1 : 0;
     }
 
     if (jobName === 'outbox-drain') {

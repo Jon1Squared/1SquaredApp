@@ -95,11 +95,11 @@ import {
   createInformationBarrierRecord,
   liftInformationBarrierRecord,
   listAuditEntriesForRecord,
-  notifyUnassignedLeaverBarrierReviews,
   updateInformationBarrierRecord,
   type BarrierTargetSearchItem,
   type InformationBarrierView,
 } from '@/server/informationBarrierServices';
+import { notifyUnassignedLeaverBarrierReviews } from '@/server/notificationDeliveryServices';
 import { sanitizeTasksForSystemWriteInPlace } from '@/server/barrierTaskAssignmentServices';
 import {
   loadBarriersPageData,

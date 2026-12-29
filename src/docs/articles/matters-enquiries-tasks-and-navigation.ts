@@ -78,6 +78,7 @@ This guide explains how **Matters**, **Enquiries**, **Quotes**, **Tasks**, and *
 - Confirming a key date creates or updates **one** linked \`Task\` in the Tasks workspace (\`/tasks\`) with the deterministic idempotency key \`keydate-reminder:{tenantId}:{keyDateId}\`.
 - \`assignedTeamId\` is set to the key date's \`teamId\` (the team diary backup owner) and \`assignedPersonIds\` is set to its \`responsiblePersonIds\`.
 - As the key date crosses countdown stages (e.g. 90 days to 60 days), the daily tenant job updates that **same task** in place rather than stacking duplicate tasks. Standard task rules (\`canUserTakeTask\`, \`canUserReassignTask\`) apply.
+- **Due-soon and overdue task reminders:** Each morning in your firm’s time zone, 1Squared sends a **Task due soon** reminder for open tasks (**To do**, **In progress**, or **Waiting**) approaching their due date (two days before by default) and a **Task overdue** reminder once a task passes its due date. Tasks linked to a key date are skipped so the same deadline does not trigger two emails. When reminders are first turned on for your firm, older overdue tasks from before that date are not flooded out on day one. Reminders go to active named assignees, or to the team’s leads if the task is unassigned in a team queue, or to the person who created the task if nobody is assigned—and always respect restricted matters and information barriers.
 
 ## Navigation (\`getLeftRailVisibility\`)
 

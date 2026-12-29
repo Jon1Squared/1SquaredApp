@@ -78,6 +78,7 @@ const NOTIFICATION_KIND_EXHAUSTIVE: Record<NotificationKind, true> = {
   approval_requested: true,
   approval_decided: true,
   key_date_approaching: true,
+  key_date_escalation: true,
   credit_control_escalation: true,
   register_review_assigned: true,
   register_reminder: true,
@@ -106,7 +107,8 @@ export const DEFAULT_NOTIFICATION_PREFERENCES_BY_KIND: Readonly<
   task_overdue: { inAppEnabled: true, emailFrequency: 'immediate', teamsEnabled: false },
   approval_requested: { inAppEnabled: true, emailFrequency: 'immediate', teamsEnabled: false },
   approval_decided: { inAppEnabled: true, emailFrequency: 'immediate', teamsEnabled: false },
-  key_date_approaching: { inAppEnabled: true, emailFrequency: 'daily_digest', teamsEnabled: false },
+  key_date_approaching: { inAppEnabled: true, emailFrequency: 'immediate', teamsEnabled: false },
+  key_date_escalation: { inAppEnabled: true, emailFrequency: 'immediate', teamsEnabled: false },
   credit_control_escalation: {
     inAppEnabled: true,
     emailFrequency: 'daily_digest',

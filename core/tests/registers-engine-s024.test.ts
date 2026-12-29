@@ -167,10 +167,10 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
     );
   });
 
-  it('2. RBAC registry (76 user + 11 job-only = 87), undertaking:manage fee-earner-only separation & admin leak fixes', async () => {
-    expect(ALL_PERMISSION_KEYS).toHaveLength(87);
+  it('2. RBAC registry (76 user + 12 job-only = 88), undertaking:manage fee-earner-only separation & admin leak fixes', async () => {
+    expect(ALL_PERMISSION_KEYS).toHaveLength(88);
     expect(ALL_USER_PERMISSION_KEYS).toHaveLength(76);
-    expect(ALL_JOB_ONLY_PERMISSION_KEYS).toHaveLength(11);
+    expect(ALL_JOB_ONLY_PERMISSION_KEYS).toHaveLength(12);
     expect(PERMISSION_REGISTRY['register:configure'].requiresMfa).toBe(true);
     expect(PERMISSION_REGISTRY['register:run_reminders'].jobOnly).toBe(true);
     expect(JOB_PERMISSIONS['register-reminders'].permission).toBe('register:run_reminders');

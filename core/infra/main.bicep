@@ -118,6 +118,9 @@ param enableEnquiryAnonymisationJob bool = true
 @description('Enable the hourly register-reminders scheduled Container Apps job (S0-24)')
 param enableRegisterRemindersJob bool = true
 
+@description('Enable the hourly task-reminders scheduled Container Apps job (S2-01)')
+param enableTaskRemindersJob bool = true
+
 @description('Enable the 5-minute outbox-drain scheduled Container Apps job (S0-26)')
 param enableOutboxDrainJob bool = true
 
@@ -206,6 +209,7 @@ module platform 'modules/platform.bicep' = {
     enableUsageRetentionPurgeJob: enableUsageRetentionPurgeJob
     enableEnquiryAnonymisationJob: enableEnquiryAnonymisationJob
     enableRegisterRemindersJob: enableRegisterRemindersJob
+    enableTaskRemindersJob: enableTaskRemindersJob
     enableOutboxDrainJob: enableOutboxDrainJob
     enableNotificationDigestsJob: enableNotificationDigestsJob
     enableQuoteExpiryJob: enableQuoteExpiryJob

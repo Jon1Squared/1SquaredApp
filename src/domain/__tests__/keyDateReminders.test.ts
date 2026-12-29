@@ -231,7 +231,9 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
     });
     expect(run90Repeat.stagesAdvancedCount).toBe(0);
     expect(tasks).toHaveLength(1);
-    expect(notifications).toHaveLength(1);
+    expect(notifications).toHaveLength(2);
+    expect(notifications.map((n) => n.recipientId).sort()).toEqual(['P-FEE', 'P-LEAD']);
+    expect(notifications.every((n) => n.kind === 'key_date_approaching')).toBe(true);
 
     // 3. Acknowledge the 90-day stage
     acknowledgeKeyDateReminderStage({
@@ -267,7 +269,8 @@ describe('Single-Task Non-Stacking Reminders & Daily Scheduler (§4)', () => {
     expect(tasks[0]!.title).toContain('60d');
     expect(reminderStates[0]!.currentStageDaysBefore).toBe(60);
     expect(reminderStates[0]!.acknowledgedAt).toBeUndefined();
-    expect(notifications).toHaveLength(2);
+    expect(notifications).toHaveLength(4);
+    expect(notifications.every((n) => n.kind === 'key_date_approaching')).toBe(true);
   });
 
   it('escalates an unacknowledged stage through escalation.levels on the same task without creating a second task', () => {
