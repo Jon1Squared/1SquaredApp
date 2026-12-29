@@ -881,6 +881,16 @@ export const PERMISSION_REGISTRY: Readonly<
     jobOnly: true,
     sinceVersion: '1.2.0',
   },
+  'task:run_reminders': {
+    key: 'task:run_reminders',
+    domain: 'task',
+    description:
+      'Execute the scheduled hourly due-soon and overdue task reminders job across provisioned tenants (ADR 0030, ADR 0035; job-only, never granted to any user role).',
+    sensitivity: 'critical',
+    requiresMfa: false,
+    jobOnly: true,
+    sinceVersion: '1.2.0',
+  },
 };
 
 export const ALL_PERMISSION_KEYS: readonly PermissionKey[] = Object.freeze(

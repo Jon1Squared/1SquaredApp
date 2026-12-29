@@ -28,6 +28,7 @@ export const SAFE_TEAMS_ACTIVITY_TYPE_BY_KIND: Readonly<
   approval_requested: 'approvalRequested',
   approval_decided: 'approvalDecided',
   key_date_approaching: 'keyDateApproaching',
+  key_date_escalation: 'keyDateEscalated',
   credit_control_escalation: 'creditControlEscalation',
   register_review_assigned: 'registerReviewAssigned',
   register_reminder: 'registerReminder',
@@ -48,6 +49,7 @@ export const SAFE_TEAMS_PREVIEW_BY_KIND: Readonly<
   approval_decided:
     'An approval request you submitted has been decided in 1Squared.',
   key_date_approaching: 'A key date reminder is due for review in 1Squared.',
+  key_date_escalation: 'A key date reminder has been escalated in 1Squared.',
   credit_control_escalation:
     'A credit control escalation requires review in 1Squared.',
   register_review_assigned:

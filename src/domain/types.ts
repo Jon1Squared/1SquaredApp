@@ -322,7 +322,8 @@ export type JobOnlyPermissionKey =
   | 'notification:drain_outbox'
   | 'notification:send_digests'
   | 'quote:run_expiry'
-  | 'communication:run_chases';
+  | 'communication:run_chases'
+  | 'task:run_reminders';
 
 export type PermissionKey =
   | EmployeePermission

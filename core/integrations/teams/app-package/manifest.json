@@ -75,6 +75,11 @@
         "templateText": "{actor} raised an approaching key date reminder."
       },
       {
+        "type": "keyDateEscalated",
+        "description": "A key date reminder has been escalated",
+        "templateText": "{actor} escalated an unacknowledged key date reminder."
+      },
+      {
         "type": "creditControlEscalation",
         "description": "A credit control escalation requires review",
         "templateText": "{actor} raised a credit control escalation for review."

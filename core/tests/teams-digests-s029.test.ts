@@ -560,8 +560,8 @@ describe('S0-29: Teams Activity Notifier, Daily/Weekly Digests & Self-Service No
       actorPersonId: 'P-000002',
       tenantCtx: ctxAlice,
     });
-    expect(defaultsAlice).toHaveLength(13);
-    expect(ALL_NOTIFICATION_KINDS).toHaveLength(13);
+    expect(defaultsAlice).toHaveLength(14);
+    expect(ALL_NOTIFICATION_KINDS).toHaveLength(14);
     const byKind = new Map(defaultsAlice.map((p) => [p.notificationKind, p]));
     expect(byKind.get('task_assigned')?.emailFrequency).toBe('immediate');
     expect(byKind.get('task_overdue')?.emailFrequency).toBe('immediate');
@@ -572,7 +572,8 @@ describe('S0-29: Teams Activity Notifier, Daily/Weekly Digests & Self-Service No
     expect(byKind.get('team_task_arrived')?.emailFrequency).toBe('daily_digest');
     expect(byKind.get('task_comment')?.emailFrequency).toBe('daily_digest');
     expect(byKind.get('task_due_soon')?.emailFrequency).toBe('daily_digest');
-    expect(byKind.get('key_date_approaching')?.emailFrequency).toBe('daily_digest');
+    expect(byKind.get('key_date_approaching')?.emailFrequency).toBe('immediate');
+    expect(byKind.get('key_date_escalation')?.emailFrequency).toBe('immediate');
     expect(byKind.get('credit_control_escalation')?.emailFrequency).toBe('daily_digest');
     expect(byKind.get('register_reminder')?.emailFrequency).toBe('daily_digest');
     expect(byKind.get('general')?.emailFrequency).toBe('daily_digest');
@@ -656,7 +657,7 @@ describe('S0-29: Teams Activity Notifier, Daily/Weekly Digests & Self-Service No
     const crossActionGet = await getMyNotificationPreferencesAction('P-000001');
     expect(crossActionGet).toMatchObject({ denied: true, code: 'FORBIDDEN' });
     const ownActionGet = await getMyNotificationPreferencesAction('P-000002');
-    expect(ownActionGet.preferences).toHaveLength(13);
+    expect(ownActionGet.preferences).toHaveLength(14);
 
     const actionSave = await updateMyNotificationPreferencesAction({
       personId: 'P-000002',
