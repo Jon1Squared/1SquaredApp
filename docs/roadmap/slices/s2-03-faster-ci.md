@@ -48,7 +48,7 @@ Real Platform CI run `52530573252` (`develop` push, `c3bd5a4`, green, `0` stalls
 
 *(No static allow-list file exists yet; CI only uploads `summary.json` and never fails on regressions.)*
 
-**No `concurrency` block** exists in `.github/workflows/ci.yml` or `claude-review.yml`. Every PR push triggers **two** full CI runs (`push` + `pull_request`) within seconds of each other.
+**No `concurrency` block** and **no `workflow_dispatch` trigger** exist in `.github/workflows/ci.yml` today (`claude-review.yml` also has no `concurrency`). Every PR push triggers **two** full CI runs (`push` + `pull_request`) within seconds of each other. Note: the `'s2-*'` push branch entry added in Stage 2 planning stays in `ci.yml` until `S2-03` replaces `on.push.branches` with `[main, develop]`.
 
 ### 2. Design: 3 PostgreSQL test shards + parallel jobs
 
@@ -72,24 +72,31 @@ Splitting into **6 jobs** (3 DB shards + `checks` + `build-and-containers` + `ve
 
 **Why 3 shards (not 4):** 3 shards already brings wall-clock well below the 15-minute Stage 2 exit criterion (~9–10 min including runner queueing) while saving ~2.7 machine-minutes per run and requiring one fewer Postgres container boot + `npm ci`.
 
-### 3. Monthly CI minutes (if minutes become limited)
+### 3. CI triggers, concurrency and monthly billed minutes (Decision 3, `R1028`)
+
+GitHub bills private repositories **per job, rounding each job up to a whole minute**:
+
+| Configuration | Jobs | Billed min/run |
+|---|---|---:|
+| Today | `verify` (29.68 → **30**) + `e2e` (4.68 → **5**) | **35 min/run** |
+| **3 DB shards** | `checks` (4.5 → **5**) + `test-db` × 3 (8.2 → **9 × 3 = 27**) + `build-and-containers` (6.5 → **7**) + `verify` gate (0.5 → **1**) + `e2e` (4.7 → **5**) | **45 min/run** (+28.6%) |
+| 4 DB shards | `checks` (**5**) + `test-db` × 4 (6.6 → **7 × 4 = 28**) + `build-and-containers` (**7**) + `verify` (**1**) + `e2e` (**5**) | **46 min/run** |
 
 Measured from real `Platform CI` history (`gh run list`):
-- **Last 30 days (29 Nov – 29 Dec 2026):** **55 runs** (43 `push` [33 feature, 10 `develop`/`main`], 12 `pull_request`).
-  - Today: `55 × 34.4` ≈ **1,892 machine-min/month**.
-  - 3 DB shards (same triggers): `55 × 40.8` ≈ **2,244 machine-min/month**.
-- **Active Stage 1 build pace (22 Nov – 29 Dec 2026, 37 days):** **125 runs** ≈ **101 runs/month**.
-  - Today: `101 × 34.4` ≈ **3,475 machine-min/month**.
-  - 3 DB shards (same triggers): `101 × 40.8` ≈ **4,121 machine-min/month**.
+- **Last 30 days (29 Nov – 29 Dec 2026, 55 runs):** Today `55 × 35 = 1,925 min/mo`; 3 shards on old triggers `55 × 45 = 2,475 min/mo`; 3 shards with **Decision 3 triggers** (~30–35 runs/mo) = **1,350–1,575 billed min/mo** (less than today).
+- **Active Stage 1 pace (22 Nov – 29 Dec 2026, ~101 runs/mo):** Today `101 × 35 = 3,535 min/mo`; 3 shards on old triggers `101 × 45 = 4,545 min/mo`; 3 shards with **Decision 3 triggers** (~53–60 runs/mo) = **2,385–2,700 billed min/mo** (saving ~1,850–2,150 min/mo vs unpruned 3 shards, and ~835–1,150 min/mo less than today).
 
-**Cheaper option (recommended for the product owner to approve):**
-1. **Drop feature-branch `push` triggers** in `ci.yml` so CI runs only on `pull_request` (branches `main`, `develop`) and `push` to `main`/`develop` (keeping `workflow_dispatch` for ad-hoc runs). Today every push to a branch with an open PR starts two identical runs 4–12 seconds apart. Eliminating duplicate pushes cuts runs by ~35–45%:
-   - 30-day rate drops from `55` to ~`32–35` runs (**~1,306–1,428 machine-min/month** with 3 shards — **less than today**).
-   - Active build rate drops from `101` to ~`56–65` runs (**~2,285–2,652 machine-min/month** with 3 shards — saving ~1,500 min/month).
-2. **Add `concurrency` cancellation** on non-`main`/`develop` branches:
+**Approved trigger and concurrency policy (Decision 3, `R1028`):**
+1. **Replace `on.push.branches` with `[main, develop]`** (removing feature-branch push triggers, including `'s2-*'`). Keep `on.pull_request.branches: [main, develop]`.
+2. **Add `workflow_dispatch:`** (not present in `ci.yml` today) so CI can be run manually on any branch.
+3. **Stacked / dependent branches:** each branch opens a **draft pull request into `develop`** so `on.pull_request` gives it its own CI run.
+4. **Concurrency:** give every `main` and `develop` run its own group (including `github.run_id`) so runs on `main` and `develop` are **never cancelled and never replaced while queued**, while PR branches cancel superseded runs:
    ```yaml
    concurrency:
-     group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+     group: >-
+       ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+           && format('ci-protected-{0}-{1}', github.ref, github.run_id)
+           || format('ci-{0}-{1}', github.workflow, github.event.pull_request.number || github.ref) }}
      cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' }}
    ```
 
@@ -116,15 +123,16 @@ verify:
 
 **Manual task for the product owner:** GitHub currently reports no branch protection on `main` or `develop`. Confirm whether branch protection / rulesets should require `TypeScript, Isolation Tests & Build` and `Role Journey Smoke Tests (Playwright)`.
 
-### 5. Proving no test is lost or run twice (vs today's 1,255)
+### 5. Proving no test is lost or run twice (`R1027`)
 
 1. Split `vitest.config.ts` into two projects sharing the same `include` universe:
    - **`unit`**: explicit list of the **43** non-DB test files (no `vitest.setup.ts` PG re-seed, no `vitest.global-setup.ts`).
    - **`postgres`**: `src/**/*.test.ts` and `core/tests/**/*.test.ts` minus `exclude: UNIT_TEST_FILES` (uses PG `globalSetup` + `setupFiles`, with `PLATFORM_SKIP_POSTGRES_SETUP=1` respected in CI after step 7 so 31 DBs are provisioned once per shard, not twice).
 2. Each job writes Vitest JSON reporter output (`--reporter=json --outputFile=test-results/vitest-<project>-<shard>.json`) and uploads it.
-3. The `verify` gate downloads all 4 JSON reports and runs **`scripts/verify-ci-shards.mjs`**, which asserts:
+3. The `verify` gate downloads all 4 JSON reports and runs **`scripts/verify-ci-shards.mjs`**, which enforces two permanent checks (no brittle fixed test total that breaks every future PR):
    - every `.test.ts` file on disk matching `vitest.config.ts` appears **exactly once** across `unit` + shards `1..3` (**0 missing, 0 duplicates**);
-   - total executed test count equals the baseline (**`1,255`** before splitting `isolation`/`rbac`; still **`1,255`** after verbatim split, and updated only when new tests are added).
+   - **no project or shard reports `0` tests**.
+4. **One-time split proof in the `S2-03` PR:** extract the full list of test titles from Vitest JSON output before and after splitting `isolation.test.ts` and `rbac.test.ts`, and confirm the two sets are identical (`0` dropped, `0` renamed, `0` duplicated).
 
 ### 6. Stall and nested-connection diagnostics across shards
 
@@ -136,7 +144,7 @@ verify:
 
 ### 7. Splitting `isolation.test.ts` and `rbac.test.ts` (zero change to tests)
 
-Both files have clean boundaries with zero altered assertions (verified by comparing total count = `1,255`):
+Both files have clean boundaries with zero altered assertions (proven once in the `S2-03` PR by comparing the full list of test titles before and after the split):
 
 - **`core/tests/isolation.test.ts` (15,141 lines, 72 tests, zero inner hooks, only `tenantAToken`/`tenantBToken` shared):**
   Split verbatim into 4 files, **all keeping `isolation` in their filename** so `npx vitest run isolation` continues to run all of them (plus `key-dates-isolation.test.ts`):
@@ -168,9 +176,9 @@ Do **not** change PostgreSQL settings in the first commit. Measure sharded timin
 
 ### 11. Verification tests
 
-- `verify-ci-shards.mjs` unit test (detects missing file, duplicate file, and count drop).
+- `verify-ci-shards.mjs` unit test (detects missing file, duplicate file, and zero-test shard).
 - `check-b37-diagnostics.mjs` unit test (passes on the 8 allowed sites / 14 count; fails on any new site or stall).
-- Full green sharded CI run on the PR branch showing: wall-clock **< 15 min**, total tests **`1,255` (0 missing, 0 duplicates)**, **`0` stalls**, **`14` nested acquisitions** matching the allow-list.
+- Full green sharded CI run on the PR branch showing: wall-clock **< 15 min**, **0 missing / 0 duplicate test files**, **no zero-test shard**, **`0` stalls**, **`14` nested acquisitions** matching the allow-list, and the one-time before/after test-title diff recorded in the PR description.
 
 ### 12. Out of scope
 
@@ -181,10 +189,10 @@ Do **not** change PostgreSQL settings in the first commit. Measure sharded timin
 
 ### 13. Commits in order
 
-1. Split `isolation.test.ts` and `rbac.test.ts` verbatim into 4 files each (+ `rbacTestSupport.ts`); confirm `1,255` tests unchanged.
+1. Split `isolation.test.ts` and `rbac.test.ts` verbatim into 4 files each (+ `rbacTestSupport.ts`); record the identical before/after full test-title diff.
 2. Add Vitest `unit` / `postgres` projects + `PLATFORM_SKIP_POSTGRES_SETUP=1` support in `vitest.global-setup.ts`.
 3. Add `scripts/verify-ci-shards.mjs`, `scripts/merge-b37-diagnostics.mjs`, `scripts/check-b37-diagnostics.mjs` + unit tests.
-4. Update `.github/workflows/ci.yml` (`checks`, `test-db` × 3 shards, `build-and-containers`, `verify` gate; optional trigger/concurrency change if approved).
+4. Update `.github/workflows/ci.yml` (`checks`, `test-db` × 3 shards, `build-and-containers`, `verify` gate, `on.push.branches: [main, develop]`, `workflow_dispatch`, and `concurrency` per `R1028`).
 5. Update `development-process.ts`, `development-process-and-governance-guide.md`, `AGENTS.md`, `CLAUDE.md`, `feature-list.md` (`B38`) and release notes.
 
 ### 14. Risks
@@ -192,10 +200,10 @@ Do **not** change PostgreSQL settings in the first commit. Measure sharded timin
 | Risk | Mitigation |
 |---|---|
 | A pure unit file secretly touches Postgres | Verified by running `--project unit` with zero Postgres env/service in CI |
-| GitHub Actions concurrent runner cap delays shards | Free/public repos allow 20 concurrent jobs; watch queue times on first run |
+| GitHub Actions concurrent runner cap delays shards | Monitor shard queue times on the first sharded run and adjust shard count if runner limits queue jobs |
 | A file moves without matching `verify-ci-shards.mjs` | Gate fails immediately on missing or duplicate file |
-| Splitting `isolation`/`rbac` drops a test | Exact count assertion (`1,255`) checked by `verify-ci-shards.mjs` |
+| Splitting `isolation`/`rbac` drops a test | One-time identical full test-title list comparison in the `S2-03` PR |
 
 ### 15. Owner spot check
 
-None needed in the app. Confirm the CI run on the PR completes in under 15 minutes with `TypeScript, Isolation Tests & Build` green and `1,255` tests reported in the gate summary.
+None needed in the app. Confirm the CI run on the PR completes in under 15 minutes with `TypeScript, Isolation Tests & Build` green and zero missing/duplicate test files reported in the gate summary.
