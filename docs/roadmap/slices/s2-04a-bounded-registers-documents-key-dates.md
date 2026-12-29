@@ -22,7 +22,7 @@
   2. `src/server/services.ts`: `queryKeyDatesTeamDiaryRecord` (`listVisibleEnquiries`) — **S2-04a**
   3. `src/server/services.ts`: `listRegistersWorkspaceDataRecord` (`listVisibleMatters`) — **S2-04a**
   4. `src/server/documentGenerationServices.ts`: `getInitializedDocGenContext` (`listVisibleMatters`) — **S2-04a**
-  5. `src/server/pageLoaders.ts`: `loadHomePageData` — left for **`S2-04b`**
+  5. `src/server/pageLoaders.ts`: `loadHomePageData` — left for **`S2-04b-1`** and **`S2-04b-2`**
 - `PERMANENT_ALLOW_LIST` (`:176-181`, `MAX_PERMANENT_ALLOW_LIST_COUNT = 12`):
   - `src/server/services.ts`: `queryKeyDatesTeamDiaryRecord` (`listAllVisibleKeyDates`) — **S2-04a**
 
@@ -38,20 +38,22 @@
 |---|---|---|---|---|
 | **1. `listRegistersWorkspaceDataRecord`** (`src/server/services.ts:30405-30541`) | `loadRegistersPageData` (`pageLoaders.ts:4661`), `loadMatterDetailPageData` (`pageLoaders.ts:2978`, ignores returned `matters` and passes `[matter]`), `listRegistersWorkspaceAction` (`actions.ts:1972`, no UI caller) | Paged register rows, `transitionsByRecordId` for displayed rows (**fixes N+1 loop at `:30464-30477`**!), linked matter number/title for displayed rows, staff display names, and matter search on the create form | `listVisibleRegisterRecordsPageWithCount` (default `50`, max `100`) + `countsByType` SQL `GROUP BY` + batched `listTransitionsForRecordIds` (`WHERE register_record_id = ANY($2::text[])`) + `listMattersByIds` for current page only + existing `EntitySearchSelect`/`useEntityPicker` for the create form | URL-synced `<DataListPagination />` showing `"Showing 1–50 of N records"`, tab counts matching visible totals only, server-side search & status filter |
 | **2. `getInitializedDocGenContext`** (`src/server/documentGenerationServices.ts:832-950`, call `:873-886`) | 17 callers total; **sole caller** passing `loadVisibleMatters: true` is `previewTemplateService` (`:1633-1641`) — *note: the allow-list comment mistakenly names `generateDocumentService`, which already passes explicit `matterIds`* | Exactly **one** sample matter (preferring `!isStaffMatter`) when previewing a template without a `matterId` (`:1686-1688`) | `listVisibleMatters` with `limit: 10`, ordered `is_staff_matter ASC, id ASC`, hydrating only the selected sample matter's client and parties (`:897-915`) | Transparent to the user; Admin preview picks a real accessible sample matter without loading the entire firm |
-| **3. `resolveKeyDatesActorAndData`** (`src/server/services.ts:25413-25505`, call `:25484-25496`) | 14 callers; **only 2** pass `includeVisibleMatters: true`: `queryKeyDatesTeamDiaryRecord` (`:28535`) and `getKeyDateExceptionsReportRecord` (`:28590`, also called by `exportKeyDateExceptionsReportRecord` `:28690` and `loadKeyDatesPageData` `:4595`) | Diary needs only matters linked to returned key dates. Exceptions needs: (a) open matters missing required key dates, (b) closed matters with open key dates, and (c) exception key dates | Remove `includeVisibleMatters` from `resolveKeyDatesActorAndData`. Diary uses `listMattersByIds` for returned rows. Exceptions uses 3 bounded SQL candidate queries: missing-required open matters (`LIMIT 250` + count), closed matters with open key dates (`LIMIT 250` + count), exception key dates (`LIMIT 500` + count) | Exceptions banner displays `"Showing first N of M matching exceptions — narrow filters or export CSV"` (never silently dropping items) |
+| **3. `resolveKeyDatesActorAndData`** (`src/server/services.ts:25413-25505`, call `:25484-25496`) | 14 callers; **only 2** pass `includeVisibleMatters: true`: `queryKeyDatesTeamDiaryRecord` (`:28535`) and `getKeyDateExceptionsReportRecord` (`:28590`, also called by `exportKeyDateExceptionsReportRecord` `:28690` and `loadKeyDatesPageData` `:4595`) | Diary needs only matters linked to returned key dates. Exceptions needs: (a) open matters missing required key dates, (b) closed matters with open key dates, and (c) exception key dates | Remove `includeVisibleMatters` from `resolveKeyDatesActorAndData`. Diary uses `listMattersByIds` for returned rows. **On-screen** exceptions use 3 bounded SQL candidate queries (`LIMIT 250`, `LIMIT 250`, `LIMIT 500`, each with exact `totalCount` and exact `keyDateDiary.ts` status sets — see below). **`exportKeyDateExceptionsReportRecord` reads all visible rows in server-side batches of `500` inside read transactions** (never truncated!) and audits the full count (`R1023`) | Exceptions screen shows `"Showing first N of M matching exceptions — narrow filters or export CSV for the full report."` CSV export contains **every** visible exception |
 | **4. `queryKeyDatesTeamDiaryRecord`** (`src/server/services.ts:28528-28581`) + **`listAllVisibleKeyDates`** (`core/src/tenancy/keyDateRepository.ts:1402-1434`) | `loadKeyDatesPageData` (`pageLoaders.ts:4588`), `queryKeyDatesTeamDiaryAction` (`actions.ts:1813`) | Filtered, sorted, paged key dates + linked matter/enquiry labels and references for returned rows only (enquiry call at `:28557` only populated `reference` and `summary` in `keyDateDiary.ts:276-288`) | New `queryVisibleKeyDatesDiaryPageWithCount` using CTE visibility + `R949` orphan check + `listMattersByIds` + `listEnquiriesByIds` for current page only (removing unbounded `listVisibleEnquiries` AND `listAllVisibleKeyDates`) | URL-synced `<DataListPagination />`, window controls, and explicit summary header (see §3) |
 
 *(Bonus check: `getDocumentGenerationSnapshotForUser` at `documentGenerationServices.ts:1012` calls `repo.listDocuments(ctx)` when called without `entityScope`; leave out of scope unless quick to reuse `listVisibleDocumentsPage`.)*
 
-### 3. Team diary window, paging and no silent disappearance
+### 3. Team diary default window, outside-window counts and overdue list (`R1022`)
 
-- **Default query window:** `fromDate..fromDate + 90 days` **OR** any open overdue key date (`due_date < todayIso AND status IN ('provisional', 'awaiting_verification', 'confirmed')`) when `includeOverdue` is `true` (default `true`).
-- **Sorting and paging:** Default `pageSize = 100` (max `200`), ordered identically to today (`due_date ASC, is_critical DESC, id ASC` — fixing SQL's missing `is_critical DESC` tie-breaker).
-- **Zero silent disappearance:**
-  - Open overdue items **always** appear on page 1 regardless of the chosen date range when `includeOverdue` is on.
-  - Because `key_dates.due_date` is `DATE NOT NULL`, no undated items exist in the database.
-  - The diary header always shows exact SQL counts: `"Showing 1–100 of N matching key dates (K overdue included). Change date window or page to see more."`
-  - Users can toggle **All dates**, **Next 30 / 90 / 365 days**, or custom `from`/`to`, synced to URL `searchParams` so links and browser Back/Forward preserve state.
+- **Default filter is `All dates`:** Both `from` and `to` inputs start empty, matching today's diary (`KeyDatesDiaryWorkspace.tsx`), so long limitation dates are never hidden. Paging bounds the load (`pageSize = 100`, max `200`, ordered `due_date ASC, is_critical DESC, id ASC` — fixing SQL's missing `is_critical DESC` tie-breaker).
+- **Optional date windows:** Users may choose **Next 30 / 90 / 365 days** or custom `from`/`to`, synced to URL `searchParams`. When a date window is active, a companion barrier-filtered SQL `COUNT(*)` returns how many visible key dates fall **outside** it (e.g., `"12 more after 29 March 2027"` / `"3 earlier before 1 January 2027"`), with a one-click link to clear the window and show them.
+- **Overdue key dates (no false "always on page 1" claim):** Because there can be more than `pageSize` (100) overdue items, page 1 cannot guarantee showing all of them. Instead, the diary header always computes and displays the exact barrier-filtered **`overdueCount`** (e.g., `"142 overdue key dates"`) with a direct **"View overdue"** link (`?overdueOnly=true&page=1`, paged cleanly with the same SQL visibility CTE).
+- **No undated key dates:** `key_dates.due_date` is `DATE NOT NULL`, so undated rows cannot exist.
+
+**Exact status sets for Exceptions queries (`R1023`):** All three SQL candidate queries pass resolved `choice_values` status ID arrays matching `src/domain/keyDateDiary.ts:39-95` exactly so no exception type changes meaning:
+- Open/active matters (`isMatterInActiveStatus`): `closed_on IS NULL` AND status/`systemKey` in `active`, `open`, `on_hold`, `ms-active`, `ms-open`.
+- Closed matters (`isMatterInClosedStatus`): `closed_on IS NOT NULL` OR status/`systemKey` in `closed`, `archived`, `completed`, `aborted`, `ms-closed`, `ms-archived`.
+- Open key dates (`isKeyDateOpen`): `provisional`, `awaiting_verification`, `confirmed`.
 
 ### 4. Permissions, barrier checks and non-leakage
 
@@ -84,23 +86,23 @@ Measured on local Windows PostgreSQL 16 (`pg_tenant_not_a_law_firm_test`) inside
 
 **Interpretation & caveat:**
 - Replacing the Registers N+1 transitions loop cuts 50 queries (`14.96 ms`, and in production 50 separate `withTenantReadTransaction` + visibility CTE runs) to **1 query (`0.12 ms`, 125× faster)**. Eliminating unbounded `listVisibleRegisterRecords` (9,557 rows), `listVisibleMatters` (4,791 rows), `listAllVisibleKeyDates` (9,455 rows) and `listVisibleEnquiries` (4,912 rows) removes tens of megabytes of Node object mapping and RSC serialisation per page load.
-- Adding `idx_key_dates_tenant_status_due (tenant_id, status, due_date)` reduces buffer hits from 975 to 817 (`7.15 ms → 5.90 ms`). Because the gain is modest (~1.25 ms warm), **this index is optional** (keep `S2-04a` migration-free unless production telemetry shows scan pressure).
+- Adding `idx_key_dates_tenant_status_due (tenant_id, status, due_date)` reduces buffer hits from 975 to 817 (`7.15 ms → 5.90 ms`). By **Decision 4**, **no new key date index is added in `S2-04a`** (zero migrations).
 - *Benchmark caveat:* Local Windows PostgreSQL 16 with warm cache (`sharedRead = 0`) and direct connection (no PgBouncer network round-trips). Real-world latency gains from eliminating N+1 round-trips and RSC payloads are substantially larger than the raw DB times above.
 
 ### 6. Allow-list entries removed
 
-- **`B15_TAIL_ALLOW_LIST` (`5 → 1`):** Remove `resolveKeyDatesActorAndData`, `queryKeyDatesTeamDiaryRecord`, `listRegistersWorkspaceDataRecord`, `getInitializedDocGenContext`. Only `loadHomePageData` remains (for `S2-04b`).
+- **`B15_TAIL_ALLOW_LIST` (`5 → 1`):** Remove `resolveKeyDatesActorAndData`, `queryKeyDatesTeamDiaryRecord`, `listRegistersWorkspaceDataRecord`, `getInitializedDocGenContext`. Only `loadHomePageData` remains (for `S2-04b-1` / `S2-04b-2`).
 - **`PERMANENT_ALLOW_LIST` (`12 → 11`):** Remove `queryKeyDatesTeamDiaryRecord` (`listAllVisibleKeyDates`).
 - **Dead code (`B42 #6`):** Delete unused `TenantKeyDateRepository.isMatterRestricted` (`keyDateRepository.ts:473-496`).
 
 ### 7. Migrations, rollback and hosting models
 
-- **No mandatory migration** (optional reversible expand migration `0034_key_dates_status_due_index_expand` only if the product owner wants `idx_key_dates_tenant_status_due` now).
+- **No database migration** (Decision 4: no new key date index in `S2-04a`).
 - Single-tenant and multi-tenant behaviour identical (every query scoped to the tenant's own database).
 
 ### 8. Help and backlog changes
 
-- **`src/docs/articles/key-dates-diary-and-reporting.ts`**: Explain date window controls, overdue always-included behaviour, exact counts and paging, and exception report truncation/CSV export.
+- **`src/docs/articles/key-dates-diary-and-reporting.ts`**: Explain `All dates` default, optional date windows with outside-window counts, **View overdue** link and count, paging, and full CSV export vs capped on-screen exception preview.
 - **`src/docs/articles/registers-engine.ts`**: Explain paging, type tab counts and matter search on the Create form.
 - **Backlog:** Update `B40` (4 of 5 removed, `loadHomePageData` remains for `S2-04b`) and mark `B42 #6` (`isMatterRestricted`) done.
 
@@ -109,14 +111,14 @@ Measured on local Windows PostgreSQL 16 (`pg_tenant_not_a_law_firm_test`) inside
 - **New `core/tests/bounded-loaders-s204a.test.ts`** (two-tenant PostgreSQL 16 + PgBouncer):
   - Registers paging (`effectivePage` clamping, `countsByType`, batched transitions parity, matter-tab embed skips global matters load, zero N+1 query count check).
   - DocGen preview selects an accessible non-staff sample matter via `limit: 10` (and handles zero accessible matters cleanly).
-  - Key Dates diary: overdue items survive beyond page 1 / outside date window, `is_critical DESC` tie-breaker, `R949` missing-matter orphan excluded, exact counts exclude restricted/barriered matters and client-barred enquiries, truncation banner metadata.
-  - Exceptions report: all 3 bounded candidate queries respect barriers and staff matters and return accurate `totalCount` / `truncated`.
+  - **Key Dates diary (`R1022`):** default `All dates` includes dates >90 days out; active window returns exact barrier-filtered `outsideWindowBeforeCount` / `outsideWindowAfterCount` with clear-window link; >100 overdue dates show exact `overdueCount` and work with `overdueOnly=true` paging; `is_critical DESC` tie-breaker; `R949` missing-matter orphan excluded.
+  - **Exceptions screen & CSV export (`R1023`):** seed `> 250` missing-required-date matters, `> 250` closed-with-open-date matters, and `> 500` exception key dates (including barred and restricted rows). Assert the **screen** caps at `250`/`250`/`500` with accurate barrier-filtered `totalCount` and `truncated: true`, while **`exportKeyDateExceptionsReportRecord`** returns **every** visible row in server-side batches (zero hidden/barred rows) and audits the full count.
   - Rule 9: two-tenant isolation, forged tenant claims, tampered record/matter IDs.
 - **Update:** `core/tests/b37-visibility-cte-parity.test.ts` (add parity cases for the new Key Dates CTE diary query), `src/server/__tests__/noWholeTenantLoadInRequestPaths.test.ts` (ratchet `MAX_B15_TAIL_ALLOW_LIST_COUNT: 5 → 1`, `MAX_PERMANENT_ALLOW_LIST_COUNT: 12 → 11`, fix comment naming `previewTemplateService`).
 
 ### 10. Out of scope
 
-- `loadHomePageData` (`S2-04b`).
+- `loadHomePageData` (`S2-04b-1` and `S2-04b-2`).
 - Changing Key Dates or Registers visual design beyond paging/window controls and `EntitySearchSelect`.
 - `getDocumentGenerationSnapshotForUser` unfiltered `listDocuments(ctx)`.
 - `B22` conflict-search full-graph exception.
@@ -133,7 +135,9 @@ Measured on local Windows PostgreSQL 16 (`pg_tenant_not_a_law_firm_test`) inside
 | Risk | Mitigation |
 |---|---|
 | `R949` orphan leak when switching Key Dates to `_vis_hidden_key_dates` CTE | Explicitly keep `(kd.matter_id IS NULL OR m.id IS NOT NULL)` and assert in `b37-visibility-cte-parity.test.ts` |
-| Overdue key date missed when user sets a narrow date range | `includeOverdue` defaults to `true` and unions open overdue rows before paging |
+| Date window hides long limitation dates | Default is `All dates`; active windows show exact barrier-filtered outside-window counts and a clear link |
+| Overdue items beyond page 1 overlooked | Header shows exact `overdueCount` and direct **View overdue** (`?overdueOnly=true`) link |
+| Compliance CSV export loses rows | `exportKeyDateExceptionsReportRecord` reads in server-side batches of 500 with no cap and audits full count |
 | Registers Create form cannot find an unpaged matter | Uses existing `EntitySearchSelect` / `searchEntityPickerAction` server search |
 
 ### 13. Owner spot check (after WP1 deploy)
