@@ -3044,12 +3044,13 @@ const TenantConfigurationObjectSchema = z
     notifications: z
       .object({
         digestHourLocal: z.number().int().min(0).max(23).default(8),
+        reminderDueSoonDays: z.number().int().min(1).max(14).default(2),
       })
       .strict()
       .optional()
-      .default({ digestHourLocal: 8 })
+      .default({ digestHourLocal: 8, reminderDueSoonDays: 2 })
       .describe(
-        'Tenant notification digest schedule and delivery settings (ADR 0035, S0-29)',
+        'Tenant notification digest schedule and delivery settings (ADR 0035, S0-29, S2-01)',
       ),
     enquiries: z
       .object({
