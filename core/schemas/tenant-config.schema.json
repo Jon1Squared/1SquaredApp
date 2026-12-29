@@ -51,7 +51,7 @@
         "live"
       ],
       "default": "dev",
-      "description": "Target deployment environment"
+      "description": "Target deployment environment. If omitted it defaults to dev, but the sign-in MFA rule treats an omitted environment as live, so authentication.requireMfaForSignIn cannot be false."
     },
     "authentication": {
       "type": "object",
