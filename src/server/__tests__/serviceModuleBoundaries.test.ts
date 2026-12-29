@@ -22,6 +22,7 @@ export const EXTRACTED_SERVICE_MODULES = [
   'barrierTaskAssignmentServices.ts',
   'notificationDeliveryServices.ts',
   'taskReminderServices.ts',
+  'matterStageHelpers.ts',
   'conflictSearchGraphServices.ts',
   'keyDateCalendarSyncService.ts',
   'moneyOnAccountServices.ts',
