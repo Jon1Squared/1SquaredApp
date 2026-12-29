@@ -2918,71 +2918,130 @@ export async function savePersonRecord(
           });
         }
 
-        const riskOfficer =
-          people.find(
-            (p) =>
-              isWorkingAtFirm(p) &&
-              (p.roles?.includes('risk_compliance') ||
-                p.employeeRoleId === 'employee_role.risk_and_compliance'),
-          ) ?? people.find((p) => p.id === opts.byId) ?? null;
-        const riskOfficerId = riskOfficer?.id ?? opts.byId;
+        const riskOfficers = people.filter(
+          (p) =>
+            isWorkingAtFirm(p) &&
+            (p.roles?.includes('risk_compliance') ||
+              p.employeeRoleId === 'employee_role.risk_and_compliance'),
+        );
+        const savingActorPerson = people.find((p) => p.id === opts.byId) ?? null;
+        const alertCandidates: Array<{ person: Person; isRiskOfficer: boolean }> =
+          riskOfficers.map((p) => ({ person: p, isRiskOfficer: true }));
+        if (
+          savingActorPerson &&
+          !alertCandidates.some((c) => c.person.id === savingActorPerson.id)
+        ) {
+          alertCandidates.push({ person: savingActorPerson, isRiskOfficer: false });
+        }
+
         const mattersAfterHire = matters.map(
           (m) => changedMattersOnHire.find((x) => x.matter.id === m.id)?.matter ?? m,
         );
         const hireOpenMattersAfter = openMattersOnHire.map(
           (m) => mattersAfterHire.find((x) => x.id === m.id) ?? m,
         );
-        const riskOfficerBarrierCtx = riskOfficer
-          ? await hydrateViewerBarrierContext(
-              personCtx,
-              riskOfficer.id,
-              hireOpenMattersAfter.map((m) => m.id),
+        const hireOpenMatterIds = hireOpenMattersAfter.map((m) => m.id);
+        let notifId: string | null = null;
+        let alertOutcome: 'risk_compliance' | 'saving_actor' | 'none' = 'none';
+
+        for (const candidate of alertCandidates) {
+          const candidateBarrierCtx = await hydrateViewerBarrierContext(
+            personCtx,
+            candidate.person.id,
+            hireOpenMatterIds,
+          );
+          const visibleRefsForCandidate = hireOpenMattersAfter
+            .filter((m) =>
+              canPersonAccessMatter(
+                m,
+                candidate.person.id,
+                candidate.person,
+                {
+                  allPeople: people,
+                  teams,
+                  config: { rbac: rbacConfig },
+                },
+                candidateBarrierCtx,
+              ),
             )
-          : null;
-        const visibleRefsForRisk = hireOpenMattersAfter
-          .filter((m) =>
-            riskOfficer && riskOfficerBarrierCtx
-              ? canPersonAccessMatter(
-                  m,
-                  riskOfficer.id,
-                  riskOfficer,
-                  {
-                    allPeople: people,
-                    teams,
-                    config: { rbac: rbacConfig },
-                  },
-                  riskOfficerBarrierCtx,
-                )
-              : false,
-          )
-          .map((m) => m.matterNumber);
-        const hiddenCountForRisk = hireOpenMattersAfter.length - visibleRefsForRisk.length;
-        const riskDetailParts = [
-          ...visibleRefsForRisk,
-          ...(hiddenCountForRisk > 0 ? [`${hiddenCountForRisk} restricted open matter(s)`] : []),
-        ];
-        const notifId = await getTaskWorkflowRepository().allocateNextNotificationId(personCtx);
-        const queued = await enqueueNotificationInTx(
-          tx,
-          personCtx,
-          {
-            id: notifId,
-            recipientId: riskOfficerId,
-            kind: 'task_assigned',
-            title: `Information barrier review required: ${input.firstName.trim()} ${input.surname.trim()}`,
-            detail: `${input.firstName.trim()} ${input.surname.trim()} is joining the firm and is a party on open matter(s): ${riskDetailParts.join(', ')}.`,
-            href: `/people/${person.id}`,
-            recordId: person.id,
-            createdAt: now,
-            read: false,
-            byId: opts.byId,
-          },
-          {
-            byId: opts.byId,
-            tenantConfig: getActiveTenantConfiguration(),
-          },
-        );
-        if (queued) conflictHireNotifQueued = true;
+            .map((m) => m.matterNumber);
+          const hiddenCountForCandidate =
+            hireOpenMattersAfter.length - visibleRefsForCandidate.length;
+          const candidateDetailParts = [
+            ...visibleRefsForCandidate,
+            ...(hiddenCountForCandidate > 0
+              ? [`${hiddenCountForCandidate} restricted open matter(s)`]
+              : []),
+          ];
+          if (!notifId) {
+            notifId = await getTaskWorkflowRepository().allocateNextNotificationId(
+              personCtx,
+            );
+          }
+          const queued = await enqueueNotificationInTx(
+            tx,
+            personCtx,
+            {
+              id: notifId,
+              recipientId: candidate.person.id,
+              kind: 'task_assigned',
+              title: `Information barrier review required: ${input.firstName.trim()} ${input.surname.trim()}`,
+              detail: `${input.firstName.trim()} ${input.surname.trim()} is joining the firm and is a party on open matter(s): ${candidateDetailParts.join(', ')}.`,
+              href: `/people/${person.id}`,
+              recordId: person.id,
+              createdAt: now,
+              read: false,
+              byId: opts.byId,
+            },
+            {
+              byId: opts.byId,
+              tenantConfig: getActiveTenantConfiguration(),
+            },
+          );
+          if (queued) {
+            conflictHireNotifQueued = true;
+            alertOutcome = candidate.isRiskOfficer
+              ? 'risk_compliance'
+              : 'saving_actor';
+            break;
+          }
+        }
+
+        const outcomeSuffix =
+          alertOutcome === 'risk_compliance'
+            ? 'Flagged to Risk & Compliance to consider an information barrier.'
+            : alertOutcome === 'saving_actor'
+              ? 'Flagged to the person saving this record to consider an information barrier because no Risk & Compliance colleague could be alerted.'
+              : 'No colleague could be alerted automatically to consider an information barrier.';
+
+        person.employment.conflictCheckOnHire.flaggedToRisk =
+          alertOutcome === 'risk_compliance';
+        person.employment.conflictCheckOnHire.riskNotes = `Person is a party on ${hireOpenMattersAfter.length} open matter(s) (${hireOpenMattersAfter.map((m) => m.matterNumber).join(', ')}). ${outcomeSuffix}`;
+
+        if (alertOutcome === 'none') {
+          emitTenantTelemetryEvent({
+            eventName: 'conflict_check_on_hire.alert_undelivered',
+            severity: 'warn',
+            tenantId: personCtx.tenantId,
+            correlationId: personCtx.correlationId,
+            properties: {
+              personId: person.id,
+              actorId: opts.byId,
+              openMatterCount: hireOpenMattersAfter.length,
+            },
+          });
+          console.warn(
+            JSON.stringify({
+              level: 'warn',
+              event: 'conflict_check_on_hire_alert_undelivered',
+              tenantId: personCtx.tenantId,
+              correlationId: personCtx.correlationId,
+              personId: person.id,
+              actorId: opts.byId,
+              openMatterCount: hireOpenMattersAfter.length,
+            }),
+          );
+        }
 
         const publicRefs = hireOpenMattersAfter
           .filter(
@@ -2996,8 +3055,8 @@ export async function savePersonRecord(
         const auditSummaryValue =
           restrictedOpenCount > 0
             ? publicRefs.length > 0
-              ? `Person is a party on ${hireOpenMattersAfter.length} open matter(s) (${[...publicRefs, `${restrictedOpenCount} restricted matter(s) redacted`].join(', ')}). Flagged to Risk & Compliance to consider an information barrier.`
-              : `Person is a party on ${restrictedOpenCount} restricted open matter(s) (details hidden under ethical wall / staff-matter restriction). Flagged to Risk & Compliance to consider an information barrier.`
+              ? `Person is a party on ${hireOpenMattersAfter.length} open matter(s) (${[...publicRefs, `${restrictedOpenCount} restricted matter(s) redacted`].join(', ')}). ${outcomeSuffix}`
+              : `Person is a party on ${restrictedOpenCount} restricted open matter(s) (details hidden under ethical wall / staff-matter restriction). ${outcomeSuffix}`
             : person.employment.conflictCheckOnHire.riskNotes;
 
         writeAudit(store, {

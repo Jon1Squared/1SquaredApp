@@ -16,7 +16,7 @@
  * Invented fixtures only (`not-a-law-firm`, `tenant-alpha`, `tenant-bravo`).
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
   TenantMigrationRunner,
@@ -1869,5 +1869,413 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
     );
     expect(digestRow).toBeDefined();
     expect(digestRow?.status).toBe('pending');
+  });
+
+  it('R1038 (A): first Risk officer barred -> second Risk officer receives single alert listing only visible matters', async () => {
+    const ctx = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg = makeTenantCfg('not-a-law-firm', originalCfg);
+    setCfg(cfg);
+    const seed = await seedTenant(ctx, cfg);
+
+    const matterRepo = getMatterRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+    const auditRepo = getAuditRepository();
+
+    const hirePerson = seed.people.find((p) => p.id === 'P-000013')!;
+    const visibleMatter = seed.matters.find(
+      (m) => !m.isStaffMatter && m.clientId === hirePerson.id,
+    )!;
+    const hiddenMatter = seed.matters.find(
+      (m) =>
+        !m.isStaffMatter &&
+        m.id !== visibleMatter.id &&
+        m.matterStatusId === visibleMatter.matterStatusId &&
+        m.clientId !== hirePerson.id,
+    )!;
+
+    // Make hirePerson an additional client on hiddenMatter so they have 2 open matters
+    await matterRepo.putMatter(
+      ctx,
+      {
+        ...hiddenMatter,
+        additionalClientIds: Array.from(
+          new Set([...(hiddenMatter.additionalClientIds ?? []), hirePerson.id]),
+        ),
+      },
+      { expectedRowVersion: hiddenMatter.rowVersion },
+    );
+
+    const barrierNameA = 'R1038 Secret Person Barrier A';
+    const barrierNameHidden = 'R1038 Secret Hidden Matter Barrier';
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const bPerson = await createInformationBarrierRecord(
+          {
+            name: barrierNameA,
+            reason: 'Conflict screening',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'person', targetId: hirePerson.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000049', effect: 'allow' },
+              { personId: 'P-000003', effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          { tenantCtx: ctx },
+        );
+        expect(bPerson.ok).toBe(true);
+        const bHidden = await createInformationBarrierRecord(
+          {
+            name: barrierNameHidden,
+            reason: 'Separate matter wall',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: hiddenMatter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000049', effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          { tenantCtx: ctx },
+        );
+        expect(bHidden.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx.tenantId },
+    );
+
+    for (const pid of ['P-000003', 'P-000049']) {
+      await outboxRepo.upsertNotificationPreference(ctx, {
+        personId: pid,
+        notificationKind: 'task_assigned',
+        inAppEnabled: true,
+        emailFrequency: 'immediate',
+        teamsEnabled: false,
+        digestDayOfWeek: 1,
+      });
+    }
+
+    const saveRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        savePersonRecord(
+          {
+            firstName: hirePerson.firstName,
+            surname: hirePerson.surname,
+            dateOfBirth: '1990-05-14',
+          },
+          {
+            id: hirePerson.id,
+            byId: 'P-000001',
+            mfaVerified: true,
+            worksAtFirm: true,
+            employmentSubmitted: {
+              engagementType: 'Employee',
+              status: 'Pre-start',
+              employeeNumber: 'EMP-R1038-A',
+              employingEntityId: 'LE-PV-LLP',
+              jobTitle: 'Solicitor',
+              gradeOrBand: 'Band 3',
+              roleType: 'Fee earner',
+              divisionId: 'DIV-LEGAL',
+              departmentId: 'DEPT-RE',
+              teamOrPracticeGroupId: 'TEAM-RE-COMM',
+              officeId: 'OFF-CDF',
+              costCentreId: 'CC-RE',
+              profitCentreId: 'PC-RE',
+              isTopOfHierarchy: false,
+              lineManagerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              timesheetApproverId: 'P-000001',
+              holidayApproverId: 'P-000001',
+              onboardingBuddyId: null,
+              effectiveFrom: '2026-12-20',
+            } as never,
+          },
+        ),
+      { roles: ['admin', 'partner', 'risk_compliance'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    expect(saveRes.errors).toBeUndefined();
+
+    const hireNotifs = (
+      await taskRepo.listAllNotificationsUnfiltered<{ recipientId: string; title: string; detail: string }>(ctx)
+    ).filter((n) => n.title.includes('Information barrier review required'));
+    expect(hireNotifs.filter((n) => n.recipientId === 'P-000003')).toHaveLength(0);
+    const p49Notifs = hireNotifs.filter((n) => n.recipientId === 'P-000049');
+    expect(p49Notifs).toHaveLength(1);
+    expect(hireNotifs).toHaveLength(1);
+    expect(p49Notifs[0]!.detail).toContain(visibleMatter.matterNumber);
+    expect(p49Notifs[0]!.detail).not.toContain(hiddenMatter.matterNumber);
+    expect(p49Notifs[0]!.detail).toContain('1 restricted open matter(s)');
+
+    const hireEmails = (await outboxRepo.listOutboxRecords(ctx, { limit: 50 })).filter(
+      (r) => (r.subject ?? '').includes('Information barrier review required'),
+    );
+    expect(hireEmails.filter((r) => r.recipientPersonId === 'P-000003')).toHaveLength(0);
+    expect(hireEmails.filter((r) => r.recipientPersonId === 'P-000049')).toHaveLength(1);
+
+    expect(saveRes.person.employment?.conflictCheckOnHire?.flaggedToRisk).toBe(true);
+    const riskNotes = saveRes.person.employment?.conflictCheckOnHire?.riskNotes ?? '';
+    expect(riskNotes).toContain('Flagged to Risk & Compliance to consider an information barrier.');
+    expect(riskNotes).not.toContain('P-000003');
+    expect(riskNotes).not.toContain(barrierNameA);
+
+    const audits = await auditRepo.listAuditEntriesForRecord(ctx, 'person', hirePerson.id);
+    const flagAudit = audits.find((a) => a.field === 'Conflict check on hire (Risk flag)');
+    expect(flagAudit).toBeDefined();
+    expect(flagAudit!.newValue ?? '').toContain('Flagged to Risk & Compliance to consider an information barrier.');
+    expect(flagAudit!.newValue ?? '').not.toContain('P-000003');
+    expect(flagAudit!.newValue ?? '').not.toContain(barrierNameA);
+    expect(flagAudit!.newValue ?? '').not.toContain(barrierNameHidden);
+  });
+
+  it('R1038 (B): every Risk officer barred -> falls back to saving actor with honest audit and riskNotes', async () => {
+    const ctx = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg = makeTenantCfg('not-a-law-firm', originalCfg);
+    setCfg(cfg);
+    const seed = await seedTenant(ctx, cfg);
+
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+    const auditRepo = getAuditRepository();
+    const hirePerson = seed.people.find((p) => p.id === 'P-000013')!;
+    const visibleMatter = seed.matters.find(
+      (m) => !m.isStaffMatter && m.clientId === hirePerson.id,
+    )!;
+
+    const barrierNameB = 'R1038 Secret Person Barrier B';
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const b = await createInformationBarrierRecord(
+          {
+            name: barrierNameB,
+            reason: 'Conflict screening',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'person', targetId: hirePerson.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000003', effect: 'deny' },
+              { personId: 'P-000049', effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          { tenantCtx: ctx },
+        );
+        expect(b.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx.tenantId },
+    );
+
+    for (const pid of ['P-000001', 'P-000003', 'P-000049']) {
+      await outboxRepo.upsertNotificationPreference(ctx, {
+        personId: pid,
+        notificationKind: 'task_assigned',
+        inAppEnabled: true,
+        emailFrequency: 'immediate',
+        teamsEnabled: false,
+        digestDayOfWeek: 1,
+      });
+    }
+
+    const saveRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        savePersonRecord(
+          {
+            firstName: hirePerson.firstName,
+            surname: hirePerson.surname,
+            dateOfBirth: '1990-05-14',
+          },
+          {
+            id: hirePerson.id,
+            byId: 'P-000001',
+            mfaVerified: true,
+            worksAtFirm: true,
+            employmentSubmitted: {
+              engagementType: 'Employee',
+              status: 'Pre-start',
+              employeeNumber: 'EMP-R1038-B',
+              employingEntityId: 'LE-PV-LLP',
+              jobTitle: 'Solicitor',
+              gradeOrBand: 'Band 3',
+              roleType: 'Fee earner',
+              divisionId: 'DIV-LEGAL',
+              departmentId: 'DEPT-RE',
+              teamOrPracticeGroupId: 'TEAM-RE-COMM',
+              officeId: 'OFF-CDF',
+              costCentreId: 'CC-RE',
+              profitCentreId: 'PC-RE',
+              isTopOfHierarchy: false,
+              lineManagerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              timesheetApproverId: 'P-000001',
+              holidayApproverId: 'P-000001',
+              onboardingBuddyId: null,
+              effectiveFrom: '2026-12-20',
+            } as never,
+          },
+        ),
+      { roles: ['admin', 'partner', 'risk_compliance'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+    );
+    expect(saveRes.errors).toBeUndefined();
+
+    const hireNotifs = (
+      await taskRepo.listAllNotificationsUnfiltered<{ recipientId: string; title: string; detail: string }>(ctx)
+    ).filter((n) => n.title.includes('Information barrier review required'));
+    expect(hireNotifs.filter((n) => n.recipientId === 'P-000003')).toHaveLength(0);
+    expect(hireNotifs.filter((n) => n.recipientId === 'P-000049')).toHaveLength(0);
+    const p1Notifs = hireNotifs.filter((n) => n.recipientId === 'P-000001');
+    expect(p1Notifs).toHaveLength(1);
+    expect(p1Notifs[0]!.detail).toContain(visibleMatter.matterNumber);
+
+    const hireEmails = (await outboxRepo.listOutboxRecords(ctx, { limit: 50 })).filter(
+      (r) => (r.subject ?? '').includes('Information barrier review required'),
+    );
+    expect(hireEmails.filter((r) => r.recipientPersonId === 'P-000003')).toHaveLength(0);
+    expect(hireEmails.filter((r) => r.recipientPersonId === 'P-000049')).toHaveLength(0);
+    expect(hireEmails.filter((r) => r.recipientPersonId === 'P-000001')).toHaveLength(1);
+
+    expect(saveRes.person.employment?.conflictCheckOnHire?.flaggedToRisk).toBe(false);
+    const riskNotes = saveRes.person.employment?.conflictCheckOnHire?.riskNotes ?? '';
+    expect(riskNotes).toContain('no Risk & Compliance colleague could be alerted');
+    expect(riskNotes).not.toContain('P-000003');
+    expect(riskNotes).not.toContain('P-000049');
+    expect(riskNotes).not.toContain(barrierNameB);
+
+    const audits = await auditRepo.listAuditEntriesForRecord(ctx, 'person', hirePerson.id);
+    const flagAudit = audits.find((a) => a.field === 'Conflict check on hire (Risk flag)');
+    expect(flagAudit).toBeDefined();
+    expect(flagAudit!.newValue ?? '').toContain('no Risk & Compliance colleague could be alerted');
+    expect(flagAudit!.newValue ?? '').not.toContain('P-000003');
+    expect(flagAudit!.newValue ?? '').not.toContain('P-000049');
+    expect(flagAudit!.newValue ?? '').not.toContain(barrierNameB);
+  });
+
+  it('R1038 (C): every candidate including saving actor ineligible -> nobody alerted and IDs-only warning emitted', async () => {
+    const ctx = makeCtx('not-a-law-firm', 'P-000001');
+    const cfg = makeTenantCfg('not-a-law-firm', originalCfg);
+    setCfg(cfg);
+    const seed = await seedTenant(ctx, cfg);
+
+    const partyRepo = getPartyRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+    const auditRepo = getAuditRepository();
+    const hirePerson = seed.people.find((p) => p.id === 'P-000013')!;
+
+    // Allow saving actor P-000001 to load hirePerson, deny every Risk officer via barrier,
+    // and mark P-000001 archived so no eligible notification recipient exists.
+    const actor = seed.people.find((p) => p.id === 'P-000001')!;
+    await partyRepo.putPerson(ctx, {
+      ...actor,
+      recordStatusId: 'record_status.archived',
+    });
+
+    const barrierNameC = 'R1038 Secret Person Barrier C';
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const b = await createInformationBarrierRecord(
+          {
+            name: barrierNameC,
+            reason: 'Conflict screening',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'person', targetId: hirePerson.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000003', effect: 'deny' },
+              { personId: 'P-000049', effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          { tenantCtx: ctx },
+        );
+        expect(b.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx.tenantId },
+    );
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const saveRes = await runAsTestActor(
+        'P-000001',
+        () =>
+          savePersonRecord(
+            {
+              firstName: hirePerson.firstName,
+              surname: hirePerson.surname,
+              dateOfBirth: '1990-05-14',
+            },
+            {
+              id: hirePerson.id,
+              byId: 'P-000001',
+              mfaVerified: true,
+              worksAtFirm: true,
+              employmentSubmitted: {
+                engagementType: 'Employee',
+                status: 'Pre-start',
+                employeeNumber: 'EMP-R1038-C',
+                employingEntityId: 'LE-PV-LLP',
+                jobTitle: 'Solicitor',
+                gradeOrBand: 'Band 3',
+                roleType: 'Fee earner',
+                divisionId: 'DIV-LEGAL',
+                departmentId: 'DEPT-RE',
+                teamOrPracticeGroupId: 'TEAM-RE-COMM',
+                officeId: 'OFF-CDF',
+                costCentreId: 'CC-RE',
+                profitCentreId: 'PC-RE',
+                isTopOfHierarchy: false,
+                lineManagerId: 'P-000001',
+                supervisingPartnerId: 'P-000001',
+                timesheetApproverId: 'P-000001',
+                holidayApproverId: 'P-000001',
+                onboardingBuddyId: null,
+                effectiveFrom: '2026-12-20',
+              } as never,
+            },
+          ),
+        { roles: ['admin', 'partner', 'risk_compliance'], mfaVerified: true, tenantId: 'not-a-law-firm' },
+      );
+      expect(saveRes.errors).toBeUndefined();
+
+      const hireNotifs = (
+        await taskRepo.listAllNotificationsUnfiltered<{ title: string }>(ctx)
+      ).filter((n) => n.title.includes('Information barrier review required'));
+      expect(hireNotifs).toHaveLength(0);
+      const hireEmails = (await outboxRepo.listOutboxRecords(ctx, { limit: 50 })).filter(
+        (r) => (r.subject ?? '').includes('Information barrier review required'),
+      );
+      expect(hireEmails).toHaveLength(0);
+
+      expect(saveRes.person.employment?.conflictCheckOnHire?.flaggedToRisk).toBe(false);
+      const riskNotes = saveRes.person.employment?.conflictCheckOnHire?.riskNotes ?? '';
+      expect(riskNotes).toContain('No colleague could be alerted automatically to consider an information barrier.');
+      expect(riskNotes).not.toContain('P-000003');
+      expect(riskNotes).not.toContain(barrierNameC);
+
+      const audits = await auditRepo.listAuditEntriesForRecord(ctx, 'person', hirePerson.id);
+      const flagAudit = audits.find((a) => a.field === 'Conflict check on hire (Risk flag)');
+      expect(flagAudit).toBeDefined();
+      expect(flagAudit!.newValue ?? '').toContain('No colleague could be alerted automatically to consider an information barrier.');
+      expect(flagAudit!.newValue ?? '').not.toContain('P-000003');
+      expect(flagAudit!.newValue ?? '').not.toContain(barrierNameC);
+
+      const warnEvent = warnSpy.mock.calls
+        .map((args) => String(args[0] ?? ''))
+        .find((line) => line.includes('conflict_check_on_hire_alert_undelivered'));
+      expect(warnEvent).toBeDefined();
+      const parsed = JSON.parse(warnEvent!);
+      expect(parsed.personId).toBe(hirePerson.id);
+      expect(parsed.actorId).toBe('P-000001');
+      expect(parsed.openMatterCount).toBeGreaterThanOrEqual(1);
+      expect(warnEvent).not.toContain(hirePerson.firstName);
+      expect(warnEvent).not.toContain(hirePerson.surname);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
