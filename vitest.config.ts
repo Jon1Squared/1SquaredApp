@@ -1,12 +1,16 @@
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
+import { UNIT_TEST_FILES } from './scripts/vitest-unit-files.mjs';
 
 // Throwaway local/CI PostgreSQL cluster settings (R435, R436). Core has no built-in passwords,
-// hosts or hosting mode, so the test run sets them explicitly. They are also copied into this
-// process so `src/test/vitest.global-setup.ts` provisions the cluster with the same values.
+// hosts or hosting mode, so ONLY the `postgres` project sets them explicitly (keeping the
+// `unit` project completely free of PostgreSQL settings, S2-03).
 const localPostgresTestEnv: Record<string, string> = {
   PLATFORM_HOSTING_MODE: process.env.PLATFORM_HOSTING_MODE || 'multi_tenant',
   PLATFORM_POSTGRES_HOST: process.env.PLATFORM_POSTGRES_HOST || '127.0.0.1',
+  PLATFORM_POSTGRES_PORT: process.env.PLATFORM_POSTGRES_PORT || '5432',
+  PLATFORM_POSTGRES_MIGRATE_PORT:
+    process.env.PLATFORM_POSTGRES_MIGRATE_PORT || '5432',
   PLATFORM_POSTGRES_ADMIN_USER:
     process.env.PLATFORM_POSTGRES_ADMIN_USER || 'postgres',
   PLATFORM_POSTGRES_ADMIN_PASSWORD:
@@ -16,9 +20,11 @@ const localPostgresTestEnv: Record<string, string> = {
   PLATFORM_POSTGRES_MIGRATE_PASSWORD:
     process.env.PLATFORM_POSTGRES_MIGRATE_PASSWORD || 'onesquared_local_migrate',
 };
-for (const [key, value] of Object.entries(localPostgresTestEnv)) {
-  process.env[key] = value;
-}
+
+const sharedUnitEnv: Record<string, string> = {
+  PLATFORM_TENANT_PACKAGE_DIR: 'client-not-a-law-firm',
+  PLATFORM_ENVIRONMENT: 'test',
+};
 
 export default defineConfig({
   resolve: {
@@ -34,19 +40,34 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    fileParallelism: false,
     testTimeout: 15000,
-    globalSetup: ['./src/test/vitest.global-setup.ts'],
-    setupFiles: ['./src/test/vitest.setup.ts'],
-    include: ['src/**/*.test.ts', 'core/tests/**/*.test.ts'],
-    env: {
-      ...localPostgresTestEnv,
-      PLATFORM_TENANT_PACKAGE_DIR: 'client-not-a-law-firm',
-      PLATFORM_ENVIRONMENT: 'test',
-      PLATFORM_POSTGRES_HOST: process.env.PLATFORM_POSTGRES_HOST || '127.0.0.1',
-      PLATFORM_POSTGRES_PORT: process.env.PLATFORM_POSTGRES_PORT || '5432',
-      PLATFORM_POSTGRES_MIGRATE_PORT:
-        process.env.PLATFORM_POSTGRES_MIGRATE_PORT || '5432',
-    },
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'unit',
+          fileParallelism: true,
+          globalSetup: [],
+          setupFiles: [],
+          include: [...UNIT_TEST_FILES],
+          env: { ...sharedUnitEnv },
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'postgres',
+          fileParallelism: false,
+          globalSetup: ['./src/test/vitest.global-setup.ts'],
+          setupFiles: ['./src/test/vitest.setup.ts'],
+          include: ['src/**/*.test.ts', 'core/tests/**/*.test.ts'],
+          exclude: [...UNIT_TEST_FILES],
+          env: {
+            ...sharedUnitEnv,
+            ...localPostgresTestEnv,
+          },
+        },
+      },
+    ],
   },
 });
