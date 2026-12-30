@@ -5,16 +5,28 @@
 | Backlog | `B38` (*CI test-suite headroom follow-ups*) |
 | Decision | No ADR needed. Preserves identical test coverage, PgBouncer transaction pooling and Azure parity |
 | Stage plan | WP1, third slice ([stage-2-plan.md](../stage-2-plan.md)) |
-| Branch | `s2-03-faster-ci`, from `develop` (`c3bd5a4`), targeting `develop` |
+| Branch | `s2-03-faster-ci`, from `develop` (`ed01987`), targeting `develop` |
 | Change class | CI workflow + test harness refactor |
 | Layer | `.github/workflows/ci.yml`, `vitest.config.ts`, `src/test/`, `scripts/`, `core/tests/`, `src/docs/articles/development-process.ts`, `docs/development-process-and-governance-guide.md` |
 | Size | **M** (2–3 days) |
 | Depends on | – |
 | Blocking manual tasks | Verify/configure GitHub branch protection required status checks on `main` and `develop` (currently **not configured** — API returns HTTP 404 `"Branch not protected"`). Keeping the gate job display name `TypeScript, Isolation Tests & Build` means no rename is needed if protection is enabled later. |
 
-### 1. What exists today (`develop` at `c3bd5a4`, measured from run `52530573252`)
+### 1. What exists today (`develop` at `ed01987`, measured from run `52635441747`)
 
-Real Platform CI run `52530573252` (`develop` push, `c3bd5a4`, green, `0` stalls):
+Baseline `Platform CI` run `52635441747` (`develop` push, `ed01987`, green, `0` stalls):
+- **120 test files** (119 passed, 1 skipped) and **1,282 tests** (1,281 passed, 1 skipped).
+- **`TypeScript, Isolation Tests & Build` (`verify`):** **1,541 s (25.7 m)** (`23:18:48Z`–`23:44:29Z`; Vitest serial `1,046.87 s`).
+- **`Role Journey Smoke Tests (Playwright)` (`e2e`):** **296 s (4.9 m)** (`23:19:04Z`–`23:24:00Z`).
+- **Total:** **25.7 m wall-clock**, **30.6 machine-minutes**.
+- **Slowest two files (from `b37-ci-diagnostics` of run `52635441747`):** `core/tests/isolation.test.ts` (**79.6 s**) and `core/tests/rbac.test.ts` (**70.4 s**).
+- **Verified no-database unit files:** empirically probed with no PostgreSQL running, no `globalSetup`/`setupFiles`, and zero `PLATFORM_POSTGRES_*` environment variables: **42 existing files** passed (plus 1 new `core/tests/ci-sharding-and-diagnostics.test.ts` = **43 unit files**). `core/tests/sharepoint-live.integration.test.ts` (skipped) and the 5 files that touched PostgreSQL remain in `postgres`.
+- **Nested connection acquisitions in run `52635441747`:** **14 across 8 distinct test-only sites (9 per-file entries), 0 stalls** — matched in `scripts/check-b37-diagnostics.mjs` on `(repositoryClass, repositoryMethod, reason, file)`, never on line numbers.
+- **Historical reference (`c3bd5a4`, run `52530573252`, pre-S2-01/S2-02):** 116 files (115 passed, 1 skipped), 1,255 tests, 29.7 m wall-clock, 34.4 machine-minutes.
+- **Also updated:** `scripts/verify-ci.mjs` passes `PLATFORM_SKIP_POSTGRES_SETUP=1` into `npm test` after local PostgreSQL provisioning so `npm run ci` still runs every test locally without double-provisioning.
+- **Note on `workflow_dispatch`:** GitHub only exposes the manual `workflow_dispatch` trigger in the UI once it is present on the default branch (`main`). It is added to `.github/workflows/ci.yml` here ready for promotion to `main`.
+
+Original `52530573252` breakdown retained for reference:
 
 | Job / step | Duration | Notes |
 |---|---:|---|

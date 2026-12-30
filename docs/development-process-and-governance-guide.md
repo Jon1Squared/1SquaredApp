@@ -90,17 +90,18 @@ During active coding on an isolated `feat/*` branch:
 
 ### Step 3: Automated Continuous Integration (Platform CI)
 
-Whenever a branch is pushed or a Pull Request is opened against `develop` or `main`, GitHub Actions automatically executes the **Platform CI pipeline** (`.github/workflows/ci.yml`) in a clean Linux container:
+Whenever a change is pushed to `main` or `develop`, or a Pull Request is opened against `develop` or `main`, GitHub Actions automatically executes the **Platform CI pipeline** (`.github/workflows/ci.yml`) across parallel Linux jobs (`checks`, 3 `test-db` PostgreSQL shards using the shared `.github/actions/setup-pgbouncer-and-test-db` composite action, `build-and-containers`, Playwright `e2e`, and the fail-closed `verify` gate `TypeScript, Isolation Tests & Build`). Stacked feature branches open a draft pull request into `develop` to receive their own CI run, and `workflow_dispatch` is available for manual runs once present on `main`:
 
 1. **Strict TypeScript Compilation (`tsc --noEmit`)**: Verifies type safety across `@platform/core`, client configurations, extension contracts, and the Next.js host application.
-2. **Unit & Domain Suite**: Tests conflict checking, duplicate detection, workflow state machines, RBAC permission resolution, and folder template compilation.
+2. **Unit & Domain Suite (`--project unit`, no database)**: Tests conflict checking, duplicate detection, workflow state machines, RBAC permission resolution, AST guards, and folder template compilation in parallel without provisioning PostgreSQL.
 3. **Contract Tests**: Verifies that client configurations and extensions conform to the published JSON schemas (`tenant-config.schema.json` and `extension-manifest.schema.json`) and provider contracts.
-4. **Adversarial Two-Tenant Isolation Tests (`core/tests/isolation.test.ts` & `document-store.test.ts`)**:
+4. **Adversarial Two-Tenant Isolation Tests (`core/tests/isolation-*.test.ts`, `key-dates-isolation.test.ts` & `document-store.test.ts`, sharded across 3 PostgreSQL jobs)**:
    - Spins up two independent tenants (*Tenant A* and *Tenant B*) in the test harness.
    - Attempts to read, update, or delete *Tenant B*'s records using *Tenant A*'s authenticated session and tampered record IDs.
    - Attempts to inject forged `tenantId` claims into request bodies and headers.
    - **Gate**: If any cross-tenant operation succeeds or leaks even metadata, the build fails immediately and blocks merging.
-5. **Production Build Verification (`npm run build`)**: Ensures the immutable production bundle compiles cleanly.
+5. **Production Build & Container Smoke Verification (`npm run build`, Docker smoke checks)**: Ensures the immutable production bundle and both runtime container images (web and PDF converter) build and pass readiness/smoke checks cleanly.
+6. **Fail-Closed Gate, Shard Coverage & Diagnostics (`scripts/check-ci-gate.mjs`, `scripts/verify-ci-shards.mjs`, `scripts/merge-b37-diagnostics.mjs`, `scripts/check-b37-diagnostics.mjs`)**: Verifies every upstream job succeeded, every `.test.ts` file on disk (including deliberately skipped files) ran exactly once with zero empty shards, zero stall snapshots occurred, and no nested database connection appeared outside the explicit test-only allow-list.
 
 ---
 

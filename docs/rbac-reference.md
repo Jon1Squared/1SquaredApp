@@ -119,7 +119,7 @@ Every permission uses the `resource:action` naming convention, carries a sensiti
 > **Job-only & admin exclusion invariants (`ADR-0030 §3`, `ADR 0044` Decision 7):** No built-in or custom role (`admin` included) holds any `jobOnly: true` permission (`DEFAULT_RBAC_ROLES.admin.permissions` uses `ALL_USER_PERMISSION_KEYS` minus `undertaking:manage`, `cdd:view`, `cdd:record`, `matter:opening_gate:override`, `money_on_account:record_receipt`, `barrier:view`, and `barrier:manage`). `resolvePermissions`, `resolvePersonPermissionSet`, `updatePersonPermissionOverrides`, and `updateTenantRbacConfig` strip or reject any attempt to grant a `jobOnly` permission to a person, role, or department (`FORBIDDEN`).
 
 ### Field Catalogue Contract
-Every entry in `CORE_FIELD_CATALOGUE` (`core/src/domain/document-generation/fieldCatalogue.ts`) declares a `requiredPermission: PermissionKey`. A contract test in `core/tests/rbac.test.ts` verifies at CI time that every catalogue field's `requiredPermission` is registered in `PERMISSION_REGISTRY`.
+Every entry in `CORE_FIELD_CATALOGUE` (`core/src/domain/document-generation/fieldCatalogue.ts`) declares a `requiredPermission: PermissionKey`. A contract test in `core/tests/rbac-core-and-overrides.test.ts` verifies at CI time that every catalogue field's `requiredPermission` is registered in `PERMISSION_REGISTRY`.
 
 ---
 

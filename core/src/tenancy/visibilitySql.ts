@@ -634,7 +634,7 @@ export type VisibilityCteScope =
  * Note (S1): Table names inside these CTEs are intentionally unqualified (`information_barriers`,
  * `matters`, etc.) rather than `public.`-qualified so PostgreSQL `search_path` resolution preserves
  * `SQLSTATE 42P01` on forged tenant contexts lacking `USAGE` on `public` (tested in
- * `core/tests/isolation.test.ts` R439).
+ * `core/tests/isolation-core-and-jobs.test.ts` R439).
  */
 export function buildVisibilityCteDefinitions(options: {
   readonly scope: VisibilityCteScope;
