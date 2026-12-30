@@ -2278,4 +2278,144 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
       warnSpy.mockRestore();
     }
   });
+
+  it('R1039: task-reminders post-enqueue barrier drops queued email and Teams rows as dropped_barrier without sending', async () => {
+    const ctx = makeCtx('tenant-alpha', 'P-000001');
+    const cfg = makeTenantCfg('tenant-alpha', originalCfg, { reminderDueSoonDays: 2 });
+    setCfg(cfg);
+    const seed = await seedTenant(ctx, cfg);
+
+    const taskRepo = getTaskWorkflowRepository();
+    const outboxRepo = getOutboxRepository();
+
+    const recipient = seed.people.find(
+      (p) =>
+        p.isEmployee &&
+        !p.mergedIntoId &&
+        p.id !== 'P-000001' &&
+        (p.emails ?? []).length > 0 &&
+        !(p.employment?.status === 'Leaver'),
+    )!;
+    const openMatter = seed.matters.find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+
+    await outboxRepo.upsertNotificationPreference(ctx, {
+      personId: recipient.id,
+      notificationKind: 'task_due_soon',
+      inAppEnabled: true,
+      emailFrequency: 'immediate',
+      teamsEnabled: true,
+      digestDayOfWeek: 1,
+    });
+
+    await taskRepo.putTask(ctx, {
+      id: 'TSK-R1039-BARRIER',
+      reference: 'TSK-R1039-BARRIER',
+      title: 'R1039 matter-linked reminder task',
+      description: '',
+      status: 'To do',
+      priorityId: 'task_priority.normal',
+      taskTypeId: 'task_type.general',
+      assignedTeamId: null,
+      assignedPersonIds: [recipient.id],
+      assignedPersonId: recipient.id,
+      linkedRecords: [{ recordType: 'matter', recordId: openMatter.id }],
+      comments: [],
+      dueAt: '2026-12-21',
+      createdById: 'P-000001',
+      createdAt: '2026-12-01T09:00:00Z',
+      updatedById: 'P-000001',
+      updatedAt: '2026-12-01T09:00:00Z',
+    } as unknown as Task);
+
+    const sentEmails: Array<{ to: string[]; subject: string; inTx: boolean }> = [];
+    const sentTeams: Array<{ recipientPersonId: string; activityType: string; inTx: boolean }> = [];
+
+    const emailClaimSpy = vi.spyOn(outboxRepo, 'claimDueOutboxBatch').mockResolvedValueOnce([]);
+    const teamsClaimSpy = vi.spyOn(outboxRepo, 'claimDueTeamsOutboxBatch').mockResolvedValueOnce([]);
+    try {
+      const outcome = await executeTaskRemindersForTenant(ctx, {
+        triggerSource: 'manual',
+        triggeredById: 'P-000001',
+        tenantConfig: cfg,
+        localDateOverride: '2026-12-20',
+        emailSender: makeRecordingEmailSender(ctx, sentEmails),
+        teamsNotifier: makeRecordingTeamsNotifier(ctx, sentTeams),
+      });
+      expect(outcome.outcome).toBe('executed');
+      if (outcome.outcome === 'executed') {
+        expect(outcome.result.summary.notificationsCreated).toBeGreaterThanOrEqual(1);
+      }
+    } finally {
+      emailClaimSpy.mockRestore();
+      teamsClaimSpy.mockRestore();
+    }
+
+    const pendingEmailRows = (await outboxRepo.listOutboxRecords(ctx, { limit: 100 })).filter(
+      (r) =>
+        r.recipientPersonId === recipient.id &&
+        r.templateKey === 'notification.task_due_soon',
+    );
+    const pendingTeamsRows = (await outboxRepo.listTeamsOutboxRecords(ctx, { limit: 100 })).filter(
+      (r) => r.recipientPersonId === recipient.id,
+    );
+    expect(pendingEmailRows).toHaveLength(1);
+    expect(pendingTeamsRows).toHaveLength(1);
+    expect(pendingEmailRows[0]!.status).toBe('pending');
+    expect(pendingTeamsRows[0]!.status).toBe('pending');
+    expect(pendingEmailRows[0]!.matterId).toBe(openMatter.id);
+    expect(pendingTeamsRows[0]!.matterId).toBe(openMatter.id);
+    expect(sentEmails).toHaveLength(0);
+    expect(sentTeams).toHaveLength(0);
+
+    // Apply a real active barrier denying the recipient AFTER enqueue and BEFORE drain
+    await runAsTestActor(
+      'P-000001',
+      async () => {
+        const bRes = await createInformationBarrierRecord(
+          {
+            name: 'R1039 post-enqueue task-reminders barrier',
+            reason: 'Conflict screening',
+            approvedByPersonId: 'P-000001',
+            targets: [{ targetType: 'matter', targetId: openMatter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: recipient.id, effect: 'deny' },
+            ],
+          },
+          'P-000001',
+          { tenantCtx: ctx, mfaVerified: true },
+        );
+        expect(bRes.ok).toBe(true);
+      },
+      { roles: ['risk_compliance', 'barrier_manage', 'partner'], mfaVerified: true, tenantId: ctx.tenantId },
+    );
+
+    await drainEmailOutboxForTenant(ctx, {
+      tenantConfig: cfg,
+      outboxRepository: outboxRepo,
+      emailSender: makeRecordingEmailSender(ctx, sentEmails),
+      actorId: 'system:outbox-drain',
+      batchSize: 20,
+    });
+    await drainTeamsOutboxForTenant(ctx, {
+      tenantConfig: cfg,
+      outboxRepository: outboxRepo,
+      teamsNotifier: makeRecordingTeamsNotifier(ctx, sentTeams),
+      actorId: 'system:outbox-drain',
+      batchSize: 20,
+    });
+
+    const afterEmail = (await outboxRepo.listOutboxRecords(ctx, { limit: 100 })).find(
+      (r) => r.id === pendingEmailRows[0]!.id,
+    );
+    const afterTeams = (await outboxRepo.listTeamsOutboxRecords(ctx, { limit: 100 })).find(
+      (r) => r.id === pendingTeamsRows[0]!.id,
+    );
+    expect(afterEmail?.status).toBe('dropped_barrier');
+    expect(afterTeams?.status).toBe('dropped_barrier');
+    expect(sentEmails).toHaveLength(0);
+    expect(sentTeams).toHaveLength(0);
+  });
 });
