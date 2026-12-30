@@ -25,6 +25,9 @@ runs:
         server_idle_timeout = 15
         admin_users = postgres
         EOF
+        : "${PLATFORM_POSTGRES_ADMIN_PASSWORD:?PLATFORM_POSTGRES_ADMIN_PASSWORD must be set}"
+        : "${PLATFORM_POSTGRES_RUNTIME_PASSWORD:?PLATFORM_POSTGRES_RUNTIME_PASSWORD must be set}"
+        : "${PLATFORM_POSTGRES_MIGRATE_PASSWORD:?PLATFORM_POSTGRES_MIGRATE_PASSWORD must be set}"
         cat <<EOF | sudo tee /etc/pgbouncer/userlist.txt > /dev/null
         "${PLATFORM_POSTGRES_ADMIN_USER:-postgres}" "${PLATFORM_POSTGRES_ADMIN_PASSWORD}"
         "${PLATFORM_POSTGRES_RUNTIME_USER:-runtime_login}" "${PLATFORM_POSTGRES_RUNTIME_PASSWORD}"

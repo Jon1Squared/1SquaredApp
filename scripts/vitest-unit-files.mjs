@@ -5,6 +5,8 @@
  *
  * Any new `.test.ts` file defaults to the `postgres` Vitest project unless it is
  * added here after verifying it passes without PostgreSQL.
+ * If a file listed here later starts touching PostgreSQL and fails in `checks`,
+ * remove it from `UNIT_TEST_FILES` so it falls back to the `postgres` project.
  */
 export const UNIT_TEST_FILES = Object.freeze([
   'core/tests/chasing-config-s106.test.ts',

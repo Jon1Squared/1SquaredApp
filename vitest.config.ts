@@ -46,7 +46,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'unit',
-          fileParallelism: true,
+          fileParallelism: false,
           globalSetup: [],
           setupFiles: [],
           include: [...UNIT_TEST_FILES],

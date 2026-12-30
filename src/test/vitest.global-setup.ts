@@ -291,9 +291,13 @@ export async function setup(): Promise<() => Promise<void>> {
   }
 
   const skipPostgresSetup = process.env.PLATFORM_SKIP_POSTGRES_SETUP === '1';
-  const alreadyListening = skipPostgresSetup
-    ? true
-    : await checkTcpPort(pgHost, pgMigratePort);
+  const reachable = await checkTcpPort(pgHost, pgMigratePort);
+  if (skipPostgresSetup && !reachable) {
+    throw new Error(
+      `[vitest.global-setup] PLATFORM_SKIP_POSTGRES_SETUP=1 was set, but PostgreSQL is not listening on ${pgHost}:${pgMigratePort}. Start and provision the test cluster first, or unset PLATFORM_SKIP_POSTGRES_SETUP.`,
+    );
+  }
+  const alreadyListening = skipPostgresSetup ? true : reachable;
 
   if (!skipPostgresSetup) {
     const setupEnv: NodeJS.ProcessEnv = {

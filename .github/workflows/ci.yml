@@ -276,8 +276,6 @@ jobs:
             docker logs --tail 200 onesquared-pdf-smoke || true
             exit 1
           fi
-          # TEMPORARY R1040 measurement — remove before final commit
-          node scripts/smoke-pdf-converter.mjs http://127.0.0.1:8199 --measure-timeout-doc
           docker run -d --name onesquared-pdf-timeout -e PDF_CONVERTER_SOFFICE_TIMEOUT_MS=1500 -p 127.0.0.1:8198:8080 onesquared-pdf:test
           if ! node scripts/smoke-pdf-converter.mjs http://127.0.0.1:8198 --expect-timeout; then
             echo "PDF converter timeout smoke check failed; last 200 log lines from onesquared-pdf-timeout:" >&2

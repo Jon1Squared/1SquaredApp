@@ -14,7 +14,6 @@
 const args = process.argv.slice(2);
 const baseUrl = (args.find((a) => !a.startsWith('--')) || 'http://127.0.0.1:8199').replace(/\/+$/, '');
 const expectTimeout = args.includes('--expect-timeout');
-const measureTimeoutDoc = args.includes('--measure-timeout-doc');
 const READY_TIMEOUT_MS = 60_000;
 
 function buildTimeoutStressDocx() {
@@ -181,28 +180,6 @@ async function main() {
     throw new Error(
       `Expected HTTP 400 on invalid .docx payload, got HTTP ${invalidRes.status}`,
     );
-  }
-
-  if (measureTimeoutDoc) {
-    const stressDocx = buildTimeoutStressDocx();
-    const startMs = Date.now();
-    const res = await fetch(`${baseUrl}/convert`, {
-      method: 'POST',
-      headers: {
-        'Content-Type':
-          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        'x-tenant-id': 'smoke-tenant',
-        'x-correlation-id': 'smoke-measure-timeout-docx',
-      },
-      body: stressDocx,
-      signal: AbortSignal.timeout(90_000),
-    });
-    const outBytes = (await res.arrayBuffer()).byteLength;
-    const durationMs = Date.now() - startMs;
-    console.log(
-      `[PDF Smoke Measure] bytes=${stressDocx.byteLength} status=${res.status} outBytes=${outBytes} durationMs=${durationMs}`,
-    );
-    return;
   }
 
   const docxBytes = expectTimeout

@@ -9,6 +9,7 @@ import {
   checkB37Diagnostics,
   NESTED_CONNECTION_ALLOW_LIST,
 } from '../../scripts/check-b37-diagnostics.mjs';
+import { UNIT_TEST_FILES } from '../../scripts/vitest-unit-files.mjs';
 
 const tempDirs: string[] = [];
 
@@ -405,6 +406,18 @@ describe('S2-03: fail-closed CI gate, shard coverage, and B37 diagnostics checks
           }),
         }).ok,
       ).toBe(false);
+    });
+  });
+
+  describe('UNIT_TEST_FILES allow-list integrity', () => {
+    it('contains only existing unique .test.ts paths', () => {
+      const repoRoot = process.cwd();
+      expect(UNIT_TEST_FILES.length).toBeGreaterThan(0);
+      expect(new Set(UNIT_TEST_FILES).size).toBe(UNIT_TEST_FILES.length);
+      for (const rel of UNIT_TEST_FILES) {
+        expect(rel.endsWith('.test.ts'), rel).toBe(true);
+        expect(fs.existsSync(path.join(repoRoot, rel)), rel).toBe(true);
+      }
     });
   });
 });
