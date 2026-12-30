@@ -1,6 +1,10 @@
 import type {
   KeyDate,
+  KeyDateCalendarSync,
   KeyDateCategory,
+  KeyDateException,
+  KeyDateExceptionKind,
+  KeyDateNotApplicable,
   KeyDateReminderState,
   KeyDateStatus,
   TeamDiaryEntry,
@@ -8,6 +12,8 @@ import type {
   TenantContext,
 } from '@platform/core-api';
 import {
+  appendTenantAuditEntries,
+  getCatalogueRepository,
   getHrAndRbacRepository,
   getIntakeQuoteRepository,
   getKeyDateRepository,
@@ -15,8 +21,11 @@ import {
 } from '@/platform/tenantRuntime';
 import { toIsoDate } from '@/domain/dates';
 import {
+  computeKeyDateExceptions,
   queryTeamDiaryEntries,
   resolvePermittedDiaryTeamIds,
+  STABLE_ACTIVE_MATTER_STATUS_KEYS,
+  STABLE_CLOSED_MATTER_STATUS_KEYS,
 } from '@/domain/keyDateDiary';
 import {
   hasKeyDatePermission,
@@ -25,10 +34,11 @@ import {
 } from '@/domain/keyDates';
 import type { KeyDatesConfig } from '@/domain/keyDates.types';
 import {
+  canPersonAccessMatter,
   hasPersonPermission,
   type ResolvePersonPermissionsOptions,
 } from '@/domain/rbac';
-import type { Enquiry, Matter, Person, Team } from '@/domain/types';
+import type { ChoiceValue, Enquiry, Matter, Person, Team } from '@/domain/types';
 import { getActiveActorSession } from './rbacRuntime';
 import {
   createEmptyViewerBarrierContext,
@@ -454,4 +464,530 @@ export async function queryKeyDatesTeamDiaryRecord(
     if (a.isCritical !== b.isCritical) return a.isCritical ? -1 : 1;
     return a.keyDateId.localeCompare(b.keyDateId);
   });
+}
+
+export const EXCEPTIONS_SCREEN_LIMIT_MISSING_REQUIRED = 250;
+export const EXCEPTIONS_SCREEN_LIMIT_CLOSED_OPEN_DATES = 250;
+export const EXCEPTIONS_SCREEN_LIMIT_OTHER = 500;
+const EXCEPTIONS_BATCH_SIZE = 500;
+
+const PASS2_EXCEPTION_KINDS: readonly KeyDateExceptionKind[] = [
+  'orphan_key_date_missing_matter',
+  'verification_overdue',
+  'critical_date_no_recent_activity',
+  'calculated_from_unreviewed_rules',
+  'restricted_matter_no_permitted_assignee',
+  'reminder_escalated_unacknowledged',
+  'calendar_sync_failed',
+  'past_due_unresolved',
+];
+
+export interface KeyDateExceptionsFilter {
+  teamIds?: string[];
+  kinds?: KeyDateExceptionKind[];
+}
+
+export interface KeyDateExceptionsPageResult {
+  exceptions: KeyDateException[];
+  totalCount: number;
+  missingRequiredTotal: number;
+  closedOpenDatesTotal: number;
+  otherTotal: number;
+  truncated: boolean;
+}
+
+function resolveStatusIdsMatchingKeys(
+  values: readonly ChoiceValue[],
+  stableKeys: ReadonlySet<string>,
+): string[] {
+  const out = new Set<string>();
+  for (const k of stableKeys) {
+    out.add(k.trim().toLowerCase());
+  }
+  for (const v of values) {
+    const sys = v.systemKey?.trim().toLowerCase();
+    if (!sys) continue;
+    if (stableKeys.has(sys) || stableKeys.has(`matter_status.${sys}`)) {
+      out.add(v.id.trim().toLowerCase());
+    }
+  }
+  return Array.from(out);
+}
+
+/**
+ * Shared keyset-batched exceptions scanner (S2-04a Corrections 4, 5 & 12).
+ * - SQL narrows candidates conservatively; `computeKeyDateExceptions` decides every exception.
+ * - Evaluates each matter with ALL its key dates and not-applicable records.
+ * - Uses keyset paging on record `id` (never `OFFSET`).
+ * - Screen mode keeps first 250 missing-required, 250 closed-matter-open-dates, and 500 other
+ *   exceptions while counting ALL of them. Export mode keeps every emitted exception.
+ */
+async function runKeyDateExceptionsCandidateScan(params: {
+  mode: 'screen' | 'export';
+  filter: KeyDateExceptionsFilter;
+  byId: string;
+  todayIso: string;
+}): Promise<KeyDateExceptionsPageResult> {
+  const { mode, filter, byId, todayIso } = params;
+  const empty: KeyDateExceptionsPageResult = {
+    exceptions: [],
+    totalCount: 0,
+    missingRequiredTotal: 0,
+    closedOpenDatesTotal: 0,
+    otherTotal: 0,
+    truncated: false,
+  };
+
+  const resolved = await resolveKeyDatesActorContext(byId);
+  if (!resolved) return empty;
+  const { ctx, actor: viewer, people, teams, rbacOptions, hasRestrictedMatterAccess } =
+    resolved;
+  const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
+  const permOpts: ResolveKeyDatePermissionsOptions = {
+    config,
+    allPeople: people,
+    teams,
+    rbac: rbacOptions,
+  };
+  if (
+    !config?.enabled ||
+    !hasKeyDatePermission(viewer, 'keydate:view_any_team', permOpts)
+  ) {
+    return empty;
+  }
+  const canConfigure = hasKeyDatePermission(viewer, 'keydate:configure', permOpts);
+  const requestedKinds =
+    filter.kinds && filter.kinds.length > 0 ? new Set(filter.kinds) : null;
+  const wantMissingRequired =
+    !requestedKinds || requestedKinds.has('matter_missing_required_date');
+  const wantClosedOpen =
+    !requestedKinds || requestedKinds.has('closed_matter_open_dates');
+  const pass2Kinds = PASS2_EXCEPTION_KINDS.filter(
+    (k) =>
+      (!requestedKinds || requestedKinds.has(k)) &&
+      (k !== 'orphan_key_date_missing_matter' || canConfigure),
+  );
+
+  const nowIso = `${todayIso}T09:00:00.000Z`;
+  const values =
+    wantMissingRequired || wantClosedOpen
+      ? await getCatalogueRepository().listAllChoiceValues<ChoiceValue>(ctx)
+      : [];
+  const activeStatusIds = wantMissingRequired
+    ? resolveStatusIdsMatchingKeys(values, STABLE_ACTIVE_MATTER_STATUS_KEYS)
+    : [];
+  const closedStatusIds = wantClosedOpen
+    ? resolveStatusIdsMatchingKeys(values, STABLE_CLOSED_MATTER_STATUS_KEYS)
+    : [];
+  const requiredMatterTypeIds = wantMissingRequired
+    ? Array.from(
+        new Set(
+          (config.matterTypes ?? [])
+            .filter((mt) => (mt.requiredKeyDateTypeIds?.length ?? 0) > 0)
+            .map((mt) => mt.matterTypeId),
+        ),
+      )
+    : [];
+
+  const matterRepo = getMatterRepository();
+  const keyDateRepo = getKeyDateRepository();
+
+  const missingRequiredKept: KeyDateException[] = [];
+  let missingRequiredTotal = 0;
+
+  // Pass 1a: Active matters with required key dates
+  if (wantMissingRequired && requiredMatterTypeIds.length > 0) {
+    let afterMatterId: string | null = null;
+    while (true) {
+      const batchMatters: Matter[] =
+        await matterRepo.listVisibleMattersForKeyDateExceptionsBatch<Matter>(
+          ctx,
+          {
+            viewerId: viewer.id,
+            hasRestrictedMatterAccess,
+            mode: 'active_with_required_types',
+          statusIds: activeStatusIds,
+          requiredMatterTypeIds,
+          openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
+          afterId: afterMatterId,
+          limit: EXCEPTIONS_BATCH_SIZE,
+        },
+      );
+      if (batchMatters.length === 0) break;
+
+      const batchMatterIds = batchMatters.map((m) => m.id);
+      const [batchKds, batchNa, barrierCtx] = await Promise.all([
+        keyDateRepo.listKeyDatesForMatterIds(ctx, batchMatterIds, viewer.id, {
+          hasRestrictedMatterAccess,
+        }),
+        keyDateRepo.listNotApplicableForMatterIds(ctx, batchMatterIds, {
+          viewerId: viewer.id,
+          hasRestrictedMatterAccess,
+        }),
+        hydrateViewerBarrierContextForRecords(ctx, viewer.id, {
+          matters: batchMatters,
+        }),
+      ]);
+      const visibleMatters = batchMatters.filter((m) =>
+        canPersonAccessMatter(m, viewer.id, viewer, rbacOptions, barrierCtx),
+      );
+      const emitted = computeKeyDateExceptions({
+        viewer,
+        todayIso,
+        nowIso,
+        config,
+        keyDates: batchKds,
+        notApplicable: batchNa as KeyDateNotApplicable[],
+        matters: visibleMatters,
+        teams,
+        people,
+        values,
+        filterTeamIds: filter.teamIds,
+        filterKinds: ['matter_missing_required_date'],
+        rbacOptions,
+        barrierContext: barrierCtx,
+      });
+      missingRequiredTotal += emitted.length;
+      if (mode === 'export') {
+        missingRequiredKept.push(...emitted);
+      } else if (missingRequiredKept.length < EXCEPTIONS_SCREEN_LIMIT_MISSING_REQUIRED) {
+        const remaining =
+          EXCEPTIONS_SCREEN_LIMIT_MISSING_REQUIRED - missingRequiredKept.length;
+        missingRequiredKept.push(...emitted.slice(0, remaining));
+      }
+
+      if (batchMatters.length < EXCEPTIONS_BATCH_SIZE) break;
+      afterMatterId = batchMatters[batchMatters.length - 1]!.id;
+    }
+  }
+
+  const closedOpenKept: KeyDateException[] = [];
+  let closedOpenDatesTotal = 0;
+
+  // Pass 1b: Closed matters with open key dates
+  if (wantClosedOpen) {
+    let afterMatterId: string | null = null;
+    while (true) {
+      const batchMatters: Matter[] =
+        await matterRepo.listVisibleMattersForKeyDateExceptionsBatch<Matter>(
+          ctx,
+          {
+            viewerId: viewer.id,
+            hasRestrictedMatterAccess,
+            mode: 'closed_with_open_key_dates',
+          statusIds: closedStatusIds,
+          openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
+          afterId: afterMatterId,
+          limit: EXCEPTIONS_BATCH_SIZE,
+        },
+      );
+      if (batchMatters.length === 0) break;
+
+      const batchMatterIds = batchMatters.map((m) => m.id);
+      const [batchKds, batchNa, barrierCtx] = await Promise.all([
+        keyDateRepo.listKeyDatesForMatterIds(ctx, batchMatterIds, viewer.id, {
+          hasRestrictedMatterAccess,
+        }),
+        keyDateRepo.listNotApplicableForMatterIds(ctx, batchMatterIds, {
+          viewerId: viewer.id,
+          hasRestrictedMatterAccess,
+        }),
+        hydrateViewerBarrierContextForRecords(ctx, viewer.id, {
+          matters: batchMatters,
+        }),
+      ]);
+      const visibleMatters = batchMatters.filter((m) =>
+        canPersonAccessMatter(m, viewer.id, viewer, rbacOptions, barrierCtx),
+      );
+      const emitted = computeKeyDateExceptions({
+        viewer,
+        todayIso,
+        nowIso,
+        config,
+        keyDates: batchKds,
+        notApplicable: batchNa as KeyDateNotApplicable[],
+        matters: visibleMatters,
+        teams,
+        people,
+        values,
+        filterTeamIds: filter.teamIds,
+        filterKinds: ['closed_matter_open_dates'],
+        rbacOptions,
+        barrierContext: barrierCtx,
+      });
+      closedOpenDatesTotal += emitted.length;
+      if (mode === 'export') {
+        closedOpenKept.push(...emitted);
+      } else if (closedOpenKept.length < EXCEPTIONS_SCREEN_LIMIT_CLOSED_OPEN_DATES) {
+        const remaining =
+          EXCEPTIONS_SCREEN_LIMIT_CLOSED_OPEN_DATES - closedOpenKept.length;
+        closedOpenKept.push(...emitted.slice(0, remaining));
+      }
+
+      if (batchMatters.length < EXCEPTIONS_BATCH_SIZE) break;
+      afterMatterId = batchMatters[batchMatters.length - 1]!.id;
+    }
+  }
+
+  // Pass 2: Key-date-level exception kinds (including orphan check only for keydate:configure)
+  const otherItems: Array<{ dueDate: string; keyDateId: string; orderIdx: number; ex: KeyDateException }> = [];
+  let otherTotal = 0;
+  let globalOrderIdx = 0;
+
+  if (pass2Kinds.length > 0) {
+    let afterKeyDateId: string | null = null;
+    while (true) {
+      const { keyDates: batchKds, missingMatterOrphanIds } =
+        await keyDateRepo.listExceptionCandidateKeyDatesBatch(ctx, {
+          viewerId: viewer.id,
+          hasRestrictedMatterAccess,
+          teamIds: filter.teamIds,
+          kinds: pass2Kinds,
+          includeMissingMatterOrphans: canConfigure,
+          todayIso,
+          openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
+          afterId: afterKeyDateId,
+          limit: EXCEPTIONS_BATCH_SIZE,
+        });
+      if (batchKds.length === 0) break;
+
+      const orphanIdSet = new Set(missingMatterOrphanIds);
+      const batchKdIds = batchKds.map((kd) => kd.id);
+      const batchMatterIds = Array.from(
+        new Set(
+          batchKds
+            .filter((kd) => !orphanIdSet.has(kd.id))
+            .map((kd) => kd.matterId)
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+        ),
+      );
+
+      const [rawMatters, batchNa, batchReminders, batchSyncs] = await Promise.all([
+        batchMatterIds.length > 0
+          ? matterRepo.listMattersByIds<Matter>(ctx, batchMatterIds, {
+              viewerId: viewer.id,
+              hasRestrictedMatterAccess,
+            })
+          : Promise.resolve<Matter[]>([]),
+        batchMatterIds.length > 0
+          ? keyDateRepo.listNotApplicableForMatterIds(ctx, batchMatterIds, {
+              viewerId: viewer.id,
+              hasRestrictedMatterAccess,
+            })
+          : Promise.resolve<KeyDateNotApplicable[]>([]),
+        keyDateRepo.listReminderStatesForKeyDateIds(ctx, batchKdIds, {
+          viewerId: viewer.id,
+          hasRestrictedMatterAccess,
+        }),
+        keyDateRepo.listCalendarSyncsForKeyDateIds(ctx, batchKdIds, {
+          viewerId: viewer.id,
+          hasRestrictedMatterAccess,
+        }),
+      ]);
+
+      const barrierCtx =
+        rawMatters.length > 0
+          ? await hydrateViewerBarrierContextForRecords(ctx, viewer.id, {
+              matters: rawMatters,
+            })
+          : createEmptyViewerBarrierContext(viewer.id, ctx.tenantId);
+
+      const visibleMatters = rawMatters.filter((m) =>
+        canPersonAccessMatter(m, viewer.id, viewer, rbacOptions, barrierCtx),
+      );
+      const visibleMatterIdSet = new Set(visibleMatters.map((m) => m.id));
+
+      // Correction 4: Drop any key date whose matter EXISTS in the DB (not in orphanIdSet)
+      // but is hidden from the viewer, so a hidden existing matter is NEVER reported as an orphan!
+      const safeBatchKds = batchKds.filter(
+        (kd) =>
+          !kd.matterId ||
+          orphanIdSet.has(kd.id) ||
+          visibleMatterIdSet.has(kd.matterId),
+      );
+
+      const kdById = new Map(safeBatchKds.map((kd) => [kd.id, kd] as const));
+      const emitted = computeKeyDateExceptions({
+        viewer,
+        todayIso,
+        nowIso,
+        config,
+        keyDates: safeBatchKds,
+        notApplicable: batchNa as KeyDateNotApplicable[],
+        reminderStates: batchReminders as KeyDateReminderState[],
+        calendarSyncs: batchSyncs as KeyDateCalendarSync[],
+        matters: visibleMatters,
+        teams,
+        people,
+        values,
+        filterTeamIds: filter.teamIds,
+        filterKinds: pass2Kinds,
+        rbacOptions,
+        barrierContext: barrierCtx,
+      });
+
+      otherTotal += emitted.length;
+      for (const ex of emitted) {
+        const kd = ex.keyDateId ? kdById.get(ex.keyDateId) : undefined;
+        otherItems.push({
+          dueDate: kd?.dueDate ?? '9999-12-31',
+          keyDateId: ex.keyDateId ?? '',
+          orderIdx: globalOrderIdx,
+          ex,
+        });
+        globalOrderIdx += 1;
+      }
+
+      if (batchKds.length < EXCEPTIONS_BATCH_SIZE) break;
+      afterKeyDateId = batchKds[batchKds.length - 1]!.id;
+    }
+  }
+
+  // Canonical sort matching original computeKeyDateExceptions order:
+  // Pass 1 in matterId ASC order, Pass 2 in (dueDate ASC, keyDateId ASC, rule emission order).
+  otherItems.sort((a, b) => {
+    if (a.dueDate !== b.dueDate) return a.dueDate.localeCompare(b.dueDate);
+    if (a.keyDateId !== b.keyDateId) return a.keyDateId.localeCompare(b.keyDateId);
+    return a.orderIdx - b.orderIdx;
+  });
+
+  const keptOther =
+    mode === 'export'
+      ? otherItems.map((item) => item.ex)
+      : otherItems.slice(0, EXCEPTIONS_SCREEN_LIMIT_OTHER).map((item) => item.ex);
+
+  const exceptions = [...missingRequiredKept, ...closedOpenKept, ...keptOther];
+  const totalCount = missingRequiredTotal + closedOpenDatesTotal + otherTotal;
+  const truncated =
+    mode === 'screen' &&
+    (missingRequiredTotal > missingRequiredKept.length ||
+      closedOpenDatesTotal > closedOpenKept.length ||
+      otherTotal > keptOther.length);
+
+  return {
+    exceptions,
+    totalCount,
+    missingRequiredTotal,
+    closedOpenDatesTotal,
+    otherTotal,
+    truncated,
+  };
+}
+
+export async function getKeyDateExceptionsPageRecord(
+  filter: KeyDateExceptionsFilter = {},
+  byId: string,
+  todayIso: string = toIsoDate(new Date()),
+): Promise<KeyDateExceptionsPageResult> {
+  return runKeyDateExceptionsCandidateScan({
+    mode: 'screen',
+    filter,
+    byId,
+    todayIso,
+  });
+}
+
+export async function getKeyDateExceptionsReportRecord(
+  filter: KeyDateExceptionsFilter = {},
+  byId: string,
+  todayIso: string = toIsoDate(new Date()),
+): Promise<KeyDateException[]> {
+  const res = await runKeyDateExceptionsCandidateScan({
+    mode: 'export',
+    filter,
+    byId,
+    todayIso,
+  });
+  return res.exceptions;
+}
+
+export async function exportKeyDateExceptionsReportRecord(
+  filter: {
+    teamIds?: string[];
+    kinds?: KeyDateExceptionKind[];
+    format?: 'csv' | 'json';
+  } = {},
+  byId: string,
+  todayIso: string = toIsoDate(new Date()),
+): Promise<{
+  ok: boolean;
+  content?: string;
+  filename?: string;
+  count?: number;
+  error?: string;
+}> {
+  const resolved = await resolveKeyDatesActorContext(byId);
+  if (!resolved) {
+    return { ok: false, error: `Unknown or unauthenticated user "${byId}".` };
+  }
+  const { ctx, actor: viewer, people, teams, rbacOptions } = resolved;
+  const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
+
+  if (
+    !hasKeyDatePermission(viewer, 'keydate:view_any_team', {
+      config,
+      allPeople: people,
+      teams,
+      rbac: rbacOptions,
+    })
+  ) {
+    return {
+      ok: false,
+      error:
+        'You need "keydate:view_any_team" to view or export compliance exceptions.',
+    };
+  }
+
+  const scanRes = await runKeyDateExceptionsCandidateScan({
+    mode: 'export',
+    filter,
+    byId,
+    todayIso,
+  });
+  const exceptions = scanRes.exceptions;
+  const format = filter.format ?? 'csv';
+  const nowIso = new Date().toISOString();
+
+  await appendTenantAuditEntries(ctx, [
+    {
+      recordType: 'key_date',
+      recordId: 'KEY-DATE-EXCEPTIONS-EXPORT',
+      action: 'keydate-export',
+      field: 'Compliance exceptions export',
+      oldValue: null,
+      newValue: `Exported ${exceptions.length} exception(s) as ${format.toUpperCase()}`,
+      byId: viewer.id,
+      at: nowIso,
+      reason: `Filter teams=${filter.teamIds?.join(',') || 'all'} kinds=${filter.kinds?.join(',') || 'all'}`,
+    },
+  ]);
+
+  if (format === 'json') {
+    return {
+      ok: true,
+      content: JSON.stringify(exceptions, null, 2),
+      filename: `key-date-exceptions-${todayIso}.json`,
+      count: exceptions.length,
+    };
+  }
+
+  const header = 'Kind,TeamId,MatterId,KeyDateId,DetectedAt,Detail';
+  const escapeCsv = (val: string | undefined) =>
+    `"${String(val ?? '').replace(/"/g, '""')}"`;
+  const rows = exceptions.map((ex) =>
+    [
+      escapeCsv(ex.kind),
+      escapeCsv(ex.teamId),
+      escapeCsv(ex.matterId),
+      escapeCsv(ex.keyDateId),
+      escapeCsv(ex.detectedAt),
+      escapeCsv(ex.detail),
+    ].join(','),
+  );
+  return {
+    ok: true,
+    content: [header, ...rows].join('\n'),
+    filename: `key-date-exceptions-${todayIso}.csv`,
+    count: exceptions.length,
+  };
 }

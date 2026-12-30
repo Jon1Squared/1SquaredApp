@@ -36,6 +36,14 @@ export interface DiaryPaginationSummary {
   awaitingVerificationCount: number;
 }
 
+export interface ExceptionsPaginationSummary {
+  totalCount: number;
+  missingRequiredTotal: number;
+  closedOpenDatesTotal: number;
+  otherTotal: number;
+  truncated: boolean;
+}
+
 interface KeyDatesDiaryWorkspaceProps {
   currentUserId: string;
   userPermissions: KeyDatePermission[];
@@ -43,6 +51,7 @@ interface KeyDatesDiaryWorkspaceProps {
   initialDiaryEntries: TeamDiaryEntry[];
   diaryPage?: DiaryPaginationSummary;
   initialExceptions: KeyDateException[];
+  exceptionsPage?: ExceptionsPaginationSummary;
   teams: Team[];
   userDefaultTeamIds: string[];
   matters: Matter[];
@@ -61,6 +70,8 @@ interface KeyDatesDiaryWorkspaceProps {
   initialCriticalOnly?: boolean;
   initialAwaitingVerificationOnly?: boolean;
   initialOverdueOnly?: boolean;
+  initialExcTeamIds?: string[];
+  initialExcKinds?: KeyDateExceptionKind[];
 }
 
 const CATEGORY_OPTIONS: { value: KeyDateCategory; label: string }[] = [
@@ -132,6 +143,7 @@ export function KeyDatesDiaryWorkspace({
   initialDiaryEntries,
   diaryPage,
   initialExceptions,
+  exceptionsPage,
   teams,
   userDefaultTeamIds,
   matters,
@@ -150,6 +162,8 @@ export function KeyDatesDiaryWorkspace({
   initialCriticalOnly = false,
   initialAwaitingVerificationOnly = false,
   initialOverdueOnly = false,
+  initialExcTeamIds = [],
+  initialExcKinds = [],
 }: KeyDatesDiaryWorkspaceProps) {
   const router = useRouter();
   const isServerPaged = Boolean(diaryPage);
@@ -276,8 +290,21 @@ export function KeyDatesDiaryWorkspace({
   const [rejectionReason, setRejectionReason] = useState<string>('');
 
   // Exceptions Filters
-  const [excTeamIds, setExcTeamIds] = useState<string[]>([]);
-  const [excKinds, setExcKinds] = useState<KeyDateExceptionKind[]>([]);
+  const [excTeamIds, setExcTeamIds] = useState<string[]>(initialExcTeamIds);
+  const [excKinds, setExcKinds] = useState<KeyDateExceptionKind[]>(initialExcKinds);
+
+  const excTeamIdsKey = initialExcTeamIds.join(',');
+  const [prevExcTeamIdsKey, setPrevExcTeamIdsKey] = useState(excTeamIdsKey);
+  if (isServerPaged && prevExcTeamIdsKey !== excTeamIdsKey) {
+    setPrevExcTeamIdsKey(excTeamIdsKey);
+    setExcTeamIds(initialExcTeamIds);
+  }
+  const excKindsKey = initialExcKinds.join(',');
+  const [prevExcKindsKey, setPrevExcKindsKey] = useState(excKindsKey);
+  if (isServerPaged && prevExcKindsKey !== excKindsKey) {
+    setPrevExcKindsKey(excKindsKey);
+    setExcKinds(initialExcKinds);
+  }
 
   const navigateDiaryUrl = (overrides: {
     tab?: 'diary' | 'exceptions';
@@ -292,6 +319,8 @@ export function KeyDatesDiaryWorkspace({
     criticalOnly?: boolean;
     awaitingVerificationOnly?: boolean;
     overdueOnly?: boolean;
+    excTeams?: string[];
+    excKinds?: KeyDateExceptionKind[];
     page?: number;
   }) => {
     if (!isServerPaged) return;
@@ -301,6 +330,8 @@ export function KeyDatesDiaryWorkspace({
     const nextFrom = overrides.from !== undefined ? overrides.from : fromDate;
     const nextTo = overrides.to !== undefined ? overrides.to : toDate;
     const nextView = overrides.view ?? viewMode;
+    const nextExcTeams = overrides.excTeams ?? excTeamIds;
+    const nextExcKinds = overrides.excKinds ?? excKinds;
     const url = buildServerListUrl(
       '/key-dates',
       {
@@ -320,6 +351,8 @@ export function KeyDatesDiaryWorkspace({
           ? 'true'
           : '',
         overdueOnly: (overrides.overdueOnly ?? overdueOnly) ? 'true' : '',
+        excTeams: nextExcTeams.join(','),
+        excKinds: nextExcKinds.join(','),
         page: overrides.page ?? 1,
       },
       {
@@ -335,6 +368,8 @@ export function KeyDatesDiaryWorkspace({
         criticalOnly: '',
         awaitingVerificationOnly: '',
         overdueOnly: '',
+        excTeams: '',
+        excKinds: '',
         page: 1,
       },
     );
@@ -424,6 +459,9 @@ export function KeyDatesDiaryWorkspace({
     : filteredDiaryEntries.length;
 
   const filteredExceptions = useMemo(() => {
+    if (exceptionsPage) {
+      return initialExceptions;
+    }
     return initialExceptions.filter((ex) => {
       if (excTeamIds.length > 0 && (!ex.teamId || !excTeamIds.includes(ex.teamId))) {
         return false;
@@ -433,7 +471,11 @@ export function KeyDatesDiaryWorkspace({
       }
       return true;
     });
-  }, [initialExceptions, excTeamIds, excKinds]);
+  }, [exceptionsPage, initialExceptions, excTeamIds, excKinds]);
+
+  const totalExceptionsCount = exceptionsPage
+    ? exceptionsPage.totalCount
+    : filteredExceptions.length;
 
   const toggleTeamFilter = (teamId: string) => {
     const next = selectedTeamIds.includes(teamId)
@@ -507,8 +549,10 @@ export function KeyDatesDiaryWorkspace({
 
   const handleExportExceptions = (format: 'csv' | 'json') => {
     startTransition(async () => {
+      // R1043 / Correction 6: Pass BOTH teamIds AND kinds so exports match the screen.
       const res = await exportKeyDateExceptionsReportAction({
         teamIds: excTeamIds.length > 0 ? excTeamIds : undefined,
+        kinds: excKinds.length > 0 ? excKinds : undefined,
         format,
       });
       if (!res.ok) {
@@ -593,7 +637,7 @@ export function KeyDatesDiaryWorkspace({
             className={`tab-btn ${workspaceTab === 'exceptions' ? 'tab-btn--active' : ''}`}
             onClick={() => setWorkspaceTab('exceptions')}
           >
-            Compliance exceptions ({initialExceptions.length})
+            Compliance exceptions ({totalExceptionsCount})
           </button>
         ) : null}
       </div>
@@ -1455,13 +1499,13 @@ export function KeyDatesDiaryWorkspace({
                       key={tm.id}
                       type="button"
                       className={`btn btn--sm ${active ? 'btn--primary' : 'btn--ghost'}`}
-                      onClick={() =>
-                        setExcTeamIds((prev) =>
-                          prev.includes(tm.id)
-                            ? prev.filter((id) => id !== tm.id)
-                            : [...prev, tm.id],
-                        )
-                      }
+                      onClick={() => {
+                        const next = excTeamIds.includes(tm.id)
+                          ? excTeamIds.filter((id) => id !== tm.id)
+                          : [...excTeamIds, tm.id];
+                        setExcTeamIds(next);
+                        navigateDiaryUrl({ tab: 'exceptions', excTeams: next });
+                      }}
                     >
                       {tm.name}
                     </button>
@@ -1481,13 +1525,13 @@ export function KeyDatesDiaryWorkspace({
                       key={kind}
                       type="button"
                       className={`btn btn--sm ${active ? 'btn--primary' : 'btn--ghost'}`}
-                      onClick={() =>
-                        setExcKinds((prev) =>
-                          prev.includes(kind)
-                            ? prev.filter((k) => k !== kind)
-                            : [...prev, kind],
-                        )
-                      }
+                      onClick={() => {
+                        const next = excKinds.includes(kind)
+                          ? excKinds.filter((k) => k !== kind)
+                          : [...excKinds, kind];
+                        setExcKinds(next);
+                        navigateDiaryUrl({ tab: 'exceptions', excKinds: next });
+                      }}
                     >
                       {exceptionKindLabels[kind]}
                     </button>
@@ -1498,6 +1542,21 @@ export function KeyDatesDiaryWorkspace({
           </div>
 
           <div className="card" style={{ padding: 16 }}>
+            {exceptionsPage?.truncated ? (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  marginBottom: 12,
+                  borderRadius: 6,
+                  background: 'var(--bg-warning-subtle, #fef3c7)',
+                  border: '1px solid var(--border-warning, #f59e0b)',
+                  fontSize: 13,
+                }}
+              >
+                Showing first {filteredExceptions.length} of {exceptionsPage.totalCount} matching
+                exceptions — narrow filters or export CSV for the full report.
+              </div>
+            ) : null}
             {filteredExceptions.length === 0 ? (
               <p className="muted">No compliance exceptions match the current filters.</p>
             ) : (

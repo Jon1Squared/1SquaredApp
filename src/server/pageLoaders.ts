@@ -169,7 +169,8 @@ import {
   resolveEffectiveEngagementConfig,
   resolveEffectiveMoneyOnAccountConfigRecord,
   resolveMatterSignOffEstimateGbp,
-  getKeyDateExceptionsReportRecord,
+  getKeyDateExceptionsPageRecord,
+  type KeyDateExceptionsPageResult,
   type AuthenticatedActorContext,
   type ClientPmsViewBundle,
   type InheritedParentRateOverrideView,
@@ -4585,6 +4586,8 @@ export interface LoadKeyDatesPageOptions extends LoaderOptions {
   overdueOnly?: boolean;
   page?: number;
   pageSize?: number;
+  excTeamIds?: string[];
+  excKinds?: KeyDateException['kind'][];
   todayIso?: string;
 }
 
@@ -4625,6 +4628,7 @@ export async function loadKeyDatesPageData(
   initialDiaryEntries: TeamDiaryEntry[];
   diaryPage: TeamDiaryPageResult;
   initialExceptions: KeyDateException[];
+  exceptionsPage: KeyDateExceptionsPageResult;
   matters: Matter[];
   enquiries: Enquiry[];
   people: Person[];
@@ -4686,7 +4690,7 @@ export async function loadKeyDatesPageData(
     queryMode = 'calendar';
   }
 
-  const [diaryPage, initialExceptions] = await Promise.all([
+  const [diaryPage, exceptionsPage] = await Promise.all([
     queryKeyDatesTeamDiaryPageRecord(
       {
         teamIds: effectiveTeamIds,
@@ -4708,10 +4712,25 @@ export async function loadKeyDatesPageData(
       todayIso,
     ),
     canViewAnyTeam
-      ? getKeyDateExceptionsReportRecord({}, shell.currentUserId, todayIso)
-      : Promise.resolve<KeyDateException[]>([]),
+      ? getKeyDateExceptionsPageRecord(
+          {
+            teamIds: options?.excTeamIds,
+            kinds: options?.excKinds,
+          },
+          shell.currentUserId,
+          todayIso,
+        )
+      : Promise.resolve<KeyDateExceptionsPageResult>({
+          exceptions: [],
+          totalCount: 0,
+          missingRequiredTotal: 0,
+          closedOpenDatesTotal: 0,
+          otherTotal: 0,
+          truncated: false,
+        }),
   ]);
   const initialDiaryEntries = diaryPage.entries;
+  const initialExceptions = exceptionsPage.exceptions;
 
   const matterIds = Array.from(
     new Set(
@@ -4760,6 +4779,7 @@ export async function loadKeyDatesPageData(
     initialDiaryEntries,
     diaryPage,
     initialExceptions,
+    exceptionsPage,
     matters,
     enquiries,
     people,

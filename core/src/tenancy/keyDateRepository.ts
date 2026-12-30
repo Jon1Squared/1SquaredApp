@@ -39,6 +39,23 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 
+export interface ListExceptionCandidateKeyDatesBatchOptions {
+  readonly viewerId?: string;
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly teamIds?: readonly string[];
+  readonly kinds: readonly string[];
+  readonly includeMissingMatterOrphans?: boolean;
+  readonly todayIso: string;
+  readonly openKeyDateStatuses?: readonly string[];
+  readonly afterId?: string | null;
+  readonly limit?: number;
+}
+
+export interface ExceptionCandidateKeyDatesBatchResult {
+  readonly keyDates: KeyDate[];
+  readonly missingMatterOrphanIds: string[];
+}
+
 export interface KeyDateBarrierTargetRef {
   readonly id: string;
   readonly matterId?: string;
@@ -1765,6 +1782,155 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
         return mapKeyDateRow(r);
       });
+    });
+  }
+
+  public async listKeyDatesForMatterIds(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+    viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
+  ): Promise<KeyDate[]> {
+    const uniqueIds = Array.from(
+      new Set(matterIds.filter((id) => typeof id === 'string' && id.trim().length > 0)),
+    );
+    if (uniqueIds.length === 0) return [];
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'key_date',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const res = await tx.query<DbKeyDateRow>(
+        `${ctePrefix}SELECT kd.*
+         FROM key_dates kd
+         INNER JOIN matters m
+           ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         WHERE kd.tenant_id = $1
+           AND kd.matter_id = ANY($4::text[])
+           AND NOT ${buildCteKeyDateHiddenSql('kd')}
+         ORDER BY kd.due_date ASC, kd.id ASC`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, uniqueIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
+        return mapKeyDateRow(r);
+      });
+    });
+  }
+
+  public async listExceptionCandidateKeyDatesBatch(
+    ctx: TenantContext,
+    options: ListExceptionCandidateKeyDatesBatchOptions,
+  ): Promise<ExceptionCandidateKeyDatesBatchResult> {
+    const kindSet = new Set(options.kinds);
+    if (kindSet.size === 0) {
+      return { keyDates: [], missingMatterOrphanIds: [] };
+    }
+    const rawLimit = Number(options.limit ?? 500);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      : 500;
+    const viewerId = options.viewerId ?? ctx.actorId;
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const includeOrphans = Boolean(options.includeMissingMatterOrphans);
+    const openStatuses =
+      options.openKeyDateStatuses && options.openKeyDateStatuses.length > 0
+        ? [...options.openKeyDateStatuses]
+        : ['provisional', 'awaiting_verification', 'confirmed'];
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'key_date',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const params: unknown[] = [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+      const clauses: string[] = [
+        'kd.tenant_id = $1',
+        `kd.status <> 'superseded'`,
+        `NOT ${buildCteKeyDateHiddenSql('kd')}`,
+      ];
+      if (!includeOrphans) {
+        clauses.push('(kd.matter_id IS NULL OR m.id IS NOT NULL)');
+      }
+      const teamIds = options.teamIds?.filter((t) => t.trim().length > 0) ?? [];
+      if (teamIds.length > 0) {
+        params.push(teamIds);
+        clauses.push(`kd.team_id = ANY($${params.length}::text[])`);
+      }
+
+      // Conservative candidate OR predicates: never exclude a row computeKeyDateExceptions would report.
+      const orPreds: string[] = [];
+      if (includeOrphans && kindSet.has('orphan_key_date_missing_matter')) {
+        orPreds.push('(kd.matter_id IS NOT NULL AND m.id IS NULL)');
+      }
+      if (kindSet.has('verification_overdue')) {
+        orPreds.push(`(kd.status = 'awaiting_verification')`);
+      }
+      if (kindSet.has('critical_date_no_recent_activity')) {
+        orPreds.push(`(kd.is_critical = TRUE AND kd.status = 'confirmed')`);
+      }
+      if (kindSet.has('calculated_from_unreviewed_rules')) {
+        params.push(openStatuses);
+        orPreds.push(
+          `(kd.status = ANY($${params.length}::text[]) AND kd.calculation_json->>'ruleSetReviewStatus' = 'unreviewed')`,
+        );
+      }
+      if (kindSet.has('restricted_matter_no_permitted_assignee')) {
+        orPreds.push(
+          `(kd.status = 'confirmed' AND rs.last_skipped_reason = 'no_permitted_assignees')`,
+        );
+      }
+      if (kindSet.has('reminder_escalated_unacknowledged')) {
+        orPreds.push(
+          `(kd.status = 'confirmed' AND rs.last_skipped_reason IS NULL AND COALESCE(rs.escalation_level, 0) > 0 AND rs.acknowledged_at IS NULL)`,
+        );
+      }
+      if (kindSet.has('calendar_sync_failed')) {
+        orPreds.push(`(cs.state = 'failed')`);
+      }
+      if (kindSet.has('past_due_unresolved')) {
+        params.push(options.todayIso);
+        orPreds.push(
+          `(kd.status = 'confirmed' AND kd.due_date < $${params.length}::date)`,
+        );
+      }
+      if (orPreds.length === 0) {
+        return { keyDates: [], missingMatterOrphanIds: [] };
+      }
+      clauses.push(`(${orPreds.join(' OR ')})`);
+
+      if (options.afterId) {
+        params.push(options.afterId);
+        clauses.push(`kd.id > $${params.length}`);
+      }
+      params.push(limit);
+      const limitIdx = params.length;
+
+      const res = await tx.query<DbKeyDateRow & { is_missing_matter_orphan: boolean }>(
+        `${ctePrefix}SELECT kd.*, (kd.matter_id IS NOT NULL AND m.id IS NULL) AS is_missing_matter_orphan
+         FROM key_dates kd
+         LEFT JOIN matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         LEFT JOIN key_date_reminder_states rs ON rs.tenant_id = kd.tenant_id AND rs.key_date_id = kd.id
+         LEFT JOIN key_date_calendar_syncs cs ON cs.tenant_id = kd.tenant_id AND cs.key_date_id = kd.id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY kd.id ASC
+         LIMIT $${limitIdx}`,
+        params,
+      );
+      const missingMatterOrphanIds: string[] = [];
+      const keyDates = res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
+        if (r.is_missing_matter_orphan) {
+          missingMatterOrphanIds.push(r.id);
+        }
+        return mapKeyDateRow(r);
+      });
+      return { keyDates, missingMatterOrphanIds };
     });
   }
 

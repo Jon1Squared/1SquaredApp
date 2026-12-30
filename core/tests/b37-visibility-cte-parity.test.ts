@@ -2407,6 +2407,62 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
     }
   });
 
+  it('6d. S2-04a exceptions CTE helpers: listVisibleMattersForKeyDateExceptionsBatch, listKeyDatesForMatterIds, and listExceptionCandidateKeyDatesBatch match inline predicates', async () => {
+    for (const vc of VIEWER_MATRIX) {
+      const ctxForViewer = makeVerifiedCtx('not-a-law-firm', vc.viewerId);
+      const inlineVisibleMatterIds = await queryIds(
+        `SELECT m.id FROM public.matters m
+         WHERE m.tenant_id = $1
+           AND m.client_id <> 'O-KEYDATE-STUB'
+           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`,
+        [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess],
+      );
+      const closedBatch = await matterRepo.listVisibleMattersForKeyDateExceptionsBatch(
+        ctxForViewer,
+        {
+          viewerId: vc.viewerId,
+          hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+          mode: 'closed_with_open_key_dates',
+          statusIds: ['matter_status.closed', 'closed'],
+          openKeyDateStatuses: ['provisional', 'awaiting_verification', 'confirmed'],
+          limit: 500,
+        },
+      );
+      for (const m of closedBatch) {
+        expect(inlineVisibleMatterIds).toContain(m.id);
+      }
+
+      const inlineKdIds = await queryIds(
+        `SELECT kd.id FROM public.key_dates kd
+         INNER JOIN public.matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         WHERE kd.tenant_id = $1
+           AND kd.matter_id = ANY($4::text[])
+           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`,
+        [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess, [openMatterId, directBarrierMatterId]],
+      );
+      const gotKds = await kdRepo.listKeyDatesForMatterIds(
+        ctxForViewer,
+        [openMatterId, directBarrierMatterId],
+        vc.viewerId,
+        { hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess },
+      );
+      expect(sortedStrings(gotKds.map((k) => k.id))).toEqual(inlineKdIds);
+
+      const candidatesNoOrphans = await kdRepo.listExceptionCandidateKeyDatesBatch(
+        ctxForViewer,
+        {
+          viewerId: vc.viewerId,
+          hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+          kinds: ['past_due_unresolved', 'orphan_key_date_missing_matter', 'critical_date_no_recent_activity', 'verification_overdue'],
+          includeMissingMatterOrphans: false,
+          todayIso: '2026-12-30',
+          limit: 500,
+        },
+      );
+      expect(candidatesNoOrphans.keyDates.some((k) => k.id === missingParentMatterKdId)).toBe(false);
+    }
+  });
+
   it('7. TenantSearchRepository: all 9 search scopes match inline predicates, including R949 key dates with missing parent rows', async () => {
     const inlineSearchSql = buildInlineSearchCountsSql();
 

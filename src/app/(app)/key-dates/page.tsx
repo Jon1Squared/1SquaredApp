@@ -1,5 +1,6 @@
 import { KeyDatesDiaryWorkspace } from '@/components/KeyDatesDiaryWorkspace';
 import { buildRouteReturnTo } from '@/domain/authReturnTo';
+import type { KeyDateExceptionKind } from '@/domain/keyDates.types';
 import { loadKeyDatesPageData, withOptionalPageActor } from '@/server/pageLoaders';
 
 export const dynamic = 'force-dynamic';
@@ -30,6 +31,8 @@ export default async function KeyDatesPage({
     awaitingVerificationOnly?: string;
     overdueOnly?: string;
     page?: string;
+    excTeams?: string;
+    excKinds?: string;
   }>;
 }) {
   const sp = await searchParams;
@@ -56,6 +59,8 @@ export default async function KeyDatesPage({
       awaitingVerificationOnly: sp.awaitingVerificationOnly === 'true',
       overdueOnly: sp.overdueOnly === 'true',
       page: safePage,
+      excTeamIds: parseCsvParam(sp.excTeams),
+      excKinds: parseCsvParam(sp.excKinds) as KeyDateExceptionKind[] | undefined,
       todayIso,
     });
     const { shell } = data;
@@ -68,6 +73,7 @@ export default async function KeyDatesPage({
         initialDiaryEntries={data.initialDiaryEntries}
         diaryPage={data.diaryPage}
         initialExceptions={data.initialExceptions}
+        exceptionsPage={data.exceptionsPage}
         teams={shell.teams}
         userDefaultTeamIds={data.userDefaultTeamIds}
         matters={data.matters}
@@ -86,6 +92,8 @@ export default async function KeyDatesPage({
         initialCriticalOnly={sp.criticalOnly === 'true'}
         initialAwaitingVerificationOnly={sp.awaitingVerificationOnly === 'true'}
         initialOverdueOnly={sp.overdueOnly === 'true'}
+        initialExcTeamIds={parseCsvParam(sp.excTeams) ?? []}
+        initialExcKinds={(parseCsvParam(sp.excKinds) ?? []) as KeyDateExceptionKind[]}
       />
     );
   }, buildRouteReturnTo('/key-dates', sp));

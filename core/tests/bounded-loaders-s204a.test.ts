@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  TenantCatalogueRepository,
   TenantHrAndRbacRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
@@ -7,8 +10,11 @@ import {
   TenantPartyRepository,
   TenantRegisterRepository,
 } from '@platform/core';
-import type { KeyDate, RegisterRecord, RegisterTransition } from '@platform/core-api';
+import type { KeyDate, KeyDateException, RegisterRecord, RegisterTransition } from '@platform/core-api';
 import {
+  exportKeyDateExceptionsReportRecord,
+  getKeyDateExceptionsPageRecord,
+  getKeyDateExceptionsReportRecord,
   listRegistersWorkspaceDataRecord,
   queryKeyDatesTeamDiaryPageRecord,
   queryKeyDatesTeamDiaryRecord,
@@ -17,11 +23,12 @@ import {
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
 import { getInitializedDocGenContext } from '@/server/documentGenerationServices';
 import { getKeyDatesConfig } from '@/server/keyDateCalendarSyncService';
-import { queryTeamDiaryEntries } from '@/domain/keyDateDiary';
+import { computeKeyDateExceptions, queryTeamDiaryEntries } from '@/domain/keyDateDiary';
+import { hasKeyDatePermission } from '@/domain/keyDates';
 import { createEmptyViewerBarrierContext, hydrateViewerBarrierContextForRecords } from '@/server/informationBarrierServices';
 import { loadEffectiveTenantRbacConfig, loadStaffPeople } from '@/server/serviceSupport';
 import { hasPersonPermission } from '@/domain/rbac';
-import type { Enquiry, Person, Team } from '@/domain/types';
+import type { ChoiceValue, Enquiry, Person, Team } from '@/domain/types';
 import { runAsTestActor, testTenantCtx } from '@/server/testSupport/auditTestSupport';
 import {
   testDataResetContext,
@@ -761,6 +768,371 @@ describe('S2-04a: Bounded registers, documents and key dates', () => {
       });
       expect(bDiary.keyDates).toEqual([]);
       expect(bDiary.totalCount).toBe(0);
+    }, 60_000);
+  });
+
+  describe('Key dates exceptions & export (Corrections 4, 5, 6, 12 & R1043)', () => {
+    it('achieves exact 8-role parity vs legacy computeKeyDateExceptions (including orphans & hidden existing matters)', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const matterRepo = new TenantMatterRepository();
+      const kdRepo = new TenantKeyDateRepository();
+      const hrRepo = new TenantHrAndRbacRepository();
+      const catRepo = new TenantCatalogueRepository();
+      const teams = await hrRepo.listAllTeams<Team>(ctx);
+      const teamA = teams[0]!.id;
+      const openMatters = await matterRepo.listVisibleMatters<Matter>(ctx, {
+        viewerId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        limit: 2,
+      });
+      const openMatter = openMatters[0]!;
+      const barredMatter = openMatters[1]!;
+
+      await runAsTestActor(
+        'P-000003',
+        async () => {
+          const br = await createInformationBarrierRecord(
+            {
+              name: 'S2-04a Exceptions Parity Barrier',
+              reason: 'Test hidden existing matter is never treated as orphan',
+              approvedByPersonId: 'P-000003',
+              targets: [{ targetType: 'matter', targetId: barredMatter.id }],
+              principals: [{ personId: 'P-000003', effect: 'allow' }],
+            },
+            'P-000003',
+          );
+          expect(br.ok).toBe(true);
+        },
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+
+      // Seed: past-due on open matter, past-due on barred matter (must NEVER appear as orphan!), and true orphan
+      await kdRepo.withTenantTransaction(ctx, async (tx) => {
+        await tx.query(
+          `INSERT INTO public.key_dates (
+             tenant_id, id, matter_id, enquiry_id, key_date_type_id, category, title,
+             due_date, is_critical, status, source, team_id,
+             responsible_person_ids, verification_json,
+             created_by_id, created_at, updated_by_id, updated_at, version
+           ) VALUES
+           ($1, 'KD-S204A-EX-OPEN', $2, NULL, 'limitation', 'limitation', 'Open Past Due', DATE '2026-10-01', TRUE, 'confirmed', 'manual', $4, '["P-000002"]'::jsonb, '{"required":false}'::jsonb, 'P-000001', NOW(), 'P-000001', NOW(), 1),
+           ($1, 'KD-S204A-EX-BARRED', $3, NULL, 'limitation', 'limitation', 'Barred Past Due', DATE '2026-10-02', TRUE, 'confirmed', 'manual', $4, '["P-000003"]'::jsonb, '{"required":false}'::jsonb, 'P-000003', NOW(), 'P-000003', NOW(), 1),
+           ($1, 'KD-S204A-EX-ORPHAN', 'M-DOES-NOT-EXIST', NULL, 'limitation', 'limitation', 'True Orphan', DATE '2026-10-03', FALSE, 'confirmed', 'manual', $4, '[]'::jsonb, '{"required":false}'::jsonb, 'P-000004', NOW(), 'P-000004', NOW(), 1)`,
+          [ctx.tenantId, openMatter.id, barredMatter.id, teamA],
+        );
+      });
+
+      const todayIso = '2026-12-30';
+      const nowIso = `${todayIso}T09:00:00.000Z`;
+      const people = await loadStaffPeople(ctx);
+      const rbacConfig = await loadEffectiveTenantRbacConfig(ctx);
+      const values = await catRepo.listAllChoiceValues<ChoiceValue>(ctx);
+
+      const actors: Array<{ id: string; role: string; mfa: boolean }> = [
+        { id: 'P-000002', role: 'fee_earner', mfa: false },
+        { id: 'P-000001', role: 'partner', mfa: false },
+        { id: 'P-000010', role: 'legal_secretary', mfa: false },
+        { id: 'P-000042', role: 'enquiries_coordinator', mfa: false },
+        { id: 'P-000009', role: 'finance', mfa: false },
+        { id: 'P-000003', role: 'risk_compliance', mfa: true },
+        { id: 'P-000038', role: 'managing_partner', mfa: false },
+        { id: 'P-000004', role: 'admin', mfa: true },
+      ];
+
+      for (const a of actors) {
+        await runAsTestActor(
+          a.id,
+          async () => {
+            const actorCtx = testTenantCtx(a.id);
+            const viewer = people.find((p) => p.id === a.id)!;
+            const rbacOpts = {
+              allPeople: people,
+              teams,
+              config: { rbac: rbacConfig },
+              tenantId: actorCtx.tenantId,
+              tokenRoles: [a.role as never],
+              context: actorCtx,
+              tokenRolesActorId: a.id,
+            };
+            const hasRestricted = hasPersonPermission(viewer, 'matter:restricted:access', rbacOpts);
+            const config = await getKeyDatesConfig({ ctx: actorCtx, userId: a.id });
+            const canConfigure = hasKeyDatePermission(viewer, 'keydate:configure', {
+              config,
+              allPeople: people,
+              teams,
+              rbac: rbacOpts,
+            });
+
+            // Legacy reference
+            const legacyKds = await kdRepo.listKeyDatesForExceptionsReport(actorCtx, a.id, {
+              includeMissingMatterOrphans: canConfigure,
+              hasRestrictedMatterAccess: hasRestricted,
+            });
+            const legacyMatters = await matterRepo.listVisibleMatters<Matter>(actorCtx, {
+              viewerId: a.id,
+              hasRestrictedMatterAccess: hasRestricted,
+            });
+            const barrierCtx =
+              legacyMatters.length > 0
+                ? await hydrateViewerBarrierContextForRecords(actorCtx, a.id, { matters: legacyMatters })
+                : createEmptyViewerBarrierContext(a.id, actorCtx.tenantId);
+            const matterIds = Array.from(
+              new Set([...legacyKds.map((k) => k.matterId), ...legacyMatters.map((m) => m.id)].filter((x): x is string => Boolean(x))),
+            );
+            const kdIds = legacyKds.map((k) => k.id);
+            const [na, rem, sync] = await Promise.all([
+              kdRepo.listNotApplicableForMatterIds(actorCtx, matterIds, { viewerId: a.id, hasRestrictedMatterAccess: hasRestricted }),
+              kdRepo.listReminderStatesForKeyDateIds(actorCtx, kdIds, { viewerId: a.id, hasRestrictedMatterAccess: hasRestricted }),
+              kdRepo.listCalendarSyncsForKeyDateIds(actorCtx, kdIds, { viewerId: a.id, hasRestrictedMatterAccess: hasRestricted }),
+            ]);
+            const expected = computeKeyDateExceptions({
+              viewer,
+              todayIso,
+              nowIso,
+              config,
+              keyDates: legacyKds,
+              notApplicable: na,
+              reminderStates: rem,
+              calendarSyncs: sync,
+              matters: legacyMatters,
+              teams,
+              people,
+              values,
+              rbacOptions: rbacOpts,
+              barrierContext: barrierCtx,
+            });
+
+            const actual = await getKeyDateExceptionsReportRecord({}, a.id, todayIso);
+            const sig = (e: KeyDateException) => `${e.kind}|${e.teamId}|${e.matterId ?? ''}|${e.keyDateId ?? ''}`;
+            expect(actual.map(sig), `exceptions role=${a.role}`).toEqual(expected.map(sig));
+            // Hidden existing barred matter must NEVER be reported as orphan
+            expect(
+              actual.some((e) => e.kind === 'orphan_key_date_missing_matter' && e.keyDateId === 'KD-S204A-EX-BARRED'),
+            ).toBe(false);
+          },
+          { roles: [a.role], mfaVerified: a.mfa },
+        );
+      }
+    }, 60_000);
+
+    it('finds missing required date past matter #250, caps screen at 250/250/500 with exact total, exports all with R1043 kind filter, and enforces two-tenant isolation', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const matterRepo = new TenantMatterRepository();
+      const kdRepo = new TenantKeyDateRepository();
+      const hrRepo = new TenantHrAndRbacRepository();
+      const teams = await hrRepo.listAllTeams<Team>(ctx);
+      const teamA = teams[0]!.id;
+      const baseMatter = (await matterRepo.listVisibleMatters<Matter>(ctx, { viewerId: 'P-000001', hasRestrictedMatterAccess: true, limit: 1 }))[0]!;
+      const todayIso = '2026-12-30';
+
+      // Seed 260 active dispute_resolution matters: first 255 HAVE their limitation date; last 5 (#256–#260) are MISSING it!
+      // Plus 255 closed matters each with 1 open key date, plus 510 past-due confirmed key dates.
+      await kdRepo.withTenantTransaction(ctx, async (tx) => {
+        await tx.query(
+          `INSERT INTO public.matters (
+             tenant_id, id, row_version, matter_number, title, client_type, client_id,
+             practice_area_id, work_type_subcategory_id, status_id, current_stage_id,
+             responsible_partner_id, responsible_fee_earner_id, team_id,
+             risk_rating_id, conflict_check_status, is_staff_matter, has_ethical_wall,
+             engagement_letter_status, created_at, updated_at,
+             additional_client_ids_json, restricted_access_user_ids_json,
+             fields_json, custom_fields_json, opening_record_json, milestones_json
+           )
+           SELECT
+             $1, 'MAT-S204A-DR-' || lpad(g::text, 3, '0'), 1, 'DR204A-' || lpad(g::text, 3, '0'),
+             'DR Matter ' || g, 'organisation', $2,
+             'work_type.dispute_resolution', 'work_type.dispute_resolution',
+             'matter_status.active', 'stage.open', 'P-000001', 'P-000002', $3,
+             'risk_rating.low', 'Cleared', FALSE, FALSE, 'Signed & returned',
+             NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb,
+             '{"matterTypeId":"work_type.dispute_resolution"}'::jsonb, '{}'::jsonb
+           FROM generate_series(1, 260) g
+           UNION ALL
+           SELECT
+             $1, 'MAT-S204A-CL-' || lpad(g::text, 3, '0'), 1, 'CL204A-' || lpad(g::text, 3, '0'),
+             'Closed Matter ' || g, 'organisation', $2,
+             'work_type.employment_and_hr', 'work_type.employment_and_hr',
+             'matter_status.closed', 'stage.closed', 'P-000001', 'P-000002', $3,
+             'risk_rating.low', 'Cleared', FALSE, FALSE, 'Signed & returned',
+             NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb,
+             '{"matterTypeId":"work_type.employment_and_hr"}'::jsonb, '{"closedAt":"2026-09-01"}'::jsonb
+           FROM generate_series(1, 255) g`,
+          [ctx.tenantId, baseMatter.clientId, teamA],
+        );
+        await tx.query(
+          `INSERT INTO public.key_dates (
+             tenant_id, id, matter_id, enquiry_id, key_date_type_id, category, title,
+             due_date, is_critical, status, source, team_id,
+             responsible_person_ids, verification_json,
+             created_by_id, created_at, updated_by_id, updated_at, version
+           )
+           SELECT
+             $1, 'KD-S204A-DR-' || lpad(g::text, 3, '0'), 'MAT-S204A-DR-' || lpad(g::text, 3, '0'),
+             NULL, 'limitation', 'limitation', 'DR Lim ' || g,
+             DATE '2028-06-01', TRUE, 'confirmed', 'manual', $2,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           FROM generate_series(1, 255) g
+           UNION ALL
+           SELECT
+             $1, 'KD-S204A-CL-' || lpad(g::text, 3, '0'), 'MAT-S204A-CL-' || lpad(g::text, 3, '0'),
+             NULL, 'limitation', 'limitation', 'Closed Open ' || g,
+             DATE '2027-06-01', FALSE, 'confirmed', 'manual', $2,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           FROM generate_series(1, 255) g
+           UNION ALL
+           SELECT
+             $1, 'KD-S204A-PD-' || lpad(g::text, 3, '0'), 'MAT-S204A-DR-001',
+             NULL, 'court_deadline', 'court_deadline', 'Past Due ' || g,
+             DATE '2026-11-01', FALSE, 'confirmed', 'manual', $2,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           FROM generate_series(1, 510) g`,
+          [ctx.tenantId, teamA],
+        );
+      });
+
+      // Screen mode: matter #256–#260 missing required date MUST appear, closed_matter_open_dates capped at 250, other capped at 500
+      const screen = await runAsTestActor(
+        'P-000003',
+        () => getKeyDateExceptionsPageRecord({}, 'P-000003', todayIso),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(screen.exceptions.some((e) => e.matterId === 'MAT-S204A-DR-256' && e.kind === 'matter_missing_required_date')).toBe(true);
+      expect(screen.exceptions.some((e) => e.matterId === 'MAT-S204A-DR-001' && e.kind === 'matter_missing_required_date')).toBe(false);
+      expect(screen.closedOpenDatesTotal).toBeGreaterThanOrEqual(255);
+      expect(screen.exceptions.filter((e) => e.kind === 'closed_matter_open_dates')).toHaveLength(250);
+      expect(screen.otherTotal).toBeGreaterThanOrEqual(510);
+      expect(screen.exceptions.filter((e) => e.kind !== 'matter_missing_required_date' && e.kind !== 'closed_matter_open_dates')).toHaveLength(500);
+      expect(screen.truncated).toBe(true);
+      expect(screen.totalCount).toBe(screen.missingRequiredTotal + screen.closedOpenDatesTotal + screen.otherTotal);
+
+      // Export mode: NO truncation, returns EVERY exception and audits full count
+      const exportedAll = await runAsTestActor(
+        'P-000003',
+        () => exportKeyDateExceptionsReportRecord({ format: 'json' }, 'P-000003', todayIso),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(exportedAll.ok).toBe(true);
+      expect(exportedAll.count).toBe(screen.totalCount);
+
+      // R1043: Export with kinds filter returns ONLY matching exception kind
+      const exportedMissingOnly = await runAsTestActor(
+        'P-000003',
+        () =>
+          exportKeyDateExceptionsReportRecord(
+            { kinds: ['matter_missing_required_date'], format: 'json' },
+            'P-000003',
+            todayIso,
+          ),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(exportedMissingOnly.ok).toBe(true);
+      expect(exportedMissingOnly.count).toBe(screen.missingRequiredTotal);
+      const parsedMissing = JSON.parse(exportedMissingOnly.content!) as KeyDateException[];
+      expect(parsedMissing.every((e) => e.kind === 'matter_missing_required_date')).toBe(true);
+
+      // R1043 UI contract check: handleExportExceptions forwards kinds
+      const wsSrc = fs.readFileSync(
+        path.join(process.cwd(), 'src/components/KeyDatesDiaryWorkspace.tsx'),
+        'utf8',
+      );
+      expect(wsSrc).toContain('kinds: excKinds.length > 0 ? excKinds : undefined');
+
+      // Rule 9: Tenant B cannot see Tenant A exception candidates
+      const ctxB = makeTenantBCtx();
+      const bMatters = await matterRepo.listVisibleMattersForKeyDateExceptionsBatch(ctxB, {
+        viewerId: 'P-000001',
+        mode: 'closed_with_open_key_dates',
+        statusIds: ['matter_status.closed'],
+        limit: 500,
+      });
+      expect(bMatters).toEqual([]);
+      const bKds = await kdRepo.listExceptionCandidateKeyDatesBatch(ctxB, {
+        viewerId: 'P-000001',
+        kinds: ['past_due_unresolved'],
+        todayIso,
+        limit: 500,
+      });
+      expect(bKds.keyDates).toEqual([]);
+    }, 60_000);
+
+    it('keeps keyset export free of gaps/duplicates across concurrent batch inserts/updates and evaluates matters with >500 key dates completely', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const matterRepo = new TenantMatterRepository();
+      const kdRepo = new TenantKeyDateRepository();
+      const hrRepo = new TenantHrAndRbacRepository();
+      const teams = await hrRepo.listAllTeams<Team>(ctx);
+      const teamA = teams[0]!.id;
+      const baseMatter = (await matterRepo.listVisibleMatters<Matter>(ctx, { viewerId: 'P-000001', hasRestrictedMatterAccess: true, limit: 1 }))[0]!;
+      const todayIso = '2026-12-30';
+
+      // Seed 520 past-due key dates on one matter (spans 2 batches at limit 500)
+      await kdRepo.withTenantTransaction(ctx, async (tx) => {
+        await tx.query(
+          `INSERT INTO public.key_dates (
+             tenant_id, id, matter_id, enquiry_id, key_date_type_id, category, title,
+             due_date, is_critical, status, source, team_id,
+             responsible_person_ids, verification_json,
+             created_by_id, created_at, updated_by_id, updated_at, version
+           )
+           SELECT
+             $1, 'KD-S204A-KS-' || lpad(g::text, 3, '0'), $2, NULL,
+             'court_deadline', 'court_deadline', 'Keyset ' || g,
+             DATE '2026-11-01', FALSE, 'confirmed', 'manual', $3,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           FROM generate_series(1, 520) g`,
+          [ctx.tenantId, baseMatter.id, teamA],
+        );
+      });
+
+      const batch1 = await kdRepo.listExceptionCandidateKeyDatesBatch(ctx, {
+        viewerId: 'P-000003',
+        hasRestrictedMatterAccess: true,
+        kinds: ['past_due_unresolved'],
+        todayIso,
+        limit: 500,
+      });
+      expect(batch1.keyDates).toHaveLength(500);
+      const cursor = batch1.keyDates[batch1.keyDates.length - 1]!.id;
+
+      // Insert a new row sorting BEFORE cursor AND update an earlier row between batches
+      await kdRepo.withTenantTransaction(ctx, async (tx) => {
+        await tx.query(
+          `INSERT INTO public.key_dates (
+             tenant_id, id, matter_id, enquiry_id, key_date_type_id, category, title,
+             due_date, is_critical, status, source, team_id,
+             responsible_person_ids, verification_json,
+             created_by_id, created_at, updated_by_id, updated_at, version
+           ) VALUES (
+             $1, 'KD-S204A-KS-000-NEW', $2, NULL,
+             'court_deadline', 'court_deadline', 'Inserted Early',
+             DATE '2026-10-01', FALSE, 'confirmed', 'manual', $3,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           )`,
+          [ctx.tenantId, baseMatter.id, teamA],
+        );
+        await tx.query(
+          `UPDATE public.key_dates SET due_date = DATE '2026-10-15' WHERE tenant_id = $1 AND id = 'KD-S204A-KS-005'`,
+          [ctx.tenantId],
+        );
+      });
+
+      const batch2 = await kdRepo.listExceptionCandidateKeyDatesBatch(ctx, {
+        viewerId: 'P-000003',
+        hasRestrictedMatterAccess: true,
+        kinds: ['past_due_unresolved'],
+        todayIso,
+        afterId: cursor,
+        limit: 500,
+      });
+      const combined = [...batch1.keyDates.map((k) => k.id), ...batch2.keyDates.map((k) => k.id)];
+      // Zero duplicates and ALL 520 original KS rows present with zero gaps!
+      expect(new Set(combined).size).toBe(combined.length);
+      expect(combined.filter((id) => /^KD-S204A-KS-\d{3}$/.test(id))).toHaveLength(520);
     }, 60_000);
   });
 });
