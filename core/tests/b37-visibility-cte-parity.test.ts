@@ -2035,6 +2035,43 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
           inlineIds,
         );
 
+        const ctePage = await regRepo.listVisibleRegisterRecordsPageWithCount(
+          ctxForViewer,
+          vc.viewerId,
+          {
+            hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+            canViewCdd,
+            page: 1,
+            pageSize: 100,
+          },
+        );
+        expect(ctePage.totalCount).toBe(inlineIds.length);
+        expect(sortedStrings(ctePage.records.map((r) => r.id))).toEqual(inlineIds);
+
+        const cteCounts = await regRepo.countVisibleRegisterRecordsByType(
+          ctxForViewer,
+          vc.viewerId,
+          {
+            hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+            canViewCdd,
+          },
+        );
+        expect(cteCounts.totalCount).toBe(inlineIds.length);
+
+        const cteBatchTrans = await regRepo.listTransitionsForRecordIds(
+          ctxForViewer,
+          allRegIds,
+          {
+            viewerId: vc.viewerId,
+            hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+            canViewCdd,
+          },
+        );
+        for (const regId of allRegIds) {
+          const expectedVisible = inlineIds.includes(regId);
+          expect((cteBatchTrans[regId] ?? []).length > 0).toBe(expectedVisible);
+        }
+
         for (const regId of allRegIds) {
           const expectedVisible = inlineIds.includes(regId);
           const got = await regRepo.getRegisterRecordById(ctxForViewer, regId, {

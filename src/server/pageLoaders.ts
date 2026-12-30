@@ -4658,21 +4658,43 @@ export async function loadKeyDatesPageData(
 // Route 23: Registers (`/registers`)
 // ============================================================================
 
+export interface LoadRegistersPageOptions extends LoaderOptions {
+  registerTypeKey?: string;
+  status?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+  selectedRecordId?: string;
+}
+
 export async function loadRegistersPageData(
   actorId: string,
-  options?: LoaderOptions,
+  options?: LoadRegistersPageOptions,
 ) {
   return withPageShell(actorId, options, async (shell) => {
-  const data = await listRegistersWorkspaceDataRecord({}, shell.currentUserId);
+  const data = await listRegistersWorkspaceDataRecord(
+    {
+      registerTypeKey: options?.registerTypeKey,
+      status: options?.status,
+      search: options?.search,
+      page: options?.page,
+      pageSize: options?.pageSize,
+      selectedRecordId: options?.selectedRecordId,
+    },
+    shell.currentUserId,
+  );
   const clientLabelsById: Record<string, string> = {};
   if (!isActionDenied(data) && data.ok) {
     const partyRepo = getPartyRepository();
+    const labelRecords = data.selectedRecord
+      ? [...data.records, data.selectedRecord]
+      : data.records;
     const personIds = Array.from(
-      new Set(data.records.map((r) => r.personId).filter((x): x is string => Boolean(x))),
+      new Set(labelRecords.map((r) => r.personId).filter((x): x is string => Boolean(x))),
     );
     const orgIds = Array.from(
       new Set(
-        data.records.map((r) => r.organisationId).filter((x): x is string => Boolean(x)),
+        labelRecords.map((r) => r.organisationId).filter((x): x is string => Boolean(x)),
       ),
     );
     const [clientPeople, clientOrgs] = await Promise.all([

@@ -9,12 +9,32 @@ export const dynamic = 'force-dynamic';
 export default async function RegistersPage({
   searchParams,
 }: {
-  searchParams: Promise<{ record?: string; type?: string }>;
+  searchParams: Promise<{
+    record?: string;
+    type?: string;
+    status?: string;
+    q?: string;
+    page?: string;
+  }>;
 }) {
   const resolvedSearch = await searchParams;
-  const { record, type } = resolvedSearch;
+  const { record, type, status, q, page } = resolvedSearch;
+  const parsedPage = page ? Number.parseInt(page, 10) : undefined;
+  const safePage =
+    parsedPage !== undefined && Number.isFinite(parsedPage) && parsedPage > 0
+      ? parsedPage
+      : undefined;
   return withOptionalPageActor(async (actor) => {
-    const { shell, data, clientLabelsById } = await loadRegistersPageData(actor.personId);
+    const { shell, data, clientLabelsById } = await loadRegistersPageData(
+      actor.personId,
+      {
+        registerTypeKey: type && type !== 'all' ? type : undefined,
+        status: status && status !== 'all' ? status : undefined,
+        search: q?.trim() || undefined,
+        page: safePage,
+        selectedRecordId: record?.trim() || undefined,
+      },
+    );
 
     if (isActionDenied(data) || !data.ok) {
       return (
@@ -41,12 +61,23 @@ export default async function RegistersPage({
         registerTypes={data.registerTypes}
         registersConfig={data.registersConfig}
         initialRecords={data.records}
+        initialSelectedRecord={data.selectedRecord}
         initialTransitionsByRecordId={data.transitionsByRecordId}
         matters={data.matters}
         people={data.people}
         clientLabelsById={clientLabelsById}
         initialRecordId={record}
         initialTypeKey={type}
+        initialStatusFilter={status}
+        initialSearchQuery={q}
+        pagination={{
+          page: data.page,
+          pageSize: data.pageSize,
+          totalCount: data.totalCount,
+          totalPages: data.totalPages,
+        }}
+        countsByType={data.countsByType}
+        allTypesTotalCount={data.allTypesTotalCount}
       />
     );
   }, buildRouteReturnTo('/registers', resolvedSearch));

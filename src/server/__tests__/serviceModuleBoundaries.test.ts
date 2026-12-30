@@ -32,6 +32,7 @@ export const EXTRACTED_SERVICE_MODULES = [
   'financeServices.ts',
   'documentStoreServices.ts',
   'documentGenerationServices.ts',
+  'registerWorkspaceServices.ts',
 ] as const;
 
 /**
