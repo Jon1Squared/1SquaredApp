@@ -4670,38 +4670,40 @@ export async function loadKeyDatesPageData(
     queryTeamIds = undefined;
     effectiveTeamIds = [];
   } else if (requestedTeamIds && requestedTeamIds.length > 0) {
-    queryTeamIds = requestedTeamIds;
-    if (canViewAnyTeam) {
-      const validIds = new Set(shell.teams.map((t) => t.id));
-      effectiveTeamIds = requestedTeamIds.filter((id) => validIds.has(id));
+    const permittedTeamIds = canViewAnyTeam
+      ? new Set(shell.teams.map((t) => t.id))
+      : new Set(userDefaultTeamIds);
+    const permittedRequested = Array.from(
+      new Set(requestedTeamIds.filter((id) => permittedTeamIds.has(id))),
+    );
+    if (permittedRequested.length > 0) {
+      queryTeamIds = permittedRequested;
+      effectiveTeamIds = permittedRequested;
     } else {
-      const ownSet = new Set(userDefaultTeamIds);
-      effectiveTeamIds = requestedTeamIds.filter((id) => ownSet.has(id));
+      // R1053: When none of the requested teams are permitted (for example, a saved link from
+      // before a team change), fall back to default teams for both query and highlighted buttons.
+      queryTeamIds = defaultTeamIds;
+      effectiveTeamIds = defaultTeamIds;
     }
   } else {
     queryTeamIds = defaultTeamIds;
     effectiveTeamIds = defaultTeamIds;
   }
 
-  // R1046: Distinguish explicit cleared status filter (`allStatuses: true` -> all non-superseded
-  // statuses, highlight none) from unset default.
+  // R1046 / R1052: Compute effectiveStatuses from the URL only (allStatuses, requested, or
+  // default) regardless of awaitingVerificationOnly so toggling the verification queue preserves
+  // the status filter. Keep queryStatuses undefined while awaitingVerificationOnly is on.
   const defaultStatuses = ['provisional', 'awaiting_verification', 'confirmed'];
   const requestedStatuses = options?.statuses?.filter((s) => s.trim().length > 0);
-  let queryStatuses: string[] | undefined;
-  let effectiveStatuses: string[];
-  if (options?.awaitingVerificationOnly) {
-    queryStatuses = undefined;
-    effectiveStatuses = [];
-  } else if (options?.allStatuses) {
-    queryStatuses = undefined;
-    effectiveStatuses = [];
-  } else if (requestedStatuses && requestedStatuses.length > 0) {
-    queryStatuses = requestedStatuses;
-    effectiveStatuses = requestedStatuses;
-  } else {
-    queryStatuses = defaultStatuses;
-    effectiveStatuses = defaultStatuses;
-  }
+  const effectiveStatuses: string[] = options?.allStatuses
+    ? []
+    : requestedStatuses && requestedStatuses.length > 0
+      ? requestedStatuses
+      : defaultStatuses;
+  const queryStatuses: string[] | undefined =
+    options?.awaitingVerificationOnly || options?.allStatuses
+      ? undefined
+      : effectiveStatuses;
 
   let queryFrom = validListFrom;
   let queryTo = validListTo;

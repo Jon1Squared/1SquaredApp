@@ -1615,5 +1615,186 @@ describe('S2-04a: Bounded registers, documents and key dates', () => {
       });
       expect(fromABatch.some((k) => k.id === 'KD-TB-R1050-ISO')).toBe(false);
     }, 30_000);
+
+    it('R1052: preserves effectiveStatuses when awaitingVerificationOnly is enabled (default, selected, and allStatuses)', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const matterRepo = new TenantMatterRepository();
+      const kdRepo = new TenantKeyDateRepository();
+      const hrRepo = new TenantHrAndRbacRepository();
+      const teams = await hrRepo.listAllTeams<Team>(ctx);
+      const feTeam = teams.find((t) => t.memberIds.includes('P-000002') || t.leadIds.includes('P-000002'))!;
+      const matter = (await matterRepo.listVisibleMatters<Matter>(ctx, { viewerId: 'P-000001', hasRestrictedMatterAccess: true, limit: 1 }))[0]!;
+
+      const mk = (id: string, status: KeyDate['status']): KeyDate => ({
+        id,
+        matterId: matter.id,
+        keyDateTypeId: 'limitation',
+        category: 'limitation',
+        title: `R1052 ${id}`,
+        dueDate: '2027-03-02',
+        status,
+        source: 'manual',
+        isCritical: false,
+        teamId: feTeam.id,
+        responsiblePersonIds: ['P-000002'],
+        verification: { required: false },
+        version: 1,
+        createdById: 'P-000001',
+        createdAt: '2026-12-01T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-12-01T09:00:00.000Z',
+      });
+      await kdRepo.putKeyDate(ctx, mk('KD-R1052-CONF', 'confirmed'), { expectedVersion: null });
+      await kdRepo.putKeyDate(ctx, mk('KD-R1052-MET', 'met'), { expectedVersion: null });
+      await kdRepo.putKeyDate(ctx, mk('KD-R1052-AWAIT', 'awaiting_verification'), { expectedVersion: null });
+
+      // 1. Default statuses + awaitingVerificationOnly
+      const withDefault = await runAsTestActor(
+        'P-000003',
+        () =>
+          loadKeyDatesPageData('P-000003', {
+            allTeams: true,
+            from: '2027-03-02',
+            to: '2027-03-02',
+            todayIso: '2026-12-30',
+            awaitingVerificationOnly: true,
+          }),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(withDefault.effectiveStatuses).toEqual(['provisional', 'awaiting_verification', 'confirmed']);
+      expect(withDefault.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-AWAIT')).toBe(true);
+      expect(withDefault.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-CONF')).toBe(false);
+      expect(withDefault.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-MET')).toBe(false);
+      expect(withDefault.initialDiaryEntries.every((e) => e.status === 'awaiting_verification')).toBe(true);
+
+      // 2. Selected statuses: ['met'] + awaitingVerificationOnly
+      const withSelected = await runAsTestActor(
+        'P-000003',
+        () =>
+          loadKeyDatesPageData('P-000003', {
+            allTeams: true,
+            statuses: ['met'],
+            from: '2027-03-02',
+            to: '2027-03-02',
+            todayIso: '2026-12-30',
+            awaitingVerificationOnly: true,
+          }),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(withSelected.effectiveStatuses).toEqual(['met']);
+      expect(withSelected.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-AWAIT')).toBe(true);
+      expect(withSelected.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-CONF')).toBe(false);
+      expect(withSelected.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-MET')).toBe(false);
+      expect(withSelected.initialDiaryEntries.every((e) => e.status === 'awaiting_verification')).toBe(true);
+
+      // 3. allStatuses: true + awaitingVerificationOnly
+      const withAll = await runAsTestActor(
+        'P-000003',
+        () =>
+          loadKeyDatesPageData('P-000003', {
+            allTeams: true,
+            allStatuses: true,
+            from: '2027-03-02',
+            to: '2027-03-02',
+            todayIso: '2026-12-30',
+            awaitingVerificationOnly: true,
+          }),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(withAll.effectiveStatuses).toEqual([]);
+      expect(withAll.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-AWAIT')).toBe(true);
+      expect(withAll.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-CONF')).toBe(false);
+      expect(withAll.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1052-MET')).toBe(false);
+      expect(withAll.initialDiaryEntries.every((e) => e.status === 'awaiting_verification')).toBe(true);
+    }, 30_000);
+
+    it('R1053: falls back to default teams when requested teams are unpermitted, and narrows mixed requests to permitted teams only', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const matterRepo = new TenantMatterRepository();
+      const kdRepo = new TenantKeyDateRepository();
+      const hrRepo = new TenantHrAndRbacRepository();
+      const teams = await hrRepo.listAllTeams<Team>(ctx);
+      const expectedOwnTeamIds = teams
+        .filter((t) => t.memberIds.includes('P-000002') || t.leadIds.includes('P-000002'))
+        .map((t) => t.id);
+      const feTeam = teams.find((t) => expectedOwnTeamIds.includes(t.id))!;
+      const otherTeam = teams.find(
+        (t) =>
+          t.active &&
+          !t.memberIds.includes('P-000002') &&
+          !t.leadIds.includes('P-000002'),
+      )!;
+      expect(feTeam).toBeDefined();
+      expect(otherTeam).toBeDefined();
+      const matter = (await matterRepo.listVisibleMatters<Matter>(ctx, { viewerId: 'P-000001', hasRestrictedMatterAccess: true, limit: 1 }))[0]!;
+
+      const mk = (id: string, teamId: string): KeyDate => ({
+        id,
+        matterId: matter.id,
+        keyDateTypeId: 'limitation',
+        category: 'limitation',
+        title: `R1053 ${id}`,
+        dueDate: '2027-03-03',
+        status: 'confirmed',
+        source: 'manual',
+        isCritical: false,
+        teamId,
+        responsiblePersonIds: ['P-000002'],
+        verification: { required: false },
+        version: 1,
+        createdById: 'P-000001',
+        createdAt: '2026-12-01T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-12-01T09:00:00.000Z',
+      });
+      await kdRepo.putKeyDate(ctx, mk('KD-R1053-OWN', feTeam.id), { expectedVersion: null });
+      await kdRepo.putKeyDate(ctx, mk('KD-R1053-OTHER', otherTeam.id), { expectedVersion: null });
+
+      // 1. Unpermitted-only request falls back to default teams for both query and highlighted buttons
+      const unpermittedOnly = await runAsTestActor(
+        'P-000002',
+        () =>
+          loadKeyDatesPageData('P-000002', {
+            teamIds: [otherTeam.id],
+            from: '2027-03-03',
+            to: '2027-03-03',
+            todayIso: '2026-12-30',
+          }),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      expect(unpermittedOnly.effectiveTeamIds).toEqual(expectedOwnTeamIds);
+      expect(unpermittedOnly.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1053-OWN')).toBe(true);
+      expect(unpermittedOnly.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1053-OTHER')).toBe(false);
+
+      // 2. Mixed request queries and highlights only permitted teams
+      const mixed = await runAsTestActor(
+        'P-000002',
+        () =>
+          loadKeyDatesPageData('P-000002', {
+            teamIds: [feTeam.id, otherTeam.id],
+            from: '2027-03-03',
+            to: '2027-03-03',
+            todayIso: '2026-12-30',
+          }),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      expect(mixed.effectiveTeamIds).toEqual([feTeam.id]);
+      expect(mixed.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1053-OWN')).toBe(true);
+      expect(mixed.initialDiaryEntries.some((e) => e.keyDateId === 'KD-R1053-OTHER')).toBe(false);
+
+      // 3. Direct query service still returns nothing for an unpermitted team
+      const directService = await runAsTestActor(
+        'P-000002',
+        () =>
+          queryKeyDatesTeamDiaryPageRecord(
+            { teamIds: [otherTeam.id], from: '2027-03-03', to: '2027-03-03' },
+            'P-000002',
+            '2026-12-30',
+          ),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      expect(directService.entries).toEqual([]);
+      expect(directService.totalCount).toBe(0);
+    }, 30_000);
   });
 });

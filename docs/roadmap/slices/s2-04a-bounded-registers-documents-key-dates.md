@@ -150,6 +150,8 @@ Measured on local Windows PostgreSQL 16 (`pg_tenant_not_a_law_firm_test`) inside
 - **`R1048`:** `runKeyDateExceptionsCandidateScan` and `exportKeyDateExceptionsReportRecord` share one real `new Date().toISOString()` timestamp across the entire scan and audit entry.
 - **`R1049`:** `TenantMatterRepository.listExistingMatterIds` distinguishes missing-matter register records (kept visible with no matter details, matching SQL counts & `R949`) from existing hidden matters (excluded from both list and deep link).
 - **`R1050` & `R1051`:** Strengthened forged-claim, two-tenant, 8-role diary parity (staff matter, orphan, `totalCount` check), and real-role register type-permission tests; Registers type tab counts ignore status and search; restored `listVisibleMatters` JSDoc; fixed indentation; removed unused imports; added Playwright specs in `e2e/s2-04a-bounded-workspaces.spec.ts`.
+- **`R1052`:** `loadKeyDatesPageData` computes `effectiveStatuses` from the URL only (default, chosen, or `allStatuses`) regardless of `awaitingVerificationOnly`, keeping `queryStatuses` undefined while the queue is on.
+- **`R1053`:** `loadKeyDatesPageData` falls back to default teams for both query and highlighted buttons when no requested team is permitted, and narrows mixed requests to permitted teams only (without changing `resolvePermittedDiaryTeamIds` or query services).
 
 ### 9. Tests
 

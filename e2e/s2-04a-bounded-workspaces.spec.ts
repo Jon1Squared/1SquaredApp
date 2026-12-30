@@ -116,7 +116,7 @@ test.describe('S2-04a: Bounded Registers and Key dates UI flows', () => {
     }
   });
 
-  test('Key dates (R1046): keeps List filter when switching to Month view and clears teams to teams=all with matching highlights', async ({
+  test('Key dates (R1046 & R1052): preserves status filter across verification queue toggle, keeps List filter in Month view, and clears teams to teams=all', async ({
     browser,
   }) => {
     const actor = findActor('risk_compliance');
@@ -130,6 +130,45 @@ test.describe('S2-04a: Bounded Registers and Key dates UI flows', () => {
     try {
       await page.goto('/key-dates');
       await expect(page.getByRole('button', { name: 'Month calendar' })).toBeVisible();
+
+      // R1052: From default filters, tick Awaiting verification queue, wait for URL, untick it,
+      // and confirm default status buttons stay highlighted with no statuses=all in the URL.
+      const statusSection = page
+        .locator('.field-group')
+        .filter({ has: page.locator('> span.field-label', { hasText: /^Statuses$/ }) });
+      await expect(statusSection.getByRole('button', { name: 'Provisional' })).toHaveClass(/btn--primary/);
+      await expect(statusSection.getByRole('button', { name: 'Awaiting verification' })).toHaveClass(/btn--primary/);
+      await expect(statusSection.getByRole('button', { name: 'Confirmed' })).toHaveClass(/btn--primary/);
+      await expect(statusSection.getByRole('button', { name: 'Met' })).not.toHaveClass(/btn--primary/);
+
+      const awaitingCheckbox = page.getByLabel(/Awaiting verification queue/i);
+      await Promise.all([
+        page.waitForResponse(
+          (r) =>
+            r.url().includes('/key-dates') &&
+            r.url().includes('awaitingVerificationOnly=true') &&
+            r.status() === 200,
+        ),
+        awaitingCheckbox.check(),
+      ]);
+      await expect(page).toHaveURL(/awaitingVerificationOnly=true/);
+      await page.waitForTimeout(300);
+
+      await Promise.all([
+        page.waitForResponse(
+          (r) =>
+            r.url().includes('/key-dates') &&
+            !r.url().includes('awaitingVerificationOnly=true') &&
+            r.status() === 200,
+        ),
+        awaitingCheckbox.uncheck(),
+      ]);
+      await expect(page).not.toHaveURL(/awaitingVerificationOnly=true/);
+      await expect(page).not.toHaveURL(/statuses=all/);
+      await expect(statusSection.getByRole('button', { name: 'Provisional' })).toHaveClass(/btn--primary/);
+      await expect(statusSection.getByRole('button', { name: 'Awaiting verification' })).toHaveClass(/btn--primary/);
+      await expect(statusSection.getByRole('button', { name: 'Confirmed' })).toHaveClass(/btn--primary/);
+      await expect(statusSection.getByRole('button', { name: 'Met' })).not.toHaveClass(/btn--primary/);
 
       // Enable Critical only filter in List view
       const criticalCheckbox = page.getByLabel('Critical only');
