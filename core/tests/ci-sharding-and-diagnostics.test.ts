@@ -39,6 +39,7 @@ describe('S2-03: fail-closed CI gate, shard coverage, and B37 diagnostics checks
           checks: 'success',
           'test-db': 'success',
           'build-and-containers': 'success',
+          e2e: 'success',
         }),
       ).toEqual({ ok: true, errors: [] });
     });
@@ -49,12 +50,29 @@ describe('S2-03: fail-closed CI gate, shard coverage, and B37 diagnostics checks
           checks: 'success',
           'test-db': bad,
           'build-and-containers': 'success',
+          e2e: 'success',
         });
         expect(res.ok).toBe(false);
         expect(res.errors[0]).toContain('test-db');
+
+        const e2eRes = checkUpstreamJobResults({
+          checks: 'success',
+          'test-db': 'success',
+          'build-and-containers': 'success',
+          e2e: bad,
+        });
+        expect(e2eRes.ok).toBe(false);
+        expect(e2eRes.errors[0]).toContain('e2e');
       }
       expect(
-        checkUpstreamJobResults({ checks: 'success', 'test-db': 'success' }).ok,
+        checkUpstreamJobResults({
+          checks: 'success',
+          'test-db': 'success',
+          'build-and-containers': 'success',
+        }).ok,
+      ).toBe(false);
+      expect(
+        checkUpstreamJobResults({ checks: 'success', 'test-db': 'success', e2e: 'success' }).ok,
       ).toBe(false);
     });
   });

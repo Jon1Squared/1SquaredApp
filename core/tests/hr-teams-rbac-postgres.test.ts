@@ -1868,7 +1868,7 @@ describe('S0-17b: PostgreSQL HR, Teams & RBAC Repository, R408/R410/R413/R417/R4
         expect(regSnap.ok).toBe(true);
         if (regSnap.ok) {
           for (const p of regSnap.people) {
-            expect(p.employment?.payroll).toBeUndefined();
+            expect('employment' in p).toBe(false);
           }
         }
         const payrollAuditsAfterBulk = (

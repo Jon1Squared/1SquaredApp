@@ -25,8 +25,10 @@ import type {
   TenantContext,
 } from '../api/index';
 import {
+  buildCteKeyDateHiddenSql,
   buildEnquiryVisibleSqlPredicate,
   buildMatterHiddenFromViewerSql,
+  buildVisibilityCtePrefix,
   type SqlBooleanExpr,
 } from './visibilitySql';
 import {
@@ -37,10 +39,78 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 
+export interface ListExceptionCandidateKeyDatesBatchOptions {
+  readonly viewerId?: string;
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly teamIds?: readonly string[];
+  readonly kinds: readonly string[];
+  readonly includeMissingMatterOrphans?: boolean;
+  readonly todayIso: string;
+  readonly openKeyDateStatuses?: readonly string[];
+  readonly afterId?: string | null;
+  readonly limit?: number;
+}
+
+export interface ExceptionCandidateKeyDatesBatchResult {
+  readonly keyDates: KeyDate[];
+  readonly missingMatterOrphanIds: string[];
+}
+
 export interface KeyDateBarrierTargetRef {
   readonly id: string;
   readonly matterId?: string;
   readonly enquiryId?: string;
+}
+
+export type KeyDatesDiaryMode = 'list' | 'calendar';
+
+export interface QueryVisibleKeyDatesDiaryOptions {
+  readonly viewerId?: string;
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly permittedTeamIds: readonly string[];
+  readonly from?: string;
+  readonly to?: string;
+  readonly categories?: readonly string[];
+  readonly statuses?: readonly string[];
+  readonly criticalOnly?: boolean;
+  readonly awaitingVerificationOnly?: boolean;
+  readonly overdueOnly?: boolean;
+  readonly todayIso: string;
+  readonly openKeyDateStatuses?: readonly string[];
+  readonly mode?: KeyDatesDiaryMode;
+  readonly page?: number;
+  readonly pageSize?: number;
+  readonly calendarLimit?: number;
+}
+
+export interface KeyDatesDiaryPageResult {
+  readonly keyDates: KeyDate[];
+  readonly totalCount: number;
+  readonly page: number;
+  readonly pageSize: number;
+  readonly totalPages: number;
+  readonly truncated: boolean;
+  readonly overdueCount: number;
+  readonly outsideWindowBeforeCount: number;
+  readonly outsideWindowAfterCount: number;
+  readonly awaitingVerificationCount: number;
+}
+
+export interface ListVisibleKeyDatesDiaryBatchOptions {
+  readonly viewerId?: string;
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly permittedTeamIds: readonly string[];
+  readonly from?: string;
+  readonly to?: string;
+  readonly categories?: readonly string[];
+  readonly statuses?: readonly string[];
+  readonly criticalOnly?: boolean;
+  readonly awaitingVerificationOnly?: boolean;
+  readonly overdueOnly?: boolean;
+  readonly todayIso?: string;
+  readonly openKeyDateStatuses?: readonly string[];
+  readonly afterId?: string | null;
+  readonly limit?: number;
 }
 
 export interface MatterRestrictionMetadata {
@@ -61,14 +131,6 @@ export interface KeyDateAuditEventRecord {
   before?: unknown;
   after?: unknown;
   correlationId: string;
-}
-
-interface DbMatterRestrictionFromMattersRow {
-  tenant_id: string;
-  id: string;
-  is_staff_matter: boolean;
-  has_ethical_wall: boolean;
-  restricted_access_user_ids_json: string[];
 }
 
 interface DbKeyDateRow {
@@ -468,32 +530,6 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         Boolean(options?.hasRestrictedMatterAccess),
       ),
     );
-  }
-
-  public async isMatterRestricted(
-    ctx: TenantContext,
-    matterId: string | undefined,
-  ): Promise<boolean> {
-    if (!matterId) return false;
-    return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbMatterRestrictionFromMattersRow>(
-        `SELECT tenant_id, id, is_staff_matter, has_ethical_wall, restricted_access_user_ids_json
-         FROM matters
-         WHERE tenant_id = $1 AND id = $2`,
-        [ctx.tenantId, matterId],
-      );
-      const row = res.rows[0];
-      if (!row) return false;
-      this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-      const allowIds = Array.isArray(row.restricted_access_user_ids_json)
-        ? row.restricted_access_user_ids_json
-        : [];
-      return (
-        Boolean(row.is_staff_matter) ||
-        Boolean(row.has_ethical_wall) ||
-        allowIds.length > 0
-      );
-    });
   }
 
   // ============================================================================
@@ -1392,6 +1428,476 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
     return options?.forUpdate
       ? this.withTenantTransaction(ctx, run)
       : this.withTenantReadTransaction(ctx, run);
+  }
+
+  private buildDiaryBaseFilterParts(
+    ctx: TenantContext,
+    options: {
+      viewerId: string;
+      hasRestrictedMatterAccess: boolean;
+      permittedTeamIds: readonly string[];
+      categories?: readonly string[];
+      statuses?: readonly string[];
+      criticalOnly?: boolean;
+      overdueOnly?: boolean;
+      todayIso: string;
+      openKeyDateStatuses: readonly string[];
+    },
+  ): {
+    emptyShortCircuit: boolean;
+    ctePrefix: string;
+    baseWhereSql: string;
+    params: unknown[];
+  } {
+    const teamIds = Array.from(
+      new Set(options.permittedTeamIds.filter((t) => typeof t === 'string' && t.trim().length > 0)),
+    );
+    if (teamIds.length === 0) {
+      return { emptyShortCircuit: true, ctePrefix: '', baseWhereSql: '', params: [] };
+    }
+    const ctePrefix = buildVisibilityCtePrefix({
+      scope: 'key_date',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 3,
+    });
+    const params: unknown[] = [
+      ctx.tenantId,
+      options.viewerId,
+      Boolean(options.hasRestrictedMatterAccess),
+    ];
+    // R949 parity: `_vis_hidden_key_dates` only hides existing matters/enquiries that are hidden.
+    // Team diary explicitly excludes missing-matter orphans via `(kd.matter_id IS NULL OR m.id IS NOT NULL)`.
+    const clauses: string[] = [
+      'kd.tenant_id = $1',
+      '(kd.matter_id IS NULL OR m.id IS NOT NULL)',
+      `NOT ${buildCteKeyDateHiddenSql('kd')}`,
+    ];
+    params.push(teamIds);
+    clauses.push(`kd.team_id = ANY($${params.length}::text[])`);
+
+    const statusList = options.statuses?.filter((s) => typeof s === 'string' && s.trim().length > 0) ?? [];
+    if (statusList.length > 0) {
+      params.push(statusList);
+      clauses.push(`kd.status = ANY($${params.length}::text[])`);
+    } else {
+      clauses.push(`kd.status <> 'superseded'`);
+    }
+
+    const categoryList = options.categories?.filter((c) => typeof c === 'string' && c.trim().length > 0) ?? [];
+    if (categoryList.length > 0) {
+      params.push(categoryList);
+      clauses.push(`kd.category = ANY($${params.length}::text[])`);
+    }
+
+    if (options.criticalOnly) {
+      clauses.push('kd.is_critical = TRUE');
+    }
+
+    if (options.overdueOnly) {
+      params.push(options.todayIso);
+      const todayIdx = params.length;
+      params.push([...options.openKeyDateStatuses]);
+      const openIdx = params.length;
+      clauses.push(
+        `(kd.due_date < $${todayIdx}::date AND kd.status = ANY($${openIdx}::text[]))`,
+      );
+    }
+
+    return {
+      emptyShortCircuit: false,
+      ctePrefix,
+      baseWhereSql: clauses.join(' AND '),
+      params,
+    };
+  }
+
+  public async queryVisibleKeyDatesDiaryPageWithCount(
+    ctx: TenantContext,
+    options: QueryVisibleKeyDatesDiaryOptions,
+  ): Promise<KeyDatesDiaryPageResult> {
+    const mode: KeyDatesDiaryMode = options.mode === 'calendar' ? 'calendar' : 'list';
+    const rawPageSize = Number(options.pageSize ?? 100);
+    const listPageSize = Number.isFinite(rawPageSize)
+      ? Math.max(1, Math.min(200, Math.floor(rawPageSize)))
+      : 100;
+    const rawCalLimit = Number(options.calendarLimit ?? 500);
+    const calendarLimit = Number.isFinite(rawCalLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawCalLimit)))
+      : 500;
+    const rawPage = Number(options.page ?? 1);
+    const requestedPage = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+    const pageSize = mode === 'calendar' ? calendarLimit : listPageSize;
+    const openStatuses =
+      options.openKeyDateStatuses && options.openKeyDateStatuses.length > 0
+        ? options.openKeyDateStatuses
+        : ['provisional', 'awaiting_verification', 'confirmed'];
+    const viewerId = options.viewerId ?? ctx.actorId;
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const parts = this.buildDiaryBaseFilterParts(ctx, {
+        viewerId,
+        hasRestrictedMatterAccess,
+        permittedTeamIds: options.permittedTeamIds,
+        categories: options.categories,
+        statuses: options.statuses,
+        criticalOnly: options.criticalOnly,
+        overdueOnly: options.overdueOnly,
+        todayIso: options.todayIso,
+        openKeyDateStatuses: openStatuses,
+      });
+      if (parts.emptyShortCircuit) {
+        return {
+          keyDates: [],
+          totalCount: 0,
+          page: 1,
+          pageSize,
+          totalPages: 1,
+          truncated: false,
+          overdueCount: 0,
+          outsideWindowBeforeCount: 0,
+          outsideWindowAfterCount: 0,
+          awaitingVerificationCount: 0,
+        };
+      }
+
+      const aggParams = [...parts.params];
+      const fromVal = options.from?.trim() || null;
+      const toVal = options.to?.trim() || null;
+      const awaitingFilterSql = options.awaitingVerificationOnly
+        ? ` AND kd.status = 'awaiting_verification'`
+        : '';
+
+      let windowCondSql = 'TRUE';
+      let beforeCondSql = 'FALSE';
+      let afterCondSql = 'FALSE';
+      if (fromVal && toVal) {
+        aggParams.push(fromVal, toVal);
+        const fIdx = aggParams.length - 1;
+        const tIdx = aggParams.length;
+        windowCondSql = `(kd.due_date >= $${fIdx}::date AND kd.due_date <= $${tIdx}::date)`;
+        beforeCondSql = `kd.due_date < $${fIdx}::date`;
+        afterCondSql = `kd.due_date > $${tIdx}::date`;
+      } else if (fromVal) {
+        aggParams.push(fromVal);
+        const fIdx = aggParams.length;
+        windowCondSql = `kd.due_date >= $${fIdx}::date`;
+        beforeCondSql = `kd.due_date < $${fIdx}::date`;
+      } else if (toVal) {
+        aggParams.push(toVal);
+        const tIdx = aggParams.length;
+        windowCondSql = `kd.due_date <= $${tIdx}::date`;
+        afterCondSql = `kd.due_date > $${tIdx}::date`;
+      }
+
+      aggParams.push(options.todayIso, [...openStatuses]);
+      const todayIdx = aggParams.length - 1;
+      const openIdx = aggParams.length;
+
+      const countSql = `${parts.ctePrefix}SELECT
+          COUNT(*) FILTER (WHERE (${windowCondSql})${awaitingFilterSql})::int AS total_count,
+          COUNT(*) FILTER (WHERE kd.due_date < $${todayIdx}::date AND kd.status = ANY($${openIdx}::text[]) ${awaitingFilterSql})::int AS overdue_count,
+          COUNT(*) FILTER (WHERE (${beforeCondSql})${awaitingFilterSql})::int AS before_count,
+          COUNT(*) FILTER (WHERE (${afterCondSql})${awaitingFilterSql})::int AS after_count,
+          COUNT(*) FILTER (WHERE kd.status = 'awaiting_verification' AND (${windowCondSql}))::int AS awaiting_count
+        FROM key_dates kd
+        LEFT JOIN matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+        WHERE ${parts.baseWhereSql}`;
+
+      const countRes = await tx.query<{
+        total_count: number;
+        overdue_count: number;
+        before_count: number;
+        after_count: number;
+        awaiting_count: number;
+      }>(countSql, aggParams);
+      const agg = countRes.rows[0];
+      const totalCount = Number(agg?.total_count ?? 0);
+      const overdueCount = Number(agg?.overdue_count ?? 0);
+      const outsideWindowBeforeCount = Number(agg?.before_count ?? 0);
+      const outsideWindowAfterCount = Number(agg?.after_count ?? 0);
+      const awaitingVerificationCount = Number(agg?.awaiting_count ?? 0);
+
+      if (totalCount === 0) {
+        return {
+          keyDates: [],
+          totalCount: 0,
+          page: 1,
+          pageSize,
+          totalPages: 1,
+          truncated: false,
+          overdueCount,
+          outsideWindowBeforeCount,
+          outsideWindowAfterCount,
+          awaitingVerificationCount,
+        };
+      }
+
+      const totalPages =
+        mode === 'calendar' ? 1 : Math.max(1, Math.ceil(totalCount / pageSize));
+      const page = mode === 'calendar' ? 1 : Math.min(requestedPage, totalPages);
+      const offset = mode === 'calendar' ? 0 : (page - 1) * pageSize;
+
+      const rowParams = [...parts.params];
+      const rowClauses: string[] = [parts.baseWhereSql];
+      if (options.awaitingVerificationOnly) {
+        rowClauses.push(`kd.status = 'awaiting_verification'`);
+      }
+      if (fromVal) {
+        rowParams.push(fromVal);
+        rowClauses.push(`kd.due_date >= $${rowParams.length}::date`);
+      }
+      if (toVal) {
+        rowParams.push(toVal);
+        rowClauses.push(`kd.due_date <= $${rowParams.length}::date`);
+      }
+      rowParams.push(pageSize, offset);
+      const limitIdx = rowParams.length - 1;
+      const offsetIdx = rowParams.length;
+
+      const rowsRes = await tx.query<DbKeyDateRow>(
+        `${parts.ctePrefix}SELECT kd.*
+         FROM key_dates kd
+         LEFT JOIN matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         WHERE ${rowClauses.join(' AND ')}
+         ORDER BY kd.due_date ASC, kd.is_critical DESC, kd.id ASC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        rowParams,
+      );
+
+      const keyDates = rowsRes.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
+        return mapKeyDateRow(r);
+      });
+      return {
+        keyDates,
+        totalCount,
+        page,
+        pageSize,
+        totalPages,
+        truncated: mode === 'calendar' && totalCount > calendarLimit,
+        overdueCount,
+        outsideWindowBeforeCount,
+        outsideWindowAfterCount,
+        awaitingVerificationCount,
+      };
+    });
+  }
+
+  public async listVisibleKeyDatesDiaryBatch(
+    ctx: TenantContext,
+    options: ListVisibleKeyDatesDiaryBatchOptions,
+  ): Promise<KeyDate[]> {
+    const rawLimit = Number(options.limit ?? 500);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      : 500;
+    const viewerId = options.viewerId ?? ctx.actorId;
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const openStatuses =
+      options.openKeyDateStatuses && options.openKeyDateStatuses.length > 0
+        ? options.openKeyDateStatuses
+        : ['provisional', 'awaiting_verification', 'confirmed'];
+    const todayIso = options.todayIso ?? new Date().toISOString().slice(0, 10);
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const parts = this.buildDiaryBaseFilterParts(ctx, {
+        viewerId,
+        hasRestrictedMatterAccess,
+        permittedTeamIds: options.permittedTeamIds,
+        categories: options.categories,
+        statuses: options.statuses,
+        criticalOnly: options.criticalOnly,
+        overdueOnly: options.overdueOnly,
+        todayIso,
+        openKeyDateStatuses: openStatuses,
+      });
+      if (parts.emptyShortCircuit) {
+        return [];
+      }
+      const params = [...parts.params];
+      const clauses = [parts.baseWhereSql];
+      if (options.awaitingVerificationOnly) {
+        clauses.push(`kd.status = 'awaiting_verification'`);
+      }
+      if (options.from?.trim()) {
+        params.push(options.from.trim());
+        clauses.push(`kd.due_date >= $${params.length}::date`);
+      }
+      if (options.to?.trim()) {
+        params.push(options.to.trim());
+        clauses.push(`kd.due_date <= $${params.length}::date`);
+      }
+      if (options.afterId) {
+        params.push(options.afterId);
+        clauses.push(`kd.id > $${params.length}`);
+      }
+      params.push(limit);
+      const limitIdx = params.length;
+      const res = await tx.query<DbKeyDateRow>(
+        `${parts.ctePrefix}SELECT kd.*
+         FROM key_dates kd
+         LEFT JOIN matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY kd.id ASC
+         LIMIT $${limitIdx}`,
+        params,
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
+        return mapKeyDateRow(r);
+      });
+    });
+  }
+
+  public async listKeyDatesForMatterIds(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+    viewerId: string = ctx.actorId,
+    options?: { hasRestrictedMatterAccess?: boolean },
+  ): Promise<KeyDate[]> {
+    const uniqueIds = Array.from(
+      new Set(matterIds.filter((id) => typeof id === 'string' && id.trim().length > 0)),
+    );
+    if (uniqueIds.length === 0) return [];
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'key_date',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const res = await tx.query<DbKeyDateRow>(
+        `${ctePrefix}SELECT kd.*
+         FROM key_dates kd
+         INNER JOIN matters m
+           ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         WHERE kd.tenant_id = $1
+           AND kd.matter_id = ANY($4::text[])
+           AND NOT ${buildCteKeyDateHiddenSql('kd')}
+         ORDER BY kd.due_date ASC, kd.id ASC`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, uniqueIds],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
+        return mapKeyDateRow(r);
+      });
+    });
+  }
+
+  public async listExceptionCandidateKeyDatesBatch(
+    ctx: TenantContext,
+    options: ListExceptionCandidateKeyDatesBatchOptions,
+  ): Promise<ExceptionCandidateKeyDatesBatchResult> {
+    const kindSet = new Set(options.kinds);
+    if (kindSet.size === 0) {
+      return { keyDates: [], missingMatterOrphanIds: [] };
+    }
+    const rawLimit = Number(options.limit ?? 500);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      : 500;
+    const viewerId = options.viewerId ?? ctx.actorId;
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const includeOrphans = Boolean(options.includeMissingMatterOrphans);
+    const openStatuses =
+      options.openKeyDateStatuses && options.openKeyDateStatuses.length > 0
+        ? [...options.openKeyDateStatuses]
+        : ['provisional', 'awaiting_verification', 'confirmed'];
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'key_date',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const params: unknown[] = [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+      const clauses: string[] = [
+        'kd.tenant_id = $1',
+        `kd.status <> 'superseded'`,
+        `NOT ${buildCteKeyDateHiddenSql('kd')}`,
+      ];
+      if (!includeOrphans) {
+        clauses.push('(kd.matter_id IS NULL OR m.id IS NOT NULL)');
+      }
+      const teamIds = options.teamIds?.filter((t) => t.trim().length > 0) ?? [];
+      if (teamIds.length > 0) {
+        params.push(teamIds);
+        clauses.push(`kd.team_id = ANY($${params.length}::text[])`);
+      }
+
+      // Conservative candidate OR predicates: never exclude a row computeKeyDateExceptions would report.
+      const orPreds: string[] = [];
+      if (includeOrphans && kindSet.has('orphan_key_date_missing_matter')) {
+        orPreds.push('(kd.matter_id IS NOT NULL AND m.id IS NULL)');
+      }
+      if (kindSet.has('verification_overdue')) {
+        orPreds.push(`(kd.status = 'awaiting_verification')`);
+      }
+      if (kindSet.has('critical_date_no_recent_activity')) {
+        orPreds.push(`(kd.is_critical = TRUE AND kd.status = 'confirmed')`);
+      }
+      if (kindSet.has('calculated_from_unreviewed_rules')) {
+        params.push(openStatuses);
+        orPreds.push(
+          `(kd.status = ANY($${params.length}::text[]) AND kd.calculation_json->>'ruleSetReviewStatus' = 'unreviewed')`,
+        );
+      }
+      if (kindSet.has('restricted_matter_no_permitted_assignee')) {
+        orPreds.push(
+          `(kd.status = 'confirmed' AND rs.last_skipped_reason = 'no_permitted_assignees')`,
+        );
+      }
+      if (kindSet.has('reminder_escalated_unacknowledged')) {
+        orPreds.push(
+          `(kd.status = 'confirmed' AND rs.last_skipped_reason IS NULL AND COALESCE(rs.escalation_level, 0) > 0 AND rs.acknowledged_at IS NULL)`,
+        );
+      }
+      if (kindSet.has('calendar_sync_failed')) {
+        orPreds.push(`(cs.state = 'failed')`);
+      }
+      if (kindSet.has('past_due_unresolved')) {
+        params.push(options.todayIso);
+        orPreds.push(
+          `(kd.status = 'confirmed' AND kd.due_date < $${params.length}::date)`,
+        );
+      }
+      if (orPreds.length === 0) {
+        return { keyDates: [], missingMatterOrphanIds: [] };
+      }
+      clauses.push(`(${orPreds.join(' OR ')})`);
+
+      if (options.afterId) {
+        params.push(options.afterId);
+        clauses.push(`kd.id > $${params.length}`);
+      }
+      params.push(limit);
+      const limitIdx = params.length;
+
+      const res = await tx.query<DbKeyDateRow & { is_missing_matter_orphan: boolean }>(
+        `${ctePrefix}SELECT kd.*, (kd.matter_id IS NOT NULL AND m.id IS NULL) AS is_missing_matter_orphan
+         FROM key_dates kd
+         LEFT JOIN matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         LEFT JOIN key_date_reminder_states rs ON rs.tenant_id = kd.tenant_id AND rs.key_date_id = kd.id
+         LEFT JOIN key_date_calendar_syncs cs ON cs.tenant_id = kd.tenant_id AND cs.key_date_id = kd.id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY kd.id ASC
+         LIMIT $${limitIdx}`,
+        params,
+      );
+      const missingMatterOrphanIds: string[] = [];
+      const keyDates = res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'KeyDate');
+        if (r.is_missing_matter_orphan) {
+          missingMatterOrphanIds.push(r.id);
+        }
+        return mapKeyDateRow(r);
+      });
+      return { keyDates, missingMatterOrphanIds };
+    });
   }
 
   public async listAllVisibleKeyDates(

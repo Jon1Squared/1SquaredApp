@@ -740,68 +740,96 @@ export function buildVisibilityCteDefinitions(options: {
   }
 
   if (needEnquiry) {
-    const draftCheck = includeStaff
-      ? `COALESCE(
-        NOT (
-          e.status <> 'Draft'
-          OR (
-            ${v} <> ''
-            AND (
-              COALESCE(e.created_by_id = ${v}, FALSE)
-              OR COALESCE(e.taken_by_id = ${v}, FALSE)
-            )
-          )
-        ),
-        TRUE
-      )\n       OR `
-      : '';
-    ctes.push(`_vis_hidden_enquiries AS MATERIALIZED (
-  SELECT e.id
+    const branches: string[] = [];
+    if (includeStaff) {
+      branches.push(`  SELECT e.id
     FROM enquiries e
    WHERE e.tenant_id = ${t}
-     AND (
-       ${draftCheck}(COALESCE(e.linked_person_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_denied_targets _vdt
-          WHERE _vdt.target_type = 'person' AND _vdt.target_id = e.linked_person_id
-       ))
-       OR (COALESCE(e.linked_organisation_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_denied_targets _vdt
-          WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = e.linked_organisation_id
-       ))
-       OR EXISTS (
-         SELECT 1 FROM matters m_enq
-         JOIN _vis_hidden_matters _vhm ON _vhm.id = m_enq.id
-        WHERE m_enq.tenant_id = e.tenant_id
-          AND (m_enq.id = e.converted_matter_id OR m_enq.source_enquiry_id = e.id)
-       )
-     )
-)`);
+     AND COALESCE(
+       NOT (
+         e.status <> 'Draft'
+         OR (
+           ${v} <> ''
+           AND (
+             COALESCE(e.created_by_id = ${v}, FALSE)
+             OR COALESCE(e.taken_by_id = ${v}, FALSE)
+           )
+         )
+       ),
+       TRUE
+     )`);
+    }
+    branches.push(
+      `  SELECT e.id
+    FROM enquiries e
+    JOIN _vis_denied_targets _vdt
+      ON _vdt.target_type = 'person' AND _vdt.target_id = e.linked_person_id
+   WHERE e.tenant_id = ${t}
+     AND COALESCE(e.linked_person_id, '') <> ''`,
+      `  SELECT e.id
+    FROM enquiries e
+    JOIN _vis_denied_targets _vdt
+      ON _vdt.target_type = 'organisation' AND _vdt.target_id = e.linked_organisation_id
+   WHERE e.tenant_id = ${t}
+     AND COALESCE(e.linked_organisation_id, '') <> ''`,
+      `  SELECT e.id
+    FROM enquiries e
+    JOIN _vis_hidden_matters _vhm
+      ON _vhm.id = e.converted_matter_id
+   WHERE e.tenant_id = ${t}
+     AND e.converted_matter_id IS NOT NULL`,
+      `  SELECT e.id
+    FROM enquiries e
+    JOIN matters m_enq
+      ON m_enq.tenant_id = e.tenant_id
+     AND m_enq.source_enquiry_id = e.id
+    JOIN _vis_hidden_matters _vhm
+      ON _vhm.id = m_enq.id
+   WHERE e.tenant_id = ${t}
+     AND m_enq.source_enquiry_id IS NOT NULL`,
+    );
+    ctes.push(`_vis_hidden_enquiries AS MATERIALIZED (\n${branches.join('\n  UNION\n')}\n)`);
   }
 
   if (needQuote) {
     ctes.push(`_vis_hidden_quotes AS MATERIALIZED (
   SELECT q.id
     FROM quotes q
+    JOIN _vis_denied_targets _vdt
+      ON _vdt.target_type = 'person' AND _vdt.target_id = q.client_person_id
    WHERE q.tenant_id = ${t}
-     AND (
-       (COALESCE(q.client_person_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_denied_targets _vdt
-          WHERE _vdt.target_type = 'person' AND _vdt.target_id = q.client_person_id
-       ))
-       OR (COALESCE(q.client_organisation_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_denied_targets _vdt
-          WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = q.client_organisation_id
-       ))
-       OR EXISTS (
-         SELECT 1 FROM matters m_q
-         JOIN _vis_hidden_matters _vhm ON _vhm.id = m_q.id
-        WHERE m_q.tenant_id = q.tenant_id
-          AND (m_q.id = q.converted_matter_id OR m_q.source_quote_id = q.id)
-       )
-       OR (COALESCE(q.source_enquiry_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = q.source_enquiry_id
-       ))
-     )
+     AND COALESCE(q.client_person_id, '') <> ''
+  UNION
+  SELECT q.id
+    FROM quotes q
+    JOIN _vis_denied_targets _vdt
+      ON _vdt.target_type = 'organisation' AND _vdt.target_id = q.client_organisation_id
+   WHERE q.tenant_id = ${t}
+     AND COALESCE(q.client_organisation_id, '') <> ''
+  UNION
+  SELECT q.id
+    FROM quotes q
+    JOIN _vis_hidden_matters _vhm
+      ON _vhm.id = q.converted_matter_id
+   WHERE q.tenant_id = ${t}
+     AND q.converted_matter_id IS NOT NULL
+  UNION
+  SELECT q.id
+    FROM quotes q
+    JOIN matters m_q
+      ON m_q.tenant_id = q.tenant_id
+     AND m_q.source_quote_id = q.id
+    JOIN _vis_hidden_matters _vhm
+      ON _vhm.id = m_q.id
+   WHERE q.tenant_id = ${t}
+     AND m_q.source_quote_id IS NOT NULL
+  UNION
+  SELECT q.id
+    FROM quotes q
+    JOIN _vis_hidden_enquiries _vhe
+      ON _vhe.id = q.source_enquiry_id
+   WHERE q.tenant_id = ${t}
+     AND COALESCE(q.source_enquiry_id, '') <> ''
 )`);
   }
 
@@ -848,15 +876,17 @@ export function buildVisibilityCteDefinitions(options: {
     ctes.push(`_vis_hidden_key_dates AS MATERIALIZED (
   SELECT kd.id
     FROM key_dates kd
+    JOIN _vis_hidden_matters _vhm
+      ON _vhm.id = kd.matter_id
    WHERE kd.tenant_id = ${t}
-     AND (
-       (kd.matter_id IS NOT NULL AND EXISTS (
-         SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = kd.matter_id
-       ))
-       OR (kd.enquiry_id IS NOT NULL AND EXISTS (
-         SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = kd.enquiry_id
-       ))
-     )
+     AND kd.matter_id IS NOT NULL
+  UNION
+  SELECT kd.id
+    FROM key_dates kd
+    JOIN _vis_hidden_enquiries _vhe
+      ON _vhe.id = kd.enquiry_id
+   WHERE kd.tenant_id = ${t}
+     AND kd.enquiry_id IS NOT NULL
 )`);
   }
 
@@ -891,21 +921,31 @@ export function buildVisibilityCteDefinitions(options: {
     ctes.push(`_vis_hidden_register_records AS MATERIALIZED (
   SELECT r.id
     FROM register_records r
+    JOIN _vis_hidden_matters _vhm
+      ON _vhm.id = r.matter_id
    WHERE r.tenant_id = ${t}
-     AND (
-       (COALESCE(r.matter_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = r.matter_id
-       ))
-       OR (COALESCE(r.person_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'person' AND _vdt.target_id = r.person_id
-       ))
-       OR (COALESCE(r.organisation_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_denied_targets _vdt WHERE _vdt.target_type = 'organisation' AND _vdt.target_id = r.organisation_id
-       ))
-       OR (COALESCE(r.enquiry_id, '') <> '' AND EXISTS (
-         SELECT 1 FROM _vis_hidden_enquiries _vhe WHERE _vhe.id = r.enquiry_id
-       ))
-     )
+     AND COALESCE(r.matter_id, '') <> ''
+  UNION
+  SELECT r.id
+    FROM register_records r
+    JOIN _vis_denied_targets _vdt
+      ON _vdt.target_type = 'person' AND _vdt.target_id = r.person_id
+   WHERE r.tenant_id = ${t}
+     AND COALESCE(r.person_id, '') <> ''
+  UNION
+  SELECT r.id
+    FROM register_records r
+    JOIN _vis_denied_targets _vdt
+      ON _vdt.target_type = 'organisation' AND _vdt.target_id = r.organisation_id
+   WHERE r.tenant_id = ${t}
+     AND COALESCE(r.organisation_id, '') <> ''
+  UNION
+  SELECT r.id
+    FROM register_records r
+    JOIN _vis_hidden_enquiries _vhe
+      ON _vhe.id = r.enquiry_id
+   WHERE r.tenant_id = ${t}
+     AND COALESCE(r.enquiry_id, '') <> ''
 )`);
   }
 

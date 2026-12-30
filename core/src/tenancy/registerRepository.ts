@@ -133,7 +133,9 @@ export function buildRegisterEmployeeClientVisibleSqlPredicate(params: {
 export interface ListVisibleRegisterRecordsOptions {
   registerTypeKey?: string;
   registerTypeKeys?: readonly string[];
+  excludeRegisterTypeKeys?: readonly string[];
   status?: string;
+  search?: string;
   dueOrInProgressFilter?: {
     inProgressStatus: string;
     recordedStatus: string;
@@ -151,6 +153,30 @@ export interface ListVisibleRegisterRecordsOptions {
   canViewCdd?: boolean;
   canBypassEmployeeCddVisibility?: boolean;
   limit?: number;
+  offset?: number;
+}
+
+export interface ListVisibleRegisterRecordsPageOptions
+  extends Omit<ListVisibleRegisterRecordsOptions, 'limit' | 'offset'> {
+  page?: number;
+  pageSize?: number;
+}
+
+export interface RegisterRecordsPageResult {
+  records: RegisterRecord[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface RegisterRecordsCountByTypeResult {
+  totalCount: number;
+  byType: Record<string, number>;
+}
+
+function escapeSqlLikePattern(input: string): string {
+  return input.replace(/[\\%_]/g, '\\$&');
 }
 
 interface DbRegisterRecordRow {
@@ -695,112 +721,335 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  private buildVisibleRegisterQueryParts(
+    ctx: TenantContext,
+    viewerId: string,
+    options?: ListVisibleRegisterRecordsOptions,
+  ): {
+    emptyShortCircuit: boolean;
+    ctePrefix: string;
+    fromSql: string;
+    whereSql: string;
+    params: unknown[];
+  } {
+    const includeRestricted = Boolean(options?.includeRestricted);
+    const hasRestrictedMatterAccess = Boolean(
+      options?.hasRestrictedMatterAccess,
+    );
+    const params: unknown[] = includeRestricted
+      ? [ctx.tenantId]
+      : [
+          ctx.tenantId,
+          viewerId,
+          Boolean(options?.canViewCdd),
+          Boolean(
+            options?.canBypassEmployeeCddVisibility ||
+              hasRestrictedMatterAccess,
+          ),
+          hasRestrictedMatterAccess,
+        ];
+    const ctePrefix = includeRestricted
+      ? ''
+      : buildVisibilityCtePrefix({
+          scope: 'register',
+          tenantParamIndex: 1,
+          viewerParamIndex: 2,
+          hasRestrictedAccessExpr: 5,
+        });
+    const clauses: string[] = ['r.tenant_id = $1'];
+    if (!includeRestricted) {
+      clauses.push(buildCteRegisterRecordVisibleSql('r'));
+      clauses.push(
+        buildRegisterEmployeeClientVisibleSqlPredicate({
+          viewerParamIndex: 2,
+          canViewCddParamIndex: 3,
+          canBypassEmployeeCddParamIndex: 4,
+        }),
+      );
+    }
+    if (options?.registerTypeKey) {
+      params.push(options.registerTypeKey);
+      clauses.push(`r.register_type_key = $${params.length}`);
+    }
+    if (options?.registerTypeKeys !== undefined) {
+      if (options.registerTypeKeys.length === 0) {
+        return {
+          emptyShortCircuit: true,
+          ctePrefix,
+          fromSql: '',
+          whereSql: '',
+          params,
+        };
+      }
+      params.push([...options.registerTypeKeys]);
+      clauses.push(`r.register_type_key = ANY($${params.length}::text[])`);
+    }
+    if (
+      options?.excludeRegisterTypeKeys &&
+      options.excludeRegisterTypeKeys.length > 0
+    ) {
+      params.push([...options.excludeRegisterTypeKeys]);
+      clauses.push(`NOT (r.register_type_key = ANY($${params.length}::text[]))`);
+    }
+    if (options?.status) {
+      params.push(options.status);
+      clauses.push(`r.status = $${params.length}`);
+    }
+    if (options?.dueOrInProgressFilter) {
+      const f = options.dueOrInProgressFilter;
+      params.push(f.inProgressStatus, f.recordedStatus, f.dueBeforeIso);
+      const inProgIdx = params.length - 2;
+      const recIdx = params.length - 1;
+      const dueIdx = params.length;
+      clauses.push(
+        `(r.status = $${inProgIdx} OR (r.status = $${recIdx} AND r.due_at IS NOT NULL AND r.due_at <= $${dueIdx}::timestamptz))`,
+      );
+    }
+    if (options?.matterId) {
+      params.push(options.matterId);
+      clauses.push(`r.matter_id = $${params.length}`);
+    }
+    if (options?.enquiryId) {
+      params.push(options.enquiryId);
+      clauses.push(`r.enquiry_id = $${params.length}`);
+    }
+    if (options?.personId) {
+      params.push(options.personId);
+      clauses.push(`r.person_id = $${params.length}`);
+    }
+    if (options?.personIds && options.personIds.length > 0) {
+      params.push([...options.personIds]);
+      clauses.push(`r.person_id = ANY($${params.length}::text[])`);
+    }
+    if (options?.organisationId) {
+      params.push(options.organisationId);
+      clauses.push(`r.organisation_id = $${params.length}`);
+    }
+    if (options?.organisationIds && options.organisationIds.length > 0) {
+      params.push([...options.organisationIds]);
+      clauses.push(`r.organisation_id = ANY($${params.length}::text[])`);
+    }
+    const trimmedSearch = options?.search?.trim() ?? '';
+    let fromSql = 'public.register_records r';
+    if (trimmedSearch.length > 0) {
+      fromSql +=
+        ' LEFT JOIN public.matters m ON m.tenant_id = r.tenant_id AND m.id = r.matter_id';
+      params.push(`%${escapeSqlLikePattern(trimmedSearch)}%`);
+      const qIdx = params.length;
+      const matterVisGuard = includeRestricted
+        ? 'm.id IS NOT NULL'
+        : 'm.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM _vis_hidden_matters _vhm WHERE _vhm.id = m.id)';
+      clauses.push(
+        `(r.reference ILIKE $${qIdx} ESCAPE '\\' OR r.title ILIKE $${qIdx} ESCAPE '\\' OR (${matterVisGuard} AND (m.matter_number ILIKE $${qIdx} ESCAPE '\\' OR m.title ILIKE $${qIdx} ESCAPE '\\')))`,
+      );
+    }
+    return {
+      emptyShortCircuit: false,
+      ctePrefix,
+      fromSql,
+      whereSql: clauses.join(' AND '),
+      params,
+    };
+  }
+
   public async listVisibleRegisterRecords(
     ctx: TenantContext,
     viewerId: string,
     options?: ListVisibleRegisterRecordsOptions,
   ): Promise<RegisterRecord[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const includeRestricted = Boolean(options?.includeRestricted);
-      const hasRestrictedMatterAccess = Boolean(
-        options?.hasRestrictedMatterAccess,
-      );
-      const params: unknown[] = includeRestricted
-        ? [ctx.tenantId]
-        : [
-            ctx.tenantId,
-            viewerId,
-            Boolean(options?.canViewCdd),
-            Boolean(
-              options?.canBypassEmployeeCddVisibility ||
-                hasRestrictedMatterAccess,
-            ),
-            hasRestrictedMatterAccess,
-          ];
-      const ctePrefix = includeRestricted
-        ? ''
-        : buildVisibilityCtePrefix({
-            scope: 'register',
-            tenantParamIndex: 1,
-            viewerParamIndex: 2,
-            hasRestrictedAccessExpr: 5,
-          });
-      const clauses: string[] = ['r.tenant_id = $1'];
-      if (!includeRestricted) {
-        clauses.push(buildCteRegisterRecordVisibleSql('r'));
-        clauses.push(
-          buildRegisterEmployeeClientVisibleSqlPredicate({
-            viewerParamIndex: 2,
-            canViewCddParamIndex: 3,
-            canBypassEmployeeCddParamIndex: 4,
-          }),
-        );
+      const parts = this.buildVisibleRegisterQueryParts(ctx, viewerId, options);
+      if (parts.emptyShortCircuit) {
+        return [];
       }
-      if (options?.registerTypeKey) {
-        params.push(options.registerTypeKey);
-        clauses.push(`r.register_type_key = $${params.length}`);
-      }
-      if (options?.registerTypeKeys && options.registerTypeKeys.length > 0) {
-        params.push([...options.registerTypeKeys]);
-        clauses.push(`r.register_type_key = ANY($${params.length}::text[])`);
-      }
-      if (options?.status) {
-        params.push(options.status);
-        clauses.push(`r.status = $${params.length}`);
-      }
-      if (options?.dueOrInProgressFilter) {
-        const f = options.dueOrInProgressFilter;
-        params.push(f.inProgressStatus, f.recordedStatus, f.dueBeforeIso);
-        const inProgIdx = params.length - 2;
-        const recIdx = params.length - 1;
-        const dueIdx = params.length;
-        clauses.push(
-          `(r.status = $${inProgIdx} OR (r.status = $${recIdx} AND r.due_at IS NOT NULL AND r.due_at <= $${dueIdx}::timestamptz))`,
-        );
-      }
-      if (options?.matterId) {
-        params.push(options.matterId);
-        clauses.push(`r.matter_id = $${params.length}`);
-      }
-      if (options?.enquiryId) {
-        params.push(options.enquiryId);
-        clauses.push(`r.enquiry_id = $${params.length}`);
-      }
-      if (options?.personId) {
-        params.push(options.personId);
-        clauses.push(`r.person_id = $${params.length}`);
-      }
-      if (options?.personIds && options.personIds.length > 0) {
-        params.push([...options.personIds]);
-        clauses.push(`r.person_id = ANY($${params.length}::text[])`);
-      }
-      if (options?.organisationId) {
-        params.push(options.organisationId);
-        clauses.push(`r.organisation_id = $${params.length}`);
-      }
-      if (options?.organisationIds && options.organisationIds.length > 0) {
-        params.push([...options.organisationIds]);
-        clauses.push(`r.organisation_id = ANY($${params.length}::text[])`);
-      }
-      let limitClause = '';
+      const params = [...parts.params];
+      let limitOffsetClause = '';
       if (options?.limit && options.limit > 0) {
         params.push(Math.floor(options.limit));
-        limitClause = ` LIMIT $${params.length}`;
+        limitOffsetClause += ` LIMIT $${params.length}`;
+      }
+      if (options?.offset && options.offset > 0) {
+        params.push(Math.floor(options.offset));
+        limitOffsetClause += ` OFFSET $${params.length}`;
       }
       const orderByClause =
         options?.orderBy === 'due_asc'
           ? `ORDER BY CASE WHEN r.due_at IS NOT NULL THEN 0 ELSE 1 END ASC, r.due_at ASC, r.updated_at DESC, r.id ASC`
           : `ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC`;
       const res = await tx.query<DbRegisterRecordRow>(
-        `${ctePrefix}SELECT * FROM public.register_records r
-         WHERE ${clauses.join(' AND ')}
-         ${orderByClause}${limitClause}`,
+        `${parts.ctePrefix}SELECT r.* FROM ${parts.fromSql}
+         WHERE ${parts.whereSql}
+         ${orderByClause}${limitOffsetClause}`,
         params,
       );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'register_records.listVisible');
         return mapRegisterRecordRow(row);
       });
+    });
+  }
+
+  public async listVisibleRegisterRecordsPageWithCount(
+    ctx: TenantContext,
+    viewerId: string,
+    options?: ListVisibleRegisterRecordsPageOptions,
+  ): Promise<RegisterRecordsPageResult> {
+    const rawPageSize = Number(options?.pageSize ?? 50);
+    const pageSize = Number.isFinite(rawPageSize)
+      ? Math.max(1, Math.min(100, Math.floor(rawPageSize)))
+      : 50;
+    const rawPage = Number(options?.page ?? 1);
+    const requestedPage = Number.isFinite(rawPage)
+      ? Math.max(1, Math.floor(rawPage))
+      : 1;
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const parts = this.buildVisibleRegisterQueryParts(ctx, viewerId, options);
+      if (parts.emptyShortCircuit) {
+        return { records: [], totalCount: 0, page: 1, pageSize, totalPages: 1 };
+      }
+      const countRes = await tx.query<{ cnt: number }>(
+        `${parts.ctePrefix}SELECT COUNT(*)::int AS cnt FROM ${parts.fromSql}
+         WHERE ${parts.whereSql}`,
+        parts.params,
+      );
+      const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
+      if (totalCount === 0) {
+        return { records: [], totalCount: 0, page: 1, pageSize, totalPages: 1 };
+      }
+      const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+      const page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * pageSize;
+
+      const pageParams = [...parts.params, pageSize, offset];
+      const limitIdx = pageParams.length - 1;
+      const offsetIdx = pageParams.length;
+      const orderByClause =
+        options?.orderBy === 'due_asc'
+          ? `ORDER BY CASE WHEN r.due_at IS NOT NULL THEN 0 ELSE 1 END ASC, r.due_at ASC, r.updated_at DESC, r.id ASC`
+          : `ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC`;
+      const res = await tx.query<DbRegisterRecordRow>(
+        `${parts.ctePrefix}SELECT r.* FROM ${parts.fromSql}
+         WHERE ${parts.whereSql}
+         ${orderByClause} LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        pageParams,
+      );
+      const records = res.rows.map((row) => {
+        this.assertRowTenant(ctx, row.tenant_id, 'register_records.listVisiblePage');
+        return mapRegisterRecordRow(row);
+      });
+      return { records, totalCount, page, pageSize, totalPages };
+    });
+  }
+
+  public async countVisibleRegisterRecordsByType(
+    ctx: TenantContext,
+    viewerId: string,
+    options?: Omit<ListVisibleRegisterRecordsOptions, 'registerTypeKey' | 'limit' | 'offset' | 'orderBy'>,
+  ): Promise<RegisterRecordsCountByTypeResult> {
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const parts = this.buildVisibleRegisterQueryParts(ctx, viewerId, {
+        ...options,
+        registerTypeKey: undefined,
+      });
+      if (parts.emptyShortCircuit) {
+        return { totalCount: 0, byType: {} };
+      }
+      const res = await tx.query<{ register_type_key: string; cnt: number }>(
+        `${parts.ctePrefix}SELECT r.register_type_key, COUNT(*)::int AS cnt
+         FROM ${parts.fromSql}
+         WHERE ${parts.whereSql}
+         GROUP BY r.register_type_key`,
+        parts.params,
+      );
+      const byType: Record<string, number> = {};
+      let totalCount = 0;
+      for (const row of res.rows) {
+        const cnt = Number(row.cnt ?? 0);
+        byType[row.register_type_key] = cnt;
+        totalCount += cnt;
+      }
+      return { totalCount, byType };
+    });
+  }
+
+  public async listTransitionsForRecordIds(
+    ctx: TenantContext,
+    registerRecordIds: readonly string[],
+    options?: {
+      viewerId?: string;
+      includeRestricted?: boolean;
+      hasRestrictedMatterAccess?: boolean;
+      canViewCdd?: boolean;
+      canBypassEmployeeCddVisibility?: boolean;
+    },
+  ): Promise<Record<string, RegisterTransition[]>> {
+    const uniqueIds = Array.from(
+      new Set(registerRecordIds.filter((id) => typeof id === 'string' && id.trim().length > 0)),
+    );
+    const out: Record<string, RegisterTransition[]> = {};
+    for (const id of uniqueIds) {
+      out[id] = [];
+    }
+    if (uniqueIds.length === 0) {
+      return out;
+    }
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const includeRestricted = Boolean(options?.includeRestricted);
+      const hasRestrictedMatterAccess = Boolean(
+        options?.hasRestrictedMatterAccess,
+      );
+      const viewerId = options?.viewerId ?? ctx.actorId;
+      const canViewCdd = Boolean(options?.canViewCdd);
+      const canBypassCdd =
+        Boolean(options?.canBypassEmployeeCddVisibility) ||
+        hasRestrictedMatterAccess;
+      const res = includeRestricted
+        ? await tx.query<DbRegisterTransitionRow>(
+            `SELECT t.*
+             FROM public.register_transitions t
+             INNER JOIN public.register_records r
+               ON r.tenant_id = t.tenant_id AND r.id = t.register_record_id
+             WHERE t.tenant_id = $1
+               AND r.id = ANY($2::text[])
+             ORDER BY t.register_record_id ASC, t.transitioned_at DESC, t.id DESC`,
+            [ctx.tenantId, uniqueIds],
+          )
+        : await tx.query<DbRegisterTransitionRow>(
+            `${buildVisibilityCtePrefix({
+               scope: 'register',
+               tenantParamIndex: 1,
+               viewerParamIndex: 2,
+               hasRestrictedAccessExpr: 6,
+             })}SELECT t.*
+             FROM public.register_transitions t
+             INNER JOIN public.register_records r
+               ON r.tenant_id = t.tenant_id AND r.id = t.register_record_id
+             WHERE t.tenant_id = $1
+               AND r.id = ANY($3::text[])
+               AND ${buildCteRegisterRecordVisibleSql('r')}
+               AND ${buildRegisterEmployeeClientVisibleSqlPredicate({
+                 viewerParamIndex: 2,
+                 canViewCddParamIndex: 4,
+                 canBypassEmployeeCddParamIndex: 5,
+               })}
+             ORDER BY t.register_record_id ASC, t.transitioned_at DESC, t.id DESC`,
+            [
+              ctx.tenantId,
+              viewerId,
+              uniqueIds,
+              canViewCdd,
+              canBypassCdd,
+              hasRestrictedMatterAccess,
+            ],
+          );
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'register_transitions.listForRecordIds');
+        const list = out[row.register_record_id] ?? [];
+        list.push(mapRegisterTransitionRow(row));
+        out[row.register_record_id] = list;
+      }
+      return out;
     });
   }
 

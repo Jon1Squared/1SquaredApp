@@ -1974,6 +1974,10 @@ export async function listRegistersWorkspaceAction(
     registerTypeKey?: string;
     status?: string;
     matterId?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+    selectedRecordId?: string;
   } = {},
 ) {
   return guardedAction('listRegistersWorkspaceAction', async ({ personId: byId }) => {

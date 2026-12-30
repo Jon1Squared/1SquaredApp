@@ -42,8 +42,10 @@ import {
 import { TenantAuditRepository } from './auditRepository';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import {
+  buildCteMatterVisibleSql,
   buildMatterExplicitAllowJsonSql,
   buildMatterHiddenFromViewerSql,
+  buildVisibilityCtePrefix,
 } from './visibilitySql';
 import { dropPendingChaseOutboxRowsInTx } from './chasingRepository';
 
@@ -2186,6 +2188,153 @@ export class TenantMatterRepository extends TenantScopedRepository {
   }
 
   /**
+   * Returns the subset of `matterIds` that exist in the authenticated tenant's `matters` table.
+   * Returns IDs only (zero matter content) so callers can distinguish missing-matter orphans
+   * from existing matters hidden by barriers or staff-matter rules (`R1049`).
+   */
+  public async listExistingMatterIds(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Set<string>> {
+    const cleanIds = Array.from(
+      new Set(matterIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    );
+    if (cleanIds.length === 0) return new Set<string>();
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ id: string; tenant_id: string }>(
+        `SELECT id, tenant_id
+         FROM public.matters
+         WHERE tenant_id = $1
+           AND id = ANY($2::text[])`,
+        [ctx.tenantId, cleanIds],
+      );
+      const out = new Set<string>();
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+        out.add(row.id);
+      }
+      return out;
+    });
+  }
+
+  /**
+   * Keyset-batched candidate matter reader for the Key Dates exceptions scan (`S2-04a`),
+   * returning visible matters matching either active-with-required-types or closed-with-open-key-dates.
+   */
+  public async listVisibleMattersForKeyDateExceptionsBatch<
+    TMatter extends TenantMatterRecord = TenantMatterRecord,
+  >(
+    ctx: TenantContext,
+    options: {
+      viewerId?: string;
+      hasRestrictedMatterAccess?: boolean;
+      canViewCdd?: boolean;
+      activeStatusIds?: readonly string[];
+      mode: 'active_with_required_types' | 'closed_with_open_key_dates';
+      statusIds: readonly string[];
+      requiredMatterTypeIds?: readonly string[];
+      openKeyDateStatuses?: readonly string[];
+      afterId?: string | null;
+      limit?: number;
+    },
+  ): Promise<TMatter[]> {
+    const rawLimit = Number(options.limit ?? 500);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      : 500;
+    const normalizedStatuses = Array.from(
+      new Set(
+        options.statusIds
+          .map((s) => s.trim().toLowerCase())
+          .filter((s) => s.length > 0),
+      ),
+    );
+    const requiredTypes = Array.from(
+      new Set(
+        (options.requiredMatterTypeIds ?? [])
+          .map((t) => t.trim())
+          .filter((t) => t.length > 0),
+      ),
+    );
+    if (options.mode === 'active_with_required_types' && (requiredTypes.length === 0 || normalizedStatuses.length === 0)) {
+      return [];
+    }
+    const openStatuses =
+      options.openKeyDateStatuses && options.openKeyDateStatuses.length > 0
+        ? [...options.openKeyDateStatuses]
+        : ['provisional', 'awaiting_verification', 'confirmed'];
+    const viewerId = options.viewerId ?? ctx.actorId;
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'matter',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const params: unknown[] = [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+      const clauses: string[] = [
+        'm.tenant_id = $1',
+        "m.client_id <> 'O-KEYDATE-STUB'",
+        buildCteMatterVisibleSql('m'),
+      ];
+
+      if (options.mode === 'active_with_required_types') {
+        params.push(normalizedStatuses, requiredTypes);
+        const sIdx = params.length - 1;
+        const tIdx = params.length;
+        clauses.push(
+          `m.closed_on IS NULL`,
+          `COALESCE(NULLIF(m.milestones_json->>'closedAt', ''), '') = ''`,
+          `LOWER(TRIM(m.status_id)) = ANY($${sIdx}::text[])`,
+          `(COALESCE(NULLIF(m.opening_record_json->>'matterTypeId', ''), '') = ANY($${tIdx}::text[]) OR m.practice_area_id = ANY($${tIdx}::text[]))`,
+        );
+      } else {
+        params.push(normalizedStatuses, openStatuses);
+        const sIdx = params.length - 1;
+        const oIdx = params.length;
+        clauses.push(
+          `(m.closed_on IS NOT NULL OR COALESCE(NULLIF(m.milestones_json->>'closedAt', ''), '') <> '' OR LOWER(TRIM(m.status_id)) = ANY($${sIdx}::text[]))`,
+          `EXISTS (SELECT 1 FROM key_dates kd WHERE kd.tenant_id = m.tenant_id AND kd.matter_id = m.id AND kd.status = ANY($${oIdx}::text[]))`,
+        );
+      }
+
+      if (options.afterId) {
+        params.push(options.afterId);
+        clauses.push(`m.id > $${params.length}`);
+      }
+      params.push(limit);
+      const limitIdx = params.length;
+
+      const res = await tx.query<DbMatterRow>(
+        `${ctePrefix}SELECT m.*
+         FROM public.matters m
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY m.id ASC
+         LIMIT $${limitIdx}`,
+        params,
+      );
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+      }
+      const partiesMap = await this.loadPartiesByMatterIdsInTx(
+        tx,
+        ctx,
+        res.rows.map((r) => r.id),
+      );
+      return res.rows.map((row) =>
+        this.applyMatterCddVisibility(
+          mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
+            activeStatusIds: options.activeStatusIds,
+          }),
+          Boolean(options.canViewCdd),
+        ),
+      );
+    });
+  }
+
+  /**
    * Lists visible tenant matters for a viewer using unified SQL visibility predicates (`visibilitySql.ts`).
    */
   public async listVisibleMatters<TMatter extends TenantMatterRecord = TenantMatterRecord>(
@@ -2201,6 +2350,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
           canViewCdd?: boolean;
           activeStatusIds?: readonly string[];
           includeMerged?: boolean;
+          preferNonStaffFirst?: boolean;
           limit?: number;
           offset?: number;
         } = ctx.actorId,
@@ -2218,6 +2368,13 @@ export class TenantMatterRepository extends TenantScopedRepository {
       typeof viewerOrOptions === 'object' && viewerOrOptions !== null
         ? viewerOrOptions.includeMerged
         : undefined;
+    const preferNonStaffFirst =
+      typeof viewerOrOptions === 'object' && viewerOrOptions !== null
+        ? Boolean(viewerOrOptions.preferNonStaffFirst)
+        : false;
+    const orderByClause = preferNonStaffFirst
+      ? 'ORDER BY m.is_staff_matter ASC, m.id ASC'
+      : 'ORDER BY m.id ASC';
     const mergedClause =
       includeMerged === false
         ? "\n             AND NULLIF(COALESCE(m.opening_record_json->>'mergedIntoId', ''), '') IS NULL"
@@ -2231,13 +2388,13 @@ export class TenantMatterRepository extends TenantScopedRepository {
            FROM public.matters m
            WHERE m.tenant_id = $1
              AND m.client_id <> 'O-KEYDATE-STUB'${mergedClause}
-           ORDER BY m.id ASC`
+           ${orderByClause}`
         : `SELECT m.*
            FROM public.matters m
            WHERE m.tenant_id = $1
              AND m.client_id <> 'O-KEYDATE-STUB'${mergedClause}
              AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
-           ORDER BY m.id ASC`;
+           ${orderByClause}`;
       if (limit !== null) {
         params.push(limit);
         sql += ` LIMIT $${params.length}`;

@@ -24735,7 +24735,6 @@ async function resolveKeyDatesActorAndData(
   options?: {
     tenantCtx?: TenantContext | null;
     matterId?: string | null;
-    includeVisibleMatters?: boolean;
   },
 ): Promise<{
   ctx: TenantContext;
@@ -24819,11 +24818,6 @@ async function resolveKeyDatesActorAndData(
       { includeRestricted: true },
     );
     if (m) matters = [m];
-  } else if (options?.includeVisibleMatters) {
-    matters = await getMatterRepository().listVisibleMatters<Matter>(ctx, {
-      viewerId: actor.id,
-      hasRestrictedMatterAccess,
-    });
   }
   const barrierLookup = await loadActiveBarrierLookupForMatters(ctx, matters);
   return {
@@ -27867,216 +27861,25 @@ export async function runKeyDateReminderSchedulerRecord(
   }
 }
 
-export async function queryKeyDatesTeamDiaryRecord(
-  query: TeamDiaryQuery,
-  byId: string,
-  todayIso: string = toIsoDate(new Date()),
-): Promise<TeamDiaryEntry[]> {
-  let resolved: Awaited<ReturnType<typeof resolveKeyDatesActorAndData>> = null;
-  try {
-    resolved = await resolveKeyDatesActorAndData(null, byId, {
-      includeVisibleMatters: true,
-    });
-  } catch {
-    resolved = null;
-  }
-  if (!resolved || !resolved.actor) return [];
-  const {
-    ctx,
-    actor: viewer,
-    people,
-    matters,
-    teams,
-    rbacOptions,
-    hasRestrictedMatterAccess,
-    barrierContext,
-  } = resolved;
-  const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
-  const keyDateRepo = getKeyDateRepository();
-  const intakeRepo = getIntakeQuoteRepository();
-  const [keyDates, enquiries] = await Promise.all([
-    keyDateRepo.listAllVisibleKeyDates(ctx, viewer.id, { hasRestrictedMatterAccess }),
-    intakeRepo.listVisibleEnquiries<Enquiry>(ctx, viewer.id, { hasRestrictedMatterAccess }),
-  ]);
-  const reminderStates = await keyDateRepo.listReminderStatesForKeyDateIds(
-    ctx,
-    keyDates.map((kd) => kd.id),
-    { viewerId: viewer.id, hasRestrictedMatterAccess },
-  );
-  const visibleMatters = matters.filter((m) =>
-    canPersonAccessMatter(m, viewer.id, viewer, rbacOptions, barrierContext),
-  );
-  return queryTeamDiaryEntries({
-    viewer,
-    query,
-    todayIso,
-    config,
-    keyDates,
-    reminderStates,
-    matters: visibleMatters,
-    enquiries,
-    teams,
-    people,
-    rbacOptions,
-    barrierContext,
-  });
-}
-
-export async function getKeyDateExceptionsReportRecord(
-  filter: { teamIds?: string[]; kinds?: KeyDateExceptionKind[] } = {},
-  byId: string,
-  todayIso: string = toIsoDate(new Date()),
-): Promise<KeyDateException[]> {
-  let resolved: Awaited<ReturnType<typeof resolveKeyDatesActorAndData>> = null;
-  try {
-    resolved = await resolveKeyDatesActorAndData(null, byId, {
-      includeVisibleMatters: true,
-    });
-  } catch {
-    resolved = null;
-  }
-  if (!resolved || !resolved.actor) return [];
-  const {
-    ctx,
-    actor: viewer,
-    people,
-    matters,
-    teams,
-    rbacOptions,
-    hasRestrictedMatterAccess,
-    barrierContext,
-  } = resolved;
-  const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
-  const canConfigure = hasKeyDatePermission(viewer, 'keydate:configure', {
-    config,
-    allPeople: people,
-    teams,
-    rbac: rbacOptions,
-  });
-  const keyDateRepo = getKeyDateRepository();
-  const [keyDates, values] = await Promise.all([
-    keyDateRepo.listKeyDatesForExceptionsReport(ctx, viewer.id, { includeMissingMatterOrphans: canConfigure, hasRestrictedMatterAccess }),
-    getCatalogueRepository().listAllChoiceValues<ChoiceValue>(ctx),
-  ]);
-  const visibleMatters = matters.filter((m) =>
-    canPersonAccessMatter(m, viewer.id, viewer, rbacOptions, barrierContext),
-  );
-  const keyDateIds = keyDates.map((kd) => kd.id);
-  const exceptionMatterIds = Array.from(
-    new Set(
-      [
-        ...keyDates.map((kd) => kd.matterId),
-        ...visibleMatters.map((m) => m.id),
-      ].filter((id): id is string => Boolean(id)),
-    ),
-  );
-  const [notApplicable, reminderStates, calendarSyncs] = await Promise.all([
-    keyDateRepo.listNotApplicableForMatterIds(ctx, exceptionMatterIds, { viewerId: viewer.id, hasRestrictedMatterAccess }),
-    keyDateRepo.listReminderStatesForKeyDateIds(ctx, keyDateIds, { viewerId: viewer.id, hasRestrictedMatterAccess }),
-    keyDateRepo.listCalendarSyncsForKeyDateIds(ctx, keyDateIds, { viewerId: viewer.id, hasRestrictedMatterAccess }),
-  ]);
-  return computeKeyDateExceptions({
-    viewer,
-    todayIso,
-    nowIso: new Date().toISOString(),
-    config,
-    keyDates,
-    notApplicable,
-    reminderStates,
-    calendarSyncs,
-    matters: visibleMatters,
-    teams,
-    people,
-    values,
-    filterTeamIds: filter.teamIds,
-    filterKinds: filter.kinds,
-    rbacOptions,
-    barrierContext,
-  });
-}
-
-export async function exportKeyDateExceptionsReportRecord(
-  filter: {
-    teamIds?: string[];
-    kinds?: KeyDateExceptionKind[];
-    format?: 'csv' | 'json';
-  } = {},
-  byId: string,
-  todayIso: string = toIsoDate(new Date()),
-): Promise<{ ok: boolean; content?: string; filename?: string; count?: number; error?: string }> {
-  let resolved: Awaited<ReturnType<typeof resolveKeyDatesActorAndData>> = null;
-  try {
-    resolved = await resolveKeyDatesActorAndData(null, byId);
-  } catch {
-    resolved = null;
-  }
-  if (!resolved || !resolved.actor) {
-    return { ok: false, error: `Unknown or unauthenticated user "${byId}".` };
-  }
-  const { ctx, actor: viewer, people, teams } = resolved;
-  const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
-
-  if (
-    !hasKeyDatePermission(viewer, 'keydate:view_any_team', {
-      config,
-      allPeople: people,
-      teams,
-    })
-  ) {
-    return {
-      ok: false,
-      error: 'You need "keydate:view_any_team" to view or export compliance exceptions.',
-    };
-  }
-
-  const exceptions = await getKeyDateExceptionsReportRecord(filter, byId, todayIso);
-  const format = filter.format ?? 'csv';
-  const nowIso = new Date().toISOString();
-
-  // Audit the compliance exceptions export in PostgreSQL audit_entries (§6, R41, S0-15)
-  await appendTenantAuditEntries(ctx, [
-    {
-      recordType: 'key_date',
-      recordId: 'KEY-DATE-EXCEPTIONS-EXPORT',
-      action: 'keydate-export',
-      field: 'Compliance exceptions export',
-      oldValue: null,
-      newValue: `Exported ${exceptions.length} exception(s) as ${format.toUpperCase()}`,
-      byId: viewer.id,
-      at: nowIso,
-      reason: `Filter teams=${filter.teamIds?.join(',') || 'all'} kinds=${filter.kinds?.join(',') || 'all'}`,
-    },
-  ]);
-
-  if (format === 'json') {
-    return {
-      ok: true,
-      content: JSON.stringify(exceptions, null, 2),
-      filename: `key-date-exceptions-${todayIso}.json`,
-      count: exceptions.length,
-    };
-  }
-
-  const header = 'Kind,TeamId,MatterId,KeyDateId,DetectedAt,Detail';
-  const escapeCsv = (val: string | undefined) =>
-    `"${String(val ?? '').replace(/"/g, '""')}"`;
-  const rows = exceptions.map((ex) =>
-    [
-      escapeCsv(ex.kind),
-      escapeCsv(ex.teamId),
-      escapeCsv(ex.matterId),
-      escapeCsv(ex.keyDateId),
-      escapeCsv(ex.detectedAt),
-      escapeCsv(ex.detail),
-    ].join(','),
-  );
-  return {
-    ok: true,
-    content: [header, ...rows].join('\n'),
-    filename: `key-date-exceptions-${todayIso}.csv`,
-    count: exceptions.length,
-  };
-}
+export {
+  DEFAULT_DIARY_PAGE_SIZE,
+  EXCEPTIONS_SCREEN_LIMIT_CLOSED_OPEN_DATES,
+  EXCEPTIONS_SCREEN_LIMIT_MISSING_REQUIRED,
+  EXCEPTIONS_SCREEN_LIMIT_OTHER,
+  MAX_DIARY_CALENDAR_ROWS,
+  MAX_DIARY_PAGE_SIZE,
+  exportKeyDateExceptionsReportRecord,
+  getKeyDateExceptionsPageRecord,
+  getKeyDateExceptionsReportRecord,
+  queryKeyDatesTeamDiaryPageRecord,
+  queryKeyDatesTeamDiaryRecord,
+  resolveKeyDatesActorContext,
+  type KeyDateExceptionsFilter,
+  type KeyDateExceptionsPageResult,
+  type KeyDatesActorContext,
+  type TeamDiaryPageQuery,
+  type TeamDiaryPageResult,
+} from './keyDateQueryServices';
 
 export async function saveKeyDatesConfigRecord(
   newConfigInput: KeyDatesConfig,
@@ -29744,171 +29547,14 @@ async function assertActorCanAccessClientCddSubject(params: {
   return { ok: true, targetPerson, targetOrganisation: null, isEmployeeClient: isEmp };
 }
 
-export async function listRegistersWorkspaceDataRecord(
-  filter: {
-    registerTypeKey?: string;
-    status?: string;
-    matterId?: string;
-  } = {},
-  byId?: string,
-  options?: {
-    readonly tenantCtx?: TenantContext | null;
-    readonly tenantConfig?: TenantConfiguration;
-  },
-): Promise<
-  | {
-      ok: true;
-      records: RegisterRecord[];
-      transitionsByRecordId: Record<string, RegisterTransition[]>;
-      registerTypes: RegisterTypeDefinition[];
-      registersConfig: RegistersConfiguration;
-      matters: Matter[];
-      people: Person[];
-    }
-  | RegisterServiceDenialOrError
-> {
-  try {
-    const { ctx, tenantCfg, actor, people, teams, rbacConfig, permSet } =
-      await resolveRegisterActorAndConfig(byId, undefined, options);
-    const canView =
-      permSet.permissions.has('register:view') ||
-      permSet.permissions.has('undertaking:manage') ||
-      permSet.permissions.has('cdd:view');
-    if (!canView) {
-      return registerServiceFailure(
-        'FORBIDDEN',
-        'You do not have permission to view firm registers.',
-      );
-    }
-
-    const dbOverride = await getCatalogueRepository().getModuleConfig<RegistersConfiguration>(
-      ctx,
-      'registers',
-    );
-    const baseRegisters = tenantCfg.registers ?? DEFAULT_REGISTERS_CONFIG;
-    const registersConfig = mergeRegistersConfigurations(baseRegisters, dbOverride);
-    const allRegisterTypes = resolveEffectiveRegisterTypes(baseRegisters, dbOverride);
-    const registerTypes = allRegisterTypes.filter((t) =>
-      actorCanViewRegisterType(permSet.permissions, t),
-    );
-    const typeByKey = new Map(allRegisterTypes.map((t) => [t.key, t] as const));
-    const registerRepo = getRegisterRepository();
-
-    const hasRestrictedMatterAccess = permSet.permissions.has('matter:restricted:access');
-    const canViewCdd = permSet.permissions.has('cdd:view');
-    const canBypassEmployeeCddVisibility =
-      permSet.permissions.has('risk:view') || hasRestrictedMatterAccess;
-
-    const rawRecords = await registerRepo.listVisibleRegisterRecords(ctx, actor.id, {
-      ...(filter.registerTypeKey?.trim()
-        ? { registerTypeKey: filter.registerTypeKey.trim() }
-        : {}),
-      ...(filter.status?.trim() ? { status: filter.status.trim() } : {}),
-      ...(filter.matterId?.trim() ? { matterId: filter.matterId.trim() } : {}),
-      hasRestrictedMatterAccess,
-      canViewCdd,
-      canBypassEmployeeCddVisibility,
-    });
-
-    const records = rawRecords.filter((r) => {
-      const def = typeByKey.get(r.registerTypeKey);
-      if (def) {
-        return actorCanViewRegisterType(permSet.permissions, def);
-      }
-      return permSet.permissions.has('register:view');
-    });
-
-    const transitionsByRecordId: Record<string, RegisterTransition[]> = {};
-    for (const rec of records) {
-      transitionsByRecordId[rec.id] = await registerRepo.listTransitionsForRecord(
-        ctx,
-        rec.id,
-        {
-          viewerId: actor.id,
-          hasRestrictedMatterAccess,
-          canViewCdd,
-          canBypassEmployeeCddVisibility,
-        },
-      );
-    }
-
-    const candidateMatters = await getMatterRepository().listVisibleMatters<Matter>(
-      ctx,
-      {
-        viewerId: actor.id,
-        hasRestrictedMatterAccess,
-        canViewCdd,
-      },
-    );
-    const regListBarrierCtx =
-      candidateMatters.length > 0
-        ? await hydrateViewerBarrierContext(
-            ctx,
-            actor.id,
-            candidateMatters.map((m) => m.id),
-          )
-        : createEmptyViewerBarrierContext(actor.id, ctx.tenantId);
-    const visibleMatters = candidateMatters.filter((m) =>
-      canPersonAccessMatter(
-        m,
-        actor.id,
-        actor,
-        {
-          allPeople: people,
-          teams,
-          config: { rbac: rbacConfig },
-        },
-        regListBarrierCtx,
-      ),
-    );
-    const employeeMatterVisibility = buildMatterVisibilityForEmployeeRecord(
-      visibleMatters,
-      (m) =>
-        canPersonAccessMatter(
-          m,
-          actor.id,
-          actor,
-          {
-            allPeople: people,
-            teams,
-            config: { rbac: rbacConfig },
-          },
-          regListBarrierCtx,
-        ),
-    );
-    const orgStructure = buildDefaultOrgStructure({ legalName: tenantCfg.displayName });
-    const filteredPeople = people
-      .filter((p) => !p.mergedIntoId)
-      .map((p) =>
-        p.employment
-          ? {
-              ...p,
-              employment: filterEmploymentForUser(
-                p.employment,
-                actor,
-                people,
-                teams,
-                orgStructure,
-                { config: { rbac: rbacConfig } },
-                employeeMatterVisibility,
-              ),
-            }
-          : p,
-      );
-
-    return {
-      ok: true,
-      records,
-      transitionsByRecordId,
-      registerTypes,
-      registersConfig,
-      matters: visibleMatters,
-      people: filteredPeople,
-    };
-  } catch (err) {
-    return mapRegisterErrorToDenial(err);
-  }
-}
+export {
+  DEFAULT_REGISTERS_PAGE_SIZE,
+  MAX_REGISTERS_PAGE_SIZE,
+  listRegistersWorkspaceDataRecord,
+  type ListRegistersWorkspaceFilter,
+  type ListRegistersWorkspaceSuccess,
+  type RegisterStaffOption,
+} from './registerWorkspaceServices';
 
 export async function getRegisterRecordDetailRecord(
   recordId: string,

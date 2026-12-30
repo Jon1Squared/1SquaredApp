@@ -48,6 +48,11 @@ import {
 } from '@/domain/cdd';
 import { addDays, addMonths, toIsoDate } from '@/domain/dates';
 import {
+  parseValidIsoDate,
+  parseValidWeekStart,
+  parseValidYearMonth,
+} from '@/domain/keyDateUrlParams';
+import {
   findRecordsOwnedByLeavers,
   isWorkingAtFirm,
 } from '@/domain/employment';
@@ -160,7 +165,8 @@ import {
   loadEffectiveTenantRbacConfig,
   loadStaffPeople,
   loadTenantCatalogueStoreView,
-  queryKeyDatesTeamDiaryRecord,
+  queryKeyDatesTeamDiaryPageRecord,
+  type TeamDiaryPageResult,
   requireAuthenticatedActor,
   resolveApplicableRatesRecord,
   resolveDefaultServiceTenantContext,
@@ -168,7 +174,8 @@ import {
   resolveEffectiveEngagementConfig,
   resolveEffectiveMoneyOnAccountConfigRecord,
   resolveMatterSignOffEstimateGbp,
-  getKeyDateExceptionsReportRecord,
+  getKeyDateExceptionsPageRecord,
+  type KeyDateExceptionsPageResult,
   type AuthenticatedActorContext,
   type ClientPmsViewBundle,
   type InheritedParentRateOverrideView,
@@ -4570,36 +4577,189 @@ export async function loadTaskFormPageData(
 // Route 22: Key Dates (`/key-dates`)
 // ============================================================================
 
+export interface LoadKeyDatesPageOptions extends LoaderOptions {
+  view?: 'list' | 'month' | 'week';
+  month?: string;
+  week?: string;
+  teamIds?: string[];
+  allTeams?: boolean;
+  from?: string;
+  to?: string;
+  categories?: string[];
+  statuses?: string[];
+  allStatuses?: boolean;
+  criticalOnly?: boolean;
+  awaitingVerificationOnly?: boolean;
+  overdueOnly?: boolean;
+  page?: number;
+  pageSize?: number;
+  excTeamIds?: string[];
+  excKinds?: KeyDateException['kind'][];
+  todayIso?: string;
+}
+
+function addDaysIsoUtc(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y!, (m! - 1), d! + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+function getMonthGridBoundsUtc(yearMonth: string): { from: string; to: string } {
+  const [y, m] = yearMonth.split('-').map(Number);
+  const firstDay = new Date(Date.UTC(y!, (m! - 1), 1));
+  const startDow = firstDay.getUTCDay();
+  const offset = startDow === 0 ? -6 : 1 - startDow;
+  const start = new Date(Date.UTC(y!, (m! - 1), 1 + offset));
+  const end = new Date(Date.UTC(y!, (m! - 1), 1 + offset + 41));
+  return {
+    from: start.toISOString().slice(0, 10),
+    to: end.toISOString().slice(0, 10),
+  };
+}
+
 export async function loadKeyDatesPageData(
   actorId: string,
-  options?: LoaderOptions,
+  options?: LoadKeyDatesPageOptions,
 ): Promise<{
   shell: ShellContextData;
   userDefaultTeamIds: string[];
   initialDiaryEntries: TeamDiaryEntry[];
+  diaryPage: TeamDiaryPageResult;
   initialExceptions: KeyDateException[];
+  exceptionsPage: KeyDateExceptionsPageResult;
   matters: Matter[];
   enquiries: Enquiry[];
   people: Person[];
+  todayIso: string;
+  activeView: 'list' | 'month' | 'week';
+  activeMonth: string;
+  activeWeekStart: string;
+  effectiveTeamIds: string[];
+  effectiveStatuses: string[];
+  effectiveFrom: string;
+  effectiveTo: string;
 }> {
   return withPageShell(actorId, options, async (shell) => {
+  const todayIso = parseValidIsoDate(options?.todayIso) ?? new Date().toISOString().slice(0, 10);
   const userDefaultTeamIds = userTeams(shell.effectiveWorkPerson.id, shell.teams).map(
     (t) => t.id,
   );
   const canViewAnyTeam =
     shell.currentUserKeyDatePermissions.includes('keydate:view_any_team');
 
-  const [initialDiaryEntries, initialExceptions] = await Promise.all([
-    queryKeyDatesTeamDiaryRecord(
+  const activeView: 'list' | 'month' | 'week' =
+    options?.view === 'month' || options?.view === 'week' ? options.view : 'list';
+  // R1047: Validate month, week, from, and to before building queries or passing to PostgreSQL ::date casts.
+  const activeMonth = parseValidYearMonth(options?.month, todayIso.slice(0, 7));
+  const activeWeekStart = parseValidWeekStart(options?.week, todayIso);
+  const validListFrom = parseValidIsoDate(options?.from);
+  const validListTo = parseValidIsoDate(options?.to);
+
+  // R1046: Distinguish explicit cleared filter (`allTeams: true` -> query all permitted teams,
+  // highlight none) from unset default (use user's default teams).
+  const defaultTeamIds =
+    userDefaultTeamIds.length > 0
+      ? userDefaultTeamIds
+      : canViewAnyTeam
+        ? shell.teams.map((t) => t.id)
+        : [];
+  const requestedTeamIds = options?.teamIds?.filter((id) => id.trim().length > 0);
+  let queryTeamIds: string[] | undefined;
+  let effectiveTeamIds: string[];
+  if (options?.allTeams) {
+    queryTeamIds = undefined;
+    effectiveTeamIds = [];
+  } else if (requestedTeamIds && requestedTeamIds.length > 0) {
+    const permittedTeamIds = canViewAnyTeam
+      ? new Set(shell.teams.map((t) => t.id))
+      : new Set(userDefaultTeamIds);
+    const permittedRequested = Array.from(
+      new Set(requestedTeamIds.filter((id) => permittedTeamIds.has(id))),
+    );
+    if (permittedRequested.length > 0) {
+      queryTeamIds = permittedRequested;
+      effectiveTeamIds = permittedRequested;
+    } else {
+      // R1053: When none of the requested teams are permitted (for example, a saved link from
+      // before a team change), fall back to default teams for both query and highlighted buttons.
+      queryTeamIds = defaultTeamIds;
+      effectiveTeamIds = defaultTeamIds;
+    }
+  } else {
+    queryTeamIds = defaultTeamIds;
+    effectiveTeamIds = defaultTeamIds;
+  }
+
+  // R1046 / R1052: Compute effectiveStatuses from the URL only (allStatuses, requested, or
+  // default) regardless of awaitingVerificationOnly so toggling the verification queue preserves
+  // the status filter. Keep queryStatuses undefined while awaitingVerificationOnly is on.
+  const defaultStatuses = ['provisional', 'awaiting_verification', 'confirmed'];
+  const requestedStatuses = options?.statuses?.filter((s) => s.trim().length > 0);
+  const effectiveStatuses: string[] = options?.allStatuses
+    ? []
+    : requestedStatuses && requestedStatuses.length > 0
+      ? requestedStatuses
+      : defaultStatuses;
+  const queryStatuses: string[] | undefined =
+    options?.awaitingVerificationOnly || options?.allStatuses
+      ? undefined
+      : effectiveStatuses;
+
+  let queryFrom = validListFrom;
+  let queryTo = validListTo;
+  let queryMode: 'list' | 'calendar' = 'list';
+  if (activeView === 'month') {
+    const bounds = getMonthGridBoundsUtc(activeMonth);
+    queryFrom = bounds.from;
+    queryTo = bounds.to;
+    queryMode = 'calendar';
+  } else if (activeView === 'week') {
+    queryFrom = activeWeekStart;
+    queryTo = addDaysIsoUtc(activeWeekStart, 6);
+    queryMode = 'calendar';
+  }
+
+  const [diaryPage, exceptionsPage] = await Promise.all([
+    queryKeyDatesTeamDiaryPageRecord(
       {
-        teamIds: canViewAnyTeam ? shell.teams.map((t) => t.id) : userDefaultTeamIds,
+        teamIds: queryTeamIds,
+        from: queryFrom,
+        to: queryTo,
+        categories: options?.categories as TeamDiaryEntry['category'][] | undefined,
+        statuses:
+          queryStatuses && queryStatuses.length > 0
+            ? (queryStatuses as TeamDiaryEntry['status'][])
+            : undefined,
+        criticalOnly: options?.criticalOnly,
+        awaitingVerificationOnly: options?.awaitingVerificationOnly,
+        overdueOnly: options?.overdueOnly,
+        mode: queryMode,
+        page: options?.page,
+        pageSize: options?.pageSize,
       },
       shell.currentUserId,
+      todayIso,
     ),
     canViewAnyTeam
-      ? getKeyDateExceptionsReportRecord({}, shell.currentUserId)
-      : Promise.resolve<KeyDateException[]>([]),
+      ? getKeyDateExceptionsPageRecord(
+          {
+            teamIds: options?.excTeamIds,
+            kinds: options?.excKinds,
+          },
+          shell.currentUserId,
+          todayIso,
+        )
+      : Promise.resolve<KeyDateExceptionsPageResult>({
+          exceptions: [],
+          totalCount: 0,
+          missingRequiredTotal: 0,
+          closedOpenDatesTotal: 0,
+          otherTotal: 0,
+          truncated: false,
+        }),
   ]);
+  const initialDiaryEntries = diaryPage.entries;
+  const initialExceptions = exceptionsPage.exceptions;
 
   const matterIds = Array.from(
     new Set(
@@ -4646,10 +4806,20 @@ export async function loadKeyDatesPageData(
     shell,
     userDefaultTeamIds,
     initialDiaryEntries,
+    diaryPage,
     initialExceptions,
+    exceptionsPage,
     matters,
     enquiries,
     people,
+    todayIso,
+    activeView,
+    activeMonth,
+    activeWeekStart,
+    effectiveTeamIds,
+    effectiveStatuses,
+    effectiveFrom: validListFrom ?? '',
+    effectiveTo: validListTo ?? '',
   };
   });
 }
@@ -4658,21 +4828,43 @@ export async function loadKeyDatesPageData(
 // Route 23: Registers (`/registers`)
 // ============================================================================
 
+export interface LoadRegistersPageOptions extends LoaderOptions {
+  registerTypeKey?: string;
+  status?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+  selectedRecordId?: string;
+}
+
 export async function loadRegistersPageData(
   actorId: string,
-  options?: LoaderOptions,
+  options?: LoadRegistersPageOptions,
 ) {
   return withPageShell(actorId, options, async (shell) => {
-  const data = await listRegistersWorkspaceDataRecord({}, shell.currentUserId);
+  const data = await listRegistersWorkspaceDataRecord(
+    {
+      registerTypeKey: options?.registerTypeKey,
+      status: options?.status,
+      search: options?.search,
+      page: options?.page,
+      pageSize: options?.pageSize,
+      selectedRecordId: options?.selectedRecordId,
+    },
+    shell.currentUserId,
+  );
   const clientLabelsById: Record<string, string> = {};
   if (!isActionDenied(data) && data.ok) {
     const partyRepo = getPartyRepository();
+    const labelRecords = data.selectedRecord
+      ? [...data.records, data.selectedRecord]
+      : data.records;
     const personIds = Array.from(
-      new Set(data.records.map((r) => r.personId).filter((x): x is string => Boolean(x))),
+      new Set(labelRecords.map((r) => r.personId).filter((x): x is string => Boolean(x))),
     );
     const orgIds = Array.from(
       new Set(
-        data.records.map((r) => r.organisationId).filter((x): x is string => Boolean(x)),
+        labelRecords.map((r) => r.organisationId).filter((x): x is string => Boolean(x)),
       ),
     );
     const [clientPeople, clientOrgs] = await Promise.all([

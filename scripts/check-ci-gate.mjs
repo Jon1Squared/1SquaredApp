@@ -4,6 +4,7 @@ export const DEFAULT_REQUIRED_JOBS = Object.freeze([
   'checks',
   'test-db',
   'build-and-containers',
+  'e2e',
 ]);
 
 /**

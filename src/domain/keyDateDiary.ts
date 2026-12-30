@@ -37,7 +37,7 @@ export type { TeamDiaryEntry, TeamDiaryQuery };
 import type { ResolvePersonPermissionsOptions } from './rbac';
 import type { ChoiceValue, Enquiry, Matter, Person, Team } from './types';
 
-const STABLE_ACTIVE_MATTER_STATUS_KEYS = new Set([
+export const STABLE_ACTIVE_MATTER_STATUS_KEYS = new Set([
   'matter_status.active',
   'matter_status.open',
   'matter_status.on_hold',
@@ -48,7 +48,7 @@ const STABLE_ACTIVE_MATTER_STATUS_KEYS = new Set([
   'ms-open',
 ]);
 
-const STABLE_CLOSED_MATTER_STATUS_KEYS = new Set([
+export const STABLE_CLOSED_MATTER_STATUS_KEYS = new Set([
   'matter_status.closed',
   'matter_status.archived',
   'matter_status.completed',

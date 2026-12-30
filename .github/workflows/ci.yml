@@ -296,7 +296,7 @@ jobs:
 
   verify:
     name: TypeScript, Isolation Tests & Build
-    needs: [checks, test-db, build-and-containers]
+    needs: [checks, test-db, build-and-containers, e2e]
     if: always()
     runs-on: ubuntu-latest
 
@@ -314,7 +314,8 @@ jobs:
           node scripts/check-ci-gate.mjs \
             --checks "${{ needs.checks.result }}" \
             --test-db "${{ needs.test-db.result }}" \
-            --build-and-containers "${{ needs.build-and-containers.result }}"
+            --build-and-containers "${{ needs.build-and-containers.result }}" \
+            --e2e "${{ needs.e2e.result }}"
 
       - name: Download unit test JSON report
         uses: actions/download-artifact@v4

@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import type {
   RegisterFieldDefinition,
   RegisterRecord,
@@ -18,9 +19,39 @@ import {
 import { isActionDenied } from '@/domain/actionResult';
 import { formatDate, formatDateTime } from '@/domain/dates';
 import { personDisplayName } from '@/domain/names';
-import type { Matter, PermissionKey, Person } from '@/domain/types';
+import { resolveNextRegistersSelection } from '@/domain/registersSelectionState';
+import type { Matter, PermissionKey } from '@/domain/types';
+import {
+  DataListPagination,
+  useServerListNavigation,
+} from './DataList';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
+import { EntitySearchSelect } from './useEntityPicker';
+
+const REGISTERS_PARAM_DEFAULTS = {
+  type: 'all',
+  status: 'all',
+  q: '',
+  page: 1,
+  record: '',
+} as const;
+
+export interface RegistersWorkspaceStaffOption {
+  id: string;
+  firstName: string;
+  surname: string;
+  preferredName?: string;
+  isEmployee?: boolean;
+  mergedIntoId?: string | null;
+}
+
+export interface RegistersWorkspacePagination {
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+}
 
 interface RegistersWorkspaceClientProps {
   currentUserId: string;
@@ -28,13 +59,19 @@ interface RegistersWorkspaceClientProps {
   registerTypes: RegisterTypeDefinition[];
   registersConfig: RegistersConfiguration;
   initialRecords: RegisterRecord[];
+  initialSelectedRecord?: RegisterRecord | null;
   initialTransitionsByRecordId: Record<string, RegisterTransition[]>;
   matters: Matter[];
-  people: Person[];
+  people: readonly RegistersWorkspaceStaffOption[];
   clientLabelsById?: Record<string, string>;
   initialRecordId?: string;
   initialTypeKey?: string;
+  initialStatusFilter?: string;
+  initialSearchQuery?: string;
   initialOpenCreateTypeKey?: string;
+  pagination?: RegistersWorkspacePagination;
+  countsByType?: Record<string, number>;
+  allTypesTotalCount?: number;
   workspaceRef?: React.Ref<{ openCreatePanel: (preferredTypeKey?: string) => void }>;
   lockedMatterId?: string;
   embedded?: boolean;
@@ -125,17 +162,25 @@ export function RegistersWorkspaceClient({
   userPermissions,
   registerTypes,
   initialRecords,
+  initialSelectedRecord = null,
   initialTransitionsByRecordId,
   matters,
   people,
   clientLabelsById = {},
   initialRecordId,
   initialTypeKey,
+  initialStatusFilter,
+  initialSearchQuery,
   initialOpenCreateTypeKey,
+  pagination,
+  countsByType,
+  allTypesTotalCount,
   workspaceRef,
   lockedMatterId,
   embedded = false,
 }: RegistersWorkspaceClientProps) {
+  const router = useRouter();
+  const isServerPaged = !embedded && Boolean(pagination);
   const { showToast } = useToast();
   const permSet = useMemo(() => new Set<string>(userPermissions), [userPermissions]);
 
@@ -168,6 +213,9 @@ export function RegistersWorkspaceClient({
       : null;
 
   const [records, setRecords] = useState<RegisterRecord[]>(initialRecords);
+  const [pinnedSelectedRecord, setPinnedSelectedRecord] = useState<RegisterRecord | null>(
+    initialSelectedRecord,
+  );
   const [transitionsByRecordId, setTransitionsByRecordId] = useState<
     Record<string, RegisterTransition[]>
   >(initialTransitionsByRecordId);
@@ -175,13 +223,135 @@ export function RegistersWorkspaceClient({
     resolvedInitialCreateTypeKey ??
       (initialTypeKey && typeByKey.has(initialTypeKey) ? initialTypeKey : 'all'),
   );
-  const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<string>(
+    initialStatusFilter && initialStatusFilter.trim().length > 0 ? initialStatusFilter : 'all',
+  );
+  const [searchQuery, setSearchQuery] = useState<string>(initialSearchQuery ?? '');
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(() => {
-    if (initialRecordId && initialRecords.some((r) => r.id === initialRecordId)) {
+    if (
+      initialRecordId &&
+      (initialRecords.some((r) => r.id === initialRecordId) ||
+        initialSelectedRecord?.id === initialRecordId)
+    ) {
       return initialRecordId;
     }
-    return initialRecords[0]?.id ?? null;
+    return initialSelectedRecord?.id ?? initialRecords[0]?.id ?? null;
+  });
+
+  // Correction 11, R1044 & R1045:
+  // - R1044: Follow `initialRecordId` only when that URL prop itself changes; otherwise
+  //   preserve the user's active/pinned selection across `router.refresh()`.
+  // - R1045: Delegate search debouncing & server sync to `useServerListNavigation` (`R721`).
+  const {
+    navigateNow,
+    navigateDebounced,
+    canSyncServerQuery,
+    acknowledgeServerQuery,
+  } = useServerListNavigation({
+    basePath: '/registers',
+    router,
+    defaults: REGISTERS_PARAM_DEFAULTS,
+    initialQuery: initialSearchQuery ?? '',
+  });
+  const searchQueryRef = useRef(searchQuery);
+
+  const [prevRecordsProp, setPrevRecordsProp] = useState(initialRecords);
+  const [prevTransitionsProp, setPrevTransitionsProp] = useState(initialTransitionsByRecordId);
+  const [prevSelectedProp, setPrevSelectedProp] = useState(initialSelectedRecord);
+  const [prevRecordIdProp, setPrevRecordIdProp] = useState(initialRecordId);
+
+  if (prevRecordsProp !== initialRecords) {
+    setPrevRecordsProp(initialRecords);
+    setRecords(initialRecords);
+  }
+
+  if (prevTransitionsProp !== initialTransitionsByRecordId) {
+    setPrevTransitionsProp(initialTransitionsByRecordId);
+    const keepPinnedTransitions =
+      pinnedSelectedRecord &&
+      !initialTransitionsByRecordId[pinnedSelectedRecord.id] &&
+      transitionsByRecordId[pinnedSelectedRecord.id]
+        ? { [pinnedSelectedRecord.id]: transitionsByRecordId[pinnedSelectedRecord.id]! }
+        : {};
+    setTransitionsByRecordId({
+      ...initialTransitionsByRecordId,
+      ...keepPinnedTransitions,
+    });
+  }
+
+  if (
+    prevRecordIdProp !== initialRecordId ||
+    prevRecordsProp !== initialRecords ||
+    prevSelectedProp !== initialSelectedRecord
+  ) {
+    const nextSel = resolveNextRegistersSelection({
+      prevInitialRecordId: prevRecordIdProp,
+      nextInitialRecordId: initialRecordId,
+      currentSelectedRecordId: selectedRecordId,
+      pinnedRecord: pinnedSelectedRecord,
+      nextInitialSelectedRecord: initialSelectedRecord,
+      nextRecords: initialRecords,
+    });
+    if (prevRecordIdProp !== initialRecordId) setPrevRecordIdProp(initialRecordId);
+    if (prevSelectedProp !== initialSelectedRecord) setPrevSelectedProp(initialSelectedRecord);
+    if (selectedRecordId !== nextSel.selectedRecordId) {
+      setSelectedRecordId(nextSel.selectedRecordId);
+    }
+    if (pinnedSelectedRecord !== nextSel.pinnedSelectedRecord) {
+      setPinnedSelectedRecord(nextSel.pinnedSelectedRecord);
+    }
+  }
+
+  const [prevTypeProp, setPrevTypeProp] = useState(initialTypeKey);
+  if (isServerPaged && prevTypeProp !== initialTypeKey) {
+    setPrevTypeProp(initialTypeKey);
+    setActiveTypeFilter(
+      initialTypeKey && typeByKey.has(initialTypeKey) ? initialTypeKey : 'all',
+    );
+  }
+
+  const [prevStatusProp, setPrevStatusProp] = useState(initialStatusFilter);
+  if (isServerPaged && prevStatusProp !== initialStatusFilter) {
+    setPrevStatusProp(initialStatusFilter);
+    setStatusFilter(
+      initialStatusFilter && initialStatusFilter.trim().length > 0
+        ? initialStatusFilter
+        : 'all',
+    );
+  }
+
+  const normalizedInitialSearch = initialSearchQuery ?? '';
+  const prevSearchPropRef = useRef(normalizedInitialSearch);
+  useEffect(() => {
+    if (!isServerPaged) return;
+    if (prevSearchPropRef.current === normalizedInitialSearch) return;
+    prevSearchPropRef.current = normalizedInitialSearch;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      if (canSyncServerQuery(normalizedInitialSearch)) {
+        searchQueryRef.current = normalizedInitialSearch;
+        setSearchQuery(normalizedInitialSearch);
+        acknowledgeServerQuery(normalizedInitialSearch);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [acknowledgeServerQuery, canSyncServerQuery, isServerPaged, normalizedInitialSearch]);
+
+  const toQueryMap = (overrides: {
+    type?: string;
+    status?: string;
+    q?: string;
+    page?: number;
+    record?: string;
+  }) => ({
+    type: overrides.type ?? activeTypeFilter,
+    status: overrides.status ?? statusFilter,
+    q: overrides.q !== undefined ? overrides.q : searchQueryRef.current,
+    page: overrides.page ?? pagination?.page ?? 1,
+    record: overrides.record ?? '',
   });
 
   const defaultCreateTypeKey =
@@ -231,6 +401,9 @@ export function RegistersWorkspaceClient({
   const selectedCreateType = typeByKey.get(createTypeKey) ?? creatableTypes[0] ?? null;
 
   const filteredRecords = useMemo(() => {
+    if (isServerPaged) {
+      return records;
+    }
     const q = searchQuery.trim().toLowerCase();
     return records.filter((rec) => {
       if (lockedMatterId && rec.matterId !== lockedMatterId) return false;
@@ -243,15 +416,18 @@ export function RegistersWorkspaceClient({
       }
       return true;
     });
-  }, [records, lockedMatterId, activeTypeFilter, statusFilter, searchQuery, mattersById]);
+  }, [isServerPaged, records, lockedMatterId, activeTypeFilter, statusFilter, searchQuery, mattersById]);
 
   const selectedRecord = useMemo(
     () =>
       filteredRecords.find((r) => r.id === selectedRecordId) ??
       records.find((r) => r.id === selectedRecordId) ??
+      (pinnedSelectedRecord && pinnedSelectedRecord.id === selectedRecordId
+        ? pinnedSelectedRecord
+        : null) ??
       filteredRecords[0] ??
       null,
-    [filteredRecords, records, selectedRecordId],
+    [filteredRecords, records, pinnedSelectedRecord, selectedRecordId],
   );
 
   const selectedRecordType = selectedRecord
@@ -301,9 +477,13 @@ export function RegistersWorkspaceClient({
         return;
       }
       setRecords((prev) => [res.record, ...prev]);
+      setPinnedSelectedRecord(res.record);
       setSelectedRecordId(res.record.id);
       setShowCreateForm(false);
       showToast(`${res.record.reference} created (${res.record.status}).`);
+      if (isServerPaged) {
+        router.refresh();
+      }
     } finally {
       setSubmittingCreate(false);
     }
@@ -328,6 +508,8 @@ export function RegistersWorkspaceClient({
         return;
       }
       setRecords((prev) => prev.map((r) => (r.id === res.record.id ? res.record : r)));
+      setPinnedSelectedRecord(res.record);
+      setSelectedRecordId(res.record.id);
       setTransitionsByRecordId((prev) => ({
         ...prev,
         [res.record.id]: [res.transition, ...(prev[res.record.id] ?? [])],
@@ -335,6 +517,9 @@ export function RegistersWorkspaceClient({
       setTransitionModal(null);
       setTransitionComment('');
       showToast(`${res.record.reference} moved to ${res.record.status}.`);
+      if (isServerPaged) {
+        router.refresh();
+      }
     } finally {
       setSubmittingTransition(false);
     }
@@ -359,8 +544,13 @@ export function RegistersWorkspaceClient({
         return;
       }
       setRecords((prev) => prev.map((r) => (r.id === res.record.id ? res.record : r)));
+      setPinnedSelectedRecord(res.record);
+      setSelectedRecordId(res.record.id);
       setEditingRecord(null);
       showToast(`${res.record.reference} details updated.`);
+      if (isServerPaged) {
+        router.refresh();
+      }
     } finally {
       setSubmittingEdit(false);
     }
@@ -536,16 +726,29 @@ export function RegistersWorkspaceClient({
           role="tab"
           aria-selected={activeTypeFilter === 'all'}
           className={`tab-btn ${activeTypeFilter === 'all' ? 'tab-btn--active' : ''}`}
-          onClick={() => setActiveTypeFilter('all')}
+          onClick={() => {
+            setActiveTypeFilter('all');
+            setPinnedSelectedRecord(null);
+            if (isServerPaged) {
+              navigateNow(toQueryMap({ type: 'all', page: 1, record: '' }), 'replace');
+            }
+          }}
         >
-          All registers ({records.filter((r) => !lockedMatterId || r.matterId === lockedMatterId).length})
+          All registers (
+          {isServerPaged && allTypesTotalCount !== undefined
+            ? allTypesTotalCount
+            : records.filter((r) => !lockedMatterId || r.matterId === lockedMatterId).length}
+          )
         </button>
         {enabledTypes.map((regType) => {
-          const count = records.filter(
-            (r) =>
-              r.registerTypeKey === regType.key &&
-              (!lockedMatterId || r.matterId === lockedMatterId),
-          ).length;
+          const count =
+            isServerPaged && countsByType
+              ? (countsByType[regType.key] ?? 0)
+              : records.filter(
+                  (r) =>
+                    r.registerTypeKey === regType.key &&
+                    (!lockedMatterId || r.matterId === lockedMatterId),
+                ).length;
           return (
             <button
               key={regType.key}
@@ -556,6 +759,10 @@ export function RegistersWorkspaceClient({
               onClick={() => {
                 setActiveTypeFilter(regType.key);
                 setStatusFilter('all');
+                setPinnedSelectedRecord(null);
+                if (isServerPaged) {
+                  navigateNow(toQueryMap({ type: regType.key, status: 'all', page: 1, record: '' }), 'replace');
+                }
               }}
             >
               {regType.pluralLabel} ({count})
@@ -624,24 +831,30 @@ export function RegistersWorkspaceClient({
               </label>
 
               {!lockedMatterId ? (
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <span className="kv-label">
                     Linked matter {selectedCreateType.requireMatterLink ? '*' : '(optional)'}
                   </span>
-                  <select
+                  <EntitySearchSelect
+                    entityTypes={['matter']}
                     className="form-input"
                     required={Boolean(selectedCreateType.requireMatterLink)}
                     value={createMatterId}
-                    onChange={(e) => setCreateMatterId(e.target.value)}
-                  >
-                    <option value="">Firm-wide / no matter link</option>
-                    {matters.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.matterNumber} — {m.title}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    onChange={(nextId) => setCreateMatterId(nextId)}
+                    emptyLabel="Firm-wide / no matter link"
+                    searchPlaceholder="Search matters by number or title…"
+                    searchAriaLabel="Search linked matter"
+                    initialOptions={matters.slice(0, 25).map((m) => ({
+                      recordType: 'matter',
+                      entityType: 'matter',
+                      id: m.id,
+                      label: `${m.matterNumber} — ${m.title}`,
+                      subtitle: '',
+                      reference: m.matterNumber,
+                      href: `/matters/${m.id}`,
+                    }))}
+                  />
+                </div>
               ) : null}
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -731,14 +944,28 @@ export function RegistersWorkspaceClient({
           className="form-input"
           placeholder="Search reference, title, or matter…"
           value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
+          onChange={(e) => {
+            const nextQ = e.target.value;
+            searchQueryRef.current = nextQ;
+            setSearchQuery(nextQ);
+            if (isServerPaged) {
+              navigateDebounced(toQueryMap({ q: nextQ, page: 1, record: '' }), 250);
+            }
+          }}
           style={{ maxWidth: 280 }}
         />
         <select
           className="form-input"
           aria-label="Filter by status"
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
+          onChange={(e) => {
+            const nextStatus = e.target.value;
+            setStatusFilter(nextStatus);
+            setPinnedSelectedRecord(null);
+            if (isServerPaged) {
+              navigateNow(toQueryMap({ status: nextStatus, page: 1, record: '' }), 'replace');
+            }
+          }}
           style={{ maxWidth: 210 }}
         >
           <option value="all">All statuses</option>
@@ -769,7 +996,9 @@ export function RegistersWorkspaceClient({
         <section className="home-panel" aria-label="Register records list">
           <div className="panel-header">
             <div className="panel-title-group">
-              <h2 className="panel-title">Entries ({filteredRecords.length})</h2>
+              <h2 className="panel-title">
+                Entries ({isServerPaged && pagination ? pagination.totalCount : filteredRecords.length})
+              </h2>
             </div>
           </div>
           <div className="panel-body">
@@ -790,6 +1019,7 @@ export function RegistersWorkspaceClient({
                       type="button"
                       onClick={() => {
                         setSelectedRecordId(rec.id);
+                        setPinnedSelectedRecord(null);
                         setEditingRecord(null);
                       }}
                       style={{
@@ -823,6 +1053,20 @@ export function RegistersWorkspaceClient({
                 })}
               </div>
             )}
+            {isServerPaged && pagination && pagination.totalCount > 0 ? (
+              <div style={{ padding: '10px 14px', borderTop: '1px solid var(--border-subtle)' }}>
+                <DataListPagination
+                  page={pagination.page}
+                  pageSize={pagination.pageSize}
+                  totalCount={pagination.totalCount}
+                  itemLabel="records"
+                  onPageChange={(nextPage) => {
+                    setPinnedSelectedRecord(null);
+                    navigateNow(toQueryMap({ page: nextPage, record: '' }), 'replace');
+                  }}
+                />
+              </div>
+            ) : null}
           </div>
         </section>
 

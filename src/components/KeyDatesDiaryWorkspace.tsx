@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState, useTransition } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   exportKeyDateExceptionsReportAction,
   rejectProposedKeyDateAction,
@@ -19,21 +20,62 @@ import type {
 } from '@/domain/keyDates.types';
 import { personDisplayName } from '@/domain/names';
 import type { Enquiry, Matter, Person, Team } from '@/domain/types';
+import {
+  KEY_DATE_FILTER_ALL,
+  serializeKeyDateMultiParam,
+} from '@/domain/keyDateUrlParams';
+import { buildServerListUrl, DataListPagination } from './DataList';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
+
+export interface DiaryPaginationSummary {
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  truncated: boolean;
+  overdueCount: number;
+  outsideWindowBeforeCount: number;
+  outsideWindowAfterCount: number;
+  awaitingVerificationCount: number;
+}
+
+export interface ExceptionsPaginationSummary {
+  totalCount: number;
+  missingRequiredTotal: number;
+  closedOpenDatesTotal: number;
+  otherTotal: number;
+  truncated: boolean;
+}
 
 interface KeyDatesDiaryWorkspaceProps {
   currentUserId: string;
   userPermissions: KeyDatePermission[];
   keyDatesConfig: KeyDatesConfig;
   initialDiaryEntries: TeamDiaryEntry[];
+  diaryPage?: DiaryPaginationSummary;
   initialExceptions: KeyDateException[];
+  exceptionsPage?: ExceptionsPaginationSummary;
   teams: Team[];
   userDefaultTeamIds: string[];
   matters: Matter[];
   enquiries: Enquiry[];
   people: Person[];
   todayIso: string;
+  initialTab?: 'diary' | 'exceptions';
+  initialView?: 'list' | 'month' | 'week';
+  initialMonth?: string;
+  initialWeekStart?: string;
+  initialTeamIds?: string[];
+  initialFrom?: string;
+  initialTo?: string;
+  initialCategories?: string[];
+  initialStatuses?: string[];
+  initialCriticalOnly?: boolean;
+  initialAwaitingVerificationOnly?: boolean;
+  initialOverdueOnly?: boolean;
+  initialExcTeamIds?: string[];
+  initialExcKinds?: KeyDateExceptionKind[];
 }
 
 const CATEGORY_OPTIONS: { value: KeyDateCategory; label: string }[] = [
@@ -100,18 +142,35 @@ function getMonthGridDays(yearMonth: string): { dateIso: string; inMonth: boolea
 }
 
 export function KeyDatesDiaryWorkspace({
-  currentUserId,
   userPermissions,
   keyDatesConfig,
   initialDiaryEntries,
+  diaryPage,
   initialExceptions,
+  exceptionsPage,
   teams,
   userDefaultTeamIds,
   matters,
   enquiries,
   people,
   todayIso,
+  initialTab = 'diary',
+  initialView = 'list',
+  initialMonth,
+  initialWeekStart,
+  initialTeamIds,
+  initialFrom = '',
+  initialTo = '',
+  initialCategories = [],
+  initialStatuses,
+  initialCriticalOnly = false,
+  initialAwaitingVerificationOnly = false,
+  initialOverdueOnly = false,
+  initialExcTeamIds = [],
+  initialExcKinds = [],
 }: KeyDatesDiaryWorkspaceProps) {
+  const router = useRouter();
+  const isServerPaged = Boolean(diaryPage);
   const { showToast } = useToast();
   const [pending, startTransition] = useTransition();
 
@@ -127,35 +186,210 @@ export function KeyDatesDiaryWorkspace({
   const canViewAnyTeam = userPermissions.includes('keydate:view_any_team');
   const canVerify = userPermissions.includes('keydate:verify');
 
-  const [workspaceTab, setWorkspaceTab] = useState<'diary' | 'exceptions'>('diary');
-  const [viewMode, setViewMode] = useState<'list' | 'month' | 'week'>('list');
-
-  // Diary Filters
-  const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>(
-    userDefaultTeamIds.length > 0 ? userDefaultTeamIds : teams.map((t) => t.id),
-  );
-  const [fromDate, setFromDate] = useState<string>('');
-  const [toDate, setToDate] = useState<string>('');
-  const [selectedCategories, setSelectedCategories] = useState<KeyDateCategory[]>([]);
-  const [selectedStatuses, setSelectedStatuses] = useState<KeyDateStatus[]>([
+  const defaultTeamIds =
+    userDefaultTeamIds.length > 0 ? userDefaultTeamIds : teams.map((t) => t.id);
+  const defaultStatuses: KeyDateStatus[] = [
     'provisional',
     'awaiting_verification',
     'confirmed',
-  ]);
-  const [criticalOnly, setCriticalOnly] = useState<boolean>(false);
-  const [awaitingVerificationOnly, setAwaitingVerificationOnly] = useState<boolean>(false);
+  ];
+
+  const [workspaceTab, setWorkspaceTab] = useState<'diary' | 'exceptions'>(initialTab);
+  const [viewMode, setViewMode] = useState<'list' | 'month' | 'week'>(initialView);
+
+  // Diary Filters (R1046: explicit empty array [] means "cleared / all permitted",
+  // only undefined falls back to defaults)
+  const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>(
+    initialTeamIds !== undefined ? initialTeamIds : defaultTeamIds,
+  );
+  const [fromDate, setFromDate] = useState<string>(initialFrom);
+  const [toDate, setToDate] = useState<string>(initialTo);
+  const [selectedCategories, setSelectedCategories] = useState<KeyDateCategory[]>(
+    initialCategories as KeyDateCategory[],
+  );
+  const [selectedStatuses, setSelectedStatuses] = useState<KeyDateStatus[]>(
+    initialStatuses !== undefined
+      ? (initialStatuses as KeyDateStatus[])
+      : defaultStatuses,
+  );
+  const [criticalOnly, setCriticalOnly] = useState<boolean>(initialCriticalOnly);
+  const [awaitingVerificationOnly, setAwaitingVerificationOnly] = useState<boolean>(
+    initialAwaitingVerificationOnly,
+  );
+  const [overdueOnly, setOverdueOnly] = useState<boolean>(initialOverdueOnly);
 
   // Calendar navigation state
-  const [activeMonth, setActiveMonth] = useState<string>(todayIso.slice(0, 7));
-  const [activeWeekStart, setActiveWeekStart] = useState<string>(getStartOfWeekIso(todayIso));
+  const [activeMonth, setActiveMonth] = useState<string>(initialMonth ?? todayIso.slice(0, 7));
+  const [activeWeekStart, setActiveWeekStart] = useState<string>(
+    initialWeekStart ?? getStartOfWeekIso(todayIso),
+  );
+
+  // Sync URL-backed props via React's render-phase prop-change adjustment (preserves open reject modal)
+  const [prevInitialView, setPrevInitialView] = useState(initialView);
+  if (isServerPaged && prevInitialView !== initialView) {
+    setPrevInitialView(initialView);
+    setViewMode(initialView);
+  }
+  const [prevInitialMonth, setPrevInitialMonth] = useState(initialMonth);
+  if (isServerPaged && prevInitialMonth !== initialMonth && initialMonth) {
+    setPrevInitialMonth(initialMonth);
+    setActiveMonth(initialMonth);
+  }
+  const [prevInitialWeek, setPrevInitialWeek] = useState(initialWeekStart);
+  if (isServerPaged && prevInitialWeek !== initialWeekStart && initialWeekStart) {
+    setPrevInitialWeek(initialWeekStart);
+    setActiveWeekStart(initialWeekStart);
+  }
+  const [prevInitialFrom, setPrevInitialFrom] = useState(initialFrom);
+  if (isServerPaged && prevInitialFrom !== initialFrom) {
+    setPrevInitialFrom(initialFrom);
+    setFromDate(initialFrom);
+  }
+  const [prevInitialTo, setPrevInitialTo] = useState(initialTo);
+  if (isServerPaged && prevInitialTo !== initialTo) {
+    setPrevInitialTo(initialTo);
+    setToDate(initialTo);
+  }
+  const [prevInitialCritical, setPrevInitialCritical] = useState(initialCriticalOnly);
+  if (isServerPaged && prevInitialCritical !== initialCriticalOnly) {
+    setPrevInitialCritical(initialCriticalOnly);
+    setCriticalOnly(initialCriticalOnly);
+  }
+  const [prevInitialAwaiting, setPrevInitialAwaiting] = useState(initialAwaitingVerificationOnly);
+  if (isServerPaged && prevInitialAwaiting !== initialAwaitingVerificationOnly) {
+    setPrevInitialAwaiting(initialAwaitingVerificationOnly);
+    setAwaitingVerificationOnly(initialAwaitingVerificationOnly);
+  }
+  const [prevInitialOverdue, setPrevInitialOverdue] = useState(initialOverdueOnly);
+  if (isServerPaged && prevInitialOverdue !== initialOverdueOnly) {
+    setPrevInitialOverdue(initialOverdueOnly);
+    setOverdueOnly(initialOverdueOnly);
+  }
+  const teamIdsKey =
+    initialTeamIds === undefined
+      ? '__default__'
+      : initialTeamIds.length === 0
+        ? KEY_DATE_FILTER_ALL
+        : initialTeamIds.join(',');
+  const [prevTeamIdsKey, setPrevTeamIdsKey] = useState(teamIdsKey);
+  if (isServerPaged && prevTeamIdsKey !== teamIdsKey) {
+    setPrevTeamIdsKey(teamIdsKey);
+    setSelectedTeamIds(
+      initialTeamIds !== undefined ? initialTeamIds : defaultTeamIds,
+    );
+  }
+  const categoriesKey = initialCategories.join(',');
+  const [prevCategoriesKey, setPrevCategoriesKey] = useState(categoriesKey);
+  if (isServerPaged && prevCategoriesKey !== categoriesKey) {
+    setPrevCategoriesKey(categoriesKey);
+    setSelectedCategories(initialCategories as KeyDateCategory[]);
+  }
+  const statusesKey =
+    initialStatuses === undefined
+      ? '__default__'
+      : initialStatuses.length === 0
+        ? KEY_DATE_FILTER_ALL
+        : initialStatuses.join(',');
+  const [prevStatusesKey, setPrevStatusesKey] = useState(statusesKey);
+  if (isServerPaged && prevStatusesKey !== statusesKey) {
+    setPrevStatusesKey(statusesKey);
+    setSelectedStatuses(
+      initialStatuses !== undefined
+        ? (initialStatuses as KeyDateStatus[])
+        : defaultStatuses,
+    );
+  }
 
   // Reject modal state
   const [rejectingDateId, setRejectingDateId] = useState<string | null>(null);
   const [rejectionReason, setRejectionReason] = useState<string>('');
 
   // Exceptions Filters
-  const [excTeamIds, setExcTeamIds] = useState<string[]>([]);
-  const [excKinds, setExcKinds] = useState<KeyDateExceptionKind[]>([]);
+  const [excTeamIds, setExcTeamIds] = useState<string[]>(initialExcTeamIds);
+  const [excKinds, setExcKinds] = useState<KeyDateExceptionKind[]>(initialExcKinds);
+
+  const excTeamIdsKey = initialExcTeamIds.join(',');
+  const [prevExcTeamIdsKey, setPrevExcTeamIdsKey] = useState(excTeamIdsKey);
+  if (isServerPaged && prevExcTeamIdsKey !== excTeamIdsKey) {
+    setPrevExcTeamIdsKey(excTeamIdsKey);
+    setExcTeamIds(initialExcTeamIds);
+  }
+  const excKindsKey = initialExcKinds.join(',');
+  const [prevExcKindsKey, setPrevExcKindsKey] = useState(excKindsKey);
+  if (isServerPaged && prevExcKindsKey !== excKindsKey) {
+    setPrevExcKindsKey(excKindsKey);
+    setExcKinds(initialExcKinds);
+  }
+
+  const navigateDiaryUrl = (overrides: {
+    tab?: 'diary' | 'exceptions';
+    view?: 'list' | 'month' | 'week';
+    month?: string;
+    week?: string;
+    teams?: string[];
+    from?: string;
+    to?: string;
+    categories?: KeyDateCategory[];
+    statuses?: KeyDateStatus[];
+    criticalOnly?: boolean;
+    awaitingVerificationOnly?: boolean;
+    overdueOnly?: boolean;
+    excTeams?: string[];
+    excKinds?: KeyDateExceptionKind[];
+    page?: number;
+  }) => {
+    if (!isServerPaged) return;
+    const nextTeams = overrides.teams ?? selectedTeamIds;
+    const nextCats = overrides.categories ?? selectedCategories;
+    const nextStatuses = overrides.statuses ?? selectedStatuses;
+    const nextFrom = overrides.from !== undefined ? overrides.from : fromDate;
+    const nextTo = overrides.to !== undefined ? overrides.to : toDate;
+    const nextView = overrides.view ?? viewMode;
+    const nextExcTeams = overrides.excTeams ?? excTeamIds;
+    const nextExcKinds = overrides.excKinds ?? excKinds;
+    const url = buildServerListUrl(
+      '/key-dates',
+      {
+        tab: overrides.tab ?? workspaceTab,
+        view: nextView,
+        month: nextView === 'month' ? (overrides.month ?? activeMonth) : '',
+        week: nextView === 'week' ? (overrides.week ?? activeWeekStart) : '',
+        teams: serializeKeyDateMultiParam(nextTeams, defaultTeamIds),
+        from: nextView === 'list' ? nextFrom : '',
+        to: nextView === 'list' ? nextTo : '',
+        categories: nextCats.join(','),
+        statuses: serializeKeyDateMultiParam(nextStatuses, defaultStatuses),
+        criticalOnly: (overrides.criticalOnly ?? criticalOnly) ? 'true' : '',
+        awaitingVerificationOnly: (
+          overrides.awaitingVerificationOnly ?? awaitingVerificationOnly
+        )
+          ? 'true'
+          : '',
+        overdueOnly: (overrides.overdueOnly ?? overdueOnly) ? 'true' : '',
+        excTeams: nextExcTeams.join(','),
+        excKinds: nextExcKinds.join(','),
+        page: overrides.page ?? 1,
+      },
+      {
+        tab: 'diary',
+        view: 'list',
+        month: '',
+        week: '',
+        teams: '',
+        from: '',
+        to: '',
+        categories: '',
+        statuses: '',
+        criticalOnly: '',
+        awaitingVerificationOnly: '',
+        overdueOnly: '',
+        excTeams: '',
+        excKinds: '',
+        page: 1,
+      },
+    );
+    router.replace(url, { scroll: false });
+  };
 
   const teamMap = useMemo(() => new Map(teams.map((t) => [t.id, t])), [teams]);
   const matterMap = useMemo(() => new Map(matters.map((m) => [m.id, m])), [matters]);
@@ -168,6 +402,9 @@ export function KeyDatesDiaryWorkspace({
   }, [canViewAnyTeam, teams, userDefaultTeamIds]);
 
   const filteredDiaryEntries = useMemo(() => {
+    if (isServerPaged) {
+      return initialDiaryEntries;
+    }
     return initialDiaryEntries.filter((entry) => {
       if (selectedTeamIds.length > 0 && !selectedTeamIds.includes(entry.teamId)) {
         return false;
@@ -183,9 +420,21 @@ export function KeyDatesDiaryWorkspace({
         return false;
       }
       if (criticalOnly && !entry.isCritical) return false;
+      if (
+        overdueOnly &&
+        !(
+          entry.dueDate < todayIso &&
+          (entry.status === 'provisional' ||
+            entry.status === 'awaiting_verification' ||
+            entry.status === 'confirmed')
+        )
+      ) {
+        return false;
+      }
       return true;
     });
   }, [
+    isServerPaged,
     initialDiaryEntries,
     selectedTeamIds,
     fromDate,
@@ -194,19 +443,40 @@ export function KeyDatesDiaryWorkspace({
     selectedStatuses,
     criticalOnly,
     awaitingVerificationOnly,
+    overdueOnly,
+    todayIso,
   ]);
 
   const awaitingVerificationQueueCount = useMemo(
     () =>
-      initialDiaryEntries.filter(
-        (e) =>
-          e.status === 'awaiting_verification' &&
-          (selectedTeamIds.length === 0 || selectedTeamIds.includes(e.teamId)),
-      ).length,
-    [initialDiaryEntries, selectedTeamIds],
+      isServerPaged && diaryPage
+        ? diaryPage.awaitingVerificationCount
+        : initialDiaryEntries.filter(
+            (e) =>
+              e.status === 'awaiting_verification' &&
+              (selectedTeamIds.length === 0 || selectedTeamIds.includes(e.teamId)),
+          ).length,
+    [isServerPaged, diaryPage, initialDiaryEntries, selectedTeamIds],
   );
 
+  const overdueCount = isServerPaged && diaryPage
+    ? diaryPage.overdueCount
+    : initialDiaryEntries.filter(
+        (e) =>
+          e.dueDate < todayIso &&
+          (e.status === 'provisional' ||
+            e.status === 'awaiting_verification' ||
+            e.status === 'confirmed'),
+      ).length;
+
+  const totalDiaryCount = isServerPaged && diaryPage
+    ? diaryPage.totalCount
+    : filteredDiaryEntries.length;
+
   const filteredExceptions = useMemo(() => {
+    if (exceptionsPage) {
+      return initialExceptions;
+    }
     return initialExceptions.filter((ex) => {
       if (excTeamIds.length > 0 && (!ex.teamId || !excTeamIds.includes(ex.teamId))) {
         return false;
@@ -216,24 +486,34 @@ export function KeyDatesDiaryWorkspace({
       }
       return true;
     });
-  }, [initialExceptions, excTeamIds, excKinds]);
+  }, [exceptionsPage, initialExceptions, excTeamIds, excKinds]);
+
+  const totalExceptionsCount = exceptionsPage
+    ? exceptionsPage.totalCount
+    : filteredExceptions.length;
 
   const toggleTeamFilter = (teamId: string) => {
-    setSelectedTeamIds((prev) =>
-      prev.includes(teamId) ? prev.filter((id) => id !== teamId) : [...prev, teamId],
-    );
+    const next = selectedTeamIds.includes(teamId)
+      ? selectedTeamIds.filter((id) => id !== teamId)
+      : [...selectedTeamIds, teamId];
+    setSelectedTeamIds(next);
+    navigateDiaryUrl({ teams: next, page: 1 });
   };
 
   const toggleCategoryFilter = (cat: KeyDateCategory) => {
-    setSelectedCategories((prev) =>
-      prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat],
-    );
+    const next = selectedCategories.includes(cat)
+      ? selectedCategories.filter((c) => c !== cat)
+      : [...selectedCategories, cat];
+    setSelectedCategories(next);
+    navigateDiaryUrl({ categories: next, page: 1 });
   };
 
   const toggleStatusFilter = (st: KeyDateStatus) => {
-    setSelectedStatuses((prev) =>
-      prev.includes(st) ? prev.filter((s) => s !== st) : [...prev, st],
-    );
+    const next = selectedStatuses.includes(st)
+      ? selectedStatuses.filter((s) => s !== st)
+      : [...selectedStatuses, st];
+    setSelectedStatuses(next);
+    navigateDiaryUrl({ statuses: next, page: 1 });
   };
 
   const handleVerify = (keyDateId: string) => {
@@ -248,6 +528,7 @@ export function KeyDatesDiaryWorkspace({
           ? ` (${res.calendarSyncWarning})`
           : '';
       showToast(`Key date verified and confirmed${warningSuffix}`);
+      if (isServerPaged) router.refresh();
     });
   };
 
@@ -263,6 +544,7 @@ export function KeyDatesDiaryWorkspace({
       setRejectingDateId(null);
       setRejectionReason('');
       showToast('Key date rejected and returned to provisional');
+      if (isServerPaged) router.refresh();
     });
   };
 
@@ -276,13 +558,16 @@ export function KeyDatesDiaryWorkspace({
       showToast(
         `Reminder scheduler completed (${res.result.stagesAdvancedCount} stage advances, ${res.result.escalationsTriggeredCount} escalations, ${res.result.notificationsSentCount} notifications)`,
       );
+      if (isServerPaged) router.refresh();
     });
   };
 
   const handleExportExceptions = (format: 'csv' | 'json') => {
     startTransition(async () => {
+      // R1043 / Correction 6: Pass BOTH teamIds AND kinds so exports match the screen.
       const res = await exportKeyDateExceptionsReportAction({
         teamIds: excTeamIds.length > 0 ? excTeamIds : undefined,
+        kinds: excKinds.length > 0 ? excKinds : undefined,
         format,
       });
       if (!res.ok) {
@@ -353,10 +638,11 @@ export function KeyDatesDiaryWorkspace({
           className={`tab-btn ${workspaceTab === 'diary' ? 'tab-btn--active' : ''}`}
           onClick={() => setWorkspaceTab('diary')}
         >
-          Team diary ({filteredDiaryEntries.length})
+          Team diary ({totalDiaryCount})
           {awaitingVerificationQueueCount > 0
             ? ` · ${awaitingVerificationQueueCount} awaiting verification`
             : ''}
+          {overdueCount > 0 ? ` · ${overdueCount} overdue` : ''}
         </button>
         {canViewAnyTeam ? (
           <button
@@ -366,7 +652,7 @@ export function KeyDatesDiaryWorkspace({
             className={`tab-btn ${workspaceTab === 'exceptions' ? 'tab-btn--active' : ''}`}
             onClick={() => setWorkspaceTab('exceptions')}
           >
-            Compliance exceptions ({initialExceptions.length})
+            Compliance exceptions ({totalExceptionsCount})
           </button>
         ) : null}
       </div>
@@ -392,21 +678,30 @@ export function KeyDatesDiaryWorkspace({
                 <button
                   type="button"
                   className={`btn btn--sm ${viewMode === 'list' ? 'btn--primary' : 'btn--secondary'}`}
-                  onClick={() => setViewMode('list')}
+                  onClick={() => {
+                    setViewMode('list');
+                    navigateDiaryUrl({ view: 'list', page: 1 });
+                  }}
                 >
                   List
                 </button>
                 <button
                   type="button"
                   className={`btn btn--sm ${viewMode === 'month' ? 'btn--primary' : 'btn--secondary'}`}
-                  onClick={() => setViewMode('month')}
+                  onClick={() => {
+                    setViewMode('month');
+                    navigateDiaryUrl({ view: 'month', month: activeMonth, page: 1 });
+                  }}
                 >
                   Month calendar
                 </button>
                 <button
                   type="button"
                   className={`btn btn--sm ${viewMode === 'week' ? 'btn--primary' : 'btn--secondary'}`}
-                  onClick={() => setViewMode('week')}
+                  onClick={() => {
+                    setViewMode('week');
+                    navigateDiaryUrl({ view: 'week', week: activeWeekStart, page: 1 });
+                  }}
                 >
                   Week calendar
                 </button>
@@ -417,7 +712,11 @@ export function KeyDatesDiaryWorkspace({
                   <input
                     type="checkbox"
                     checked={criticalOnly}
-                    onChange={(e) => setCriticalOnly(e.target.checked)}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setCriticalOnly(next);
+                      navigateDiaryUrl({ criticalOnly: next, page: 1 });
+                    }}
                   />
                   <span>Critical only</span>
                 </label>
@@ -425,12 +724,80 @@ export function KeyDatesDiaryWorkspace({
                   <input
                     type="checkbox"
                     checked={awaitingVerificationOnly}
-                    onChange={(e) => setAwaitingVerificationOnly(e.target.checked)}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAwaitingVerificationOnly(next);
+                      navigateDiaryUrl({ awaitingVerificationOnly: next, page: 1 });
+                    }}
                   />
                   <span>Awaiting verification queue ({awaitingVerificationQueueCount})</span>
                 </label>
+                <button
+                  type="button"
+                  className={`btn btn--sm ${overdueOnly ? 'btn--primary' : 'btn--ghost'}`}
+                  onClick={() => {
+                    const next = !overdueOnly;
+                    setOverdueOnly(next);
+                    setViewMode('list');
+                    navigateDiaryUrl({
+                      overdueOnly: next,
+                      view: 'list',
+                      from: next ? '' : fromDate,
+                      to: next ? '' : toDate,
+                      page: 1,
+                    });
+                  }}
+                >
+                  {overdueOnly ? 'Showing overdue only' : `View overdue (${overdueCount})`}
+                </button>
               </div>
             </div>
+
+            {isServerPaged &&
+            diaryPage &&
+            viewMode === 'list' &&
+            (diaryPage.outsideWindowBeforeCount > 0 || diaryPage.outsideWindowAfterCount > 0) ? (
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 10,
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  padding: '8px 12px',
+                  marginBottom: 12,
+                  borderRadius: 6,
+                  background: 'var(--bg-subtle, #f8fafc)',
+                  border: '1px solid var(--border-subtle, #e2e8f0)',
+                  fontSize: 13,
+                }}
+              >
+                <span>
+                  {diaryPage.outsideWindowBeforeCount > 0 && fromDate
+                    ? `${diaryPage.outsideWindowBeforeCount} earlier before ${fromDate}`
+                    : null}
+                  {diaryPage.outsideWindowBeforeCount > 0 &&
+                  fromDate &&
+                  diaryPage.outsideWindowAfterCount > 0 &&
+                  toDate
+                    ? ' · '
+                    : null}
+                  {diaryPage.outsideWindowAfterCount > 0 && toDate
+                    ? `${diaryPage.outsideWindowAfterCount} more after ${toDate}`
+                    : null}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => {
+                    setFromDate('');
+                    setToDate('');
+                    navigateDiaryUrl({ from: '', to: '', page: 1 });
+                  }}
+                >
+                  Show all dates
+                </button>
+              </div>
+            ) : null}
 
             {/* Team Selector */}
             <div style={{ marginBottom: 12 }}>
@@ -453,20 +820,25 @@ export function KeyDatesDiaryWorkspace({
                     <button
                       type="button"
                       className="btn btn--ghost btn--sm"
-                      onClick={() => setSelectedTeamIds(teams.map((t) => t.id))}
+                      onClick={() => {
+                        const allIds = teams.map((t) => t.id);
+                        setSelectedTeamIds(allIds);
+                        navigateDiaryUrl({ teams: allIds, page: 1 });
+                      }}
                     >
                       Select all teams
                     </button>
                     <button
                       type="button"
                       className="btn btn--ghost btn--sm"
-                      onClick={() =>
-                        setSelectedTeamIds(
+                      onClick={() => {
+                        const mine =
                           userDefaultTeamIds.length > 0
                             ? userDefaultTeamIds
-                            : teams.map((t) => t.id),
-                        )
-                      }
+                            : teams.map((t) => t.id);
+                        setSelectedTeamIds(mine);
+                        navigateDiaryUrl({ teams: mine, page: 1 });
+                      }}
                     >
                       My teams only
                     </button>
@@ -504,7 +876,11 @@ export function KeyDatesDiaryWorkspace({
                   type="date"
                   className="field-input"
                   value={fromDate}
-                  onChange={(e) => setFromDate(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setFromDate(next);
+                    navigateDiaryUrl({ from: next, page: 1 });
+                  }}
                 />
               </div>
               <div className="field-group">
@@ -516,8 +892,53 @@ export function KeyDatesDiaryWorkspace({
                   type="date"
                   className="field-input"
                   value={toDate}
-                  onChange={(e) => setToDate(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setToDate(next);
+                    navigateDiaryUrl({ to: next, page: 1 });
+                  }}
                 />
+              </div>
+              <div className="field-group">
+                <span className="field-label">Quick windows</span>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {[
+                    { label: 'All dates', days: null },
+                    { label: 'Next 30 days', days: 30 },
+                    { label: 'Next 90 days', days: 90 },
+                    { label: 'Next 365 days', days: 365 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      className={`btn btn--sm ${
+                        preset.days === null && !fromDate && !toDate
+                          ? 'btn--primary'
+                          : preset.days !== null &&
+                              fromDate === todayIso &&
+                              toDate === addDaysIso(todayIso, preset.days)
+                            ? 'btn--primary'
+                            : 'btn--ghost'
+                      }`}
+                      onClick={() => {
+                        const nextFrom = preset.days === null ? '' : todayIso;
+                        const nextTo =
+                          preset.days === null ? '' : addDaysIso(todayIso, preset.days);
+                        setFromDate(nextFrom);
+                        setToDate(nextTo);
+                        setViewMode('list');
+                        navigateDiaryUrl({
+                          view: 'list',
+                          from: nextFrom,
+                          to: nextTo,
+                          page: 1,
+                        });
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="field-group">
                 <span className="field-label">Categories</span>
@@ -727,12 +1148,64 @@ export function KeyDatesDiaryWorkspace({
                   })}
                 </div>
               )}
+              {isServerPaged && diaryPage && diaryPage.totalCount > 0 ? (
+                <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border-subtle, #e2e8f0)' }}>
+                  <DataListPagination
+                    page={diaryPage.page}
+                    pageSize={diaryPage.pageSize}
+                    totalCount={diaryPage.totalCount}
+                    itemLabel="key dates"
+                    onPageChange={(nextPage) => navigateDiaryUrl({ page: nextPage })}
+                  />
+                </div>
+              ) : null}
             </div>
           ) : null}
 
           {/* View 2: Month Calendar View */}
           {viewMode === 'month' ? (
             <div className="card" style={{ padding: 16 }}>
+              {diaryPage?.truncated ? (
+                <div
+                  style={{
+                    padding: '8px 12px',
+                    marginBottom: 12,
+                    borderRadius: 6,
+                    background: 'var(--bg-warning-subtle, #fef3c7)',
+                    border: '1px solid var(--border-warning, #f59e0b)',
+                    fontSize: 13,
+                    display: 'flex',
+                    gap: 10,
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    Showing first {filteredDiaryEntries.length} of {diaryPage.totalCount} key dates in this month view.
+                  </span>
+                  <Link
+                    className="btn btn--secondary btn--sm"
+                    href={buildServerListUrl(
+                      '/key-dates',
+                      {
+                        view: 'list',
+                        from: monthCells[0]?.dateIso ?? '',
+                        to: monthCells[monthCells.length - 1]?.dateIso ?? '',
+                        teams: serializeKeyDateMultiParam(selectedTeamIds, defaultTeamIds),
+                        categories: selectedCategories.join(','),
+                        statuses: serializeKeyDateMultiParam(selectedStatuses, defaultStatuses),
+                        criticalOnly: criticalOnly ? 'true' : '',
+                        awaitingVerificationOnly: awaitingVerificationOnly ? 'true' : '',
+                        overdueOnly: overdueOnly ? 'true' : '',
+                        page: 1,
+                      },
+                      { view: 'list', page: 1, teams: '', statuses: '' },
+                    )}
+                  >
+                    Open full list for this date range
+                  </Link>
+                </div>
+              ) : null}
               <div
                 style={{
                   display: 'flex',
@@ -750,11 +1223,17 @@ export function KeyDatesDiaryWorkspace({
                     type="month"
                     className="field-input"
                     value={activeMonth}
-                    onChange={(e) => e.target.value && setActiveMonth(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (!next) return;
+                      setActiveMonth(next);
+                      navigateDiaryUrl({ view: 'month', month: next, page: 1 });
+                    }}
                   />
                 </div>
                 <span className="muted" style={{ fontSize: 13 }}>
-                  Showing {filteredDiaryEntries.length} filtered key dates
+                  Showing {filteredDiaryEntries.length}
+                  {diaryPage?.truncated ? ` of ${diaryPage.totalCount}` : ''} filtered key dates
                 </span>
               </div>
               <div
@@ -845,6 +1324,47 @@ export function KeyDatesDiaryWorkspace({
           {/* View 3: Week Calendar View */}
           {viewMode === 'week' ? (
             <div className="card" style={{ padding: 16 }}>
+              {diaryPage?.truncated ? (
+                <div
+                  style={{
+                    padding: '8px 12px',
+                    marginBottom: 12,
+                    borderRadius: 6,
+                    background: 'var(--bg-warning-subtle, #fef3c7)',
+                    border: '1px solid var(--border-warning, #f59e0b)',
+                    fontSize: 13,
+                    display: 'flex',
+                    gap: 10,
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    Showing first {filteredDiaryEntries.length} of {diaryPage.totalCount} key dates in this week view.
+                  </span>
+                  <Link
+                    className="btn btn--secondary btn--sm"
+                    href={buildServerListUrl(
+                      '/key-dates',
+                      {
+                        view: 'list',
+                        from: activeWeekStart,
+                        to: addDaysIso(activeWeekStart, 6),
+                        teams: serializeKeyDateMultiParam(selectedTeamIds, defaultTeamIds),
+                        categories: selectedCategories.join(','),
+                        statuses: serializeKeyDateMultiParam(selectedStatuses, defaultStatuses),
+                        criticalOnly: criticalOnly ? 'true' : '',
+                        awaitingVerificationOnly: awaitingVerificationOnly ? 'true' : '',
+                        overdueOnly: overdueOnly ? 'true' : '',
+                        page: 1,
+                      },
+                      { view: 'list', page: 1, teams: '', statuses: '' },
+                    )}
+                  >
+                    Open full list for this date range
+                  </Link>
+                </div>
+              ) : null}
               <div
                 style={{
                   display: 'flex',
@@ -857,7 +1377,11 @@ export function KeyDatesDiaryWorkspace({
                   <button
                     type="button"
                     className="btn btn--secondary btn--sm"
-                    onClick={() => setActiveWeekStart(addDaysIso(activeWeekStart, -7))}
+                    onClick={() => {
+                      const prev = addDaysIso(activeWeekStart, -7);
+                      setActiveWeekStart(prev);
+                      navigateDiaryUrl({ view: 'week', week: prev, page: 1 });
+                    }}
                   >
                     ← Previous week
                   </button>
@@ -867,7 +1391,11 @@ export function KeyDatesDiaryWorkspace({
                   <button
                     type="button"
                     className="btn btn--secondary btn--sm"
-                    onClick={() => setActiveWeekStart(addDaysIso(activeWeekStart, 7))}
+                    onClick={() => {
+                      const next = addDaysIso(activeWeekStart, 7);
+                      setActiveWeekStart(next);
+                      navigateDiaryUrl({ view: 'week', week: next, page: 1 });
+                    }}
                   >
                     Next week →
                   </button>
@@ -986,13 +1514,13 @@ export function KeyDatesDiaryWorkspace({
                       key={tm.id}
                       type="button"
                       className={`btn btn--sm ${active ? 'btn--primary' : 'btn--ghost'}`}
-                      onClick={() =>
-                        setExcTeamIds((prev) =>
-                          prev.includes(tm.id)
-                            ? prev.filter((id) => id !== tm.id)
-                            : [...prev, tm.id],
-                        )
-                      }
+                      onClick={() => {
+                        const next = excTeamIds.includes(tm.id)
+                          ? excTeamIds.filter((id) => id !== tm.id)
+                          : [...excTeamIds, tm.id];
+                        setExcTeamIds(next);
+                        navigateDiaryUrl({ tab: 'exceptions', excTeams: next });
+                      }}
                     >
                       {tm.name}
                     </button>
@@ -1012,13 +1540,13 @@ export function KeyDatesDiaryWorkspace({
                       key={kind}
                       type="button"
                       className={`btn btn--sm ${active ? 'btn--primary' : 'btn--ghost'}`}
-                      onClick={() =>
-                        setExcKinds((prev) =>
-                          prev.includes(kind)
-                            ? prev.filter((k) => k !== kind)
-                            : [...prev, kind],
-                        )
-                      }
+                      onClick={() => {
+                        const next = excKinds.includes(kind)
+                          ? excKinds.filter((k) => k !== kind)
+                          : [...excKinds, kind];
+                        setExcKinds(next);
+                        navigateDiaryUrl({ tab: 'exceptions', excKinds: next });
+                      }}
                     >
                       {exceptionKindLabels[kind]}
                     </button>
@@ -1029,6 +1557,21 @@ export function KeyDatesDiaryWorkspace({
           </div>
 
           <div className="card" style={{ padding: 16 }}>
+            {exceptionsPage?.truncated ? (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  marginBottom: 12,
+                  borderRadius: 6,
+                  background: 'var(--bg-warning-subtle, #fef3c7)',
+                  border: '1px solid var(--border-warning, #f59e0b)',
+                  fontSize: 13,
+                }}
+              >
+                Showing first {filteredExceptions.length} of {exceptionsPage.totalCount} matching
+                exceptions — narrow filters or export CSV for the full report.
+              </div>
+            ) : null}
             {filteredExceptions.length === 0 ? (
               <p className="muted">No compliance exceptions match the current filters.</p>
             ) : (

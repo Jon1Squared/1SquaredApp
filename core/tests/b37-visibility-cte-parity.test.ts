@@ -2035,6 +2035,43 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
           inlineIds,
         );
 
+        const ctePage = await regRepo.listVisibleRegisterRecordsPageWithCount(
+          ctxForViewer,
+          vc.viewerId,
+          {
+            hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+            canViewCdd,
+            page: 1,
+            pageSize: 100,
+          },
+        );
+        expect(ctePage.totalCount).toBe(inlineIds.length);
+        expect(sortedStrings(ctePage.records.map((r) => r.id))).toEqual(inlineIds);
+
+        const cteCounts = await regRepo.countVisibleRegisterRecordsByType(
+          ctxForViewer,
+          vc.viewerId,
+          {
+            hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+            canViewCdd,
+          },
+        );
+        expect(cteCounts.totalCount).toBe(inlineIds.length);
+
+        const cteBatchTrans = await regRepo.listTransitionsForRecordIds(
+          ctxForViewer,
+          allRegIds,
+          {
+            viewerId: vc.viewerId,
+            hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+            canViewCdd,
+          },
+        );
+        for (const regId of allRegIds) {
+          const expectedVisible = inlineIds.includes(regId);
+          expect((cteBatchTrans[regId] ?? []).length > 0).toBe(expectedVisible);
+        }
+
         for (const regId of allRegIds) {
           const expectedVisible = inlineIds.includes(regId);
           const got = await regRepo.getRegisterRecordById(ctxForViewer, regId, {
@@ -2323,6 +2360,106 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
       const hiddenRecentSet = new Set(inlineHiddenRecent);
       const expectedRecent = recentProbeIds.filter((id) => !hiddenRecentSet.has(id));
       expect(cteRecent, `recentlyViewed(${vc.label})`).toEqual(expectedRecent);
+    }
+  });
+
+  it('6c. TenantKeyDateRepository (S2-04a diary CTE): queryVisibleKeyDatesDiaryPageWithCount and listVisibleKeyDatesDiaryBatch match inline predicates and exclude missing-matter orphans (R949)', async () => {
+    const teamIds = await queryIds(
+      `SELECT DISTINCT team_id AS id FROM public.key_dates WHERE tenant_id = $1`,
+      [ctxA.tenantId],
+    );
+    for (const vc of VIEWER_MATRIX) {
+      const ctxForViewer = makeVerifiedCtx('not-a-law-firm', vc.viewerId);
+      const inlineIds = await queryIds(
+        `SELECT kd.id
+         FROM public.key_dates kd
+         LEFT JOIN public.matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         LEFT JOIN public.enquiries e ON e.tenant_id = kd.tenant_id AND e.id = kd.enquiry_id
+         WHERE kd.tenant_id = $1
+           AND kd.team_id = ANY($4::text[])
+           AND kd.status <> 'superseded'
+           AND (kd.matter_id IS NULL OR (m.id IS NOT NULL AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}))
+           AND (kd.enquiry_id IS NULL OR e.id IS NULL OR ${buildEnquiryVisibleSqlPredicate(2, 3, 'e')})`,
+        [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess, teamIds],
+      );
+      const pageRes = await kdRepo.queryVisibleKeyDatesDiaryPageWithCount(ctxForViewer, {
+        viewerId: vc.viewerId,
+        hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+        permittedTeamIds: teamIds,
+        todayIso: '2026-12-30',
+        mode: 'list',
+        page: 1,
+        pageSize: 200,
+      });
+      expect(pageRes.totalCount, `diary page count (${vc.label})`).toBe(inlineIds.length);
+      expect(sortedStrings(pageRes.keyDates.map((k) => k.id)), `diary page ids (${vc.label})`).toEqual(inlineIds);
+      expect(pageRes.keyDates.some((k) => k.id === missingParentMatterKdId)).toBe(false);
+
+      const batchRes = await kdRepo.listVisibleKeyDatesDiaryBatch(ctxForViewer, {
+        viewerId: vc.viewerId,
+        hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+        permittedTeamIds: teamIds,
+        todayIso: '2026-12-30',
+        limit: 500,
+      });
+      expect(sortedStrings(batchRes.map((k) => k.id)), `diary batch ids (${vc.label})`).toEqual(inlineIds);
+      expect(batchRes.some((k) => k.id === missingParentMatterKdId)).toBe(false);
+    }
+  });
+
+  it('6d. S2-04a exceptions CTE helpers: listVisibleMattersForKeyDateExceptionsBatch, listKeyDatesForMatterIds, and listExceptionCandidateKeyDatesBatch match inline predicates', async () => {
+    for (const vc of VIEWER_MATRIX) {
+      const ctxForViewer = makeVerifiedCtx('not-a-law-firm', vc.viewerId);
+      const inlineVisibleMatterIds = await queryIds(
+        `SELECT m.id FROM public.matters m
+         WHERE m.tenant_id = $1
+           AND m.client_id <> 'O-KEYDATE-STUB'
+           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`,
+        [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess],
+      );
+      const closedBatch = await matterRepo.listVisibleMattersForKeyDateExceptionsBatch(
+        ctxForViewer,
+        {
+          viewerId: vc.viewerId,
+          hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+          mode: 'closed_with_open_key_dates',
+          statusIds: ['matter_status.closed', 'closed'],
+          openKeyDateStatuses: ['provisional', 'awaiting_verification', 'confirmed'],
+          limit: 500,
+        },
+      );
+      for (const m of closedBatch) {
+        expect(inlineVisibleMatterIds).toContain(m.id);
+      }
+
+      const inlineKdIds = await queryIds(
+        `SELECT kd.id FROM public.key_dates kd
+         INNER JOIN public.matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         WHERE kd.tenant_id = $1
+           AND kd.matter_id = ANY($4::text[])
+           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`,
+        [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess, [openMatterId, directBarrierMatterId]],
+      );
+      const gotKds = await kdRepo.listKeyDatesForMatterIds(
+        ctxForViewer,
+        [openMatterId, directBarrierMatterId],
+        vc.viewerId,
+        { hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess },
+      );
+      expect(sortedStrings(gotKds.map((k) => k.id))).toEqual(inlineKdIds);
+
+      const candidatesNoOrphans = await kdRepo.listExceptionCandidateKeyDatesBatch(
+        ctxForViewer,
+        {
+          viewerId: vc.viewerId,
+          hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+          kinds: ['past_due_unresolved', 'orphan_key_date_missing_matter', 'critical_date_no_recent_activity', 'verification_overdue'],
+          includeMissingMatterOrphans: false,
+          todayIso: '2026-12-30',
+          limit: 500,
+        },
+      );
+      expect(candidatesNoOrphans.keyDates.some((k) => k.id === missingParentMatterKdId)).toBe(false);
     }
   });
 
