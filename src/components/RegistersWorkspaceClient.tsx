@@ -19,11 +19,23 @@ import {
 import { isActionDenied } from '@/domain/actionResult';
 import { formatDate, formatDateTime } from '@/domain/dates';
 import { personDisplayName } from '@/domain/names';
+import { resolveNextRegistersSelection } from '@/domain/registersSelectionState';
 import type { Matter, PermissionKey } from '@/domain/types';
-import { buildServerListUrl, DataListPagination } from './DataList';
+import {
+  DataListPagination,
+  useServerListNavigation,
+} from './DataList';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
 import { EntitySearchSelect } from './useEntityPicker';
+
+const REGISTERS_PARAM_DEFAULTS = {
+  type: 'all',
+  status: 'all',
+  q: '',
+  page: 1,
+  record: '',
+} as const;
 
 export interface RegistersWorkspaceStaffOption {
   id: string;
@@ -226,25 +238,68 @@ export function RegistersWorkspaceClient({
     return initialSelectedRecord?.id ?? initialRecords[0]?.id ?? null;
   });
 
-  // Correction 11: Sync list, transitions, filters and deep-linked record when server props change
-  // (URL paging, filter change, router.refresh() after save), without resetting half-completed forms.
-  // Uses React's render-phase prop-change adjustment pattern (avoids set-state-in-effect cascades).
+  // Correction 11, R1044 & R1045:
+  // - R1044: Follow `initialRecordId` only when that URL prop itself changes; otherwise
+  //   preserve the user's active/pinned selection across `router.refresh()`.
+  // - R1045: Delegate search debouncing & server sync to `useServerListNavigation` (`R721`).
+  const {
+    navigateNow,
+    navigateDebounced,
+    canSyncServerQuery,
+    acknowledgeServerQuery,
+  } = useServerListNavigation({
+    basePath: '/registers',
+    router,
+    defaults: REGISTERS_PARAM_DEFAULTS,
+    initialQuery: initialSearchQuery ?? '',
+  });
+  const searchQueryRef = useRef(searchQuery);
+
   const [prevRecordsProp, setPrevRecordsProp] = useState(initialRecords);
+  const [prevTransitionsProp, setPrevTransitionsProp] = useState(initialTransitionsByRecordId);
+  const [prevSelectedProp, setPrevSelectedProp] = useState(initialSelectedRecord);
+  const [prevRecordIdProp, setPrevRecordIdProp] = useState(initialRecordId);
+
   if (prevRecordsProp !== initialRecords) {
     setPrevRecordsProp(initialRecords);
     setRecords(initialRecords);
   }
 
-  const [prevTransitionsProp, setPrevTransitionsProp] = useState(initialTransitionsByRecordId);
   if (prevTransitionsProp !== initialTransitionsByRecordId) {
     setPrevTransitionsProp(initialTransitionsByRecordId);
-    setTransitionsByRecordId(initialTransitionsByRecordId);
+    const keepPinnedTransitions =
+      pinnedSelectedRecord &&
+      !initialTransitionsByRecordId[pinnedSelectedRecord.id] &&
+      transitionsByRecordId[pinnedSelectedRecord.id]
+        ? { [pinnedSelectedRecord.id]: transitionsByRecordId[pinnedSelectedRecord.id]! }
+        : {};
+    setTransitionsByRecordId({
+      ...initialTransitionsByRecordId,
+      ...keepPinnedTransitions,
+    });
   }
 
-  const [prevSelectedProp, setPrevSelectedProp] = useState(initialSelectedRecord);
-  if (prevSelectedProp !== initialSelectedRecord) {
-    setPrevSelectedProp(initialSelectedRecord);
-    setPinnedSelectedRecord(initialSelectedRecord);
+  if (
+    prevRecordIdProp !== initialRecordId ||
+    prevRecordsProp !== initialRecords ||
+    prevSelectedProp !== initialSelectedRecord
+  ) {
+    const nextSel = resolveNextRegistersSelection({
+      prevInitialRecordId: prevRecordIdProp,
+      nextInitialRecordId: initialRecordId,
+      currentSelectedRecordId: selectedRecordId,
+      pinnedRecord: pinnedSelectedRecord,
+      nextInitialSelectedRecord: initialSelectedRecord,
+      nextRecords: initialRecords,
+    });
+    if (prevRecordIdProp !== initialRecordId) setPrevRecordIdProp(initialRecordId);
+    if (prevSelectedProp !== initialSelectedRecord) setPrevSelectedProp(initialSelectedRecord);
+    if (selectedRecordId !== nextSel.selectedRecordId) {
+      setSelectedRecordId(nextSel.selectedRecordId);
+    }
+    if (pinnedSelectedRecord !== nextSel.pinnedSelectedRecord) {
+      setPinnedSelectedRecord(nextSel.pinnedSelectedRecord);
+    }
   }
 
   const [prevTypeProp, setPrevTypeProp] = useState(initialTypeKey);
@@ -265,75 +320,39 @@ export function RegistersWorkspaceClient({
     );
   }
 
-  const [prevSearchProp, setPrevSearchProp] = useState(initialSearchQuery);
-  if (isServerPaged && prevSearchProp !== initialSearchQuery) {
-    setPrevSearchProp(initialSearchQuery);
-    setSearchQuery(initialSearchQuery ?? '');
-  }
-
-  const [prevRecordIdProp, setPrevRecordIdProp] = useState(initialRecordId);
-  if (
-    prevRecordIdProp !== initialRecordId ||
-    prevRecordsProp !== initialRecords ||
-    prevSelectedProp !== initialSelectedRecord
-  ) {
-    if (prevRecordIdProp !== initialRecordId) {
-      setPrevRecordIdProp(initialRecordId);
-    }
-    if (
-      initialRecordId &&
-      (initialRecords.some((r) => r.id === initialRecordId) ||
-        initialSelectedRecord?.id === initialRecordId)
-    ) {
-      if (selectedRecordId !== initialRecordId) {
-        setSelectedRecordId(initialRecordId);
+  const normalizedInitialSearch = initialSearchQuery ?? '';
+  const prevSearchPropRef = useRef(normalizedInitialSearch);
+  useEffect(() => {
+    if (!isServerPaged) return;
+    if (prevSearchPropRef.current === normalizedInitialSearch) return;
+    prevSearchPropRef.current = normalizedInitialSearch;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      if (canSyncServerQuery(normalizedInitialSearch)) {
+        searchQueryRef.current = normalizedInitialSearch;
+        setSearchQuery(normalizedInitialSearch);
+        acknowledgeServerQuery(normalizedInitialSearch);
       }
-    } else if (
-      !(
-        selectedRecordId &&
-        (initialRecords.some((r) => r.id === selectedRecordId) ||
-          initialSelectedRecord?.id === selectedRecordId)
-      )
-    ) {
-      const nextFallback = initialSelectedRecord?.id ?? initialRecords[0]?.id ?? null;
-      if (selectedRecordId !== nextFallback) {
-        setSelectedRecordId(nextFallback);
-      }
-    }
-  }
+    });
+    return () => {
+      active = false;
+    };
+  }, [acknowledgeServerQuery, canSyncServerQuery, isServerPaged, normalizedInitialSearch]);
 
-  const navigateRegistersUrl = (overrides: {
+  const toQueryMap = (overrides: {
     type?: string;
     status?: string;
     q?: string;
     page?: number;
     record?: string;
-  }) => {
-    if (!isServerPaged) return;
-    const nextType = overrides.type ?? activeTypeFilter;
-    const nextStatus = overrides.status ?? statusFilter;
-    const nextQ = overrides.q ?? searchQuery;
-    const nextPage = overrides.page ?? pagination?.page ?? 1;
-    const url = buildServerListUrl(
-      '/registers',
-      {
-        type: nextType,
-        status: nextStatus,
-        q: nextQ.trim(),
-        page: nextPage,
-        record: overrides.record ?? '',
-      },
-      { type: 'all', status: 'all', q: '', page: 1, record: '' },
-    );
-    router.replace(url, { scroll: false });
-  };
-
-  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    return () => {
-      if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
-    };
-  }, []);
+  }) => ({
+    type: overrides.type ?? activeTypeFilter,
+    status: overrides.status ?? statusFilter,
+    q: overrides.q !== undefined ? overrides.q : searchQueryRef.current,
+    page: overrides.page ?? pagination?.page ?? 1,
+    record: overrides.record ?? '',
+  });
 
   const defaultCreateTypeKey =
     resolvedInitialCreateTypeKey ??
@@ -489,7 +508,8 @@ export function RegistersWorkspaceClient({
         return;
       }
       setRecords((prev) => prev.map((r) => (r.id === res.record.id ? res.record : r)));
-      setPinnedSelectedRecord((prev) => (prev?.id === res.record.id ? res.record : prev));
+      setPinnedSelectedRecord(res.record);
+      setSelectedRecordId(res.record.id);
       setTransitionsByRecordId((prev) => ({
         ...prev,
         [res.record.id]: [res.transition, ...(prev[res.record.id] ?? [])],
@@ -524,7 +544,8 @@ export function RegistersWorkspaceClient({
         return;
       }
       setRecords((prev) => prev.map((r) => (r.id === res.record.id ? res.record : r)));
-      setPinnedSelectedRecord((prev) => (prev?.id === res.record.id ? res.record : prev));
+      setPinnedSelectedRecord(res.record);
+      setSelectedRecordId(res.record.id);
       setEditingRecord(null);
       showToast(`${res.record.reference} details updated.`);
       if (isServerPaged) {
@@ -707,8 +728,9 @@ export function RegistersWorkspaceClient({
           className={`tab-btn ${activeTypeFilter === 'all' ? 'tab-btn--active' : ''}`}
           onClick={() => {
             setActiveTypeFilter('all');
+            setPinnedSelectedRecord(null);
             if (isServerPaged) {
-              navigateRegistersUrl({ type: 'all', page: 1, record: '' });
+              navigateNow(toQueryMap({ type: 'all', page: 1, record: '' }), 'replace');
             }
           }}
         >
@@ -737,8 +759,9 @@ export function RegistersWorkspaceClient({
               onClick={() => {
                 setActiveTypeFilter(regType.key);
                 setStatusFilter('all');
+                setPinnedSelectedRecord(null);
                 if (isServerPaged) {
-                  navigateRegistersUrl({ type: regType.key, status: 'all', page: 1, record: '' });
+                  navigateNow(toQueryMap({ type: regType.key, status: 'all', page: 1, record: '' }), 'replace');
                 }
               }}
             >
@@ -923,12 +946,10 @@ export function RegistersWorkspaceClient({
           value={searchQuery}
           onChange={(e) => {
             const nextQ = e.target.value;
+            searchQueryRef.current = nextQ;
             setSearchQuery(nextQ);
             if (isServerPaged) {
-              if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
-              searchDebounceRef.current = setTimeout(() => {
-                navigateRegistersUrl({ q: nextQ, page: 1, record: '' });
-              }, 250);
+              navigateDebounced(toQueryMap({ q: nextQ, page: 1, record: '' }), 250);
             }
           }}
           style={{ maxWidth: 280 }}
@@ -940,8 +961,9 @@ export function RegistersWorkspaceClient({
           onChange={(e) => {
             const nextStatus = e.target.value;
             setStatusFilter(nextStatus);
+            setPinnedSelectedRecord(null);
             if (isServerPaged) {
-              navigateRegistersUrl({ status: nextStatus, page: 1, record: '' });
+              navigateNow(toQueryMap({ status: nextStatus, page: 1, record: '' }), 'replace');
             }
           }}
           style={{ maxWidth: 210 }}
@@ -997,6 +1019,7 @@ export function RegistersWorkspaceClient({
                       type="button"
                       onClick={() => {
                         setSelectedRecordId(rec.id);
+                        setPinnedSelectedRecord(null);
                         setEditingRecord(null);
                       }}
                       style={{
@@ -1037,7 +1060,10 @@ export function RegistersWorkspaceClient({
                   pageSize={pagination.pageSize}
                   totalCount={pagination.totalCount}
                   itemLabel="records"
-                  onPageChange={(nextPage) => navigateRegistersUrl({ page: nextPage, record: '' })}
+                  onPageChange={(nextPage) => {
+                    setPinnedSelectedRecord(null);
+                    navigateNow(toQueryMap({ page: nextPage, record: '' }), 'replace');
+                  }}
                 />
               </div>
             ) : null}

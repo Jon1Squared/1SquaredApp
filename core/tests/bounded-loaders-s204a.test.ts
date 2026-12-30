@@ -7,7 +7,6 @@ import {
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
-  TenantPartyRepository,
   TenantRegisterRepository,
 } from '@platform/core';
 import type { KeyDate, KeyDateException, RegisterRecord, RegisterTransition } from '@platform/core-api';
@@ -19,6 +18,7 @@ import {
   queryKeyDatesTeamDiaryPageRecord,
   queryKeyDatesTeamDiaryRecord,
   resetAllDemoData,
+  updatePersonPermissionOverrides,
 } from '@/server/services';
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
 import { getInitializedDocGenContext } from '@/server/documentGenerationServices';
@@ -28,7 +28,7 @@ import { hasKeyDatePermission } from '@/domain/keyDates';
 import { createEmptyViewerBarrierContext, hydrateViewerBarrierContextForRecords } from '@/server/informationBarrierServices';
 import { loadEffectiveTenantRbacConfig, loadStaffPeople } from '@/server/serviceSupport';
 import { hasPersonPermission } from '@/domain/rbac';
-import type { ChoiceValue, Enquiry, Person, Team } from '@/domain/types';
+import type { ChoiceValue, Enquiry, Team } from '@/domain/types';
 import { runAsTestActor, testTenantCtx } from '@/server/testSupport/auditTestSupport';
 import {
   testDataResetContext,
@@ -262,8 +262,88 @@ describe('S2-04a: Bounded registers, documents and key dates', () => {
       expect(matterMode.totalPages).toBe(1);
       expect(matterMode.transitionsByRecordId['RR-S204A-M-001']?.length).toBe(1);
 
-      // 5. Correction 9: Type permissions applied in SQL (finance lacks register:view and undertaking:manage?
-      //    check SQL counts exclude unknown/disallowed types for a viewer with only registerTypeKeys subset)
+      // 5. Correction 9 & R1050: Type permissions enforced through `listRegistersWorkspaceDataRecord`
+      //    with real roles (no rows, no counts, no selectedRecord for disallowed types).
+      //    (a) finance lacks cdd:view -> cannot see client_cdd records, counts, or deep link.
+      const cddRecordId = 'RR-S204A-CDD-R1050';
+      await regRepo.putRegisterRecords(ctx, [
+        makeReg({
+          id: cddRecordId,
+          tenantId: TENANT_A_ID,
+          registerTypeKey: 'cdd',
+          reference: 'CDD-R1050-001',
+          title: 'Client Due Diligence R1050',
+          status: 'recorded',
+          matterId: null,
+          ownerId: 'P-000001',
+          createdById: 'P-000001',
+          createdAt: '2026-12-02T10:00:00.000Z',
+        }),
+      ]);
+      const financeView = await runAsTestActor(
+        'P-000009',
+        () => listRegistersWorkspaceDataRecord({ selectedRecordId: cddRecordId }, 'P-000009'),
+        { roles: ['finance'], mfaVerified: false },
+      );
+      expect(financeView.ok).toBe(true);
+      if (!financeView.ok) return;
+      expect(financeView.records.some((r) => r.registerTypeKey === 'cdd')).toBe(false);
+      expect(financeView.countsByType.cdd).toBeUndefined();
+      expect(financeView.selectedRecord).toBeNull();
+
+      //    (b) fee_earner with register:view revoked (keeps undertaking:manage + cdd:view)
+      //        cannot see unknown custom type or complaint records, counts, or deep links.
+      const revokeRes = await runAsTestActor(
+        'P-000004',
+        () =>
+          updatePersonPermissionOverrides(
+            'P-000002',
+            { grant: [], revoke: ['register:view'], reason: 'R1050 test' },
+            'P-000004',
+            { mfaVerified: true },
+          ),
+        { roles: ['admin'], mfaVerified: true },
+      );
+      expect(revokeRes.ok).toBe(true);
+
+      const feNoRegView = await runAsTestActor(
+        'P-000002',
+        () => listRegistersWorkspaceDataRecord({ selectedRecordId: unknownRecId }, 'P-000002'),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      expect(feNoRegView.ok).toBe(true);
+      if (!feNoRegView.ok) return;
+      expect(feNoRegView.records.some((r) => r.registerTypeKey === 'custom_unregistered_type')).toBe(false);
+      expect(feNoRegView.records.some((r) => r.registerTypeKey === 'complaint')).toBe(false);
+      expect(feNoRegView.countsByType.custom_unregistered_type).toBeUndefined();
+      expect(feNoRegView.countsByType.complaint).toBeUndefined();
+      expect(feNoRegView.selectedRecord).toBeNull();
+
+      //    (c) enquiries_coordinator lacks all register permissions -> FORBIDDEN.
+      const intakeView = await runAsTestActor(
+        'P-000042',
+        () => listRegistersWorkspaceDataRecord({}, 'P-000042'),
+        { roles: ['enquiries_coordinator'], mfaVerified: false },
+      );
+      expect(intakeView.ok).toBe(false);
+
+      //    (d) R1051: Type tab counts ignore status and search; Entries totalCount follows filters.
+      const filteredPartner = await runAsTestActor(
+        'P-000001',
+        () =>
+          listRegistersWorkspaceDataRecord(
+            { status: 'varied', search: 'Undertaking Batch Item 1' },
+            'P-000001',
+          ),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      expect(filteredPartner.ok).toBe(true);
+      if (!filteredPartner.ok) return;
+      expect(filteredPartner.totalCount).toBeLessThan(page1.totalCount);
+      expect(filteredPartner.allTypesTotalCount).toBeGreaterThanOrEqual(page1.allTypesTotalCount);
+      expect(filteredPartner.countsByType.undertaking).toBe(page1.countsByType.undertaking);
+      expect(filteredPartner.countsByType.custom_unregistered_type).toBe(1);
+
       const directRestrictedCounts = await regRepo.countVisibleRegisterRecordsByType(ctx, 'P-000001', {
         registerTypeKeys: ['undertaking'],
       });
@@ -1134,5 +1214,102 @@ describe('S2-04a: Bounded registers, documents and key dates', () => {
       expect(new Set(combined).size).toBe(combined.length);
       expect(combined.filter((id) => /^KD-S204A-KS-\d{3}$/.test(id))).toHaveLength(520);
     }, 60_000);
+  });
+
+  describe('S2-04a review fixes (R1046–R1049)', () => {
+    it('R1049: shows register records whose matter no longer exists while keeping hidden existing matters excluded', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const regRepo = new TenantRegisterRepository();
+      const matterRepo = new TenantMatterRepository();
+      const matters = await matterRepo.listVisibleMatters<Matter>(ctx, {
+        viewerId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        limit: 2,
+      });
+      const hiddenMatter = matters[0]!;
+
+      await runAsTestActor(
+        'P-000003',
+        async () => {
+          const br = await createInformationBarrierRecord(
+            {
+              name: 'R1049 Hidden Matter Barrier',
+              reason: 'Verify hidden vs missing matter distinction',
+              approvedByPersonId: 'P-000003',
+              targets: [{ targetType: 'matter', targetId: hiddenMatter.id }],
+              principals: [{ personId: 'P-000003', effect: 'allow' }],
+            },
+            'P-000003',
+          );
+          expect(br.ok).toBe(true);
+        },
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+
+      await regRepo.putRegisterRecords(ctx, [
+        makeReg({
+          id: 'RR-R1049-MISSING',
+          tenantId: TENANT_A_ID,
+          registerTypeKey: 'undertaking',
+          reference: 'UND-R1049-MISS',
+          title: 'Missing Matter Undertaking',
+          status: 'open',
+          matterId: 'M-MISSING-R1049',
+          ownerId: 'P-000001',
+          createdById: 'P-000001',
+          createdAt: '2026-12-20T10:00:00.000Z',
+        }),
+        makeReg({
+          id: 'RR-R1049-HIDDEN',
+          tenantId: TENANT_A_ID,
+          registerTypeKey: 'undertaking',
+          reference: 'UND-R1049-HIDE',
+          title: 'Hidden Existing Matter Undertaking',
+          status: 'open',
+          matterId: hiddenMatter.id,
+          ownerId: 'P-000003',
+          createdById: 'P-000003',
+          createdAt: '2026-12-20T11:00:00.000Z',
+        }),
+      ]);
+
+      const res = await runAsTestActor(
+        'P-000002',
+        () =>
+          listRegistersWorkspaceDataRecord(
+            { search: 'R1049', selectedRecordId: 'RR-R1049-MISSING' },
+            'P-000002',
+          ),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      // Missing-matter record IS shown (matches SQL count), hidden existing matter is NOT.
+      expect(res.records.map((r) => r.id)).toEqual(['RR-R1049-MISSING']);
+      expect(res.totalCount).toBe(1);
+      expect(res.selectedRecord?.id).toBe('RR-R1049-MISSING');
+
+      // Deep-linking to the hidden existing matter record returns null
+      const hiddenLink = await runAsTestActor(
+        'P-000002',
+        () =>
+          listRegistersWorkspaceDataRecord(
+            { selectedRecordId: 'RR-R1049-HIDDEN' },
+            'P-000002',
+          ),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      expect(hiddenLink.ok).toBe(true);
+      if (!hiddenLink.ok) return;
+      expect(hiddenLink.selectedRecord).toBeNull();
+
+      // Two-tenant check on listExistingMatterIds
+      const ctxB = makeTenantBCtx();
+      const existingFromA = await matterRepo.listExistingMatterIds(ctx, [hiddenMatter.id, 'M-MISSING-R1049']);
+      expect(existingFromA.has(hiddenMatter.id)).toBe(true);
+      expect(existingFromA.has('M-MISSING-R1049')).toBe(false);
+      const existingFromB = await matterRepo.listExistingMatterIds(ctxB, [hiddenMatter.id]);
+      expect(existingFromB.size).toBe(0);
+    }, 30_000);
   });
 });

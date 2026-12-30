@@ -239,7 +239,15 @@ export async function listRegistersWorkspaceDataRecord(
     const countsResult = await registerRepo.countVisibleRegisterRecordsByType(
       ctx,
       actor.id,
-      commonFilter,
+      // R1051: Type tab counts ignore status and search (clicking a tab clears status).
+      // The Entries total (`totalCount`) continues to use `commonFilter`.
+      {
+        ...(matterIdFilter ? { matterId: matterIdFilter } : {}),
+        ...typePermissionSqlFilter,
+        hasRestrictedMatterAccess,
+        canViewCdd,
+        canBypassEmployeeCddVisibility,
+      },
     );
 
     // Correction 8: Deep-link `?record=<id>` outside the current page
@@ -294,6 +302,17 @@ export async function listRegistersWorkspaceDataRecord(
           })
         : [];
 
+    const candidateMatterIdSet = new Set(candidateMatters.map((m) => m.id));
+    const missingFromVisibleIds = referencedMatterIds.filter(
+      (id) => !candidateMatterIdSet.has(id),
+    );
+    // R1049: Distinguish missing-matter orphans (still shown, matching SQL counts & R949)
+    // from existing matters hidden from this viewer (never shown).
+    const existingHiddenIdSet =
+      missingFromVisibleIds.length > 0
+        ? await matterRepo.listExistingMatterIds(ctx, missingFromVisibleIds)
+        : new Set<string>();
+
     const barrierCtx =
       candidateMatters.length > 0
         ? await hydrateViewerBarrierContextForRecords(ctx, actor.id, {
@@ -311,15 +330,15 @@ export async function listRegistersWorkspaceDataRecord(
       canPersonAccessMatter(m, actor.id, actor, accessOpts, barrierCtx),
     );
     const visibleMatterIdSet = new Set(visibleMatters.map((m) => m.id));
+    const isAllowedByMatter = (r: RegisterRecord): boolean =>
+      !r.matterId ||
+      visibleMatterIdSet.has(r.matterId) ||
+      (!candidateMatterIdSet.has(r.matterId) && !existingHiddenIdSet.has(r.matterId));
 
-    records = records.filter(
-      (r) => !r.matterId || visibleMatterIdSet.has(r.matterId),
-    );
+    records = records.filter(isAllowedByMatter);
 
     const selectedRecord =
-      candidateSelectedRecord &&
-      (!candidateSelectedRecord.matterId ||
-        visibleMatterIdSet.has(candidateSelectedRecord.matterId))
+      candidateSelectedRecord && isAllowedByMatter(candidateSelectedRecord)
         ? candidateSelectedRecord
         : null;
 

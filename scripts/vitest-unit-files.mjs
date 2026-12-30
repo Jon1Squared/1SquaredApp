@@ -38,6 +38,7 @@ export const UNIT_TEST_FILES = Object.freeze([
   'src/domain/__tests__/noDemoLiterals.test.ts',
   'src/domain/__tests__/openingGate.test.ts',
   'src/domain/__tests__/quotes.test.ts',
+  'src/domain/__tests__/registersSelectionState.test.ts',
   'src/domain/__tests__/useIntakePreview.test.ts',
   'src/domain/domain.test.ts',
   'src/domain/homeTasks.test.ts',

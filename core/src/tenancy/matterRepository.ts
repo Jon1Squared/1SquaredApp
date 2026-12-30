@@ -2188,7 +2188,38 @@ export class TenantMatterRepository extends TenantScopedRepository {
   }
 
   /**
-   * Lists visible tenant matters for a viewer using unified SQL visibility predicates (`visibilitySql.ts`).
+   * Returns the subset of `matterIds` that exist in the authenticated tenant's `matters` table.
+   * Returns IDs only (zero matter content) so callers can distinguish missing-matter orphans
+   * from existing matters hidden by barriers or staff-matter rules (`R1049`).
+   */
+  public async listExistingMatterIds(
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Set<string>> {
+    const cleanIds = Array.from(
+      new Set(matterIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    );
+    if (cleanIds.length === 0) return new Set<string>();
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ id: string; tenant_id: string }>(
+        `SELECT id, tenant_id
+         FROM public.matters
+         WHERE tenant_id = $1
+           AND id = ANY($2::text[])`,
+        [ctx.tenantId, cleanIds],
+      );
+      const out = new Set<string>();
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+        out.add(row.id);
+      }
+      return out;
+    });
+  }
+
+  /**
+   * Keyset-batched candidate matter reader for the Key Dates exceptions scan (`S2-04a`),
+   * returning visible matters matching either active-with-required-types or closed-with-open-key-dates.
    */
   public async listVisibleMattersForKeyDateExceptionsBatch<
     TMatter extends TenantMatterRecord = TenantMatterRecord,
@@ -2303,6 +2334,9 @@ export class TenantMatterRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * Lists visible tenant matters for a viewer using unified SQL visibility predicates (`visibilitySql.ts`).
+   */
   public async listVisibleMatters<TMatter extends TenantMatterRecord = TenantMatterRecord>(
     ctx: TenantContext,
     viewerOrOptions:
