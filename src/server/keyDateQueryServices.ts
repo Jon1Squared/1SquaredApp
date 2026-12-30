@@ -20,6 +20,7 @@ import {
   getMatterRepository,
 } from '@/platform/tenantRuntime';
 import { toIsoDate } from '@/domain/dates';
+import { parseValidIsoDate } from '@/domain/keyDateUrlParams';
 import {
   computeKeyDateExceptions,
   queryTeamDiaryEntries,
@@ -344,19 +345,23 @@ export async function queryKeyDatesTeamDiaryPageRecord(
     return emptyDiaryPageResult(defaultSize, todayIso);
   }
 
+  const safeTodayIso = parseValidIsoDate(todayIso) ?? toIsoDate(new Date());
+  const safeFrom = parseValidIsoDate(query.from);
+  const safeTo = parseValidIsoDate(query.to);
+
   const keyDateRepo = getKeyDateRepository();
   const pageRes = await keyDateRepo.queryVisibleKeyDatesDiaryPageWithCount(ctx, {
     viewerId: viewer.id,
     hasRestrictedMatterAccess,
     permittedTeamIds,
-    from: query.from,
-    to: query.to,
+    from: safeFrom,
+    to: safeTo,
     categories: query.categories as readonly KeyDateCategory[] | undefined,
     statuses: query.statuses as readonly KeyDateStatus[] | undefined,
     criticalOnly: query.criticalOnly,
     awaitingVerificationOnly: query.awaitingVerificationOnly,
     overdueOnly: query.overdueOnly,
-    todayIso,
+    todayIso: safeTodayIso,
     openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
     mode,
     page: query.page,
@@ -373,9 +378,9 @@ export async function queryKeyDatesTeamDiaryPageRecord(
     hasRestrictedMatterAccess,
     config,
     keyDates: pageRes.keyDates,
-    query,
+    query: { ...query, from: safeFrom, to: safeTo },
     permittedTeamIds,
-    todayIso,
+    todayIso: safeTodayIso,
   });
 
   return {
@@ -389,7 +394,7 @@ export async function queryKeyDatesTeamDiaryPageRecord(
     outsideWindowBeforeCount: pageRes.outsideWindowBeforeCount,
     outsideWindowAfterCount: pageRes.outsideWindowAfterCount,
     awaitingVerificationCount: pageRes.awaitingVerificationCount,
-    todayIso,
+    todayIso: safeTodayIso,
   };
 }
 
@@ -417,6 +422,10 @@ export async function queryKeyDatesTeamDiaryRecord(
   });
   if (permittedTeamIds.length === 0) return [];
 
+  const safeTodayIso = parseValidIsoDate(todayIso) ?? toIsoDate(new Date());
+  const safeFrom = parseValidIsoDate(query.from);
+  const safeTo = parseValidIsoDate(query.to);
+
   const keyDateRepo = getKeyDateRepository();
   const allEntries: TeamDiaryEntry[] = [];
   let afterId: string | null = null;
@@ -427,13 +436,13 @@ export async function queryKeyDatesTeamDiaryRecord(
       viewerId: viewer.id,
       hasRestrictedMatterAccess,
       permittedTeamIds,
-      from: query.from,
-      to: query.to,
+      from: safeFrom,
+      to: safeTo,
       categories: query.categories as readonly KeyDateCategory[] | undefined,
       statuses: query.statuses as readonly KeyDateStatus[] | undefined,
       criticalOnly: query.criticalOnly,
       awaitingVerificationOnly: query.awaitingVerificationOnly,
-      todayIso,
+      todayIso: safeTodayIso,
       openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
       afterId,
       limit: BATCH_SIZE,
@@ -449,9 +458,9 @@ export async function queryKeyDatesTeamDiaryRecord(
       hasRestrictedMatterAccess,
       config,
       keyDates: batch,
-      query,
+      query: { ...query, from: safeFrom, to: safeTo },
       permittedTeamIds,
-      todayIso,
+      todayIso: safeTodayIso,
     });
     allEntries.push(...batchEntries);
 
@@ -527,6 +536,7 @@ async function runKeyDateExceptionsCandidateScan(params: {
   filter: KeyDateExceptionsFilter;
   byId: string;
   todayIso: string;
+  nowIso?: string;
 }): Promise<KeyDateExceptionsPageResult> {
   const { mode, filter, byId, todayIso } = params;
   const empty: KeyDateExceptionsPageResult = {
@@ -568,7 +578,8 @@ async function runKeyDateExceptionsCandidateScan(params: {
       (k !== 'orphan_key_date_missing_matter' || canConfigure),
   );
 
-  const nowIso = `${todayIso}T09:00:00.000Z`;
+  // R1048: Use one real timestamp for the entire scan rather than hardcoded 09:00.
+  const nowIso = params.nowIso ?? new Date().toISOString();
   const values =
     wantMissingRequired || wantClosedOpen
       ? await getCatalogueRepository().listAllChoiceValues<ChoiceValue>(ctx)
@@ -606,13 +617,13 @@ async function runKeyDateExceptionsCandidateScan(params: {
             viewerId: viewer.id,
             hasRestrictedMatterAccess,
             mode: 'active_with_required_types',
-          statusIds: activeStatusIds,
-          requiredMatterTypeIds,
-          openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
-          afterId: afterMatterId,
-          limit: EXCEPTIONS_BATCH_SIZE,
-        },
-      );
+            statusIds: activeStatusIds,
+            requiredMatterTypeIds,
+            openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
+            afterId: afterMatterId,
+            limit: EXCEPTIONS_BATCH_SIZE,
+          },
+        );
       if (batchMatters.length === 0) break;
 
       const batchMatterIds = batchMatters.map((m) => m.id);
@@ -675,12 +686,12 @@ async function runKeyDateExceptionsCandidateScan(params: {
             viewerId: viewer.id,
             hasRestrictedMatterAccess,
             mode: 'closed_with_open_key_dates',
-          statusIds: closedStatusIds,
-          openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
-          afterId: afterMatterId,
-          limit: EXCEPTIONS_BATCH_SIZE,
-        },
-      );
+            statusIds: closedStatusIds,
+            openKeyDateStatuses: OPEN_KEY_DATE_STATUSES,
+            afterId: afterMatterId,
+            limit: EXCEPTIONS_BATCH_SIZE,
+          },
+        );
       if (batchMatters.length === 0) break;
 
       const batchMatterIds = batchMatters.map((m) => m.id);
@@ -938,15 +949,17 @@ export async function exportKeyDateExceptionsReportRecord(
     };
   }
 
+  // R1048: Capture one real ISO timestamp for both the exported exceptions and the audit entry.
+  const nowIso = new Date().toISOString();
   const scanRes = await runKeyDateExceptionsCandidateScan({
     mode: 'export',
     filter,
     byId,
     todayIso,
+    nowIso,
   });
   const exceptions = scanRes.exceptions;
   const format = filter.format ?? 'csv';
-  const nowIso = new Date().toISOString();
 
   await appendTenantAuditEntries(ctx, [
     {

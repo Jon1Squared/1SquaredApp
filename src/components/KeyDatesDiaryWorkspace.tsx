@@ -20,6 +20,10 @@ import type {
 } from '@/domain/keyDates.types';
 import { personDisplayName } from '@/domain/names';
 import type { Enquiry, Matter, Person, Team } from '@/domain/types';
+import {
+  KEY_DATE_FILTER_ALL,
+  serializeKeyDateMultiParam,
+} from '@/domain/keyDateUrlParams';
 import { buildServerListUrl, DataListPagination } from './DataList';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
@@ -193,9 +197,10 @@ export function KeyDatesDiaryWorkspace({
   const [workspaceTab, setWorkspaceTab] = useState<'diary' | 'exceptions'>(initialTab);
   const [viewMode, setViewMode] = useState<'list' | 'month' | 'week'>(initialView);
 
-  // Diary Filters
+  // Diary Filters (R1046: explicit empty array [] means "cleared / all permitted",
+  // only undefined falls back to defaults)
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>(
-    initialTeamIds && initialTeamIds.length > 0 ? initialTeamIds : defaultTeamIds,
+    initialTeamIds !== undefined ? initialTeamIds : defaultTeamIds,
   );
   const [fromDate, setFromDate] = useState<string>(initialFrom);
   const [toDate, setToDate] = useState<string>(initialTo);
@@ -203,7 +208,7 @@ export function KeyDatesDiaryWorkspace({
     initialCategories as KeyDateCategory[],
   );
   const [selectedStatuses, setSelectedStatuses] = useState<KeyDateStatus[]>(
-    initialStatuses && initialStatuses.length > 0
+    initialStatuses !== undefined
       ? (initialStatuses as KeyDateStatus[])
       : defaultStatuses,
   );
@@ -260,12 +265,17 @@ export function KeyDatesDiaryWorkspace({
     setPrevInitialOverdue(initialOverdueOnly);
     setOverdueOnly(initialOverdueOnly);
   }
-  const teamIdsKey = (initialTeamIds ?? []).join(',');
+  const teamIdsKey =
+    initialTeamIds === undefined
+      ? '__default__'
+      : initialTeamIds.length === 0
+        ? KEY_DATE_FILTER_ALL
+        : initialTeamIds.join(',');
   const [prevTeamIdsKey, setPrevTeamIdsKey] = useState(teamIdsKey);
   if (isServerPaged && prevTeamIdsKey !== teamIdsKey) {
     setPrevTeamIdsKey(teamIdsKey);
     setSelectedTeamIds(
-      initialTeamIds && initialTeamIds.length > 0 ? initialTeamIds : defaultTeamIds,
+      initialTeamIds !== undefined ? initialTeamIds : defaultTeamIds,
     );
   }
   const categoriesKey = initialCategories.join(',');
@@ -274,12 +284,17 @@ export function KeyDatesDiaryWorkspace({
     setPrevCategoriesKey(categoriesKey);
     setSelectedCategories(initialCategories as KeyDateCategory[]);
   }
-  const statusesKey = (initialStatuses ?? []).join(',');
+  const statusesKey =
+    initialStatuses === undefined
+      ? '__default__'
+      : initialStatuses.length === 0
+        ? KEY_DATE_FILTER_ALL
+        : initialStatuses.join(',');
   const [prevStatusesKey, setPrevStatusesKey] = useState(statusesKey);
   if (isServerPaged && prevStatusesKey !== statusesKey) {
     setPrevStatusesKey(statusesKey);
     setSelectedStatuses(
-      initialStatuses && initialStatuses.length > 0
+      initialStatuses !== undefined
         ? (initialStatuses as KeyDateStatus[])
         : defaultStatuses,
     );
@@ -339,11 +354,11 @@ export function KeyDatesDiaryWorkspace({
         view: nextView,
         month: nextView === 'month' ? (overrides.month ?? activeMonth) : '',
         week: nextView === 'week' ? (overrides.week ?? activeWeekStart) : '',
-        teams: nextTeams.join(','),
+        teams: serializeKeyDateMultiParam(nextTeams, defaultTeamIds),
         from: nextView === 'list' ? nextFrom : '',
         to: nextView === 'list' ? nextTo : '',
         categories: nextCats.join(','),
-        statuses: nextStatuses.join(','),
+        statuses: serializeKeyDateMultiParam(nextStatuses, defaultStatuses),
         criticalOnly: (overrides.criticalOnly ?? criticalOnly) ? 'true' : '',
         awaitingVerificationOnly: (
           overrides.awaitingVerificationOnly ?? awaitingVerificationOnly
@@ -364,7 +379,7 @@ export function KeyDatesDiaryWorkspace({
         from: '',
         to: '',
         categories: '',
-        statuses: defaultStatuses.join(','),
+        statuses: '',
         criticalOnly: '',
         awaitingVerificationOnly: '',
         overdueOnly: '',
@@ -1176,15 +1191,15 @@ export function KeyDatesDiaryWorkspace({
                         view: 'list',
                         from: monthCells[0]?.dateIso ?? '',
                         to: monthCells[monthCells.length - 1]?.dateIso ?? '',
-                        teams: selectedTeamIds.join(','),
+                        teams: serializeKeyDateMultiParam(selectedTeamIds, defaultTeamIds),
                         categories: selectedCategories.join(','),
-                        statuses: selectedStatuses.join(','),
+                        statuses: serializeKeyDateMultiParam(selectedStatuses, defaultStatuses),
                         criticalOnly: criticalOnly ? 'true' : '',
                         awaitingVerificationOnly: awaitingVerificationOnly ? 'true' : '',
                         overdueOnly: overdueOnly ? 'true' : '',
                         page: 1,
                       },
-                      { view: 'list', page: 1, statuses: defaultStatuses.join(',') },
+                      { view: 'list', page: 1, teams: '', statuses: '' },
                     )}
                   >
                     Open full list for this date range
@@ -1335,15 +1350,15 @@ export function KeyDatesDiaryWorkspace({
                         view: 'list',
                         from: activeWeekStart,
                         to: addDaysIso(activeWeekStart, 6),
-                        teams: selectedTeamIds.join(','),
+                        teams: serializeKeyDateMultiParam(selectedTeamIds, defaultTeamIds),
                         categories: selectedCategories.join(','),
-                        statuses: selectedStatuses.join(','),
+                        statuses: serializeKeyDateMultiParam(selectedStatuses, defaultStatuses),
                         criticalOnly: criticalOnly ? 'true' : '',
                         awaitingVerificationOnly: awaitingVerificationOnly ? 'true' : '',
                         overdueOnly: overdueOnly ? 'true' : '',
                         page: 1,
                       },
-                      { view: 'list', page: 1, statuses: defaultStatuses.join(',') },
+                      { view: 'list', page: 1, teams: '', statuses: '' },
                     )}
                   >
                     Open full list for this date range

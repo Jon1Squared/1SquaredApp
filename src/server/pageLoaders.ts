@@ -48,6 +48,11 @@ import {
 } from '@/domain/cdd';
 import { addDays, addMonths, toIsoDate } from '@/domain/dates';
 import {
+  parseValidIsoDate,
+  parseValidWeekStart,
+  parseValidYearMonth,
+} from '@/domain/keyDateUrlParams';
+import {
   findRecordsOwnedByLeavers,
   isWorkingAtFirm,
 } from '@/domain/employment';
@@ -4577,10 +4582,12 @@ export interface LoadKeyDatesPageOptions extends LoaderOptions {
   month?: string;
   week?: string;
   teamIds?: string[];
+  allTeams?: boolean;
   from?: string;
   to?: string;
   categories?: string[];
   statuses?: string[];
+  allStatuses?: boolean;
   criticalOnly?: boolean;
   awaitingVerificationOnly?: boolean;
   overdueOnly?: boolean;
@@ -4594,15 +4601,6 @@ export interface LoadKeyDatesPageOptions extends LoaderOptions {
 function addDaysIsoUtc(isoDate: string, days: number): string {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(Date.UTC(y!, (m! - 1), d! + days));
-  return dt.toISOString().slice(0, 10);
-}
-
-function getStartOfWeekIsoUtc(isoDate: string): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y!, (m! - 1), d!));
-  const day = dt.getUTCDay();
-  const diffToMon = day === 0 ? -6 : 1 - day;
-  dt.setUTCDate(dt.getUTCDate() + diffToMon);
   return dt.toISOString().slice(0, 10);
 }
 
@@ -4638,9 +4636,11 @@ export async function loadKeyDatesPageData(
   activeWeekStart: string;
   effectiveTeamIds: string[];
   effectiveStatuses: string[];
+  effectiveFrom: string;
+  effectiveTo: string;
 }> {
   return withPageShell(actorId, options, async (shell) => {
-  const todayIso = options?.todayIso?.trim() || new Date().toISOString().slice(0, 10);
+  const todayIso = parseValidIsoDate(options?.todayIso) ?? new Date().toISOString().slice(0, 10);
   const userDefaultTeamIds = userTeams(shell.effectiveWorkPerson.id, shell.teams).map(
     (t) => t.id,
   );
@@ -4649,35 +4649,62 @@ export async function loadKeyDatesPageData(
 
   const activeView: 'list' | 'month' | 'week' =
     options?.view === 'month' || options?.view === 'week' ? options.view : 'list';
-  const activeMonth =
-    options?.month && /^\d{4}-\d{2}$/.test(options.month)
-      ? options.month
-      : todayIso.slice(0, 7);
-  const activeWeekStart =
-    options?.week && /^\d{4}-\d{2}-\d{2}$/.test(options.week)
-      ? getStartOfWeekIsoUtc(options.week)
-      : getStartOfWeekIsoUtc(todayIso);
+  // R1047: Validate month, week, from, and to before building queries or passing to PostgreSQL ::date casts.
+  const activeMonth = parseValidYearMonth(options?.month, todayIso.slice(0, 7));
+  const activeWeekStart = parseValidWeekStart(options?.week, todayIso);
+  const validListFrom = parseValidIsoDate(options?.from);
+  const validListTo = parseValidIsoDate(options?.to);
 
+  // R1046: Distinguish explicit cleared filter (`allTeams: true` -> query all permitted teams,
+  // highlight none) from unset default (use user's default teams).
+  const defaultTeamIds =
+    userDefaultTeamIds.length > 0
+      ? userDefaultTeamIds
+      : canViewAnyTeam
+        ? shell.teams.map((t) => t.id)
+        : [];
   const requestedTeamIds = options?.teamIds?.filter((id) => id.trim().length > 0);
-  const effectiveTeamIds =
-    requestedTeamIds && requestedTeamIds.length > 0
-      ? requestedTeamIds
-      : userDefaultTeamIds.length > 0
-        ? userDefaultTeamIds
-        : canViewAnyTeam
-          ? shell.teams.map((t) => t.id)
-          : [];
+  let queryTeamIds: string[] | undefined;
+  let effectiveTeamIds: string[];
+  if (options?.allTeams) {
+    queryTeamIds = undefined;
+    effectiveTeamIds = [];
+  } else if (requestedTeamIds && requestedTeamIds.length > 0) {
+    queryTeamIds = requestedTeamIds;
+    if (canViewAnyTeam) {
+      const validIds = new Set(shell.teams.map((t) => t.id));
+      effectiveTeamIds = requestedTeamIds.filter((id) => validIds.has(id));
+    } else {
+      const ownSet = new Set(userDefaultTeamIds);
+      effectiveTeamIds = requestedTeamIds.filter((id) => ownSet.has(id));
+    }
+  } else {
+    queryTeamIds = defaultTeamIds;
+    effectiveTeamIds = defaultTeamIds;
+  }
 
+  // R1046: Distinguish explicit cleared status filter (`allStatuses: true` -> all non-superseded
+  // statuses, highlight none) from unset default.
   const defaultStatuses = ['provisional', 'awaiting_verification', 'confirmed'];
   const requestedStatuses = options?.statuses?.filter((s) => s.trim().length > 0);
-  const effectiveStatuses = options?.awaitingVerificationOnly
-    ? []
-    : requestedStatuses && requestedStatuses.length > 0
-      ? requestedStatuses
-      : defaultStatuses;
+  let queryStatuses: string[] | undefined;
+  let effectiveStatuses: string[];
+  if (options?.awaitingVerificationOnly) {
+    queryStatuses = undefined;
+    effectiveStatuses = [];
+  } else if (options?.allStatuses) {
+    queryStatuses = undefined;
+    effectiveStatuses = [];
+  } else if (requestedStatuses && requestedStatuses.length > 0) {
+    queryStatuses = requestedStatuses;
+    effectiveStatuses = requestedStatuses;
+  } else {
+    queryStatuses = defaultStatuses;
+    effectiveStatuses = defaultStatuses;
+  }
 
-  let queryFrom = options?.from?.trim() || undefined;
-  let queryTo = options?.to?.trim() || undefined;
+  let queryFrom = validListFrom;
+  let queryTo = validListTo;
   let queryMode: 'list' | 'calendar' = 'list';
   if (activeView === 'month') {
     const bounds = getMonthGridBoundsUtc(activeMonth);
@@ -4693,13 +4720,13 @@ export async function loadKeyDatesPageData(
   const [diaryPage, exceptionsPage] = await Promise.all([
     queryKeyDatesTeamDiaryPageRecord(
       {
-        teamIds: effectiveTeamIds,
+        teamIds: queryTeamIds,
         from: queryFrom,
         to: queryTo,
         categories: options?.categories as TeamDiaryEntry['category'][] | undefined,
         statuses:
-          effectiveStatuses.length > 0
-            ? (effectiveStatuses as TeamDiaryEntry['status'][])
+          queryStatuses && queryStatuses.length > 0
+            ? (queryStatuses as TeamDiaryEntry['status'][])
             : undefined,
         criticalOnly: options?.criticalOnly,
         awaitingVerificationOnly: options?.awaitingVerificationOnly,
@@ -4788,8 +4815,9 @@ export async function loadKeyDatesPageData(
     activeMonth,
     activeWeekStart,
     effectiveTeamIds,
-    effectiveStatuses:
-      effectiveStatuses.length > 0 ? effectiveStatuses : defaultStatuses,
+    effectiveStatuses,
+    effectiveFrom: validListFrom ?? '',
+    effectiveTo: validListTo ?? '',
   };
   });
 }

@@ -1,6 +1,7 @@
 import { KeyDatesDiaryWorkspace } from '@/components/KeyDatesDiaryWorkspace';
 import { buildRouteReturnTo } from '@/domain/authReturnTo';
 import type { KeyDateExceptionKind } from '@/domain/keyDates.types';
+import { parseKeyDateMultiParam } from '@/domain/keyDateUrlParams';
 import { loadKeyDatesPageData, withOptionalPageActor } from '@/server/pageLoaders';
 
 export const dynamic = 'force-dynamic';
@@ -44,17 +45,21 @@ export default async function KeyDatesPage({
   const view =
     sp.view === 'month' || sp.view === 'week' ? sp.view : 'list';
   const todayIso = new Date().toISOString().slice(0, 10);
+  const parsedTeams = parseKeyDateMultiParam(sp.teams);
+  const parsedStatuses = parseKeyDateMultiParam(sp.statuses);
 
   return withOptionalPageActor(async (actor) => {
     const data = await loadKeyDatesPageData(actor.personId, {
       view,
       month: sp.month,
       week: sp.week,
-      teamIds: parseCsvParam(sp.teams),
+      teamIds: parsedTeams.mode === 'selected' ? parsedTeams.values : undefined,
+      allTeams: parsedTeams.mode === 'all',
       from: sp.from,
       to: sp.to,
       categories: parseCsvParam(sp.categories),
-      statuses: parseCsvParam(sp.statuses),
+      statuses: parsedStatuses.mode === 'selected' ? parsedStatuses.values : undefined,
+      allStatuses: parsedStatuses.mode === 'all',
       criticalOnly: sp.criticalOnly === 'true',
       awaitingVerificationOnly: sp.awaitingVerificationOnly === 'true',
       overdueOnly: sp.overdueOnly === 'true',
@@ -85,8 +90,8 @@ export default async function KeyDatesPage({
         initialMonth={data.activeMonth}
         initialWeekStart={data.activeWeekStart}
         initialTeamIds={data.effectiveTeamIds}
-        initialFrom={sp.from ?? ''}
-        initialTo={sp.to ?? ''}
+        initialFrom={data.effectiveFrom}
+        initialTo={data.effectiveTo}
         initialCategories={parseCsvParam(sp.categories) ?? []}
         initialStatuses={data.effectiveStatuses}
         initialCriticalOnly={sp.criticalOnly === 'true'}
