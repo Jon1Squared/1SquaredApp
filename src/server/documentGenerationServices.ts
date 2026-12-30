@@ -878,10 +878,42 @@ export async function getInitializedDocGenContext(
           { viewerId: user.id, includeRestricted: true },
         )
       : scope?.loadVisibleMatters
-        ? await getMatterRepository().listVisibleMatters<Matter>(ctx, {
-            viewerId: user.id,
-            hasRestrictedMatterAccess: hasRestrictedAccess,
-          })
+        ? await (async () => {
+            // S2-04a Correction 13: Fetch at most 10 candidate sample matters ordered non-staff first,
+            // verify barrier/access rules, and return only the single selected sample matter so client
+            // & party hydration runs for at most one matter.
+            const candidates = await getMatterRepository().listVisibleMatters<Matter>(
+              ctx,
+              {
+                viewerId: user.id,
+                hasRestrictedMatterAccess: hasRestrictedAccess,
+                preferNonStaffFirst: true,
+                limit: 10,
+              },
+            );
+            if (candidates.length === 0) return [];
+            const candidateBarrierCtx = await hydrateViewerBarrierContextForRecords(
+              ctx,
+              user.id,
+              { matters: candidates },
+            );
+            const accessible = candidates.filter((m) =>
+              canPersonAccessMatter(
+                m,
+                user.id,
+                user,
+                {
+                  allPeople: staffPeople,
+                  teams,
+                  config,
+                },
+                candidateBarrierCtx,
+              ),
+            );
+            const chosen =
+              accessible.find((m) => !m.isStaffMatter) ?? accessible[0];
+            return chosen ? [chosen] : [];
+          })()
         : [];
 
   const staffIdSet = new Set(staffPeople.map((p) => p.id));

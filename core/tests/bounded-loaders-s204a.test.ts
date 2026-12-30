@@ -9,6 +9,7 @@ import {
   resetAllDemoData,
 } from '@/server/services';
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
+import { getInitializedDocGenContext } from '@/server/documentGenerationServices';
 import { runAsTestActor, testTenantCtx } from '@/server/testSupport/auditTestSupport';
 import {
   testDataResetContext,
@@ -372,6 +373,69 @@ describe('S2-04a: Bounded registers, documents and key dates', () => {
       const forgedCtx = { ...ctxA, tenantId: TENANT_A_ID, actorId: 'P-000001' };
       const forgedCheck = await regRepo.listTransitionsForRecordIds(forgedCtx, ['RR-TENANT-B-ISO-1']);
       expect(forgedCheck['RR-TENANT-B-ISO-1']).toEqual([]);
+    }, 30_000);
+  });
+
+  describe('DocGen template preview (Correction 13)', () => {
+    it('selects at most one accessible non-staff sample matter using preferNonStaffFirst and limit 10', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const matterRepo = new TenantMatterRepository();
+
+      // Seed a staff matter whose ID sorts before every seeded matter (`M-000000-STAFF`)
+      const baseMatter = (
+        await matterRepo.listVisibleMatters<Matter>(ctx, {
+          viewerId: 'P-000001',
+          hasRestrictedMatterAccess: true,
+          limit: 1,
+        })
+      )[0]!;
+      expect(baseMatter).toBeDefined();
+      await matterRepo.putMatter(ctx, {
+        ...baseMatter,
+        id: 'M-000000-STAFF',
+        matterNumber: 'STAFF-0000',
+        title: 'Early Sorting Staff Matter',
+        isStaffMatter: true,
+        restrictedAccessUserIds: ['P-000001'],
+        rowVersion: undefined,
+      });
+
+      // Default ordering stays m.id ASC (other callers unchanged)
+      const defaultOrder = await matterRepo.listVisibleMatters<Matter>(ctx, {
+        viewerId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        limit: 1,
+      });
+      expect(defaultOrder[0]?.id).toBe('M-000000-STAFF');
+
+      // Opt-in preferNonStaffFirst orders non-staff matters first
+      const nonStaffFirst = await matterRepo.listVisibleMatters<Matter>(ctx, {
+        viewerId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        preferNonStaffFirst: true,
+        limit: 10,
+      });
+      expect(nonStaffFirst.length).toBeGreaterThan(0);
+      expect(nonStaffFirst.length).toBeLessThanOrEqual(10);
+      expect(nonStaffFirst[0]?.isStaffMatter).toBeFalsy();
+
+      // getInitializedDocGenContext returns exactly ONE non-staff sample matter
+      const docGenCtx = await runAsTestActor(
+        'P-000001',
+        () => getInitializedDocGenContext('P-000001', undefined, { loadVisibleMatters: true }),
+        { roles: ['partner'], mfaVerified: false },
+      );
+      expect(docGenCtx.matters).toHaveLength(1);
+      expect(docGenCtx.matters[0]?.isStaffMatter).toBeFalsy();
+
+      // Two-tenant isolation on preferNonStaffFirst + limit
+      const ctxB = makeTenantBCtx();
+      const tenantBMatters = await matterRepo.listVisibleMatters<Matter>(ctxB, {
+        viewerId: 'P-000001',
+        preferNonStaffFirst: true,
+        limit: 10,
+      });
+      expect(tenantBMatters.some((m) => m.id === 'M-000000-STAFF')).toBe(false);
     }, 30_000);
   });
 });

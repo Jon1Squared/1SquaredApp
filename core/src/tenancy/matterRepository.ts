@@ -2201,6 +2201,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
           canViewCdd?: boolean;
           activeStatusIds?: readonly string[];
           includeMerged?: boolean;
+          preferNonStaffFirst?: boolean;
           limit?: number;
           offset?: number;
         } = ctx.actorId,
@@ -2218,6 +2219,13 @@ export class TenantMatterRepository extends TenantScopedRepository {
       typeof viewerOrOptions === 'object' && viewerOrOptions !== null
         ? viewerOrOptions.includeMerged
         : undefined;
+    const preferNonStaffFirst =
+      typeof viewerOrOptions === 'object' && viewerOrOptions !== null
+        ? Boolean(viewerOrOptions.preferNonStaffFirst)
+        : false;
+    const orderByClause = preferNonStaffFirst
+      ? 'ORDER BY m.is_staff_matter ASC, m.id ASC'
+      : 'ORDER BY m.id ASC';
     const mergedClause =
       includeMerged === false
         ? "\n             AND NULLIF(COALESCE(m.opening_record_json->>'mergedIntoId', ''), '') IS NULL"
@@ -2231,13 +2239,13 @@ export class TenantMatterRepository extends TenantScopedRepository {
            FROM public.matters m
            WHERE m.tenant_id = $1
              AND m.client_id <> 'O-KEYDATE-STUB'${mergedClause}
-           ORDER BY m.id ASC`
+           ${orderByClause}`
         : `SELECT m.*
            FROM public.matters m
            WHERE m.tenant_id = $1
              AND m.client_id <> 'O-KEYDATE-STUB'${mergedClause}
              AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
-           ORDER BY m.id ASC`;
+           ${orderByClause}`;
       if (limit !== null) {
         params.push(limit);
         sql += ` LIMIT $${params.length}`;
