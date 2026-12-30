@@ -142,6 +142,15 @@ Measured on local Windows PostgreSQL 16 (`pg_tenant_not_a_law_firm_test`) inside
 | `loadKeyDatesPageData(risk_compliance P-000003, view_any_team + exceptions)` | 2,865.29 (2,951 exc.) | 605.56 (1,000 shown) | **533.43** (1,000 shown) | **5.4× faster** |
 | `exportKeyDateExceptionsReportRecord(risk_compliance P-000003)` | 2,327.67 (2,951 / 670,696 B) | 498.88 (2,951 / 670,696 B) | **462.83** (2,951 / 670,696 B) | **5.0× faster** |
 
+**Review fixes (`R1044`–`R1051`):**
+- **`R1044`:** Pure `resolveNextRegistersSelection` (`src/domain/registersSelectionState.ts`) keeps the user's selected/pinned record across `router.refresh()` when `?record=` has not changed.
+- **`R1045`:** `RegistersWorkspaceClient` switched to `useServerListNavigation` (`R721`) with synchronous `searchQueryRef` so debounced searches never drop characters/spaces and tab/status/page transitions cancel pending searches.
+- **`R1046`:** Pure `parseKeyDateMultiParam` / `serializeKeyDateMultiParam` (`src/domain/keyDateUrlParams.ts`) encode explicitly cleared filters as `teams=all` / `statuses=all` across URL, `loadKeyDatesPageData`, `KeyDatesDiaryWorkspace`, and Month/Week full-list links while enforcing team privacy.
+- **`R1047`:** Pure `isValidIsoDate`, `parseValidIsoDate`, `parseValidYearMonth`, and `parseValidWeekStart` reject impossible dates before `::date` casts.
+- **`R1048`:** `runKeyDateExceptionsCandidateScan` and `exportKeyDateExceptionsReportRecord` share one real `new Date().toISOString()` timestamp across the entire scan and audit entry.
+- **`R1049`:** `TenantMatterRepository.listExistingMatterIds` distinguishes missing-matter register records (kept visible with no matter details, matching SQL counts & `R949`) from existing hidden matters (excluded from both list and deep link).
+- **`R1050` & `R1051`:** Strengthened forged-claim, two-tenant, 8-role diary parity (staff matter, orphan, `totalCount` check), and real-role register type-permission tests; Registers type tab counts ignore status and search; restored `listVisibleMatters` JSDoc; fixed indentation; removed unused imports; added Playwright specs in `e2e/s2-04a-bounded-workspaces.spec.ts`.
+
 ### 9. Tests
 
 - **New `core/tests/bounded-loaders-s204a.test.ts`** (two-tenant PostgreSQL 16 + PgBouncer):
