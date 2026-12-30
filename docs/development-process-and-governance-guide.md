@@ -101,7 +101,7 @@ Whenever a change is pushed to `main` or `develop`, or a Pull Request is opened 
    - Attempts to inject forged `tenantId` claims into request bodies and headers.
    - **Gate**: If any cross-tenant operation succeeds or leaks even metadata, the build fails immediately and blocks merging.
 5. **Production Build & Container Smoke Verification (`npm run build`, Docker smoke checks)**: Ensures the immutable production bundle and both runtime container images (web and PDF converter) build and pass readiness/smoke checks cleanly.
-6. **Fail-Closed Gate, Shard Coverage & Diagnostics (`scripts/check-ci-gate.mjs`, `scripts/verify-ci-shards.mjs`, `scripts/merge-b37-diagnostics.mjs`, `scripts/check-b37-diagnostics.mjs`)**: Verifies `checks`, `test-db`, and `build-and-containers` all succeeded (Playwright `e2e` runs in parallel as its own separate status check), every `.test.ts` file on disk (including deliberately skipped files) ran exactly once with zero empty shards, zero stall snapshots occurred, and no nested database connection appeared outside the explicit test-only allow-list.
+6. **Fail-Closed Gate, Shard Coverage & Diagnostics (`scripts/check-ci-gate.mjs`, `scripts/verify-ci-shards.mjs`, `scripts/merge-b37-diagnostics.mjs`, `scripts/check-b37-diagnostics.mjs`)**: Verifies `checks`, `test-db`, `build-and-containers`, and Playwright `e2e` all succeeded, every `.test.ts` file on disk (including deliberately skipped files) ran exactly once with zero empty shards, zero stall snapshots occurred, and no nested database connection appeared outside the explicit test-only allow-list.
 
 ---
 
