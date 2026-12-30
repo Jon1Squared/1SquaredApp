@@ -24,7 +24,6 @@ function makeTestCtx(tenantId: string): TenantContext {
 
 describe('B38 / R1016: test cluster PostgreSQL JIT setting', () => {
   it('runs with jit = off through the tenant repository connection route (including PgBouncer in CI)', async () => {
-    expect(1).toBe(2); // TEMPORARY failing-gate proof (S2-03)
     const repo = new TenantMatterRepository();
     for (const tenantId of ['not-a-law-firm', 'tenant-bravo'] as const) {
       const ctx = makeTestCtx(tenantId);
