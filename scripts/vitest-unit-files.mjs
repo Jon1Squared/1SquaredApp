@@ -1,0 +1,55 @@
+/**
+ * Explicit allow-list of pure unit / AST / contract test files that passed
+ * empirically with no PostgreSQL cluster running, no `globalSetup`/`setupFiles`,
+ * and zero `PLATFORM_POSTGRES_*` environment variables (`S2-03`).
+ *
+ * Any new `.test.ts` file defaults to the `postgres` Vitest project unless it is
+ * added here after verifying it passes without PostgreSQL.
+ * If a file listed here later starts touching PostgreSQL and fails in `checks`,
+ * remove it from `UNIT_TEST_FILES` so it falls back to the `postgres` project.
+ */
+export const UNIT_TEST_FILES = Object.freeze([
+  'core/tests/chasing-config-s106.test.ts',
+  'core/tests/ci-sharding-and-diagnostics.test.ts',
+  'core/tests/config-engine.test.ts',
+  'core/tests/container-runtime-contract.test.ts',
+  'core/tests/extension-host-permissions.test.ts',
+  'core/tests/infra-bicep-contract.test.ts',
+  'core/tests/matter-numbering-s105.test.ts',
+  'core/tests/migrations-down-cli.test.ts',
+  'core/tests/no-runtime-json-store.test.ts',
+  'core/tests/pdf-converter-adapter.test.ts',
+  'core/tests/telemetry.test.ts',
+  'src/components/__tests__/sendIdempotency.test.ts',
+  'src/domain/__tests__/attention.test.ts',
+  'src/domain/__tests__/authReturnTo.test.ts',
+  'src/domain/__tests__/emailHtmlSanitizer.test.ts',
+  'src/domain/__tests__/intakePreviewState.test.ts',
+  'src/domain/__tests__/keyDateCalculator.test.ts',
+  'src/domain/__tests__/keyDateReminders.test.ts',
+  'src/domain/__tests__/keyDateVerificationAndLifecycle.test.ts',
+  'src/domain/__tests__/listHelpers.test.ts',
+  'src/domain/__tests__/listNavigationState.test.ts',
+  'src/domain/__tests__/matterOpeningRecord.test.ts',
+  'src/domain/__tests__/matterParties.test.ts',
+  'src/domain/__tests__/matterStages.test.ts',
+  'src/domain/__tests__/matterStatusDisplay.test.ts',
+  'src/domain/__tests__/matterUndertakingDiscoverability.test.ts',
+  'src/domain/__tests__/noDemoLiterals.test.ts',
+  'src/domain/__tests__/openingGate.test.ts',
+  'src/domain/__tests__/quotes.test.ts',
+  'src/domain/__tests__/useIntakePreview.test.ts',
+  'src/domain/domain.test.ts',
+  'src/domain/homeTasks.test.ts',
+  'src/platform/__tests__/tenantConfigCache.test.ts',
+  'src/pms/__tests__/importPmsCli.test.ts',
+  'src/server/__tests__/includeRestrictedGuard.test.ts',
+  'src/server/__tests__/internalOutboxRecipientGuard.test.ts',
+  'src/server/__tests__/noBareNotificationWriteGuard.test.ts',
+  'src/server/__tests__/noBarriersSystemContextGuard.test.ts',
+  'src/server/__tests__/noClientSecrets.test.ts',
+  'src/server/__tests__/serviceModuleBoundaries.test.ts',
+  'src/server/__tests__/telemetry.test.ts',
+  'src/server/__tests__/visibilityFailClosed.test.ts',
+  'src/server/storeRepair.test.ts',
+]);

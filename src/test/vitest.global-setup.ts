@@ -290,21 +290,46 @@ export async function setup(): Promise<() => Promise<void>> {
     );
   }
 
-  const alreadyListening = await checkTcpPort(pgHost, pgMigratePort);
-
-  const setupRes = spawnSync(
-    process.execPath,
-    [path.resolve(process.cwd(), 'scripts', 'setup-test-postgres.mjs')],
-    {
-      stdio: 'inherit',
-      env: process.env,
-      shell: false,
-    },
-  );
-  if (setupRes.status !== 0) {
+  const skipPostgresSetup = process.env.PLATFORM_SKIP_POSTGRES_SETUP === '1';
+  const reachable = await checkTcpPort(pgHost, pgMigratePort);
+  if (skipPostgresSetup && !reachable) {
     throw new Error(
-      `[vitest.global-setup] setup-test-postgres.mjs failed with exit code ${setupRes.status ?? 1}`,
+      `[vitest.global-setup] PLATFORM_SKIP_POSTGRES_SETUP=1 was set, but PostgreSQL is not listening on ${pgHost}:${pgMigratePort}. Start and provision the test cluster first, or unset PLATFORM_SKIP_POSTGRES_SETUP.`,
     );
+  }
+  const alreadyListening = skipPostgresSetup ? true : reachable;
+
+  if (!skipPostgresSetup) {
+    const setupEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PLATFORM_HOSTING_MODE: process.env.PLATFORM_HOSTING_MODE || 'multi_tenant',
+      PLATFORM_POSTGRES_HOST: process.env.PLATFORM_POSTGRES_HOST || '127.0.0.1',
+      PLATFORM_POSTGRES_PORT: process.env.PLATFORM_POSTGRES_PORT || '5432',
+      PLATFORM_POSTGRES_MIGRATE_PORT:
+        process.env.PLATFORM_POSTGRES_MIGRATE_PORT || '5432',
+      PLATFORM_POSTGRES_ADMIN_USER:
+        process.env.PLATFORM_POSTGRES_ADMIN_USER || 'postgres',
+      PLATFORM_POSTGRES_ADMIN_PASSWORD:
+        process.env.PLATFORM_POSTGRES_ADMIN_PASSWORD || 'postgres',
+      PLATFORM_POSTGRES_RUNTIME_PASSWORD:
+        process.env.PLATFORM_POSTGRES_RUNTIME_PASSWORD || 'onesquared_local_runtime',
+      PLATFORM_POSTGRES_MIGRATE_PASSWORD:
+        process.env.PLATFORM_POSTGRES_MIGRATE_PASSWORD || 'onesquared_local_migrate',
+    };
+    const setupRes = spawnSync(
+      process.execPath,
+      [path.resolve(process.cwd(), 'scripts', 'setup-test-postgres.mjs')],
+      {
+        stdio: 'inherit',
+        env: setupEnv,
+        shell: false,
+      },
+    );
+    if (setupRes.status !== 0) {
+      throw new Error(
+        `[vitest.global-setup] setup-test-postgres.mjs failed with exit code ${setupRes.status ?? 1}`,
+      );
+    }
   }
 
   return async () => {
@@ -312,7 +337,7 @@ export async function setup(): Promise<() => Promise<void>> {
       aggregateDiagnostics(diagOutDir);
     }
 
-    if (!alreadyListening && isWin && process.env.LOCALAPPDATA) {
+    if (!skipPostgresSetup && !alreadyListening && isWin && process.env.LOCALAPPDATA) {
       const localPgRoot = path.join(
         process.env.LOCALAPPDATA,
         'onesquared-pg16',

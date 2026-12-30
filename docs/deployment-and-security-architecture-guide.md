@@ -151,7 +151,7 @@ flowchart TB
 When presenting to a firm's Risk Partner, COLP, or InfoSec team, highlight these **8 verifiable engineering controls**:
 
 1. **Two-Tenant Automated Release Gate:**
-   - Every pull request touching data access runs automated **Two-Tenant Isolation Tests** (`core/tests/isolation.test.ts` and `core/tests/document-store.test.ts`). The test suite spins up two separate law firm tenants, populates both, and proves that every API, query, search, file download, and background job returns **only** the calling tenant's data—even when attacked with tampered record IDs or forged tenant claims. A single failure blocks the release.
+   - Every pull request touching data access runs automated **Two-Tenant Isolation Tests** (`core/tests/isolation-*.test.ts`, `core/tests/key-dates-isolation.test.ts`, and `core/tests/document-store.test.ts`). The test suite spins up two separate law firm tenants, populates both, and proves that every API, query, search, file download, and background job returns **only** the calling tenant's data—even when attacked with tampered record IDs or forged tenant claims. A single failure blocks the release.
 2. **Two-Identity SharePoint Security (User OBO vs. App Provisioning):**
    - User actions **never** run under a privileged service account. Browsing, downloading, and uploading files always use the signed-in lawyer's own Microsoft Entra identity via On-Behalf-Of (OBO).
    - Background folder creation uses an app-only certificate stored in Key Vault with `Sites.Selected`—meaning the app can only touch the specific SharePoint library the firm's IT admin explicitly authorises, never `Sites.FullControl.All`.

@@ -1036,11 +1036,24 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       await poolMgr.closeAllPools();
     }
 
-    // CI workflow and docker-compose build userlist.txt from env passwords rather than copying pg_authid/pg_shadow SCRAM verifiers.
+    // CI workflow shared PgBouncer action and docker-compose build userlist.txt from env passwords rather than copying pg_authid/pg_shadow SCRAM verifiers.
     const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const pgbouncerActionYml = fs.readFileSync(
+      path.join(REPO_ROOT, '.github', 'actions', 'setup-pgbouncer-and-test-db', 'action.yml'),
+      'utf8',
+    );
     expect(ciYml).not.toContain('FROM pg_authid');
+    expect(ciYml).not.toContain('FROM pg_shadow');
     expect(ciYml).toContain('PLATFORM_POSTGRES_RUNTIME_PASSWORD');
     expect(ciYml).toContain('PLATFORM_POSTGRES_MIGRATE_PASSWORD');
+    expect(ciYml.match(/uses:\s+\.\/\.github\/actions\/setup-pgbouncer-and-test-db/g)?.length).toBe(3);
+    expect(pgbouncerActionYml).not.toContain('FROM pg_authid');
+    expect(pgbouncerActionYml).not.toContain('FROM pg_shadow');
+    expect(pgbouncerActionYml).toContain('PLATFORM_POSTGRES_RUNTIME_PASSWORD');
+    expect(pgbouncerActionYml).toContain('PLATFORM_POSTGRES_MIGRATE_PASSWORD');
+    expect(pgbouncerActionYml).toContain('pool_mode = transaction');
+    expect(pgbouncerActionYml).toContain('default_pool_size = 5');
+    expect(pgbouncerActionYml).toContain('auth_type = scram-sha-256');
 
     const composeYml = fs.readFileSync(path.join(REPO_ROOT, 'docker-compose.postgres.yml'), 'utf8');
     expect(composeYml).not.toContain('FROM pg_shadow');

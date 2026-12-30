@@ -304,7 +304,7 @@ runStep(
   '9/12 Run unit, contract & two-tenant isolation tests (PLATFORM_ENVIRONMENT=test)',
   npmCmd,
   ['test'],
-  testEnv,
+  { ...testEnv, PLATFORM_SKIP_POSTGRES_SETUP: '1' },
 );
 runStep(
   '10/12 Verify production build (PLATFORM_ENVIRONMENT=live)',

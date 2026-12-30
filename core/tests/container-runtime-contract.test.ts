@@ -70,6 +70,15 @@ describe('S0-13b: Standalone Dockerfile, .dockerignore, and bundled dist/jobs en
     expect(ciText).toContain(
       'docker build --build-arg PLATFORM_TENANT_PACKAGE_DIR="$PLATFORM_TENANT_PACKAGE_DIR"',
     );
+    expect(ciText).toContain('scripts/smoke-pdf-converter.mjs http://127.0.0.1:8198 --expect-timeout');
+    expect(ciText).toContain('PDF converter container zombie count after forced timeout');
+    expect(ciText).toContain('needs: [checks, test-db, build-and-containers]');
+    expect(ciText).toContain('name: TypeScript, Isolation Tests & Build');
+    expect(ciText).toContain('scripts/check-ci-gate.mjs');
+    expect(ciText).toContain('scripts/verify-ci-shards.mjs');
+    expect(ciText).toContain('scripts/merge-b37-diagnostics.mjs');
+    expect(ciText).toContain('scripts/check-b37-diagnostics.mjs');
+    expect(ciText).not.toContain('continue-on-error');
   });
 
   it('bundles scripts/run-job.ts into self-contained dist/jobs/run-job.mjs and executes --list on plain Node 24 without tsx', () => {

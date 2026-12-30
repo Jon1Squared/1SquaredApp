@@ -16,6 +16,14 @@ const baseUrl = (args.find((a) => !a.startsWith('--')) || 'http://127.0.0.1:8199
 const expectTimeout = args.includes('--expect-timeout');
 const READY_TIMEOUT_MS = 60_000;
 
+function buildTimeoutStressDocx() {
+  return buildDocxZipWithBodyXml(
+    Array.from({ length: 10_000 }, (_, idx) =>
+      `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Row ${idx} Cell A layout stress test for LibreOffice PDF timeout smoke check with pagination and borders</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Row ${idx} Cell B extended pagination paragraph content for deterministic timeout verification</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+    ).join(''),
+  );
+}
+
 function crc32(bytes) {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i++) {
@@ -175,11 +183,7 @@ async function main() {
   }
 
   const docxBytes = expectTimeout
-    ? buildDocxZipWithBodyXml(
-        Array.from({ length: 1_200 }, (_, idx) =>
-          `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Row ${idx} Cell A layout stress test for LibreOffice PDF timeout smoke check</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Row ${idx} Cell B extended pagination paragraph content</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
-        ).join(''),
-      )
+    ? buildTimeoutStressDocx()
     : buildDocxZipWithBodyXml(
         '<w:p><w:r><w:t>1Squared PDF Converter Smoke Test</w:t></w:r></w:p>',
       );
