@@ -5,50 +5,30 @@ on:
     branches:
       - main
       - develop
-      - 'feat/**'
-      - 'chore/**'
-      - 'fix/**'
-      - 's0-*'
-      - 's1-*'
-      - 's2-*'
   pull_request:
     branches:
       - main
       - develop
+  # Note: GitHub only exposes workflow_dispatch in the UI once this trigger is present on `main`.
+  workflow_dispatch: {}
+
+concurrency:
+  group: >-
+    ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+        && format('ci-protected-{0}-{1}', github.ref, github.run_id)
+        || format('ci-{0}-{1}', github.workflow, github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' }}
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: TypeScript, Isolation Tests & Build
+  checks:
+    name: Static Checks & Unit Tests
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-bookworm
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres -d postgres"
-          --health-interval=5s
-          --health-timeout=3s
-          --health-retries=20
     env:
       PLATFORM_TENANT_PACKAGE_DIR: client-not-a-law-firm
       PLATFORM_ENVIRONMENT: test
-      PLATFORM_POSTGRES_HOST: 127.0.0.1
-      PLATFORM_POSTGRES_PORT: '6432'
-      PLATFORM_POSTGRES_MIGRATE_PORT: '5432'
-      PLATFORM_HOSTING_MODE: multi_tenant
-      # Throwaway CI cluster credentials (R435): core has no built-in passwords.
-      PLATFORM_POSTGRES_ADMIN_USER: postgres
-      PLATFORM_POSTGRES_ADMIN_PASSWORD: postgres
-      PLATFORM_POSTGRES_RUNTIME_PASSWORD: onesquared_local_runtime
-      PLATFORM_POSTGRES_MIGRATE_PASSWORD: onesquared_local_migrate
 
     steps:
       - name: Checkout repository
@@ -84,41 +64,6 @@ jobs:
       - name: Generate extension registry
         run: npm run generate:extensions
 
-      - name: Start PgBouncer in transaction mode (port 6432) and provision test PostgreSQL databases (R401, R402)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq pgbouncer postgresql-client
-          cat <<'EOF' | sudo tee /etc/pgbouncer/pgbouncer.ini > /dev/null
-          [databases]
-          * = host=127.0.0.1 port=5432
-
-          [pgbouncer]
-          listen_addr = 127.0.0.1
-          listen_port = 6432
-          auth_type = scram-sha-256
-          auth_file = /etc/pgbouncer/userlist.txt
-          pool_mode = transaction
-          max_client_conn = 200
-          default_pool_size = 5
-          max_user_connections = 60
-          server_idle_timeout = 15
-          admin_users = postgres
-          EOF
-          cat <<EOF | sudo tee /etc/pgbouncer/userlist.txt > /dev/null
-          "${PLATFORM_POSTGRES_ADMIN_USER:-postgres}" "${PLATFORM_POSTGRES_ADMIN_PASSWORD}"
-          "${PLATFORM_POSTGRES_RUNTIME_USER:-runtime_login}" "${PLATFORM_POSTGRES_RUNTIME_PASSWORD}"
-          "${PLATFORM_POSTGRES_MIGRATE_USER:-migrate_login}" "${PLATFORM_POSTGRES_MIGRATE_PASSWORD}"
-          EOF
-          sudo chown postgres:postgres /etc/pgbouncer/pgbouncer.ini /etc/pgbouncer/userlist.txt
-          sudo chmod 600 /etc/pgbouncer/userlist.txt
-          sudo systemctl restart pgbouncer
-          for i in $(seq 1 20); do
-            pg_isready -h 127.0.0.1 -p 6432 && break
-            sleep 0.5
-          done
-          pg_isready -h 127.0.0.1 -p 6432
-          node scripts/setup-test-postgres.mjs
-
       - name: TypeScript typecheck
         run: npx tsc --noEmit
 
@@ -134,24 +79,151 @@ jobs:
       - name: Verify generated extension registry contains bundled extension
         run: grep -q "extModule_0" src/platform/generated/extensionRegistry.ts
 
-      - name: Run unit, contract & two-tenant isolation tests
+      - name: Generate extension registry for all test fixtures
+        run: npx tsx scripts/generate-extension-registry.ts --all-fixtures
+
+      - name: Run unit, AST & contract tests (no database)
+        run: npx vitest run --project unit --reporter=default --reporter=json --outputFile=test-results/vitest-unit.json
+
+      - name: Upload unit test JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-report-unit
+          path: test-results/vitest-unit.json
+          if-no-files-found: error
+          retention-days: 7
+
+  test-db:
+    name: PostgreSQL Tests (Shard ${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    services:
+      postgres:
+        image: postgres:16-bookworm
         env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+    env:
+      PLATFORM_TENANT_PACKAGE_DIR: client-not-a-law-firm
+      PLATFORM_ENVIRONMENT: test
+      PLATFORM_POSTGRES_HOST: 127.0.0.1
+      PLATFORM_POSTGRES_PORT: '6432'
+      PLATFORM_POSTGRES_MIGRATE_PORT: '5432'
+      PLATFORM_HOSTING_MODE: multi_tenant
+      # Throwaway CI cluster credentials (R435): core has no built-in passwords.
+      PLATFORM_POSTGRES_ADMIN_USER: postgres
+      PLATFORM_POSTGRES_ADMIN_PASSWORD: postgres
+      PLATFORM_POSTGRES_RUNTIME_PASSWORD: onesquared_local_runtime
+      PLATFORM_POSTGRES_MIGRATE_PASSWORD: onesquared_local_migrate
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate extension registry for all test fixtures
+        run: npx tsx scripts/generate-extension-registry.ts --all-fixtures
+
+      - name: Setup PgBouncer and test PostgreSQL databases
+        uses: ./.github/actions/setup-pgbouncer-and-test-db
+
+      - name: Run PostgreSQL & two-tenant isolation test shard ${{ matrix.shard }}/3
+        env:
+          PLATFORM_SKIP_POSTGRES_SETUP: '1'
           PLATFORM_DIAG_NESTED_TX: '1'
           PLATFORM_DIAG_STALLS: '1'
           PLATFORM_DIAG_OUTPUT_DIR: test-results/b37-diagnostics
         run: |
           echo "Runner CPU count: $(nproc)"
           free -m
-          npm test
+          npx vitest run --project postgres --shard=${{ matrix.shard }}/3 --reporter=default --reporter=json --outputFile=test-results/vitest-postgres-shard-${{ matrix.shard }}.json
 
-      - name: Upload B37 diagnostic summaries
+      - name: Upload PostgreSQL shard JSON report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: b37-ci-diagnostics
-          path: test-results/b37-diagnostics/
-          if-no-files-found: warn
+          name: vitest-report-postgres-shard-${{ matrix.shard }}
+          path: test-results/vitest-postgres-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
           retention-days: 7
+
+      - name: Upload B37 shard diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b37-ci-diagnostics-shard-${{ matrix.shard }}
+          path: test-results/b37-diagnostics/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-and-containers:
+    name: Production Build & Container Smoke Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+    env:
+      PLATFORM_TENANT_PACKAGE_DIR: client-not-a-law-firm
+      PLATFORM_ENVIRONMENT: test
+      PLATFORM_POSTGRES_HOST: 127.0.0.1
+      PLATFORM_POSTGRES_PORT: '6432'
+      PLATFORM_POSTGRES_MIGRATE_PORT: '5432'
+      PLATFORM_HOSTING_MODE: multi_tenant
+      # Throwaway CI cluster credentials (R435): core has no built-in passwords.
+      PLATFORM_POSTGRES_ADMIN_USER: postgres
+      PLATFORM_POSTGRES_ADMIN_PASSWORD: postgres
+      PLATFORM_POSTGRES_RUNTIME_PASSWORD: onesquared_local_runtime
+      PLATFORM_POSTGRES_MIGRATE_PASSWORD: onesquared_local_migrate
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate extension registry
+        run: npm run generate:extensions
+
+      - name: Setup PgBouncer and test PostgreSQL databases
+        uses: ./.github/actions/setup-pgbouncer-and-test-db
 
       - name: Verify production build
         env:
@@ -204,6 +276,8 @@ jobs:
             docker logs --tail 200 onesquared-pdf-smoke || true
             exit 1
           fi
+          # TEMPORARY R1040 measurement — remove before final commit
+          node scripts/smoke-pdf-converter.mjs http://127.0.0.1:8199 --measure-timeout-doc
           docker run -d --name onesquared-pdf-timeout -e PDF_CONVERTER_SOFFICE_TIMEOUT_MS=1500 -p 127.0.0.1:8198:8080 onesquared-pdf:test
           if ! node scripts/smoke-pdf-converter.mjs http://127.0.0.1:8198 --expect-timeout; then
             echo "PDF converter timeout smoke check failed; last 200 log lines from onesquared-pdf-timeout:" >&2
@@ -221,6 +295,98 @@ jobs:
           ZOMBIES=$(printf '%s\n' "$PROC_STATS" | sed 's/^.*) //' | awk '{print $1}' | grep -c '^Z$' || true)
           echo "PDF converter container zombie count after forced timeout: $ZOMBIES"
           [ "$ZOMBIES" -eq 0 ]
+
+  verify:
+    name: TypeScript, Isolation Tests & Build
+    needs: [checks, test-db, build-and-containers]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Fail if any upstream job did not succeed
+        run: |
+          node scripts/check-ci-gate.mjs \
+            --checks "${{ needs.checks.result }}" \
+            --test-db "${{ needs.test-db.result }}" \
+            --build-and-containers "${{ needs.build-and-containers.result }}"
+
+      - name: Download unit test JSON report
+        uses: actions/download-artifact@v4
+        with:
+          name: vitest-report-unit
+          path: test-results/reports/unit
+
+      - name: Download PostgreSQL shard 1 JSON report
+        uses: actions/download-artifact@v4
+        with:
+          name: vitest-report-postgres-shard-1
+          path: test-results/reports/shard-1
+
+      - name: Download PostgreSQL shard 2 JSON report
+        uses: actions/download-artifact@v4
+        with:
+          name: vitest-report-postgres-shard-2
+          path: test-results/reports/shard-2
+
+      - name: Download PostgreSQL shard 3 JSON report
+        uses: actions/download-artifact@v4
+        with:
+          name: vitest-report-postgres-shard-3
+          path: test-results/reports/shard-3
+
+      - name: Verify complete, non-overlapping test coverage across unit and shards
+        run: |
+          node scripts/verify-ci-shards.mjs \
+            --report test-results/reports/unit/vitest-unit.json \
+            --report test-results/reports/shard-1/vitest-postgres-shard-1.json \
+            --report test-results/reports/shard-2/vitest-postgres-shard-2.json \
+            --report test-results/reports/shard-3/vitest-postgres-shard-3.json
+
+      - name: Download B37 shard 1 diagnostics
+        uses: actions/download-artifact@v4
+        with:
+          name: b37-ci-diagnostics-shard-1
+          path: test-results/b37-shards/shard-1
+
+      - name: Download B37 shard 2 diagnostics
+        uses: actions/download-artifact@v4
+        with:
+          name: b37-ci-diagnostics-shard-2
+          path: test-results/b37-shards/shard-2
+
+      - name: Download B37 shard 3 diagnostics
+        uses: actions/download-artifact@v4
+        with:
+          name: b37-ci-diagnostics-shard-3
+          path: test-results/b37-shards/shard-3
+
+      - name: Merge B37 shard diagnostics
+        run: |
+          node scripts/merge-b37-diagnostics.mjs \
+            --shard-dir test-results/b37-shards/shard-1 \
+            --shard-dir test-results/b37-shards/shard-2 \
+            --shard-dir test-results/b37-shards/shard-3 \
+            --output-dir test-results/b37-diagnostics
+
+      - name: Upload combined B37 diagnostic summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b37-ci-diagnostics
+          path: test-results/b37-diagnostics/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Enforce B37 stall and nested-connection allow-list gate
+        run: node scripts/check-b37-diagnostics.mjs --summary test-results/b37-diagnostics/summary.json
 
   e2e:
     name: Role Journey Smoke Tests (Playwright)
@@ -268,40 +434,8 @@ jobs:
       - name: Generate extension registry
         run: npm run generate:extensions
 
-      - name: Start PgBouncer in transaction mode (port 6432) and provision test PostgreSQL databases (R401, R402)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq pgbouncer postgresql-client
-          cat <<'EOF' | sudo tee /etc/pgbouncer/pgbouncer.ini > /dev/null
-          [databases]
-          * = host=127.0.0.1 port=5432
-
-          [pgbouncer]
-          listen_addr = 127.0.0.1
-          listen_port = 6432
-          auth_type = scram-sha-256
-          auth_file = /etc/pgbouncer/userlist.txt
-          pool_mode = transaction
-          max_client_conn = 200
-          default_pool_size = 5
-          max_user_connections = 60
-          server_idle_timeout = 15
-          admin_users = postgres
-          EOF
-          cat <<EOF | sudo tee /etc/pgbouncer/userlist.txt > /dev/null
-          "${PLATFORM_POSTGRES_ADMIN_USER:-postgres}" "${PLATFORM_POSTGRES_ADMIN_PASSWORD}"
-          "${PLATFORM_POSTGRES_RUNTIME_USER:-runtime_login}" "${PLATFORM_POSTGRES_RUNTIME_PASSWORD}"
-          "${PLATFORM_POSTGRES_MIGRATE_USER:-migrate_login}" "${PLATFORM_POSTGRES_MIGRATE_PASSWORD}"
-          EOF
-          sudo chown postgres:postgres /etc/pgbouncer/pgbouncer.ini /etc/pgbouncer/userlist.txt
-          sudo chmod 600 /etc/pgbouncer/userlist.txt
-          sudo systemctl restart pgbouncer
-          for i in $(seq 1 20); do
-            pg_isready -h 127.0.0.1 -p 6432 && break
-            sleep 0.5
-          done
-          pg_isready -h 127.0.0.1 -p 6432
-          node scripts/setup-test-postgres.mjs
+      - name: Setup PgBouncer and test PostgreSQL databases
+        uses: ./.github/actions/setup-pgbouncer-and-test-db
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium

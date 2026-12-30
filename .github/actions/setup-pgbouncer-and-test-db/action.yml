@@ -1,0 +1,41 @@
+name: 'Setup PgBouncer and Test PostgreSQL'
+description: 'Installs and configures PgBouncer in scram-sha-256 transaction mode (port 6432) and provisions/migrates all per-tenant test databases (R401, R402).'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Start PgBouncer in transaction mode (port 6432) and provision test PostgreSQL databases (R401, R402)
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq pgbouncer postgresql-client
+        cat <<'EOF' | sudo tee /etc/pgbouncer/pgbouncer.ini > /dev/null
+        [databases]
+        * = host=127.0.0.1 port=5432
+
+        [pgbouncer]
+        listen_addr = 127.0.0.1
+        listen_port = 6432
+        auth_type = scram-sha-256
+        auth_file = /etc/pgbouncer/userlist.txt
+        pool_mode = transaction
+        max_client_conn = 200
+        default_pool_size = 5
+        max_user_connections = 60
+        server_idle_timeout = 15
+        admin_users = postgres
+        EOF
+        cat <<EOF | sudo tee /etc/pgbouncer/userlist.txt > /dev/null
+        "${PLATFORM_POSTGRES_ADMIN_USER:-postgres}" "${PLATFORM_POSTGRES_ADMIN_PASSWORD}"
+        "${PLATFORM_POSTGRES_RUNTIME_USER:-runtime_login}" "${PLATFORM_POSTGRES_RUNTIME_PASSWORD}"
+        "${PLATFORM_POSTGRES_MIGRATE_USER:-migrate_login}" "${PLATFORM_POSTGRES_MIGRATE_PASSWORD}"
+        EOF
+        sudo chown postgres:postgres /etc/pgbouncer/pgbouncer.ini /etc/pgbouncer/userlist.txt
+        sudo chmod 600 /etc/pgbouncer/userlist.txt
+        sudo systemctl restart pgbouncer
+        for i in $(seq 1 20); do
+          pg_isready -h 127.0.0.1 -p 6432 && break
+          sleep 0.5
+        done
+        pg_isready -h 127.0.0.1 -p 6432
+        node scripts/setup-test-postgres.mjs
