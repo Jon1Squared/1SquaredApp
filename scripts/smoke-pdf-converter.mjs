@@ -14,7 +14,16 @@
 const args = process.argv.slice(2);
 const baseUrl = (args.find((a) => !a.startsWith('--')) || 'http://127.0.0.1:8199').replace(/\/+$/, '');
 const expectTimeout = args.includes('--expect-timeout');
+const measureTimeoutDoc = args.includes('--measure-timeout-doc');
 const READY_TIMEOUT_MS = 60_000;
+
+function buildTimeoutStressDocx() {
+  return buildDocxZipWithBodyXml(
+    Array.from({ length: 10_000 }, (_, idx) =>
+      `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Row ${idx} Cell A layout stress test for LibreOffice PDF timeout smoke check with pagination and borders</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Row ${idx} Cell B extended pagination paragraph content for deterministic timeout verification</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+    ).join(''),
+  );
+}
 
 function crc32(bytes) {
   let crc = 0xffffffff;
@@ -174,12 +183,30 @@ async function main() {
     );
   }
 
+  if (measureTimeoutDoc) {
+    const stressDocx = buildTimeoutStressDocx();
+    const startMs = Date.now();
+    const res = await fetch(`${baseUrl}/convert`, {
+      method: 'POST',
+      headers: {
+        'Content-Type':
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'x-tenant-id': 'smoke-tenant',
+        'x-correlation-id': 'smoke-measure-timeout-docx',
+      },
+      body: stressDocx,
+      signal: AbortSignal.timeout(90_000),
+    });
+    const outBytes = (await res.arrayBuffer()).byteLength;
+    const durationMs = Date.now() - startMs;
+    console.log(
+      `[PDF Smoke Measure] bytes=${stressDocx.byteLength} status=${res.status} outBytes=${outBytes} durationMs=${durationMs}`,
+    );
+    return;
+  }
+
   const docxBytes = expectTimeout
-    ? buildDocxZipWithBodyXml(
-        Array.from({ length: 1_200 }, (_, idx) =>
-          `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Row ${idx} Cell A layout stress test for LibreOffice PDF timeout smoke check</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Row ${idx} Cell B extended pagination paragraph content</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
-        ).join(''),
-      )
+    ? buildTimeoutStressDocx()
     : buildDocxZipWithBodyXml(
         '<w:p><w:r><w:t>1Squared PDF Converter Smoke Test</w:t></w:r></w:p>',
       );
