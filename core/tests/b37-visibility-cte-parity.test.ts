@@ -2363,6 +2363,50 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
     }
   });
 
+  it('6c. TenantKeyDateRepository (S2-04a diary CTE): queryVisibleKeyDatesDiaryPageWithCount and listVisibleKeyDatesDiaryBatch match inline predicates and exclude missing-matter orphans (R949)', async () => {
+    const teamIds = await queryIds(
+      `SELECT DISTINCT team_id AS id FROM public.key_dates WHERE tenant_id = $1`,
+      [ctxA.tenantId],
+    );
+    for (const vc of VIEWER_MATRIX) {
+      const ctxForViewer = makeVerifiedCtx('not-a-law-firm', vc.viewerId);
+      const inlineIds = await queryIds(
+        `SELECT kd.id
+         FROM public.key_dates kd
+         LEFT JOIN public.matters m ON m.tenant_id = kd.tenant_id AND m.id = kd.matter_id
+         LEFT JOIN public.enquiries e ON e.tenant_id = kd.tenant_id AND e.id = kd.enquiry_id
+         WHERE kd.tenant_id = $1
+           AND kd.team_id = ANY($4::text[])
+           AND kd.status <> 'superseded'
+           AND (kd.matter_id IS NULL OR (m.id IS NOT NULL AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}))
+           AND (kd.enquiry_id IS NULL OR e.id IS NULL OR ${buildEnquiryVisibleSqlPredicate(2, 3, 'e')})`,
+        [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess, teamIds],
+      );
+      const pageRes = await kdRepo.queryVisibleKeyDatesDiaryPageWithCount(ctxForViewer, {
+        viewerId: vc.viewerId,
+        hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+        permittedTeamIds: teamIds,
+        todayIso: '2026-12-30',
+        mode: 'list',
+        page: 1,
+        pageSize: 200,
+      });
+      expect(pageRes.totalCount, `diary page count (${vc.label})`).toBe(inlineIds.length);
+      expect(sortedStrings(pageRes.keyDates.map((k) => k.id)), `diary page ids (${vc.label})`).toEqual(inlineIds);
+      expect(pageRes.keyDates.some((k) => k.id === missingParentMatterKdId)).toBe(false);
+
+      const batchRes = await kdRepo.listVisibleKeyDatesDiaryBatch(ctxForViewer, {
+        viewerId: vc.viewerId,
+        hasRestrictedMatterAccess: vc.hasRestrictedMatterAccess,
+        permittedTeamIds: teamIds,
+        todayIso: '2026-12-30',
+        limit: 500,
+      });
+      expect(sortedStrings(batchRes.map((k) => k.id)), `diary batch ids (${vc.label})`).toEqual(inlineIds);
+      expect(batchRes.some((k) => k.id === missingParentMatterKdId)).toBe(false);
+    }
+  });
+
   it('7. TenantSearchRepository: all 9 search scopes match inline predicates, including R949 key dates with missing parent rows', async () => {
     const inlineSearchSql = buildInlineSearchCountsSql();
 

@@ -160,7 +160,8 @@ import {
   loadEffectiveTenantRbacConfig,
   loadStaffPeople,
   loadTenantCatalogueStoreView,
-  queryKeyDatesTeamDiaryRecord,
+  queryKeyDatesTeamDiaryPageRecord,
+  type TeamDiaryPageResult,
   requireAuthenticatedActor,
   resolveApplicableRatesRecord,
   resolveDefaultServiceTenantContext,
@@ -4570,36 +4571,147 @@ export async function loadTaskFormPageData(
 // Route 22: Key Dates (`/key-dates`)
 // ============================================================================
 
+export interface LoadKeyDatesPageOptions extends LoaderOptions {
+  view?: 'list' | 'month' | 'week';
+  month?: string;
+  week?: string;
+  teamIds?: string[];
+  from?: string;
+  to?: string;
+  categories?: string[];
+  statuses?: string[];
+  criticalOnly?: boolean;
+  awaitingVerificationOnly?: boolean;
+  overdueOnly?: boolean;
+  page?: number;
+  pageSize?: number;
+  todayIso?: string;
+}
+
+function addDaysIsoUtc(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y!, (m! - 1), d! + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+function getStartOfWeekIsoUtc(isoDate: string): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y!, (m! - 1), d!));
+  const day = dt.getUTCDay();
+  const diffToMon = day === 0 ? -6 : 1 - day;
+  dt.setUTCDate(dt.getUTCDate() + diffToMon);
+  return dt.toISOString().slice(0, 10);
+}
+
+function getMonthGridBoundsUtc(yearMonth: string): { from: string; to: string } {
+  const [y, m] = yearMonth.split('-').map(Number);
+  const firstDay = new Date(Date.UTC(y!, (m! - 1), 1));
+  const startDow = firstDay.getUTCDay();
+  const offset = startDow === 0 ? -6 : 1 - startDow;
+  const start = new Date(Date.UTC(y!, (m! - 1), 1 + offset));
+  const end = new Date(Date.UTC(y!, (m! - 1), 1 + offset + 41));
+  return {
+    from: start.toISOString().slice(0, 10),
+    to: end.toISOString().slice(0, 10),
+  };
+}
+
 export async function loadKeyDatesPageData(
   actorId: string,
-  options?: LoaderOptions,
+  options?: LoadKeyDatesPageOptions,
 ): Promise<{
   shell: ShellContextData;
   userDefaultTeamIds: string[];
   initialDiaryEntries: TeamDiaryEntry[];
+  diaryPage: TeamDiaryPageResult;
   initialExceptions: KeyDateException[];
   matters: Matter[];
   enquiries: Enquiry[];
   people: Person[];
+  todayIso: string;
+  activeView: 'list' | 'month' | 'week';
+  activeMonth: string;
+  activeWeekStart: string;
+  effectiveTeamIds: string[];
+  effectiveStatuses: string[];
 }> {
   return withPageShell(actorId, options, async (shell) => {
+  const todayIso = options?.todayIso?.trim() || new Date().toISOString().slice(0, 10);
   const userDefaultTeamIds = userTeams(shell.effectiveWorkPerson.id, shell.teams).map(
     (t) => t.id,
   );
   const canViewAnyTeam =
     shell.currentUserKeyDatePermissions.includes('keydate:view_any_team');
 
-  const [initialDiaryEntries, initialExceptions] = await Promise.all([
-    queryKeyDatesTeamDiaryRecord(
+  const activeView: 'list' | 'month' | 'week' =
+    options?.view === 'month' || options?.view === 'week' ? options.view : 'list';
+  const activeMonth =
+    options?.month && /^\d{4}-\d{2}$/.test(options.month)
+      ? options.month
+      : todayIso.slice(0, 7);
+  const activeWeekStart =
+    options?.week && /^\d{4}-\d{2}-\d{2}$/.test(options.week)
+      ? getStartOfWeekIsoUtc(options.week)
+      : getStartOfWeekIsoUtc(todayIso);
+
+  const requestedTeamIds = options?.teamIds?.filter((id) => id.trim().length > 0);
+  const effectiveTeamIds =
+    requestedTeamIds && requestedTeamIds.length > 0
+      ? requestedTeamIds
+      : userDefaultTeamIds.length > 0
+        ? userDefaultTeamIds
+        : canViewAnyTeam
+          ? shell.teams.map((t) => t.id)
+          : [];
+
+  const defaultStatuses = ['provisional', 'awaiting_verification', 'confirmed'];
+  const requestedStatuses = options?.statuses?.filter((s) => s.trim().length > 0);
+  const effectiveStatuses = options?.awaitingVerificationOnly
+    ? []
+    : requestedStatuses && requestedStatuses.length > 0
+      ? requestedStatuses
+      : defaultStatuses;
+
+  let queryFrom = options?.from?.trim() || undefined;
+  let queryTo = options?.to?.trim() || undefined;
+  let queryMode: 'list' | 'calendar' = 'list';
+  if (activeView === 'month') {
+    const bounds = getMonthGridBoundsUtc(activeMonth);
+    queryFrom = bounds.from;
+    queryTo = bounds.to;
+    queryMode = 'calendar';
+  } else if (activeView === 'week') {
+    queryFrom = activeWeekStart;
+    queryTo = addDaysIsoUtc(activeWeekStart, 6);
+    queryMode = 'calendar';
+  }
+
+  const [diaryPage, initialExceptions] = await Promise.all([
+    queryKeyDatesTeamDiaryPageRecord(
       {
-        teamIds: canViewAnyTeam ? shell.teams.map((t) => t.id) : userDefaultTeamIds,
+        teamIds: effectiveTeamIds,
+        from: queryFrom,
+        to: queryTo,
+        categories: options?.categories as TeamDiaryEntry['category'][] | undefined,
+        statuses:
+          effectiveStatuses.length > 0
+            ? (effectiveStatuses as TeamDiaryEntry['status'][])
+            : undefined,
+        criticalOnly: options?.criticalOnly,
+        awaitingVerificationOnly: options?.awaitingVerificationOnly,
+        overdueOnly: options?.overdueOnly,
+        mode: queryMode,
+        page: options?.page,
+        pageSize: options?.pageSize,
       },
       shell.currentUserId,
+      todayIso,
     ),
     canViewAnyTeam
-      ? getKeyDateExceptionsReportRecord({}, shell.currentUserId)
+      ? getKeyDateExceptionsReportRecord({}, shell.currentUserId, todayIso)
       : Promise.resolve<KeyDateException[]>([]),
   ]);
+  const initialDiaryEntries = diaryPage.entries;
 
   const matterIds = Array.from(
     new Set(
@@ -4646,10 +4758,18 @@ export async function loadKeyDatesPageData(
     shell,
     userDefaultTeamIds,
     initialDiaryEntries,
+    diaryPage,
     initialExceptions,
     matters,
     enquiries,
     people,
+    todayIso,
+    activeView,
+    activeMonth,
+    activeWeekStart,
+    effectiveTeamIds,
+    effectiveStatuses:
+      effectiveStatuses.length > 0 ? effectiveStatuses : defaultStatuses,
   };
   });
 }

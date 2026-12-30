@@ -1,15 +1,27 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  TenantHrAndRbacRepository,
+  TenantIntakeQuoteRepository,
+  TenantKeyDateRepository,
   TenantMatterRepository,
+  TenantPartyRepository,
   TenantRegisterRepository,
 } from '@platform/core';
-import type { RegisterRecord, RegisterTransition } from '@platform/core-api';
+import type { KeyDate, RegisterRecord, RegisterTransition } from '@platform/core-api';
 import {
   listRegistersWorkspaceDataRecord,
+  queryKeyDatesTeamDiaryPageRecord,
+  queryKeyDatesTeamDiaryRecord,
   resetAllDemoData,
 } from '@/server/services';
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
 import { getInitializedDocGenContext } from '@/server/documentGenerationServices';
+import { getKeyDatesConfig } from '@/server/keyDateCalendarSyncService';
+import { queryTeamDiaryEntries } from '@/domain/keyDateDiary';
+import { createEmptyViewerBarrierContext, hydrateViewerBarrierContextForRecords } from '@/server/informationBarrierServices';
+import { loadEffectiveTenantRbacConfig, loadStaffPeople } from '@/server/serviceSupport';
+import { hasPersonPermission } from '@/domain/rbac';
+import type { Enquiry, Person, Team } from '@/domain/types';
 import { runAsTestActor, testTenantCtx } from '@/server/testSupport/auditTestSupport';
 import {
   testDataResetContext,
@@ -437,5 +449,318 @@ describe('S2-04a: Bounded registers, documents and key dates', () => {
       });
       expect(tenantBMatters.some((m) => m.id === 'M-000000-STAFF')).toBe(false);
     }, 30_000);
+  });
+
+  describe('Key dates team diary (Corrections 2, 3 & 12)', () => {
+    it('achieves exact 8-role parity vs legacy in-memory diary query (with barriers, staff matters, enquiry-only dates & orphans)', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const matterRepo = new TenantMatterRepository();
+      const kdRepo = new TenantKeyDateRepository();
+      const intakeRepo = new TenantIntakeQuoteRepository();
+      const hrRepo = new TenantHrAndRbacRepository();
+      const teams = await hrRepo.listAllTeams<Team>(ctx);
+      const teamA = teams[0]!.id;
+      const teamB = teams[1]?.id ?? teams[0]!.id;
+
+      const openMatters = await matterRepo.listVisibleMatters<Matter>(ctx, {
+        viewerId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        limit: 4,
+      });
+      const openMatter = openMatters[0]!;
+      const barredMatter = openMatters[1]!;
+
+      await runAsTestActor(
+        'P-000003',
+        async () => {
+          const br = await createInformationBarrierRecord(
+            {
+              name: 'S2-04a Diary Parity Barrier',
+              reason: 'Parity test barrier',
+              approvedByPersonId: 'P-000003',
+              targets: [{ targetType: 'matter', targetId: barredMatter.id }],
+              principals: [{ personId: 'P-000003', effect: 'allow' }],
+            },
+            'P-000003',
+          );
+          expect(br.ok).toBe(true);
+        },
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+
+      // Seed key dates covering: open matter, barred matter, enquiry-only, critical tie-breaker, superseded
+      const enquiries = await intakeRepo.listVisibleEnquiries<Enquiry>(ctx, 'P-000001', {
+        hasRestrictedMatterAccess: true,
+        limit: 1,
+      });
+      const sampleEnq = enquiries[0]!;
+      const todayIso = '2026-12-30';
+      const mkKd = (partial: Partial<KeyDate> & { id: string; title: string; dueDate: string; teamId: string }): KeyDate => ({
+        matterId: openMatter.id,
+        keyDateTypeId: 'limitation',
+        category: 'limitation',
+        status: 'confirmed',
+        source: 'manual',
+        isCritical: false,
+        responsiblePersonIds: ['P-000002'],
+        verification: { required: false },
+        version: 1,
+        createdById: 'P-000001',
+        createdAt: '2026-12-01T09:00:00.000Z',
+        updatedById: 'P-000001',
+        updatedAt: '2026-12-01T09:00:00.000Z',
+        ...partial,
+      });
+
+      const fixtures: KeyDate[] = [
+        mkKd({ id: 'KD-S204A-P1', title: 'Normal Same Day', dueDate: '2027-02-01', teamId: teamA, isCritical: false }),
+        mkKd({ id: 'KD-S204A-P2', title: 'Critical Same Day', dueDate: '2027-02-01', teamId: teamA, isCritical: true }),
+        mkKd({ id: 'KD-S204A-P3', title: 'Barred Matter Date', dueDate: '2027-02-02', teamId: teamA, matterId: barredMatter.id }),
+        mkKd({ id: 'KD-S204A-P4', title: 'Enquiry Only Date', dueDate: '2027-02-03', teamId: teamB, matterId: undefined, enquiryId: sampleEnq.id }),
+        mkKd({ id: 'KD-S204A-P5', title: 'Superseded Date', dueDate: '2027-02-04', teamId: teamA, status: 'superseded' }),
+        mkKd({ id: 'KD-S204A-P6', title: 'Awaiting Verification Date', dueDate: '2027-02-05', teamId: teamA, status: 'awaiting_verification' }),
+      ];
+      for (const kd of fixtures) {
+        const writeCtx = kd.matterId === barredMatter.id ? testTenantCtx('P-000003') : ctx;
+        await kdRepo.putKeyDate(writeCtx, kd, { expectedVersion: null });
+      }
+
+      // 8 seeded role holders
+      const actors: Array<{ id: string; role: string; mfa: boolean }> = [
+        { id: 'P-000002', role: 'fee_earner', mfa: false },
+        { id: 'P-000001', role: 'partner', mfa: false },
+        { id: 'P-000010', role: 'legal_secretary', mfa: false },
+        { id: 'P-000042', role: 'enquiries_coordinator', mfa: false },
+        { id: 'P-000009', role: 'finance', mfa: false },
+        { id: 'P-000003', role: 'risk_compliance', mfa: true },
+        { id: 'P-000038', role: 'managing_partner', mfa: false },
+        { id: 'P-000004', role: 'admin', mfa: true },
+      ];
+
+      const people = await loadStaffPeople(ctx);
+      const rbacConfig = await loadEffectiveTenantRbacConfig(ctx);
+
+      for (const a of actors) {
+        await runAsTestActor(
+          a.id,
+          async () => {
+            const actorCtx = testTenantCtx(a.id);
+            const viewer = people.find((p) => p.id === a.id)!;
+            const rbacOpts = {
+              allPeople: people,
+              teams,
+              config: { rbac: rbacConfig },
+              tenantId: actorCtx.tenantId,
+              tokenRoles: [a.role as never],
+              context: actorCtx,
+              tokenRolesActorId: a.id,
+            };
+            const hasRestricted = hasPersonPermission(viewer, 'matter:restricted:access', rbacOpts);
+            const config = await getKeyDatesConfig({ ctx: actorCtx, userId: a.id });
+
+            // Old legacy reference (test helper only)
+            const [legacyKds, legacyMatters, legacyEnqs] = await Promise.all([
+              kdRepo.listAllVisibleKeyDates(actorCtx, a.id, { hasRestrictedMatterAccess: hasRestricted }),
+              matterRepo.listVisibleMatters<Matter>(actorCtx, { viewerId: a.id, hasRestrictedMatterAccess: hasRestricted }),
+              intakeRepo.listVisibleEnquiries<Enquiry>(actorCtx, a.id, { hasRestrictedMatterAccess: hasRestricted }),
+            ]);
+            const legacyReminders = await kdRepo.listReminderStatesForKeyDateIds(
+              actorCtx,
+              legacyKds.map((k) => k.id),
+              { viewerId: a.id, hasRestrictedMatterAccess: hasRestricted },
+            );
+            const barrierCtx =
+              legacyMatters.length > 0
+                ? await hydrateViewerBarrierContextForRecords(actorCtx, a.id, { matters: legacyMatters, enquiries: legacyEnqs })
+                : createEmptyViewerBarrierContext(a.id, actorCtx.tenantId);
+            const expected = queryTeamDiaryEntries({
+              viewer,
+              query: {},
+              todayIso,
+              config,
+              keyDates: legacyKds,
+              reminderStates: legacyReminders,
+              matters: legacyMatters,
+              enquiries: legacyEnqs,
+              teams,
+              people,
+              rbacOptions: rbacOpts,
+              barrierContext: barrierCtx,
+            });
+
+            // New bounded query reading every page (pageSize 2 to exercise multi-page sorting/clamping)
+            const collectedIds: string[] = [];
+            let pageNum = 1;
+            while (true) {
+              const p = await queryKeyDatesTeamDiaryPageRecord(
+                { mode: 'list', page: pageNum, pageSize: 2 },
+                a.id,
+                todayIso,
+              );
+              collectedIds.push(...p.entries.map((e) => e.keyDateId));
+              if (pageNum >= p.totalPages) break;
+              pageNum += 1;
+            }
+            expect(collectedIds, `role=${a.role} (${a.id})`).toEqual(expected.map((e) => e.keyDateId));
+
+            // Explicitly verify is_critical DESC tie-breaker on same due_date (KD-S204A-P2 before KD-S204A-P1)
+            const idxCrit = collectedIds.indexOf('KD-S204A-P2');
+            const idxNorm = collectedIds.indexOf('KD-S204A-P1');
+            if (idxCrit !== -1 && idxNorm !== -1) {
+              expect(idxCrit).toBeLessThan(idxNorm);
+            }
+
+            // Backwards-compatible queryKeyDatesTeamDiaryRecord matches identically
+            const full = await queryKeyDatesTeamDiaryRecord({}, a.id, todayIso);
+            expect(full.map((e) => e.keyDateId), `compat role=${a.role}`).toEqual(expected.map((e) => e.keyDateId));
+          },
+          { roles: [a.role], mfaVerified: a.mfa },
+        );
+      }
+    }, 60_000);
+
+    it('enforces team privacy, overdue counts, outside-window counts, calendar 500 cap, critical tie-break, and two-tenant isolation', async () => {
+      const ctx = testTenantCtx('P-000001');
+      const kdRepo = new TenantKeyDateRepository();
+      const matterRepo = new TenantMatterRepository();
+      const hrRepo = new TenantHrAndRbacRepository();
+      const teams = await hrRepo.listAllTeams<Team>(ctx);
+      const feTeam = teams.find((t) => t.memberIds.includes('P-000002') || t.leadIds.includes('P-000002'))!;
+      const otherTeam = teams.find(
+        (t) =>
+          t.active &&
+          !t.memberIds.includes('P-000002') &&
+          !t.leadIds.includes('P-000002'),
+      )!;
+      expect(otherTeam).toBeDefined();
+      const openMatter = (await matterRepo.listVisibleMatters<Matter>(ctx, { viewerId: 'P-000001', hasRestrictedMatterAccess: true, limit: 1 }))[0]!;
+      const todayIso = '2026-12-30';
+
+      // 1. Team privacy: fee earner without keydate:view_any_team requesting otherTeam gets 0 rows and ALL 0 counts
+      await kdRepo.putKeyDate(
+        ctx,
+        {
+          id: 'KD-S204A-OTHERTEAM',
+          matterId: openMatter.id,
+          keyDateTypeId: 'limitation',
+          category: 'limitation',
+          title: 'Other Team Overdue Date',
+          dueDate: '2026-11-01',
+          status: 'confirmed',
+          source: 'manual',
+          isCritical: true,
+          responsiblePersonIds: ['P-000001'],
+          teamId: otherTeam.id,
+          verification: { required: false },
+          version: 1,
+          createdById: 'P-000001',
+          createdAt: '2026-10-01T09:00:00.000Z',
+          updatedById: 'P-000001',
+          updatedAt: '2026-10-01T09:00:00.000Z',
+        },
+        { expectedVersion: null },
+      );
+
+      const deniedOtherTeam = await runAsTestActor(
+        'P-000002',
+        () => queryKeyDatesTeamDiaryPageRecord({ teamIds: [otherTeam.id] }, 'P-000002', todayIso),
+        { roles: ['fee_earner'], mfaVerified: false },
+      );
+      expect(deniedOtherTeam.entries).toEqual([]);
+      expect(deniedOtherTeam.totalCount).toBe(0);
+      expect(deniedOtherTeam.overdueCount).toBe(0);
+      expect(deniedOtherTeam.outsideWindowBeforeCount).toBe(0);
+      expect(deniedOtherTeam.outsideWindowAfterCount).toBe(0);
+      expect(deniedOtherTeam.awaitingVerificationCount).toBe(0);
+
+      // 2. Seed 110 overdue dates + 405 dates inside January 2027 (515 total in Jan 2027) -> tests overdue >100, calendar >100 and >500 truncation
+      await kdRepo.withTenantTransaction(ctx, async (tx) => {
+        await tx.query(
+          `INSERT INTO public.key_dates (
+             tenant_id, id, matter_id, enquiry_id, key_date_type_id, category, title,
+             due_date, is_critical, status, source, team_id,
+             responsible_person_ids, verification_json,
+             created_by_id, created_at, updated_by_id, updated_at, version
+           )
+           SELECT
+             $1,
+             'KD-S204A-OVR-' || lpad(g::text, 3, '0'),
+             $2, NULL, 'limitation', 'limitation', 'Overdue ' || g,
+             (DATE '2026-12-01' - ((g % 20) || ' days')::interval)::date,
+             (g % 2 = 0), 'confirmed', 'manual', $3,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           FROM generate_series(1, 110) g
+           UNION ALL
+           SELECT
+             $1,
+             'KD-S204A-JAN-' || lpad(g::text, 3, '0'),
+             $2, NULL, 'limitation', 'court_deadline', 'Jan2027 ' || g,
+             (DATE '2027-01-01' + ((g - 1) % 28))::date,
+             (g % 5 = 0), 'confirmed', 'manual', $3,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           FROM generate_series(1, 515) g
+           UNION ALL
+           SELECT
+             $1,
+             'KD-S204A-FEB-' || lpad(g::text, 3, '0'),
+             $2, NULL, 'limitation', 'court_deadline', 'Feb2027 ' || g,
+             (DATE '2027-02-01' + ((g - 1) % 27))::date,
+             (g % 5 = 0), 'confirmed', 'manual', $3,
+             '["P-000002"]'::jsonb, '{"required":false}'::jsonb,
+             'P-000001', NOW(), 'P-000001', NOW(), 1
+           FROM generate_series(1, 120) g`,
+          [ctx.tenantId, openMatter.id, feTeam.id],
+        );
+      });
+
+      // Calendar mode (>100 and <=500 rows): ALL 120 dates appear with truncated: false
+      const febCal = await runAsTestActor(
+        'P-000003',
+        () => queryKeyDatesTeamDiaryPageRecord({ teamIds: [feTeam.id], from: '2027-02-01', to: '2027-02-28', mode: 'calendar' }, 'P-000003', todayIso),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(febCal.entries.filter((e) => e.keyDateId.startsWith('KD-S204A-FEB-'))).toHaveLength(120);
+      expect(febCal.truncated).toBe(false);
+      expect(febCal.totalCount).toBe(febCal.entries.length);
+
+      const overduePage = await runAsTestActor(
+        'P-000003',
+        () => queryKeyDatesTeamDiaryPageRecord({ teamIds: [feTeam.id], overdueOnly: true, page: 1, pageSize: 100 }, 'P-000003', todayIso),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(overduePage.overdueCount).toBeGreaterThanOrEqual(110);
+      expect(overduePage.entries).toHaveLength(100);
+      expect(overduePage.totalPages).toBeGreaterThanOrEqual(2);
+
+      // Outside-window counts when filtering to Jan 2027
+      const janList = await runAsTestActor(
+        'P-000003',
+        () => queryKeyDatesTeamDiaryPageRecord({ teamIds: [feTeam.id], from: '2027-01-01', to: '2027-01-31', mode: 'list' }, 'P-000003', todayIso),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(janList.outsideWindowBeforeCount).toBeGreaterThanOrEqual(110);
+
+      // Calendar mode (>500 rows): returns exactly 500, truncated: true, exact totalCount >= 515
+      const janCal = await runAsTestActor(
+        'P-000003',
+        () => queryKeyDatesTeamDiaryPageRecord({ teamIds: [feTeam.id], from: '2027-01-01', to: '2027-01-31', mode: 'calendar' }, 'P-000003', todayIso),
+        { roles: ['risk_compliance'], mfaVerified: true },
+      );
+      expect(janCal.entries).toHaveLength(500);
+      expect(janCal.truncated).toBe(true);
+      expect(janCal.totalCount).toBeGreaterThanOrEqual(515);
+
+      // Rule 9: Tenant B cannot see Tenant A's key dates in diary queries
+      const ctxB = makeTenantBCtx();
+      const bDiary = await kdRepo.queryVisibleKeyDatesDiaryPageWithCount(ctxB, {
+        viewerId: 'P-000001',
+        permittedTeamIds: [feTeam.id, otherTeam.id],
+        todayIso,
+      });
+      expect(bDiary.keyDates).toEqual([]);
+      expect(bDiary.totalCount).toBe(0);
+    }, 60_000);
   });
 });

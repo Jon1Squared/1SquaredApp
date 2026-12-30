@@ -1,13 +1,64 @@
 import { KeyDatesDiaryWorkspace } from '@/components/KeyDatesDiaryWorkspace';
+import { buildRouteReturnTo } from '@/domain/authReturnTo';
 import { loadKeyDatesPageData, withOptionalPageActor } from '@/server/pageLoaders';
 
 export const dynamic = 'force-dynamic';
 
-export default async function KeyDatesPage() {
+function parseCsvParam(val?: string): string[] | undefined {
+  if (!val || !val.trim()) return undefined;
+  const parts = val
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return parts.length > 0 ? parts : undefined;
+}
+
+export default async function KeyDatesPage({
+  searchParams,
+}: {
+  searchParams: Promise<{
+    tab?: string;
+    view?: string;
+    month?: string;
+    week?: string;
+    teams?: string;
+    from?: string;
+    to?: string;
+    categories?: string;
+    statuses?: string;
+    criticalOnly?: string;
+    awaitingVerificationOnly?: string;
+    overdueOnly?: string;
+    page?: string;
+  }>;
+}) {
+  const sp = await searchParams;
+  const parsedPage = sp.page ? Number.parseInt(sp.page, 10) : undefined;
+  const safePage =
+    parsedPage !== undefined && Number.isFinite(parsedPage) && parsedPage > 0
+      ? parsedPage
+      : undefined;
+  const view =
+    sp.view === 'month' || sp.view === 'week' ? sp.view : 'list';
+  const todayIso = new Date().toISOString().slice(0, 10);
+
   return withOptionalPageActor(async (actor) => {
-    const data = await loadKeyDatesPageData(actor.personId);
+    const data = await loadKeyDatesPageData(actor.personId, {
+      view,
+      month: sp.month,
+      week: sp.week,
+      teamIds: parseCsvParam(sp.teams),
+      from: sp.from,
+      to: sp.to,
+      categories: parseCsvParam(sp.categories),
+      statuses: parseCsvParam(sp.statuses),
+      criticalOnly: sp.criticalOnly === 'true',
+      awaitingVerificationOnly: sp.awaitingVerificationOnly === 'true',
+      overdueOnly: sp.overdueOnly === 'true',
+      page: safePage,
+      todayIso,
+    });
     const { shell } = data;
-    const todayIso = new Date().toISOString().slice(0, 10);
 
     return (
       <KeyDatesDiaryWorkspace
@@ -15,14 +66,27 @@ export default async function KeyDatesPage() {
         userPermissions={shell.currentUserKeyDatePermissions}
         keyDatesConfig={shell.keyDatesConfig}
         initialDiaryEntries={data.initialDiaryEntries}
+        diaryPage={data.diaryPage}
         initialExceptions={data.initialExceptions}
         teams={shell.teams}
         userDefaultTeamIds={data.userDefaultTeamIds}
         matters={data.matters}
         enquiries={data.enquiries}
         people={data.people}
-        todayIso={todayIso}
+        todayIso={data.todayIso}
+        initialTab={sp.tab === 'exceptions' ? 'exceptions' : 'diary'}
+        initialView={data.activeView}
+        initialMonth={data.activeMonth}
+        initialWeekStart={data.activeWeekStart}
+        initialTeamIds={data.effectiveTeamIds}
+        initialFrom={sp.from ?? ''}
+        initialTo={sp.to ?? ''}
+        initialCategories={parseCsvParam(sp.categories) ?? []}
+        initialStatuses={data.effectiveStatuses}
+        initialCriticalOnly={sp.criticalOnly === 'true'}
+        initialAwaitingVerificationOnly={sp.awaitingVerificationOnly === 'true'}
+        initialOverdueOnly={sp.overdueOnly === 'true'}
       />
     );
-  }, '/key-dates');
+  }, buildRouteReturnTo('/key-dates', sp));
 }

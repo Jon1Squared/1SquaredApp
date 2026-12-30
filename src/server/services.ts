@@ -27867,60 +27867,17 @@ export async function runKeyDateReminderSchedulerRecord(
   }
 }
 
-export async function queryKeyDatesTeamDiaryRecord(
-  query: TeamDiaryQuery,
-  byId: string,
-  todayIso: string = toIsoDate(new Date()),
-): Promise<TeamDiaryEntry[]> {
-  let resolved: Awaited<ReturnType<typeof resolveKeyDatesActorAndData>> = null;
-  try {
-    resolved = await resolveKeyDatesActorAndData(null, byId, {
-      includeVisibleMatters: true,
-    });
-  } catch {
-    resolved = null;
-  }
-  if (!resolved || !resolved.actor) return [];
-  const {
-    ctx,
-    actor: viewer,
-    people,
-    matters,
-    teams,
-    rbacOptions,
-    hasRestrictedMatterAccess,
-    barrierContext,
-  } = resolved;
-  const config = await getKeyDatesConfig({ ctx, userId: viewer.id });
-  const keyDateRepo = getKeyDateRepository();
-  const intakeRepo = getIntakeQuoteRepository();
-  const [keyDates, enquiries] = await Promise.all([
-    keyDateRepo.listAllVisibleKeyDates(ctx, viewer.id, { hasRestrictedMatterAccess }),
-    intakeRepo.listVisibleEnquiries<Enquiry>(ctx, viewer.id, { hasRestrictedMatterAccess }),
-  ]);
-  const reminderStates = await keyDateRepo.listReminderStatesForKeyDateIds(
-    ctx,
-    keyDates.map((kd) => kd.id),
-    { viewerId: viewer.id, hasRestrictedMatterAccess },
-  );
-  const visibleMatters = matters.filter((m) =>
-    canPersonAccessMatter(m, viewer.id, viewer, rbacOptions, barrierContext),
-  );
-  return queryTeamDiaryEntries({
-    viewer,
-    query,
-    todayIso,
-    config,
-    keyDates,
-    reminderStates,
-    matters: visibleMatters,
-    enquiries,
-    teams,
-    people,
-    rbacOptions,
-    barrierContext,
-  });
-}
+export {
+  DEFAULT_DIARY_PAGE_SIZE,
+  MAX_DIARY_CALENDAR_ROWS,
+  MAX_DIARY_PAGE_SIZE,
+  queryKeyDatesTeamDiaryPageRecord,
+  queryKeyDatesTeamDiaryRecord,
+  resolveKeyDatesActorContext,
+  type KeyDatesActorContext,
+  type TeamDiaryPageQuery,
+  type TeamDiaryPageResult,
+} from './keyDateQueryServices';
 
 export async function getKeyDateExceptionsReportRecord(
   filter: { teamIds?: string[]; kinds?: KeyDateExceptionKind[] } = {},
