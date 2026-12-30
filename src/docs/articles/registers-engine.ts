@@ -6,7 +6,7 @@ export const registersEngineArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'How the Configurable Registers Engine manages undertakings, complaints, SRA breaches, periodic file reviews, partner sign-offs, tenant custom registers, extension hooks, and automated due/review reminders.',
-  updated: '2026-12-07',
+  updated: '2026-12-30',
   body: `
 The **Registers** workspace (\`/registers\`) provides a single, configurable per-tenant engine for regulatory and practice registers, persisted per tenant (\`0017_registers_engine_expand\`, \`TenantRegisterRepository\`) with full state-transition history across both \`/registers\` and the Home partner sign-off queue (\`approveSignOff\`, \`discussSignOff\`, and \`flagMatterWriteOff\`), single-allocator \`SO-\` reference numbering, reminder deduplication, and same-transaction audit logging.
 
@@ -36,9 +36,11 @@ Practising fee earners holding \`undertaking:manage\` can record an undertaking 
 4. Click **Create Undertaking**. The undertaking is assigned a \`UND-\` reference and opens immediately in \`open\` status.
 
 ### From the Registers workspace
-1. Open **Registers** (\`/registers\`) from the left navigation rail.
-2. Click **+ Record undertaking** in the top-right header.
-3. Choose the **Linked matter** (or leave firm-wide if appropriate), complete the **Title**, due date, **Recipient / counterparty**, **Terms of undertaking**, and **Given by fee earner**, then click **Create Undertaking**.
+1. Open **Registers** (\`/registers\`) from the left navigation rail. The workspace displays **50 entries per page** (up to 100), with server-side type tabs showing exact counts only for register types and records you are permitted to view, server-side status filtering, and server-side search across reference, title, and visible linked matter number or title.
+2. Direct links such as \`/registers?record=<id>\` (from Home, search, notifications, and tasks) open the linked record even if it is not on page 1. Hidden records behave identically to missing records.
+3. Click **+ Record undertaking** in the top-right header.
+4. Search for and choose the **Linked matter** using the live matter search picker (or leave firm-wide if appropriate), complete the **Title**, due date, **Recipient / counterparty**, **Terms of undertaking**, and **Given by fee earner**, then click **Create Undertaking**.
+5. On an individual **Matter profile** (\`/matters/<id>\`), the **Compliance** tab continues to show **all** visible register entries and undertakings for that matter without paging so open undertaking totals are always complete.
 
 ### Varying, monitoring, or discharging an undertaking
 1. Open an undertaking from **Registers** (\`/registers\`) or from the matter's **Compliance** tab (**Matter registers & undertakings**).

@@ -133,14 +133,6 @@ export interface KeyDateAuditEventRecord {
   correlationId: string;
 }
 
-interface DbMatterRestrictionFromMattersRow {
-  tenant_id: string;
-  id: string;
-  is_staff_matter: boolean;
-  has_ethical_wall: boolean;
-  restricted_access_user_ids_json: string[];
-}
-
 interface DbKeyDateRow {
   id: string;
   tenant_id: string;
@@ -538,32 +530,6 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
         Boolean(options?.hasRestrictedMatterAccess),
       ),
     );
-  }
-
-  public async isMatterRestricted(
-    ctx: TenantContext,
-    matterId: string | undefined,
-  ): Promise<boolean> {
-    if (!matterId) return false;
-    return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbMatterRestrictionFromMattersRow>(
-        `SELECT tenant_id, id, is_staff_matter, has_ethical_wall, restricted_access_user_ids_json
-         FROM matters
-         WHERE tenant_id = $1 AND id = $2`,
-        [ctx.tenantId, matterId],
-      );
-      const row = res.rows[0];
-      if (!row) return false;
-      this.assertRowTenant(ctx, row.tenant_id, 'Matter');
-      const allowIds = Array.isArray(row.restricted_access_user_ids_json)
-        ? row.restricted_access_user_ids_json
-        : [];
-      return (
-        Boolean(row.is_staff_matter) ||
-        Boolean(row.has_ethical_wall) ||
-        allowIds.length > 0
-      );
-    });
   }
 
   // ============================================================================

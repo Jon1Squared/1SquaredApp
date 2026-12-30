@@ -30,6 +30,7 @@ const TARGET_WHOLE_TENANT_CALLEES = new Set([
   'listAllVisibleNotApplicable',
   'listAllDocumentLinks',
   'getAgedDebt',
+  'listKeyDatesForExceptionsReport',
 ]);
 
 /**
@@ -169,15 +170,9 @@ export const PERMANENT_ALLOW_LIST: readonly AllowListEntry[] = [
     callees: ['getFirmFinanceRollupsSql'],
     reason: 'Firm-wide SQL finance roll-up summary across visible firm matters.',
   },
-  {
-    file: 'src/server/services.ts',
-    fn: 'queryKeyDatesTeamDiaryRecord',
-    callees: ['listAllVisibleKeyDates'],
-    reason: 'Firm/team diary query using PostgreSQL visibility-filtered key dates repository reader.',
-  },
 ];
 
-export const MAX_PERMANENT_ALLOW_LIST_COUNT = 12;
+export const MAX_PERMANENT_ALLOW_LIST_COUNT = 11;
 
 export interface TemporaryConflictGraphAllowListEntry extends AllowListEntry {
   readonly backlogItem: 'B22';
@@ -287,41 +282,9 @@ export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
       'Home workspace role KPIs and worklists aggregate across visible matters, enquiries, tasks, and sign-offs pending panel-specific SQL aggregates/LIMITs.',
     backlogItem: 'B40',
   },
-  {
-    file: 'src/server/services.ts',
-    fn: 'resolveKeyDatesActorAndData',
-    callees: ['listVisibleMatters'],
-    reason:
-      'Key dates firm/team diary and exceptions report cross-reference visible matters when includeVisibleMatters is enabled.',
-    backlogItem: 'B40',
-  },
-  {
-    file: 'src/server/services.ts',
-    fn: 'queryKeyDatesTeamDiaryRecord',
-    callees: ['listVisibleEnquiries'],
-    reason:
-      'Key dates team diary cross-references visible enquiries for pre-matter limitation and deadline rows.',
-    backlogItem: 'B40',
-  },
-  {
-    file: 'src/server/services.ts',
-    fn: 'listRegistersWorkspaceDataRecord',
-    callees: ['listVisibleMatters'],
-    reason:
-      'Firm registers workspace loads visible matters for the matter selector and record access checks.',
-    backlogItem: 'B40',
-  },
-  {
-    file: 'src/server/documentGenerationServices.ts',
-    fn: 'getInitializedDocGenContext',
-    callees: ['listVisibleMatters'],
-    reason:
-      'Document generation fallback when a caller invokes generateDocumentService without an explicit matterId.',
-    backlogItem: 'B40',
-  },
 ];
 
-export const MAX_B15_TAIL_ALLOW_LIST_COUNT = 5;
+export const MAX_B15_TAIL_ALLOW_LIST_COUNT = 1;
 
 interface AstCallFinding {
   readonly file: string;

@@ -102,9 +102,45 @@ Measured on local Windows PostgreSQL 16 (`pg_tenant_not_a_law_firm_test`) inside
 
 ### 8. Help and backlog changes
 
-- **`src/docs/articles/key-dates-diary-and-reporting.ts`**: Explain `All dates` default, optional date windows with outside-window counts, **View overdue** link and count, paging, and full CSV export vs capped on-screen exception preview.
-- **`src/docs/articles/registers-engine.ts`**: Explain paging, type tab counts and matter search on the Create form.
-- **Backlog:** Update `B40` (4 of 5 removed, `loadHomePageData` remains for `S2-04b`) and mark `B42 #6` (`isMatterRestricted`) done.
+- **`src/docs/articles/key-dates-team-diary.ts`**: Explain `All dates` default, optional date windows with outside-window counts, **View overdue** link and count, list paging (100/200), and Month/Week calendar views (500-row cap with truncation banner).
+- **`src/docs/articles/key-dates-exceptions.ts`**: Explain server-side team/kind filtering, on-screen 250/250/500 preview caps with truncation banner, and full un-capped CSV export (preserving active `kinds` filter, `R1043`).
+- **`src/docs/articles/registers-engine.ts`**: Explain paging, type tab counts, server-side search, `?record=` deep links, and matter search on the Create form.
+- **`src/docs/articles/development-process.ts`**: Record that Playwright `e2e` is now required by the fail-closed `verify` gate (`R1042`).
+- **Backlog:** Update `B40` (**Partly built**: 4 of 5 removed, `listAllVisibleKeyDates` removed, `loadHomePageData` remains for `S2-04b-1`/`S2-04b-2`) and `B42 #6` (**Partly built**: `isMatterRestricted` deleted).
+
+### 8a. As-built notes: 13 plan corrections, `R1042`, `R1043`, CTE optimisation and end-to-end timings
+
+**Corrections and additions implemented:**
+1. Team diary preserves `All dates` default with Next 30/90/365 presets, outside-window counts and clear link.
+2. Team diary enforces team privacy and all filters in SQL before `COUNT(*)` and `LIMIT`/`OFFSET`, with `overdueCount` and `?overdueOnly=true`.
+3. Team diary Month (42-day) and Week (7-day) calendar views query SQL directly with a 500-row cap and truncation banner.
+4. Exceptions screen uses three keyset-batched candidate queries (`250`/`250`/`500` caps, exact `totalCount` and truncation banner) matching `keyDateDiary.ts` status keys.
+5. Exceptions CSV export scans all visible rows via keyset batches of `500` inside read transactions, never truncates, and audits the full count.
+6. Hidden existing matters are never reported as `orphan_key_date_missing_matter` (only genuine missing-matter rows when permitted).
+7. Registers `matterId` mode stays unpaged for the embedded Matter tab (`MatterProfileClient`).
+8. Registers supports `?record=` deep links treating hidden records identically to unknown IDs.
+9. Registers type permissions (`registerTypeKeys` / `excludeRegisterTypeKeys`) are applied in SQL before counts and paging, including unknown types for `register:view`.
+10. `RegisterStaffOption` omits `employment` (verified by `hr-teams-rbac-postgres.test.ts:1871`).
+11. `RegistersWorkspaceClient` and `KeyDatesDiaryWorkspace` sync props during render without `useEffect` `setState` resets.
+12. Domain access helpers (`canPersonAccessMatter`, `queryTeamDiaryEntries`, `computeKeyDateExceptions`) remain as a second defence-in-depth check after the SQL CTE.
+13. `getInitializedDocGenContext` uses `listVisibleMatters({ preferNonStaffFirst: true, limit: 10 })` and hydrates client/parties only for the single chosen sample matter.
+- **`R1042`:** `e2e` (`Role Journey Smoke Tests (Playwright)`) is now in `verify.needs` and `DEFAULT_REQUIRED_JOBS`.
+- **`R1043`:** `handleExportExceptions` now forwards active `kinds` filter to `exportKeyDateExceptionsReportRecord`.
+- **Visibility CTE `UNION` optimisation (`core/src/tenancy/visibilitySql.ts`):** Rewrote `_vis_hidden_enquiries`, `_vis_hidden_quotes`, `_vis_hidden_key_dates`, and `_vis_hidden_register_records` from correlated `OR EXISTS` subplans to `UNION` join branches. Eliminated the O(N²) `matters` scan for viewers without `matter:restricted:access` (`EXPLAIN (ANALYZE, BUFFERS)`: **3,202 ms → 12.38 ms**, **1,466,261 → 2,167** buffer hits; zero migrations, zero new indexes).
+
+**Measured end-to-end page-loader timings on 5k matters / 5k enquiries / 10k register records / 10k key dates (median of 3 warm runs, local Windows PostgreSQL 16):**
+
+| Loader / action | Before (ms) | After unoptimised CTE (ms) | After `UNION` CTE (ms) | Change vs before |
+|---|---:|---:|---:|---|
+| `loadRegistersPageData(partner P-000001)` | 62,305.97 (10,007 rows) | 332.55 (50 rows) | **297.41** (50 rows) | **209.5× faster** |
+| `loadRegistersPageData(finance P-000009)` | 195.42 (3 rows) | 160.70 (3 rows) | **167.82** (3 rows) | **1.16× faster** |
+| `getInitializedDocGenContext(loadVisibleMatters: true, partner)` | 104.00 (5,016 matters) | 78.46 (1 matter) | **80.63** (1 matter) | **1.29× faster** |
+| `loadKeyDatesPageData(fee_earner P-000002)` (no own-team bench rows) | 175.77 (1 row) | 187.34 (1 row) | **179.72** (1 row) | +3.95 ms (noise; ranges overlap) |
+| `loadKeyDatesPageData(partner P-000001, view_any_team + exceptions)` | 1,621.29 (9,715 rows) | 243.78 (100 rows) | **273.85** (100 rows) | **5.9× faster** |
+| `exportKeyDateExceptionsReportRecord(partner P-000001)` (denied) | 3.63 (`ok: false`) | 4.74 (`ok: false`) | **6.03** (`ok: false`) | fast-path permission denial |
+| `loadKeyDatesPageData(fee_earner P-000002, real own team)` | 9,531.61 (9,589 rows) | 16,237.99 (100 rows) | **197.34** (100 rows) | **48.3× faster** |
+| `loadKeyDatesPageData(risk_compliance P-000003, view_any_team + exceptions)` | 2,865.29 (2,951 exc.) | 605.56 (1,000 shown) | **533.43** (1,000 shown) | **5.4× faster** |
+| `exportKeyDateExceptionsReportRecord(risk_compliance P-000003)` | 2,327.67 (2,951 / 670,696 B) | 498.88 (2,951 / 670,696 B) | **462.83** (2,951 / 670,696 B) | **5.0× faster** |
 
 ### 9. Tests
 
