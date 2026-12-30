@@ -8,6 +8,7 @@
  */
 export const UNIT_TEST_FILES = Object.freeze([
   'core/tests/chasing-config-s106.test.ts',
+  'core/tests/ci-sharding-and-diagnostics.test.ts',
   'core/tests/config-engine.test.ts',
   'core/tests/container-runtime-contract.test.ts',
   'core/tests/extension-host-permissions.test.ts',
