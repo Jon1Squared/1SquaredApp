@@ -140,7 +140,7 @@ One pull request each, on branch `s2-NN-short-name`. **S** is up to a day, **M**
 
 | Package | Slices | Estimate |
 |---|---|---|
-| WP1 Foundations | S2-01, S2-02, S2-03, S2-04a, S2-04b-1, S2-04b-2 | 6–8 days |
+| WP1 Foundations | S2-01, S2-02, S2-03, S2-04a, S2-04b-1, S2-04b-2 | 6–8 days (Complete: 29–31 December 2026, 3 calendar days, PRs #99–#104) |
 | WP2 Controls | S2-05, S2-06 | 4–5 days |
 | WP3 Planning, costs and correspondence | S2-07, S2-08, S2-09, S2-10 | 6–8 days |
 | WP4 Third parties, diary and versions | S2-11, S2-12, S2-13 | 5–7 days |
@@ -181,8 +181,10 @@ Everything else in the Stage 1 process stays: slice plans first, one review per 
 | Approve the demo wording for costs updates and instruction letters | S2-10, S2-11 |
 | Run the short live check after each package | All |
 
+Note: WP5 may need a deployed site to test Microsoft 365; settle this when WP5 is planned.
+
 ## 10. Notes for slice plans
-- **IDs:** the next free fix ID is R1021. B45 is reserved for S2-D16, so the next backlog ID is B46.
+- **IDs:** the next free fix ID is R1065 and the next free backlog ID is B49.
 - **Reserved settings:** `tenant-config-usage.test.ts:518` only accepts `S0-*` or `backlog` markers. Extend it if a slice reserves a setting.
 - **In-app setting:** The plan review's suggestion to check in-app preferences on write isn't needed. The page loader already respects it (`pageLoaders.ts:948`).
 - **Permissions:** The plan review's slice sizing table lists the likely new permissions and migrations. Each slice plan confirms its own.
@@ -195,3 +197,4 @@ Everything else in the Stage 1 process stays: slice plans first, one review per 
 |---|---|
 | 29 Dec 2026 | Stage 2 plan (v3) approved by the product owner, including decisions S2-D1 to S2-D20. |
 | 29 Dec 2026 | WP1 plan-review decisions approved by the product owner: (1) ADR 0035 amendment (`S2-D20`) accepted once `R1021` (`key_date_approaching` preference backfill in `0033`) is corrected; (2) key date reminders and escalations notify all permitted responsible/escalated people, not just the first; (3) CI runs on pull requests and pushes to `main` and `develop` only (with `workflow_dispatch` for manual runs); (4) no new key date index in `S2-04a`; (5) `S2-04b` split into `S2-04b-1` (tasks, enquiries and sign-offs) and `S2-04b-2` (matters, closing `B40`); (6) demo work types stay unmapped in seed data, and the product owner maps one in Administration during the live check. |
+| 31 Dec 2026 | The demo site is not updated until all of Stage 2 is complete. Each slice plan keeps its short owner check, so the checks can be done together after that update. |
