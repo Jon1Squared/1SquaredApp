@@ -263,8 +263,6 @@ export async function transferUndertakingOwnerService(
       }
     }
 
-    void hasRestrictedMatterAccess;
-
     const updatedRecord = await registerRepo.withTenantTransaction(ctx, async (tx) => {
       const { previousRecord, updatedRecord: updated } =
         await registerRepo.updateRegisterRecordOwnerInTx(tx, ctx, {

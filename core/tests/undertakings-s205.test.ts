@@ -604,4 +604,206 @@ describe('S2-05: Undertakings discharge evidence, auto-overdue, catch-up, R1089 
     await expect(regRepo.listReminderCandidateRecords(forgedCtxB)).rejects.toThrow();
     await expect(taskRepo.listNotificationsForUser(forgedCtxB, partnerId)).rejects.toThrow();
   });
+
+  it('rejects cross-tenant tampered recordId on transfer, cross-tenant discharge evidence, and enforces staff-matter restrictions on transfer (Rule 9)', async () => {
+    const ctxA = makeCtx(tenantA, partnerId, ['partner', 'fee_earner']);
+    const ctxB = makeCtx(tenantB, partnerId, ['partner', 'fee_earner']);
+    const regRepo = new TenantRegisterRepository();
+    const matterRepo = new TenantMatterRepository();
+
+    // Seed an undertaking and a clean undertaking_discharge evidence row in tenant B
+    const tenantBUndId = 'REG-S205-TB-XFER';
+    const tenantBBlobKey = 'tenant-pembroke-vaughan-test/evidence/cross-tenant-release.pdf';
+    const tenantBSha = 'a'.repeat(64);
+    await regRepo.withTenantTransaction(ctxB, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.register_records (
+           tenant_id, id, register_type_key, reference, title, status,
+           matter_id, owner_id, field_values_json, created_by_id, updated_by_id,
+           created_at, updated_at, row_version
+         ) VALUES (
+           $1, $2, 'undertaking', 'UND-TB-001', 'Tenant B Undertaking', 'open',
+           NULL, $3, jsonb_build_object('recipientName','TB Bank','undertakingTerms','TB Terms','givenByPersonId',$3::text),
+           $3, $3, NOW(), NOW(), 1
+         )`,
+        [ctxB.tenantId, tenantBUndId, partnerId],
+      );
+      await tx.query(
+        `INSERT INTO public.evidence_artifacts (
+           tenant_id, id, subject_type, subject_id, purpose,
+           blob_key, file_name, content_type, byte_size, sha256,
+           scan_status, uploaded_by_person_id, uploaded_at
+         ) VALUES (
+           $1, 'EVD-S205-TB-001', 'register', $2, 'undertaking_discharge',
+           $3, 'tb-release.pdf', 'application/pdf', 9, $4,
+           'clean', $5, NOW()
+         )`,
+        [ctxB.tenantId, tenantBUndId, tenantBBlobKey, tenantBSha, partnerId],
+      );
+    });
+
+    // 1. Cross-tenant tampered recordId passed to transferUndertakingOwnerService as tenant A -> NOT_FOUND
+    const crossTenantTransfer = await asActor(
+      partnerId,
+      () =>
+        transferUndertakingOwnerService(
+          { recordId: tenantBUndId, newOwnerId: feeEarnerId },
+          partnerId,
+          { tenantCtx: ctxA },
+        ),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(crossTenantTransfer.ok).toBe(false);
+    if (!crossTenantTransfer.ok) {
+      expect(crossTenantTransfer.code).toBe('NOT_FOUND');
+    }
+
+    // 2. Cross-tenant discharge evidence submitted for tenant A undertaking -> UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED
+    const uARes = await asActor(
+      partnerId,
+      () =>
+        createRegisterRecordService({
+          registerTypeKey: 'undertaking',
+          title: 'Tenant A Undertaking',
+          fieldValues: {
+            recipientName: 'TA Bank',
+            undertakingTerms: 'TA Terms',
+            givenByPersonId: partnerId,
+          },
+        }),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(uARes.ok).toBe(true);
+    if (!uARes.ok) throw new Error('Expected tenant A undertaking created');
+
+    const crossTenantDischarge = await asActor(
+      partnerId,
+      () =>
+        transitionRegisterRecordService({
+          recordId: uARes.record.id,
+          transitionKey: 'discharge',
+          fieldUpdates: {
+            dischargeEvidenceRefs: [
+              {
+                blobKey: tenantBBlobKey,
+                sha256: tenantBSha,
+                contentType: 'application/pdf',
+                sizeBytes: 9,
+                scanStatus: 'clean',
+              },
+            ],
+          },
+        }),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(crossTenantDischarge.ok).toBe(false);
+    if (!crossTenantDischarge.ok) {
+      expect(crossTenantDischarge.code).toBe(
+        REGISTER_DOMAIN_ERROR_CODES.UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED,
+      );
+    }
+
+    // 3. Staff-matter transfer checks (outsider cannot transfer; allowed owner cannot transfer to outsider; allowed -> allowed succeeds)
+    const allowedThirdId = 'P-000003'; // Risk & Compliance (also holds fee_earner/partner in seed data)
+    let staffMatterId = '';
+    await matterRepo.withTenantTransaction(ctxA, async (tx) => {
+      const mRes = await tx.query<{ id: string }>(
+        `SELECT id FROM public.matters WHERE tenant_id = $1 AND client_id <> 'O-KEYDATE-STUB' ORDER BY id ASC LIMIT 1`,
+        [ctxA.tenantId],
+      );
+      staffMatterId = mRes.rows[0]!.id;
+      await tx.query(
+        `UPDATE public.matters
+         SET status_id = 'matter_status.active',
+             is_staff_matter = TRUE,
+             has_ethical_wall = FALSE,
+             responsible_fee_earner_id = $3,
+             responsible_partner_id = $3,
+             supervisor_id = $3,
+             restricted_access_user_ids_json = $4::jsonb,
+             opening_record_json = jsonb_set(
+               COALESCE(opening_record_json, '{}'::jsonb),
+               '{hasRestrictedAccessUserIds}',
+               'true'::jsonb
+             )
+         WHERE tenant_id = $1 AND id = $2`,
+        [ctxA.tenantId, staffMatterId, partnerId, JSON.stringify([partnerId, allowedThirdId])],
+      );
+    });
+
+    const staffUndRes = await asActor(
+      partnerId,
+      () =>
+        createRegisterRecordService({
+          registerTypeKey: 'undertaking',
+          title: 'Staff Matter Undertaking',
+          matterId: staffMatterId,
+          fieldValues: {
+            recipientName: 'Staff Counterparty',
+            undertakingTerms: 'Staff matter undertaking.',
+            givenByPersonId: partnerId,
+          },
+        }),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(staffUndRes.ok).toBe(true);
+    if (!staffUndRes.ok) throw new Error('Expected staff undertaking created');
+
+    // (a) Outsider (P-000002, not in restrictedAccessUserIds) cannot transfer -> NOT_FOUND
+    const outsiderAttempt = await asActor(
+      feeEarnerId,
+      () =>
+        transferUndertakingOwnerService(
+          { recordId: staffUndRes.record.id, newOwnerId: allowedThirdId },
+          feeEarnerId,
+        ),
+      { tenantId: tenantA, roles: ['fee_earner'] },
+    );
+    expect(outsiderAttempt.ok).toBe(false);
+    if (!outsiderAttempt.ok) {
+      expect(outsiderAttempt.code).toBe('NOT_FOUND');
+    }
+
+    // (b) Allowed owner cannot transfer to outsider (P-000002) -> FORBIDDEN
+    const toOutsiderAttempt = await asActor(
+      partnerId,
+      () =>
+        transferUndertakingOwnerService(
+          { recordId: staffUndRes.record.id, newOwnerId: feeEarnerId },
+          partnerId,
+        ),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(toOutsiderAttempt.ok).toBe(false);
+    if (!toOutsiderAttempt.ok) {
+      expect(toOutsiderAttempt.code).toBe('FORBIDDEN');
+    }
+
+    // (c) Allowed owner CAN transfer to another allowed employee holding undertaking:manage (P-000003)
+    const toAllowedAttempt = await asActor(
+      partnerId,
+      () =>
+        transferUndertakingOwnerService(
+          { recordId: staffUndRes.record.id, newOwnerId: allowedThirdId, reason: 'Staff cover' },
+          partnerId,
+        ),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(toAllowedAttempt.ok, toAllowedAttempt.ok ? '' : toAllowedAttempt.message).toBe(true);
+    if (toAllowedAttempt.ok) {
+      expect(toAllowedAttempt.record.ownerId).toBe(allowedThirdId);
+    }
+
+    // Clean up tenant B synthetic rows
+    await regRepo.withTenantTransaction(ctxB, async (tx) => {
+      await tx.query(
+        `DELETE FROM public.evidence_artifacts WHERE tenant_id = $1 AND id = 'EVD-S205-TB-001'`,
+        [ctxB.tenantId],
+      );
+      await tx.query(
+        `DELETE FROM public.register_records WHERE tenant_id = $1 AND id = $2`,
+        [ctxB.tenantId, tenantBUndId],
+      );
+    });
+  });
 });
