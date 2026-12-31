@@ -138,3 +138,15 @@ Identical in `single_tenant` and `multi_tenant` (`SET LOCAL ROLE`, tenant `timeZ
 ### 11. Owner spot check (after Stage 2 demo update)
 
 Try closing an open matter with an open undertaking (blocked, no override), discharge it with an uploaded PDF, reopen and re-close from the matter profile (folder lock updates), check **Completed** shows a warning without blocking edits, and confirm fee earners, supervisors, and partners see open undertakings on Home.
+
+### 12. Home benchmark (`R1104`)
+
+Measured on identical seeded data (`createSeedStore` at fixed timestamp `2026-12-10T10:00:00.000Z`, `ANALYZE` run on both databases) across two separate worktrees and PostgreSQL databases (`a6d165b` vs final `S2-05` branch code), using 3 warmups followed by **12 alternating warm runs** per role (`a6d165b` → `head` on even rounds, `head` → `a6d165b` on odd rounds). DB time is cumulative across parallel `Promise.all` queries intercepted via `pg.Client.prototype.query`.
+
+| Role | Actor | `a6d165b` median total (ms) | `S2-05` median total (ms) | Total delta | `a6d165b` median DB (ms) | `S2-05` median DB (ms) | DB delta | Queries (`a6d165b` → `S2-05`) |
+|---|---|---|---|---|---|---|---|---|
+| `partner` | `P-000001` | 88.24 | 91.30 | +3.5% | 190.77 | 200.27 | +5.0% | 311 → 312 |
+| `fee_earner` | `P-000002` | 62.21 | 66.38 | +6.7% | 108.47 | 114.81 | +5.8% | 223 → 231 |
+| `risk_compliance` | `P-000003` | 73.09 | 73.59 | +0.7% | 159.30 | 166.47 | +4.5% | 271 → 274 |
+
+All three roles are well within the 15% regression threshold (+0.7% to +6.7% total wall-clock time). The earlier 148 → 248 ms figure came from 3 un-alternated runs measured at different times.
