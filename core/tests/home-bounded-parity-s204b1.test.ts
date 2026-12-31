@@ -64,9 +64,39 @@ async function runAs<T>(
   return runAsTestActor(actorId, fn, { roles, mfaVerified });
 }
 
+const cmpC = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+function enquiryDisplayNameLegacy(e: Enquiry): string {
+  if (e.anonymisedAt) return 'Anonymised enquirer';
+  const full = `${(e.firstName ?? '').trim()} ${(e.lastName ?? '').trim()}`.trim();
+  return full || 'Unknown caller';
+}
+
+function assertBoundedListParity(
+  actualIds: readonly string[],
+  expectedOrderedIds: readonly string[],
+  limit: number,
+  label: string,
+) {
+  if (expectedOrderedIds.length <= limit) {
+    expect([...actualIds].sort(), `${label} (exact set)`).toEqual([...expectedOrderedIds].sort());
+  } else {
+    expect(actualIds, `${label} (first ${limit} in agreed order)`).toEqual(
+      expectedOrderedIds.slice(0, limit),
+    );
+  }
+}
+
 interface LegacyComparison {
   ownOpenCount: number;
   ownOverdueCount: number;
+  ownDueTodayCount: number;
+  teamOpenCount: number;
+  teamOverdueCount: number;
+  teamDueTodayCount: number;
+  allOpenCount: number;
+  allOverdueCount: number;
+  allDueTodayCount: number;
   lsQueueTotalCount: number;
   lsQueueOverdueCount: number;
   waitingOnClientCount: number;
@@ -75,13 +105,15 @@ interface LegacyComparison {
   toDoTaskOverdueCount: number;
   toDoTaskTodayCount: number;
   toDoTaskTomorrowCount: number;
-  toDoTaskIds: string[];
-  myOpenTaskIds: string[];
-  lsQueueTaskIds: string[];
-  waitingTaskIds: string[];
-  unassignedTeamTaskIds: string[];
+  toDoTaskExpectedIds: string[];
+  myOpenTaskIdsOrdered: string[];
+  lsQueueTaskIdsOrdered: string[];
+  waitingTaskIdsOrdered: string[];
+  unassignedTeamTaskIdsOrdered: string[];
   workloadByPersonId: Record<string, { openCount: number; overdueCount: number }>;
   complianceByTeamId: Record<string, { overdueCount: number; dueThisWeekCount: number }>;
+  enquiryTotalCount: number;
+  enquiryTotalConvertedCount: number;
   enquiryOpenCount: number;
   enquiryUnassignedOpenCount: number;
   enquiryAwaitingFeCount: number;
@@ -103,18 +135,22 @@ interface LegacyComparison {
   enquirySlaMetCount: number;
   enquiryPartnerMonthReceivedCount: number;
   enquiryPartnerMonthConvertedCount: number;
+  enquiryPartnerMonthOpenCount: number;
+  enquiryPartnerMonthInContactCount: number;
+  enquiryPartnerMonthUnassignedCount: number;
   enquiryToDoScope: 'personal' | 'all';
   enquiryToDoOverdueCount: number;
   enquiryToDoTodayCount: number;
   enquiryToDoTomorrowCount: number;
-  enquiryToDoIds: string[];
-  enquiryMyOpenIds: string[];
-  enquiryTeamUnassignedIds: string[];
-  enquiryUnassignedIds: string[];
-  enquiryAwaitingFeIds: string[];
+  enquiryToDoExpectedIds: string[];
+  enquiryMyOpenIdsOrdered: string[];
+  enquiryTeamUnassignedIdsOrdered: string[];
+  enquiryCallbackSlaIdsOrdered: string[];
+  enquiryUnassignedIdsOrdered: string[];
+  enquiryAwaitingFeIdsOrdered: string[];
   referralSources: Array<{ label: string; count: number; converted: number }>;
   pendingSignOffCount: number;
-  pendingSignOffIds: string[];
+  pendingSignOffIdsOrdered: string[];
 }
 
 /**
@@ -206,9 +242,53 @@ function computeLegacyHome(params: {
         )
       : candidateTasks;
 
+  const isHighOrUrgentTask = (t: Task) => {
+    const p = (t.priorityId ?? '').toLowerCase();
+    return p.includes('high') || p.includes('urgent');
+  };
+  const sortTasksDue = (arr: Task[]) =>
+    [...arr].sort((a, b) => cmpC(a.dueAt || '', b.dueAt || '') || cmpC(a.id, b.id));
+  const sortEnqsDue = (arr: Enquiry[]) =>
+    [...arr].sort(
+      (a, b) =>
+        cmpC(a.firstContactDueAt ?? a.receivedAt ?? '', b.firstContactDueAt ?? b.receivedAt ?? '') ||
+        cmpC(a.id, b.id),
+    );
+  const sortToDoTasks = (arr: Task[]) =>
+    [...arr].sort(
+      (a, b) =>
+        cmpC(date10(a.dueAt), date10(b.dueAt)) ||
+        Number(isHighOrUrgentTask(b)) - Number(isHighOrUrgentTask(a)) ||
+        cmpC(a.title || '', b.title || '') ||
+        cmpC(a.id, b.id),
+    );
+  const sortToDoEnqs = (arr: Enquiry[]) =>
+    [...arr].sort((a, b) => {
+      const ak = date10(a.keyDate || '');
+      const bk = date10(b.keyDate || '');
+      const au = (a.urgencyId ?? '').toLowerCase();
+      const bu = (b.urgencyId ?? '').toLowerCase();
+      const aHigh = ak <= todayIso || au.includes('emergency') || au.includes('urgent');
+      const bHigh = bk <= todayIso || bu.includes('emergency') || bu.includes('urgent');
+      const aTitle = `${a.keyDateLabel || 'Key date'} — ${enquiryDisplayNameLegacy(a)}`;
+      const bTitle = `${b.keyDateLabel || 'Key date'} — ${enquiryDisplayNameLegacy(b)}`;
+      return cmpC(ak, bk) || Number(bHigh) - Number(aHigh) || cmpC(aTitle, bTitle) || cmpC(a.id, b.id);
+    });
+
   const toDoTaskOverdue = toDoTaskPool.filter((t) => date10(t.dueAt) < todayIso);
   const toDoTaskToday = toDoTaskPool.filter((t) => date10(t.dueAt) === todayIso);
   const toDoTaskTomorrow = toDoTaskPool.filter((t) => date10(t.dueAt) === tomorrowIso);
+  const toDoTaskExpectedIds = [
+    ...sortToDoTasks(toDoTaskOverdue).slice(0, 50),
+    ...sortToDoTasks(toDoTaskToday).slice(0, 50),
+    ...sortToDoTasks(toDoTaskTomorrow).slice(0, 50),
+  ]
+    .map((t) => t.id)
+    .sort();
+
+  const teamOpenTasks = openTasks.filter(
+    (t) => myTeamIds.size === 0 || (t.assignedTeamId !== null && myTeamIds.has(t.assignedTeamId)),
+  );
 
   const workloadByPersonId: Record<string, { openCount: number; overdueCount: number }> = {};
   for (const t of openTasks) {
@@ -259,6 +339,13 @@ function computeLegacyHome(params: {
   const enqKdOverdue = enqKdPool.filter((e) => date10(e.keyDate!) < todayIso);
   const enqKdToday = enqKdPool.filter((e) => date10(e.keyDate!) === todayIso);
   const enqKdTomorrow = enqKdPool.filter((e) => date10(e.keyDate!) === tomorrowIso);
+  const enquiryToDoExpectedIds = [
+    ...sortToDoEnqs(enqKdOverdue).slice(0, 50),
+    ...sortToDoEnqs(enqKdToday).slice(0, 50),
+    ...sortToDoEnqs(enqKdTomorrow).slice(0, 50),
+  ]
+    .map((e) => e.id)
+    .sort();
 
   const byLabel = new Map<string, { label: string; count: number; converted: number }>();
   for (const e of enqMetrics.monthEnquiries) {
@@ -270,11 +357,20 @@ function computeLegacyHome(params: {
   }
   const referralSources = Array.from(byLabel.values()).sort((a, b) => b.count - a.count);
 
-  const pendingSignOffs = signOffs.filter((s) => s.status === 'Pending');
+  const pendingSignOffs = signOffs
+    .filter((s) => s.status === 'Pending')
+    .sort((a, b) => cmpC(a.requestedAt || '', b.requestedAt || '') || cmpC(a.id, b.id));
 
   return {
     ownOpenCount: myOpenTasks.length,
     ownOverdueCount: myOpenTasks.filter((t) => date10(t.dueAt) < todayIso).length,
+    ownDueTodayCount: myOpenTasks.filter((t) => date10(t.dueAt) === todayIso).length,
+    teamOpenCount: teamOpenTasks.length,
+    teamOverdueCount: teamOpenTasks.filter((t) => date10(t.dueAt) < todayIso).length,
+    teamDueTodayCount: teamOpenTasks.filter((t) => date10(t.dueAt) === todayIso).length,
+    allOpenCount: openTasks.length,
+    allOverdueCount: openTasks.filter((t) => date10(t.dueAt) < todayIso).length,
+    allDueTodayCount: openTasks.filter((t) => date10(t.dueAt) === todayIso).length,
     lsQueueTotalCount: lsQueueTasks.length,
     lsQueueOverdueCount: lsQueueTasks.filter((t) => date10(t.dueAt) < todayIso).length,
     waitingOnClientCount: waitingTasks.length,
@@ -283,13 +379,15 @@ function computeLegacyHome(params: {
     toDoTaskOverdueCount: toDoTaskOverdue.length,
     toDoTaskTodayCount: toDoTaskToday.length,
     toDoTaskTomorrowCount: toDoTaskTomorrow.length,
-    toDoTaskIds: [...toDoTaskOverdue, ...toDoTaskToday, ...toDoTaskTomorrow].map((t) => t.id).sort(),
-    myOpenTaskIds: myOpenTasks.map((t) => t.id).sort(),
-    lsQueueTaskIds: lsQueueTasks.map((t) => t.id).sort(),
-    waitingTaskIds: waitingTasks.map((t) => t.id).sort(),
-    unassignedTeamTaskIds: unassignedTeamTasks.map((t) => t.id).sort(),
+    toDoTaskExpectedIds,
+    myOpenTaskIdsOrdered: sortTasksDue(myOpenTasks).map((t) => t.id),
+    lsQueueTaskIdsOrdered: sortTasksDue(lsQueueTasks).map((t) => t.id),
+    waitingTaskIdsOrdered: sortTasksDue(waitingTasks).map((t) => t.id),
+    unassignedTeamTaskIdsOrdered: sortTasksDue(unassignedTeamTasks).map((t) => t.id),
     workloadByPersonId,
     complianceByTeamId,
+    enquiryTotalCount: enquiries.length,
+    enquiryTotalConvertedCount: enquiries.filter((e) => e.status === 'Converted').length,
     enquiryOpenCount: openEnqs.length,
     enquiryUnassignedOpenCount: unassignedEnqs.length,
     enquiryAwaitingFeCount: awaitingFeEnqs.length,
@@ -311,18 +409,22 @@ function computeLegacyHome(params: {
     enquirySlaMetCount: enqMetrics.slaMetCount,
     enquiryPartnerMonthReceivedCount: partnerMonthEnqs.length,
     enquiryPartnerMonthConvertedCount: partnerMonthEnqs.filter((e) => e.status === 'Converted').length,
+    enquiryPartnerMonthOpenCount: partnerMonthEnqs.filter((e) => isEnquiryOpen(e)).length,
+    enquiryPartnerMonthInContactCount: partnerMonthEnqs.filter((e) => e.status === 'In contact').length,
+    enquiryPartnerMonthUnassignedCount: partnerMonthEnqs.filter((e) => isEnquiryOpen(e) && !e.assignedToId).length,
     enquiryToDoScope,
     enquiryToDoOverdueCount: enqKdOverdue.length,
     enquiryToDoTodayCount: enqKdToday.length,
     enquiryToDoTomorrowCount: enqKdTomorrow.length,
-    enquiryToDoIds: [...enqKdOverdue, ...enqKdToday, ...enqKdTomorrow].map((e) => e.id).sort(),
-    enquiryMyOpenIds: myOpenEnqs.map((e) => e.id).sort(),
-    enquiryTeamUnassignedIds: teamUnassignedEnqs.map((e) => e.id).sort(),
-    enquiryUnassignedIds: unassignedEnqs.map((e) => e.id).sort(),
-    enquiryAwaitingFeIds: awaitingFeEnqs.map((e) => e.id).sort(),
+    enquiryToDoExpectedIds,
+    enquiryMyOpenIdsOrdered: sortEnqsDue(myOpenEnqs).map((e) => e.id),
+    enquiryTeamUnassignedIdsOrdered: sortEnqsDue(teamUnassignedEnqs).map((e) => e.id),
+    enquiryCallbackSlaIdsOrdered: sortEnqsDue(openEnqs).map((e) => e.id),
+    enquiryUnassignedIdsOrdered: sortEnqsDue(unassignedEnqs).map((e) => e.id),
+    enquiryAwaitingFeIdsOrdered: sortEnqsDue(awaitingFeEnqs).map((e) => e.id),
     referralSources,
     pendingSignOffCount: pendingSignOffs.length,
-    pendingSignOffIds: pendingSignOffs.map((s) => s.id).sort(),
+    pendingSignOffIdsOrdered: pendingSignOffs.map((s) => s.id),
   };
 }
 
@@ -385,7 +487,14 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
          ($1, 'E-PAR-BARRED', 'ENQ-PB', 'New', 'Barred', 'Enquiry', 'enquiry_channel.website', $3, $2, 'P-000002', $4, 'P-000001', 'P-000001', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z', '[]'::jsonb, '{}'::jsonb),
          ($1, 'E-PAR-DRAFT-2', 'ENQ-PD2', 'Draft', 'Draft', 'ForP2', 'enquiry_channel.phone', $3, $2, 'P-000002', NULL, 'P-000002', 'P-000002', '2026-12-28T10:00:00Z', NULL, '[]'::jsonb, '{}'::jsonb),
          ($1, 'E-PAR-DEC-GMT', 'ENQ-DGMT', 'Assigned', 'Dec', 'LateGmt', 'enquiry_channel.referral', $3, $2, 'P-000002', NULL, 'P-000002', 'P-000002', '2026-12-31T23:45:00Z', '2026-12-31T10:00:00Z', '[]'::jsonb, '{"keyDate":"2026-12-31","keyDateLabel":"GMT check"}'::jsonb),
-         ($1, 'E-PAR-BADLOG', 'ENQ-BL', 'In contact', 'Bad', 'Log', 'enquiry_channel.website', $3, $2, NULL, NULL, 'P-000002', 'P-000002', '2026-12-18T10:00:00Z', NULL, '{"not":"array"}'::jsonb, '{"nextActionDate":"2026-12-30"}'::jsonb)`,
+         ($1, 'E-PAR-BADLOG', 'ENQ-BL', 'In contact', 'Bad', 'Log', 'enquiry_channel.website', $3, $2, NULL, NULL, 'P-000002', 'P-000002', '2026-12-18T10:00:00Z', NULL, '{"not":"array"}'::jsonb, '{"nextActionDate":"2026-12-30"}'::jsonb),
+         -- R1055: ensure EVERY monthly, partner, SLA, and key-date count is strictly > 0
+         ($1, 'E-PAR-CONV', 'ENQ-CV', 'Converted', 'Conv', 'Month', 'enquiry_channel.referral', $3, $2, 'P-000001', NULL, 'P-000001', 'P-000001', '2026-12-10T10:00:00Z', '2026-12-11T10:00:00Z', '[{"at":"2026-12-10T11:00:00Z","method":"Phone","outcome":"Spoke","note":"ok"}]'::jsonb, '{}'::jsonb),
+         ($1, 'E-PAR-DECL', 'ENQ-DC', 'Declined', 'Decl', 'Month', 'enquiry_channel.phone', $3, $2, 'P-000001', NULL, 'P-000001', 'P-000001', '2026-12-11T10:00:00Z', NULL, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'E-PAR-REF', 'ENQ-RF', 'Referred out', 'Ref', 'Month', 'enquiry_channel.website', $3, $2, 'P-000001', NULL, 'P-000001', 'P-000001', '2026-12-12T10:00:00Z', NULL, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'E-PAR-NORESP', 'ENQ-NR', 'No response', 'NoResp', 'Month', 'enquiry_channel.phone', $3, $2, 'P-000001', NULL, 'P-000001', 'P-000001', '2026-12-13T10:00:00Z', NULL, '[{"at":"2026-12-13T11:00:00Z"},{"at":"2026-12-14T11:00:00Z"},{"at":"2026-12-15T11:00:00Z"}]'::jsonb, '{}'::jsonb),
+         ($1, 'E-PAR-NEW-UNASS', 'ENQ-NU', 'New', 'Unass', 'Month', 'enquiry_channel.website', $3, $2, NULL, NULL, 'P-000001', 'P-000001', '2026-12-14T10:00:00Z', '2026-12-20T10:00:00Z', '[]'::jsonb, '{"keyDate":"2026-12-29","keyDateLabel":"Overdue KD"}'::jsonb),
+         ($1, 'E-PAR-TMW-KD', 'ENQ-TK', 'Assigned', 'Tmw', 'Kd', 'enquiry_channel.website', $3, $2, 'P-000002', NULL, 'P-000002', 'P-000002', '2026-12-15T10:00:00Z', '2027-01-02T10:00:00Z', '[]'::jsonb, '{"keyDate":"2027-01-01","keyDateLabel":"Tomorrow KD"}'::jsonb)`,
         [adminCtx.tenantId, team0.id, team0.practiceAreaIds[0] ?? 'work_type.employment_and_hr', barredMatter.id],
       );
     });
@@ -401,7 +510,13 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
          ($1, 'T-PAR-BARRED', 'T-PB', 'Barred Task', 'Secret', 'To do', $3, 'task_priority.urgent', '2026-12-20', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, jsonb_build_array(jsonb_build_object('recordType','matter','recordId',$4::text)), '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
          ($1, 'T-PAR-BLANK', 'T-BLK', 'Blank Due', 'Keep', 'To do', $3, 'task_priority.normal', NULL, $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
          ($1, 'T-PAR-DAY7', 'T-D7', 'Day 7 time', 'Keep', 'To do', $3, 'task_priority.normal', '2027-01-07T09:00:00Z', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
-         ($1, 'T-PAR-ENQ-LINK', 'T-EL', 'Linked to barred enquiry', 'Keep', 'To do', 'task_type.general', 'task_priority.high', '2026-12-31', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[{"recordType":"enquiry","recordId":"E-PAR-BARRED"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb)
+         ($1, 'T-PAR-ENQ-LINK', 'T-EL', 'Linked to barred enquiry', 'Keep', 'To do', 'task_type.general', 'task_priority.high', '2026-12-31', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[{"recordType":"enquiry","recordId":"E-PAR-BARRED"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'T-PAR-WAIT', 'T-WT', 'Waiting Task', 'Keep', 'Waiting', 'task_type.general', 'task_priority.normal', '2026-12-31', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'T-PAR-UNASS-TM', 'T-UT', 'Unassigned Team Task', 'Keep', 'To do', $3, 'task_priority.normal', '2026-12-30', $2, NULL, 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'T-PAR-TMW', 'T-TMW', 'Tomorrow Own Task', 'Keep', 'To do', 'task_type.general', 'task_priority.normal', '2027-01-01', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'T-PAR-LS-ONLY', 'T-LS', 'FE Over Limit Check 1', 'Keep', 'To do', 'task_type.general', 'task_priority.normal', '2026-12-28', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'T-PAR-FE-OV1', 'T-FO1', 'FE Over Limit Check 2', 'Keep', 'To do', 'task_type.general', 'task_priority.high', '2026-12-29', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'T-PAR-FE-OV2', 'T-FO2', 'FE Over Limit Check 3', 'Keep', 'To do', 'task_type.general', 'task_priority.normal', '2027-01-02', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb)
          ON CONFLICT DO NOTHING`,
         [adminCtx.tenantId, team0.id, conflictTypeId, barredMatter.id],
       );
@@ -492,6 +607,11 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
       { actorId: 'P-000001', roles: ['partner'], mfa: false, previewRole: 'custom_all_s204b1', label: 'custom_all_s204b1' },
     ];
 
+    const maxSeen: Record<string, number> = {};
+    const track = (key: string, val: number) => {
+      maxSeen[key] = Math.max(maxSeen[key] ?? 0, val);
+    };
+
     for (const s of scenarios) {
       const data = await runAs(s.actorId, s.roles, s.mfa, () =>
         loadHomePageData(
@@ -532,8 +652,16 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
       const needs = resolveHomeRoleDataNeeds(data.shell.homePagesConfig, data.activeRoleKey);
 
       if (b.tasks) {
+        // fe_tasks_due (all 3 tiers: own, team, all) & rc_overdue_tasks
         expect(b.tasks.summary.ownOpenCount, `${s.label}.ownOpenCount`).toBe(legacy.ownOpenCount);
         expect(b.tasks.summary.ownOverdueCount, `${s.label}.ownOverdueCount`).toBe(legacy.ownOverdueCount);
+        expect(b.tasks.summary.ownDueTodayCount, `${s.label}.ownDueTodayCount`).toBe(legacy.ownDueTodayCount);
+        expect(b.tasks.summary.teamOpenCount, `${s.label}.teamOpenCount`).toBe(legacy.teamOpenCount);
+        expect(b.tasks.summary.teamOverdueCount, `${s.label}.teamOverdueCount`).toBe(legacy.teamOverdueCount);
+        expect(b.tasks.summary.teamDueTodayCount, `${s.label}.teamDueTodayCount`).toBe(legacy.teamDueTodayCount);
+        expect(b.tasks.summary.allOpenCount, `${s.label}.allOpenCount`).toBe(legacy.allOpenCount);
+        expect(b.tasks.summary.allOverdueCount, `${s.label}.allOverdueCount`).toBe(legacy.allOverdueCount);
+        expect(b.tasks.summary.allDueTodayCount, `${s.label}.allDueTodayCount`).toBe(legacy.allDueTodayCount);
         expect(b.tasks.summary.lsQueueTotalCount, `${s.label}.lsQueueTotalCount`).toBe(legacy.lsQueueTotalCount);
         expect(b.tasks.summary.lsQueueOverdueCount, `${s.label}.lsQueueOverdueCount`).toBe(legacy.lsQueueOverdueCount);
         expect(b.tasks.summary.waitingOnClientCount, `${s.label}.waitingOnClientCount`).toBe(legacy.waitingOnClientCount);
@@ -542,20 +670,40 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
         expect(b.tasks.toDoCounts.overdue, `${s.label}.toDoTaskOverdue`).toBe(legacy.toDoTaskOverdueCount);
         expect(b.tasks.toDoCounts.today, `${s.label}.toDoTaskToday`).toBe(legacy.toDoTaskTodayCount);
         expect(b.tasks.toDoCounts.tomorrow, `${s.label}.toDoTaskTomorrow`).toBe(legacy.toDoTaskTomorrowCount);
+        track('ownOpenCount', legacy.ownOpenCount);
+        track('ownOverdueCount', legacy.ownOverdueCount);
+        track('ownDueTodayCount', legacy.ownDueTodayCount);
+        track('teamOpenCount', legacy.teamOpenCount);
+        track('teamOverdueCount', legacy.teamOverdueCount);
+        track('teamDueTodayCount', legacy.teamDueTodayCount);
+        track('allOpenCount', legacy.allOpenCount);
+        track('allOverdueCount', legacy.allOverdueCount);
+        track('allDueTodayCount', legacy.allDueTodayCount);
+        track('lsQueueTotalCount', legacy.lsQueueTotalCount);
+        track('lsQueueOverdueCount', legacy.lsQueueOverdueCount);
+        track('waitingOnClientCount', legacy.waitingOnClientCount);
+        track('unassignedTeamTasksCount', legacy.unassignedTeamTasksCount);
+
         if (needs.needsTaskWorkload) {
           expect(b.tasks.workloadByPersonId, `${s.label}.workload`).toEqual(legacy.workloadByPersonId);
         }
         if (needs.needsComplianceTasks) {
           expect(b.tasks.complianceByTeamId, `${s.label}.compliance`).toEqual(legacy.complianceByTeamId);
         }
-        if (needs.activePanelIds.includes('to_do') && legacy.toDoTaskOverdueCount <= 50 && legacy.toDoTaskTodayCount <= 50 && legacy.toDoTaskTomorrowCount <= 50) {
-          expect(b.tasks.toDoItems.map((t) => t.id).sort(), `${s.label}.toDoTaskIds`).toEqual(legacy.toDoTaskIds);
+        if (needs.activePanelIds.includes('to_do')) {
+          expect(b.tasks.toDoItems.map((t) => t.id).sort(), `${s.label}.toDoTaskIds`).toEqual(legacy.toDoTaskExpectedIds);
         }
-        if (needs.activePanelIds.includes('waiting_on_client') && legacy.waitingOnClientCount <= 25) {
-          expect(b.tasks.waitingOnClient.items.map((t) => t.id).sort(), `${s.label}.waitingIds`).toEqual(legacy.waitingTaskIds);
+        if (needs.activePanelIds.includes('my_tasks_today')) {
+          assertBoundedListParity(b.tasks.myTasksToday.items.map((t) => t.id), legacy.myOpenTaskIdsOrdered, 6, `${s.label}.myOpenTaskIds`);
         }
-        if (needs.activePanelIds.includes('team_enquiries_and_unassigned_tasks') && legacy.unassignedTeamTasksCount <= 25) {
-          expect(b.tasks.unassignedTeamTasks.items.map((t) => t.id).sort(), `${s.label}.unassignedTeamIds`).toEqual(legacy.unassignedTeamTaskIds);
+        if (needs.activePanelIds.includes('team_tasks_for_supported_fee_earners')) {
+          assertBoundedListParity(b.tasks.lsQueueTasks.items.map((t) => t.id), legacy.lsQueueTaskIdsOrdered, 6, `${s.label}.lsQueueTaskIds`);
+        }
+        if (needs.activePanelIds.includes('waiting_on_client')) {
+          assertBoundedListParity(b.tasks.waitingOnClient.items.map((t) => t.id), legacy.waitingTaskIdsOrdered, 25, `${s.label}.waitingIds`);
+        }
+        if (needs.activePanelIds.includes('team_enquiries_and_unassigned_tasks')) {
+          assertBoundedListParity(b.tasks.unassignedTeamTasks.items.map((t) => t.id), legacy.unassignedTeamTaskIdsOrdered, 25, `${s.label}.unassignedTeamIds`);
         }
       }
 
@@ -565,29 +713,85 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
           expect(b.enquiries.toDoCounts.overdue, `${s.label}.enqToDoOverdue`).toBe(legacy.enquiryToDoOverdueCount);
           expect(b.enquiries.toDoCounts.today, `${s.label}.enqToDoToday`).toBe(legacy.enquiryToDoTodayCount);
           expect(b.enquiries.toDoCounts.tomorrow, `${s.label}.enqToDoTomorrow`).toBe(legacy.enquiryToDoTomorrowCount);
+          expect(b.enquiries.toDoItems.map((e) => e.id).sort(), `${s.label}.enquiryToDoIds`).toEqual(legacy.enquiryToDoExpectedIds);
+          track('enquiryToDoOverdueCount', legacy.enquiryToDoOverdueCount);
+          track('enquiryToDoTodayCount', legacy.enquiryToDoTodayCount);
+          track('enquiryToDoTomorrowCount', legacy.enquiryToDoTomorrowCount);
         }
         if (needs.needsEnquiryPersonalQueues) {
           expect(b.enquiries.metrics.myOpenCount, `${s.label}.enqMyOpen`).toBe(legacy.enquiryMyOpenCount);
           expect(b.enquiries.metrics.teamUnassignedOpenCount, `${s.label}.enqTeamUnassigned`).toBe(legacy.enquiryTeamUnassignedOpenCount);
+          track('enquiryMyOpenCount', legacy.enquiryMyOpenCount);
+          track('enquiryTeamUnassignedOpenCount', legacy.enquiryTeamUnassignedOpenCount);
+          if (needs.activePanelIds.includes('my_enquiries_awaiting_contact')) {
+            assertBoundedListParity(b.enquiries.myOpenEnquiries.items.map((e) => e.id), legacy.enquiryMyOpenIdsOrdered, 25, `${s.label}.enquiryMyOpenIds`);
+          }
+          if (needs.activePanelIds.includes('team_enquiries_and_unassigned_tasks')) {
+            assertBoundedListParity(b.enquiries.teamUnassignedEnquiries.items.map((e) => e.id), legacy.enquiryTeamUnassignedIdsOrdered, 25, `${s.label}.enquiryTeamUnassignedIds`);
+          }
         }
         if (needs.needsEnquiryDashboardMetrics) {
+          expect(b.enquiries.metrics.totalCount, `${s.label}.enqTotal`).toBe(legacy.enquiryTotalCount);
+          expect(b.enquiries.metrics.totalConvertedCount, `${s.label}.enqTotalConverted`).toBe(legacy.enquiryTotalConvertedCount);
           expect(b.enquiries.metrics.openCount, `${s.label}.enqOpen`).toBe(legacy.enquiryOpenCount);
           expect(b.enquiries.metrics.unassignedOpenCount, `${s.label}.enqUnassigned`).toBe(legacy.enquiryUnassignedOpenCount);
           expect(b.enquiries.metrics.awaitingFeCount, `${s.label}.enqAwaitingFe`).toBe(legacy.enquiryAwaitingFeCount);
           expect(b.enquiries.metrics.noResponseCount, `${s.label}.enqNoResponse`).toBe(legacy.enquiryNoResponseCount);
           expect(b.enquiries.metrics.monthReceivedCount, `${s.label}.enqMonthReceived`).toBe(legacy.enquiryMonthReceivedCount);
           expect(b.enquiries.metrics.monthConvertedCount, `${s.label}.enqMonthConverted`).toBe(legacy.enquiryMonthConvertedCount);
+          expect(b.enquiries.metrics.monthOpenCount, `${s.label}.enqMonthOpen`).toBe(legacy.enquiryMonthOpenCount);
+          expect(b.enquiries.metrics.monthInContactCount, `${s.label}.enqMonthInContact`).toBe(legacy.enquiryMonthInContactCount);
+          expect(b.enquiries.metrics.monthUnassignedCount, `${s.label}.enqMonthUnassigned`).toBe(legacy.enquiryMonthUnassignedCount);
+          expect(b.enquiries.metrics.monthDeclinedCount, `${s.label}.enqMonthDeclined`).toBe(legacy.enquiryMonthDeclinedCount);
+          expect(b.enquiries.metrics.monthReferredCount, `${s.label}.enqMonthReferred`).toBe(legacy.enquiryMonthReferredCount);
+          expect(b.enquiries.metrics.monthNoResponseCount, `${s.label}.enqMonthNoResponse`).toBe(legacy.enquiryMonthNoResponseCount);
           expect(b.enquiries.metrics.callbacksDueTodayCount, `${s.label}.enqCallbacksToday`).toBe(legacy.enquiryCallbacksDueTodayCount);
           expect(b.enquiries.metrics.overdueCallbacksCount, `${s.label}.enqCallbacksOverdue`).toBe(legacy.enquiryOverdueCallbacksCount);
+          track('enquiryTotalCount', legacy.enquiryTotalCount);
+          track('enquiryTotalConvertedCount', legacy.enquiryTotalConvertedCount);
+          track('enquiryOpenCount', legacy.enquiryOpenCount);
+          track('enquiryUnassignedOpenCount', legacy.enquiryUnassignedOpenCount);
+          track('enquiryAwaitingFeCount', legacy.enquiryAwaitingFeCount);
+          track('enquiryNoResponseCount', legacy.enquiryNoResponseCount);
+          track('enquiryMonthReceivedCount', legacy.enquiryMonthReceivedCount);
+          track('enquiryMonthConvertedCount', legacy.enquiryMonthConvertedCount);
+          track('enquiryMonthOpenCount', legacy.enquiryMonthOpenCount);
+          track('enquiryMonthInContactCount', legacy.enquiryMonthInContactCount);
+          track('enquiryMonthUnassignedCount', legacy.enquiryMonthUnassignedCount);
+          track('enquiryMonthDeclinedCount', legacy.enquiryMonthDeclinedCount);
+          track('enquiryMonthReferredCount', legacy.enquiryMonthReferredCount);
+          track('enquiryMonthNoResponseCount', legacy.enquiryMonthNoResponseCount);
+          track('enquiryCallbacksDueTodayCount', legacy.enquiryCallbacksDueTodayCount);
+          track('enquiryOverdueCallbacksCount', legacy.enquiryOverdueCallbacksCount);
+          if (needs.activePanelIds.includes('callback_sla_queue')) {
+            assertBoundedListParity(b.enquiries.callbackSlaQueue.items.map((e) => e.id), legacy.enquiryCallbackSlaIdsOrdered, 6, `${s.label}.enquiryCallbackSlaIds`);
+          }
+          if (needs.activePanelIds.includes('unassigned_enquiries')) {
+            assertBoundedListParity(b.enquiries.unassignedEnquiries.items.map((e) => e.id), legacy.enquiryUnassignedIdsOrdered, 25, `${s.label}.enquiryUnassignedIds`);
+          }
+          if (needs.activePanelIds.includes('awaiting_fee_earner_response')) {
+            assertBoundedListParity(b.enquiries.awaitingFeEnquiries.items.map((e) => e.id), legacy.enquiryAwaitingFeIdsOrdered, 25, `${s.label}.enquiryAwaitingFeIds`);
+          }
         }
         if (needs.needsEnquirySlaMetrics) {
           expect(b.enquiries.metrics.overdueSlaCount, `${s.label}.enqOverdueSla`).toBe(legacy.enquiryOverdueSlaCount);
           expect(b.enquiries.metrics.slaEvaluatedCount, `${s.label}.enqSlaEval`).toBe(legacy.enquirySlaEvaluatedCount);
           expect(b.enquiries.metrics.slaMetCount, `${s.label}.enqSlaMet`).toBe(legacy.enquirySlaMetCount);
+          track('enquiryOverdueSlaCount', legacy.enquiryOverdueSlaCount);
+          track('enquirySlaEvaluatedCount', legacy.enquirySlaEvaluatedCount);
+          track('enquirySlaMetCount', legacy.enquirySlaMetCount);
         }
         if (needs.needsEnquiryPartnerMetrics) {
           expect(b.enquiries.metrics.partnerMonthReceivedCount, `${s.label}.enqPartnerRec`).toBe(legacy.enquiryPartnerMonthReceivedCount);
           expect(b.enquiries.metrics.partnerMonthConvertedCount, `${s.label}.enqPartnerConv`).toBe(legacy.enquiryPartnerMonthConvertedCount);
+          expect(b.enquiries.metrics.partnerMonthOpenCount, `${s.label}.enqPartnerOpen`).toBe(legacy.enquiryPartnerMonthOpenCount);
+          expect(b.enquiries.metrics.partnerMonthInContactCount, `${s.label}.enqPartnerInContact`).toBe(legacy.enquiryPartnerMonthInContactCount);
+          expect(b.enquiries.metrics.partnerMonthUnassignedCount, `${s.label}.enqPartnerUnassigned`).toBe(legacy.enquiryPartnerMonthUnassignedCount);
+          track('enquiryPartnerMonthReceivedCount', legacy.enquiryPartnerMonthReceivedCount);
+          track('enquiryPartnerMonthConvertedCount', legacy.enquiryPartnerMonthConvertedCount);
+          track('enquiryPartnerMonthOpenCount', legacy.enquiryPartnerMonthOpenCount);
+          track('enquiryPartnerMonthInContactCount', legacy.enquiryPartnerMonthInContactCount);
+          track('enquiryPartnerMonthUnassignedCount', legacy.enquiryPartnerMonthUnassignedCount);
         }
         if (needs.needsReferralSources) {
           expect(b.enquiries.referralSourcesThisMonth, `${s.label}.referralSources`).toEqual(legacy.referralSources);
@@ -596,8 +800,13 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
 
       if (b.signOffs) {
         expect(b.signOffs.totalCount, `${s.label}.signOffCount`).toBe(legacy.pendingSignOffCount);
+        track('pendingSignOffCount', legacy.pendingSignOffCount);
         expect(b.signOffs.items.some((so) => so.id === 'SO-PAR-1'), `${s.label}.SO-PAR-1 excluded`).toBe(false);
         expect(b.signOffs.items.some((so) => so.id === 'SO-PAR-2'), `${s.label}.SO-PAR-2 included`).toBe(true);
+        if (needs.activePanelIds.includes('sign_offs_and_approvals')) {
+          const limit = b.signOffs.canOpenRegister ? 50 : legacy.pendingSignOffIdsOrdered.length;
+          assertBoundedListParity(b.signOffs.items.map((so) => so.id), legacy.pendingSignOffIdsOrdered, limit, `${s.label}.pendingSignOffIds`);
+        }
       }
 
       // Blocked viewer must NEVER see barred task, barred enquiry, or barred task-linked enquiry label
@@ -607,6 +816,12 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
         expect(data.enquiries.some((e) => e.id === 'E-PAR-BARRED')).toBe(false);
       }
     }
+
+    // R1055: Confirm every required count was strictly > 0 in at least one scenario (never passing on empty data)
+    for (const [k, v] of Object.entries(maxSeen)) {
+      expect(v, `maxSeen.${k} must be > 0`).toBeGreaterThan(0);
+    }
+    expect(Object.keys(maxSeen).length).toBeGreaterThanOrEqual(30);
 
     // Correction 14: custom role showing no tasks/enquiries/sign-offs/HRO runs 0 Home bounded queries
     const emptyData = await runAs('P-000004', ['admin'], true, () =>
