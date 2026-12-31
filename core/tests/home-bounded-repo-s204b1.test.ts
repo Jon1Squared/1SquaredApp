@@ -7,7 +7,12 @@ import {
   TenantRegisterRepository,
   TenantTaskWorkflowRepository,
 } from '@platform/core';
+import {
+  createDefaultRoleConfigs,
+  resolveHomeRoleDataNeeds,
+} from '@/domain/homeConfig';
 import type { ChoiceValue, Matter, Team } from '@/domain/types';
+import { loadHomeBoundedBundle } from '@/server/homeQueryServices';
 import { resetAllDemoData } from '@/server/services';
 import { testTenantCtx } from '@/server/testSupport/auditTestSupport';
 import {
@@ -402,7 +407,7 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
     ).rejects.toThrow();
   }, 30_000);
 
-  it('getHomeTasksBundle & getHomeEnquiriesBundle match individual methods, hydrate closed task-linked enquiries, and respect profile_json overrides & tenant isolation', async () => {
+  it('getHomeTasksBundle & getHomeEnquiriesBundle hydrate closed task-linked enquiries and respect profile_json overrides & tenant isolation', async () => {
     const ctxA = testTenantCtx('P-000001');
     const ctxB = makeTenantBCtx();
     const taskRepo = new TenantTaskWorkflowRepository();
@@ -527,5 +532,367 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
     });
     expect(enqB.metrics.totalCount).toBe(0);
     expect(enqB.taskLinkedItems).toEqual([]);
+  }, 30_000);
+
+  it('R1058: staff matters stay hidden from non-allow-listed viewers across all four Home queries and loadHomeBoundedBundle', async () => {
+    const ctx = testTenantCtx('P-000001');
+    const taskRepo = new TenantTaskWorkflowRepository();
+    const intakeRepo = new TenantIntakeQuoteRepository();
+    const regRepo = new TenantRegisterRepository();
+    const matterRepo = new TenantMatterRepository();
+    const hrRepo = new TenantHrAndRbacRepository();
+    const catRepo = new TenantCatalogueRepository();
+
+    const blockedViewerId = 'P-000002';
+    const allowedViewerId = 'P-000001';
+    const nowIso = '2026-12-31T12:00:00.000Z';
+    const todayIso = '2026-12-31';
+    const tomorrowIso = '2027-01-01';
+    const next7DaysIso = '2027-01-07';
+    const currentMonthKey = '2026-12';
+
+    const [teams, values, baseMatters] = await Promise.all([
+      hrRepo.listAllTeams<Team>(ctx),
+      catRepo.listAllChoiceValues<ChoiceValue>(ctx),
+      matterRepo.listVisibleMatters<Matter>(ctx, {
+        viewerId: allowedViewerId,
+        hasRestrictedMatterAccess: true,
+        limit: 1,
+      }),
+    ]);
+    const baseMatter = baseMatters[0]!;
+    const blockedTeamIds = teams
+      .filter(
+        (t) =>
+          t.active &&
+          (t.memberIds.includes(blockedViewerId) || t.leadIds.includes(blockedViewerId)),
+      )
+      .map((t) => t.id);
+    const teamId = blockedTeamIds[0] ?? teams[0]!.id;
+    const conflictTypeId =
+      values.find((v) => v.listKey === 'task_type' && v.meta?.systemKey === 'conflict_check')
+        ?.id ?? 'task_type.conflict_check';
+
+    const makeTaskOpts = (ownIds: string[], effectiveId: string) => ({
+      activeRoleKey: 'partner',
+      todayIso,
+      tomorrowIso,
+      next7DaysIso,
+      ownPersonIds: ownIds,
+      effectiveWorkPersonId: effectiveId,
+      supportedFeeEarnerIds: [],
+      myTeamIds: blockedTeamIds.length > 0 ? blockedTeamIds : [teamId],
+      hasRestrictedMatterAccess: false,
+      wantToDoList: true,
+      wantMyTasksToday: true,
+      wantLsQueue: true,
+      wantWaiting: true,
+      wantUnassignedTeam: true,
+      wantWorkload: true,
+      wantCompliance: true,
+      complianceTaskTypeIds: [conflictTypeId],
+    });
+    const makeEnqOpts = (ownIds: string[], relevantIds: string[], extraIds?: string[]) => ({
+      timeZone: 'Europe/London',
+      nowIso,
+      todayIso,
+      tomorrowIso,
+      currentMonthKey,
+      ownPersonIds: ownIds,
+      relevantPersonIds: relevantIds,
+      myTeamIds: [teamId],
+      myPracticeAreaIds: [baseMatter.practiceAreaId],
+      hasRestrictedMatterAccess: false,
+      includeDashboardMetrics: true,
+      includePersonalQueues: true,
+      includeSlaMetrics: true,
+      includePartnerMetrics: true,
+      includeToDoKeyDates: true,
+      wantReferralSources: true,
+      wantToDoList: true,
+      wantMyOpenList: true,
+      wantTeamUnassignedList: true,
+      wantCallbackSlaList: true,
+      wantUnassignedList: true,
+      wantAwaitingFeList: true,
+      extraTaskLinkedEnquiryIds: extraIds,
+    });
+
+    // Baseline for blocked viewer BEFORE adding staff matter & linked records
+    const [beforeTasks, beforeEnq, beforeSignOffs, beforeHro] = await Promise.all([
+      taskRepo.getHomeTasksBundle(
+        ctx,
+        blockedViewerId,
+        makeTaskOpts([blockedViewerId], blockedViewerId),
+      ),
+      intakeRepo.getHomeEnquiriesBundle(
+        ctx,
+        blockedViewerId,
+        makeEnqOpts([blockedViewerId], [blockedViewerId]),
+      ),
+      taskRepo.listHomePendingSignOffsWithCount(ctx, blockedViewerId, {
+        hasRestrictedMatterAccess: false,
+        limit: 50,
+      }),
+      regRepo.listVisiblePendingHroWithCount(ctx, blockedViewerId, {
+        statuses: ['pending_partner'],
+        hasRestrictedMatterAccess: false,
+        limit: 50,
+      }),
+    ]);
+
+    // Insert staff matter (NO information barrier) + linked enquiry, tasks, sign-off and HRO
+    await matterRepo.withTenantTransaction(ctx, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.matters (
+           tenant_id, id, row_version, matter_number, title, client_type, client_id,
+           practice_area_id, work_type_subcategory_id, status_id, current_stage_id,
+           responsible_partner_id, responsible_fee_earner_id, team_id,
+           risk_rating_id, conflict_check_status, is_staff_matter, has_ethical_wall,
+           engagement_letter_status, created_at, updated_at,
+           additional_client_ids_json, restricted_access_user_ids_json,
+           fields_json, custom_fields_json, opening_record_json, milestones_json
+         )
+         SELECT
+           tenant_id, 'MAT-R1058-STAFF', 1, 'STF-1058', 'Staff Restricted Matter', client_type, client_id,
+           practice_area_id, work_type_subcategory_id, status_id, current_stage_id,
+           'P-000001', 'P-000002', $3,
+           risk_rating_id, 'Cleared', TRUE, FALSE,
+           'Signed & returned', NOW(), NOW(),
+           '[]'::jsonb, '["P-000001"]'::jsonb,
+           '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb
+         FROM public.matters
+         WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, baseMatter.id, teamId],
+      );
+
+      await tx.query(
+        `INSERT INTO public.enquiries (
+           tenant_id, id, reference, status, first_name, last_name,
+           channel_id, practice_area_id, assigned_team_id, assigned_to_id,
+           created_by_id, taken_by_id, converted_matter_id,
+           received_at, first_contact_due_at, contact_log_json, profile_json
+         ) VALUES (
+           $1, 'E-R1058-STAFF', 'ENQ-1058', 'New', 'Staff', 'Enquiry',
+           'enquiry_channel.website', $2, $3, 'P-000002',
+           'P-000001', 'P-000001', 'MAT-R1058-STAFF',
+           '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z', '[]'::jsonb,
+           '{"keyDate":"2026-12-28","keyDateLabel":"Staff enquiry key date"}'::jsonb
+         )`,
+        [ctx.tenantId, baseMatter.practiceAreaId, teamId],
+      );
+
+      await tx.query(
+        `INSERT INTO public.tasks (
+           tenant_id, id, reference, title, description, status,
+           task_type_id, priority_id, due_at, assigned_team_id, assigned_person_id,
+           created_by_id, updated_by_id, created_at, updated_at,
+           assigned_person_ids_json, linked_records_json, comments_json, checklist_json, profile_json
+         ) VALUES
+         ($1, 'T-R1058-STAFF', 'T-1058', 'Staff Matter Overdue Task', 'Hidden staff task', 'To do', 'task_type.general', 'task_priority.urgent', '2026-12-20', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[{"recordType":"matter","recordId":"MAT-R1058-STAFF"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb),
+         ($1, 'T-R1058-ENQ-LINK', 'T-1058E', 'Task Linked To Staff Enquiry', 'Hidden enquiry-linked task', 'To do', 'task_type.general', 'task_priority.high', '2026-12-21', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[{"recordType":"enquiry","recordId":"E-R1058-STAFF"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb)`,
+        [ctx.tenantId, teamId],
+      );
+      await tx.query(
+        `INSERT INTO public.task_linked_records (tenant_id, task_id, record_type, record_id, sort_order)
+         VALUES
+         ($1, 'T-R1058-STAFF', 'matter', 'MAT-R1058-STAFF', 0),
+         ($1, 'T-R1058-ENQ-LINK', 'enquiry', 'E-R1058-STAFF', 0)`,
+        [ctx.tenantId],
+      );
+
+      await tx.query(
+        `INSERT INTO public.register_records (
+           tenant_id, id, register_type_key, reference, title, status,
+           matter_id, owner_id, row_version, created_by_id, created_at, updated_by_id, updated_at, field_values_json
+         ) VALUES
+         ($1, 'SO-R1058-STAFF', 'sign_off', 'SO-1058', 'Staff Matter Sign-Off', 'pending_approval', 'MAT-R1058-STAFF', 'P-000001', 1, 'P-000001', NOW() - interval '10 days', 'P-000001', NOW() - interval '10 days', '{}'::jsonb),
+         ($1, 'HRO-R1058-STAFF', 'high_risk_opening', 'HRO-1058', 'Staff Matter HRO', 'pending_partner', 'MAT-R1058-STAFF', 'P-000001', 1, 'P-000001', NOW() - interval '10 days', 'P-000001', NOW() - interval '10 days', '{}'::jsonb)`,
+        [ctx.tenantId],
+      );
+
+      // Confirm NO information barrier exists on MAT-R1058-STAFF (proves staff-matter rule itself)
+      const barrierCheck = await tx.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+           FROM public.information_barrier_targets
+          WHERE tenant_id = $1 AND target_type = 'matter' AND target_id = 'MAT-R1058-STAFF'`,
+        [ctx.tenantId],
+      );
+      expect(Number(barrierCheck.rows[0]?.cnt ?? 0)).toBe(0);
+    });
+
+    // Blocked viewer (P-000002, NOT on allow-list, hasRestrictedMatterAccess: false) on all 4 repo queries
+    const [afterTasks, afterEnq, afterSignOffs, afterHro] = await Promise.all([
+      taskRepo.getHomeTasksBundle(
+        ctx,
+        blockedViewerId,
+        makeTaskOpts([blockedViewerId], blockedViewerId),
+      ),
+      intakeRepo.getHomeEnquiriesBundle(
+        ctx,
+        blockedViewerId,
+        makeEnqOpts([blockedViewerId], [blockedViewerId], ['E-R1058-STAFF']),
+      ),
+      taskRepo.listHomePendingSignOffsWithCount(ctx, blockedViewerId, {
+        hasRestrictedMatterAccess: false,
+        limit: 50,
+      }),
+      regRepo.listVisiblePendingHroWithCount(ctx, blockedViewerId, {
+        statuses: ['pending_partner'],
+        hasRestrictedMatterAccess: false,
+        limit: 50,
+      }),
+    ]);
+
+    expect(afterTasks.summary).toEqual(beforeTasks.summary);
+    expect(afterTasks.workloadRows).toEqual(beforeTasks.workloadRows);
+    expect(afterTasks.complianceRows).toEqual(beforeTasks.complianceRows);
+    const allBlockedTaskIds = [
+      ...afterTasks.toDoItems,
+      ...afterTasks.myTasksTodayItems,
+      ...afterTasks.lsQueueItems,
+      ...afterTasks.waitingOnClientItems,
+      ...afterTasks.unassignedTeamItems,
+    ].map((t) => t.id);
+    expect(allBlockedTaskIds).not.toContain('T-R1058-STAFF');
+    expect(allBlockedTaskIds).not.toContain('T-R1058-ENQ-LINK');
+
+    expect(afterEnq.metrics).toEqual(beforeEnq.metrics);
+    const allBlockedEnqIds = [
+      ...afterEnq.toDoItems,
+      ...afterEnq.myOpenItems,
+      ...afterEnq.teamUnassignedItems,
+      ...afterEnq.callbackSlaItems,
+      ...afterEnq.unassignedItems,
+      ...afterEnq.awaitingFeItems,
+      ...afterEnq.taskLinkedItems,
+    ].map((e) => e.id);
+    expect(allBlockedEnqIds).not.toContain('E-R1058-STAFF');
+
+    expect(afterSignOffs.totalCount).toBe(beforeSignOffs.totalCount);
+    expect(afterSignOffs.items.map((s) => s.id)).not.toContain('SO-R1058-STAFF');
+
+    expect(afterHro.totalCount).toBe(beforeHro.totalCount);
+    expect(afterHro.items.map((r) => r.id)).not.toContain('HRO-R1058-STAFF');
+
+    // Blocked viewer via loadHomeBoundedBundle (partner role, hasRestrictedMatterAccess: false)
+    const partnerNeeds = resolveHomeRoleDataNeeds(
+      {
+        roles: createDefaultRoleConfigs(),
+        firmSettings: {
+          demoMode: false,
+          workingDayPaceHours: 7,
+          wipAgeThresholdDays: 90,
+          debtOverdueThresholdDays: 60,
+          callbackSlaOverdueMinutes: 120,
+        },
+        lastViewingRoleByUserId: {},
+        updatedAt: nowIso,
+        updatedById: allowedViewerId,
+      },
+      'partner',
+    );
+    const blockedHome = await loadHomeBoundedBundle({
+      ctx,
+      currentUserId: blockedViewerId,
+      currentUser: { id: blockedViewerId, supportsIds: [] },
+      effectiveWorkPerson: { id: blockedViewerId, supportsIds: [] },
+      currentUserRoles: ['partner'],
+      currentUserPermissions: ['register:view', 'register:approve'],
+      hasRestrictedMatterAccess: false,
+      canViewCdd: false,
+      activeStatusIds: [],
+      teams,
+      values,
+      registerTypes: [],
+      activeRoleKey: 'partner',
+      roleDataNeeds: partnerNeeds,
+      nowIso,
+    });
+
+    expect(blockedHome.tasks?.summary).toEqual(beforeTasks.summary);
+    expect(blockedHome.tasks?.toDoCounts).toEqual({
+      overdue: beforeTasks.summary.ownToDoOverdueCount,
+      today: beforeTasks.summary.ownToDoTodayCount,
+      tomorrow: beforeTasks.summary.ownToDoTomorrowCount,
+      total:
+        beforeTasks.summary.ownToDoOverdueCount +
+        beforeTasks.summary.ownToDoTodayCount +
+        beforeTasks.summary.ownToDoTomorrowCount,
+    });
+    expect(blockedHome.tasks?.toDoItems.map((t) => t.id)).not.toContain('T-R1058-STAFF');
+    expect(blockedHome.tasks?.toDoItems.map((t) => t.id)).not.toContain('T-R1058-ENQ-LINK');
+    expect(blockedHome.tasks?.myTasksToday.items.map((t) => t.id)).not.toContain('T-R1058-STAFF');
+    expect(blockedHome.tasks?.myTasksToday.items.map((t) => t.id)).not.toContain('T-R1058-ENQ-LINK');
+    expect(blockedHome.enquiries?.toDoItems.map((e) => e.id)).not.toContain('E-R1058-STAFF');
+    expect(blockedHome.enquiries?.myOpenEnquiries.items.map((e) => e.id)).not.toContain('E-R1058-STAFF');
+    expect(blockedHome.taskLinkedEnquiries.map((e) => e.id)).not.toContain('E-R1058-STAFF');
+    expect(blockedHome.signOffs?.totalCount).toBe(beforeSignOffs.totalCount);
+    expect(blockedHome.signOffs?.items.map((s) => s.id)).not.toContain('SO-R1058-STAFF');
+    expect(blockedHome.pendingHro?.totalCount).toBe(beforeHro.totalCount);
+    expect(blockedHome.pendingHro?.items.map((r) => r.id)).not.toContain('HRO-R1058-STAFF');
+    expect(blockedHome.pendingHro?.linkedMatters.map((m) => m.id)).not.toContain('MAT-R1058-STAFF');
+
+    // Positive control: allow-listed viewer (P-000001, hasRestrictedMatterAccess: false) DOES see all records
+    const [allowedTasks, allowedEnq, allowedSignOffs, allowedHro] = await Promise.all([
+      taskRepo.getHomeTasksBundle(
+        ctx,
+        allowedViewerId,
+        makeTaskOpts([allowedViewerId, blockedViewerId], blockedViewerId),
+      ),
+      intakeRepo.getHomeEnquiriesBundle(
+        ctx,
+        allowedViewerId,
+        makeEnqOpts(
+          [allowedViewerId, blockedViewerId],
+          [allowedViewerId, blockedViewerId],
+          ['E-R1058-STAFF'],
+        ),
+      ),
+      taskRepo.listHomePendingSignOffsWithCount(ctx, allowedViewerId, {
+        hasRestrictedMatterAccess: false,
+        limit: 50,
+      }),
+      regRepo.listVisiblePendingHroWithCount(ctx, allowedViewerId, {
+        statuses: ['pending_partner'],
+        hasRestrictedMatterAccess: false,
+        limit: 50,
+      }),
+    ]);
+
+    expect(allowedTasks.summary.ownOverdueCount).toBeGreaterThanOrEqual(2);
+    expect(allowedTasks.toDoItems.map((t) => t.id)).toContain('T-R1058-STAFF');
+    expect(allowedTasks.toDoItems.map((t) => t.id)).toContain('T-R1058-ENQ-LINK');
+    expect(allowedEnq.toDoItems.map((e) => e.id)).toContain('E-R1058-STAFF');
+    expect(allowedEnq.myOpenItems.map((e) => e.id)).toContain('E-R1058-STAFF');
+    expect(allowedEnq.taskLinkedItems.map((e) => e.id)).toContain('E-R1058-STAFF');
+    expect(allowedSignOffs.items.map((s) => s.id)).toContain('SO-R1058-STAFF');
+    expect(allowedHro.items.map((r) => r.id)).toContain('HRO-R1058-STAFF');
+
+    const allowedHome = await loadHomeBoundedBundle({
+      ctx,
+      currentUserId: allowedViewerId,
+      currentUser: { id: allowedViewerId, supportsIds: [] },
+      effectiveWorkPerson: { id: blockedViewerId, supportsIds: [] },
+      currentUserRoles: ['partner'],
+      currentUserPermissions: ['register:view', 'register:approve'],
+      hasRestrictedMatterAccess: false,
+      canViewCdd: false,
+      activeStatusIds: [],
+      teams,
+      values,
+      registerTypes: [],
+      activeRoleKey: 'partner',
+      roleDataNeeds: partnerNeeds,
+      nowIso,
+    });
+
+    expect(allowedHome.tasks?.toDoItems.map((t) => t.id)).toContain('T-R1058-STAFF');
+    expect(allowedHome.tasks?.toDoItems.map((t) => t.id)).toContain('T-R1058-ENQ-LINK');
+    expect(allowedHome.enquiries?.toDoItems.map((e) => e.id)).toContain('E-R1058-STAFF');
+    expect(allowedHome.enquiries?.myOpenEnquiries.items.map((e) => e.id)).toContain('E-R1058-STAFF');
+    expect(allowedHome.signOffs?.items.map((s) => s.id)).toContain('SO-R1058-STAFF');
+    expect(allowedHome.pendingHro?.items.map((r) => r.id)).toContain('HRO-R1058-STAFF');
+    expect(allowedHome.pendingHro?.linkedMatters.map((m) => m.id)).toContain('MAT-R1058-STAFF');
   }, 30_000);
 });
