@@ -58,43 +58,56 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
       );
     });
 
-    const summary = await taskRepo.getHomeTaskSummary(ctx, 'P-000002', {
+    const bundle = await taskRepo.getHomeTasksBundle(ctx, 'P-000002', {
+      activeRoleKey: 'fee_earner',
       todayIso: '2026-12-31',
       tomorrowIso: '2027-01-01',
+      next7DaysIso: '2027-01-07',
       ownPersonIds: ['P-000002'],
       effectiveWorkPersonId: 'P-000002',
       supportedFeeEarnerIds: [],
       myTeamIds: [teamId],
+      wantToDoList: true,
+      wantMyTasksToday: true,
+      wantWaiting: true,
+      wantWorkload: true,
+      toDoLimitPerBucket: 50,
     });
     // Blank '' < '2026-12-31' counts as overdue; 'not-a-date' > '2026-12-31' is NOT overdue
-    expect(summary.ownOpenCount).toBe(6);
-    expect(summary.ownOverdueCount).toBe(1);
-    expect(summary.ownDueTodayCount).toBe(1);
-    expect(summary.ownToDoTomorrowCount).toBe(1);
-    expect(summary.waitingOnClientCount).toBe(1);
+    expect(bundle.summary.ownOpenCount).toBe(6);
+    expect(bundle.summary.ownOverdueCount).toBe(1);
+    expect(bundle.summary.ownDueTodayCount).toBe(1);
+    expect(bundle.summary.ownToDoTomorrowCount).toBe(1);
+    expect(bundle.summary.waitingOnClientCount).toBe(1);
+    expect(bundle.waitingOnClientItems.map((t) => t.id)).toEqual(['T-WAITING']);
+    expect(bundle.myTasksTodayItems.length).toBe(6);
+    expect(bundle.workloadRows.find((r) => r.personId === 'P-000002')).toEqual({
+      personId: 'P-000002',
+      openCount: 6,
+      overdueCount: 1,
+    });
 
     // Compliance tasks: full-text comparison excludes '2027-01-07T09:00:00Z' from <= '2027-01-07'
-    const compliance = await taskRepo.listHomeComplianceTasksByTeam(ctx, 'P-000003', {
+    const compBundle = await taskRepo.getHomeTasksBundle(ctx, 'P-000003', {
       hasRestrictedMatterAccess: true,
+      activeRoleKey: 'risk_compliance',
       todayIso: '2026-12-31',
+      tomorrowIso: '2027-01-01',
       next7DaysIso: '2027-01-07',
+      ownPersonIds: ['P-000003'],
+      effectiveWorkPersonId: 'P-000003',
+      supportedFeeEarnerIds: [],
+      myTeamIds: [teamId],
+      wantCompliance: true,
       complianceTaskTypeIds: [conflictTypeId],
     });
-    const row = compliance.find((r) => r.teamId === teamId)!;
+    const row = compBundle.complianceRows.find((r) => r.teamId === teamId)!;
     expect(row.overdueCount).toBe(1); // T-BLANK only
     expect(row.dueThisWeekCount).toBe(2); // T-PROFILE-DUE ('2026-12-31') and T-DAY7-DATE ('2027-01-07'), NOT T-DAY7-TIME!
 
     // To Do buckets: T-BLANK in overdue, T-PROFILE-DUE in today, T-WAITING in tomorrow
-    const todo = await taskRepo.listHomeToDoTasksByBucket(ctx, 'P-000002', {
-      todayIso: '2026-12-31',
-      tomorrowIso: '2027-01-01',
-      scope: 'own',
-      ownPersonIds: ['P-000002'],
-      supportedFeeEarnerIds: [],
-      myTeamIds: [teamId],
-      limitPerBucket: 50,
-    });
-    expect(todo.map((t) => t.id).sort()).toEqual(['T-BLANK', 'T-PROFILE-DUE', 'T-WAITING']);
+    expect(bundle.toDoScope).toBe('own');
+    expect(bundle.toDoItems.map((t) => t.id).sort()).toEqual(['T-BLANK', 'T-PROFILE-DUE', 'T-WAITING']);
   }, 30_000);
 
   it('handles awkward enquiry data (profile_json-only fields, non-array contact_log_json, drafts, GMT/BST boundaries)', async () => {
@@ -130,7 +143,7 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
       );
     });
 
-    const decMetrics = await intakeRepo.getHomeEnquiryMetrics(ctx, 'P-000002', {
+    const decBundle = await intakeRepo.getHomeEnquiriesBundle(ctx, 'P-000002', {
       timeZone: 'Europe/London',
       nowIso: '2026-12-31T12:00:00.000Z',
       todayIso: '2026-12-31',
@@ -140,39 +153,56 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
       relevantPersonIds: ['P-000002'],
       myTeamIds: [teamId],
       myPracticeAreaIds: ['pa.1'],
-      includeGlobalMetrics: true,
+      includeDashboardMetrics: true,
+      includePersonalQueues: true,
       includeSlaMetrics: true,
       includePartnerMetrics: true,
       includeToDoKeyDates: true,
+      wantToDoList: true,
+      wantMyOpenList: true,
+      wantCallbackSlaList: true,
     });
-    expect(decMetrics.monthReceivedCount).toBe(4); // E-DRAFT, E-BADLOG, E-GMT-DEC, E-PROF
-    expect(decMetrics.openCount).toBe(6); // includes E-DRAFT, excludes E-BST-JUL
-    expect(decMetrics.callbacksDueTodayCount).toBe(1); // E-BADLOG
-    expect(decMetrics.overdueCallbacksCount).toBe(2); // E-BADLOG (firstContactDueAt < now) + E-PROF (nextActionDate < today even with contactLog!)
-    expect(decMetrics.personalKeyDateTodayCount).toBe(1); // E-PROF
+    expect(decBundle.metrics.monthReceivedCount).toBe(4); // E-DRAFT, E-BADLOG, E-GMT-DEC, E-PROF
+    expect(decBundle.metrics.openCount).toBe(6); // includes E-DRAFT, excludes E-BST-JUL
+    expect(decBundle.metrics.callbacksDueTodayCount).toBe(1); // E-BADLOG
+    expect(decBundle.metrics.overdueCallbacksCount).toBe(2); // E-BADLOG (firstContactDueAt < now) + E-PROF (nextActionDate < today even with contactLog!)
+    expect(decBundle.metrics.personalKeyDateTodayCount).toBe(1); // E-PROF
+    expect(decBundle.toDoScope).toBe('personal');
+    expect(decBundle.toDoItems.map((e) => e.id)).toEqual(['E-PROF']);
+    expect(decBundle.myOpenItems.map((e) => e.id).sort()).toEqual(['E-BADLOG', 'E-DRAFT', 'E-PROF']);
+    expect(decBundle.callbackSlaItems.length).toBe(6);
 
-    const julMetrics = await intakeRepo.getHomeEnquiryMetrics(ctx, 'P-000002', {
+    const julBundle = await intakeRepo.getHomeEnquiriesBundle(ctx, 'P-000002', {
       timeZone: 'Europe/London',
       nowIso: '2026-07-01T12:00:00.000Z',
       todayIso: '2026-07-01',
-      tomorrowIso: '2027-07-02',
+      tomorrowIso: '2026-07-02',
       currentMonthKey: '2026-07',
       ownPersonIds: ['P-000002'],
       relevantPersonIds: ['P-000002'],
       myTeamIds: [teamId],
       myPracticeAreaIds: ['pa.1'],
-      includeGlobalMetrics: true,
+      includeDashboardMetrics: true,
+      includePersonalQueues: true,
     });
-    expect(julMetrics.monthReceivedCount).toBe(1); // E-BST-JUL only (23:30 UTC on Jun 30 = 00:30 BST Jul 1!)
-    expect(julMetrics.monthConvertedCount).toBe(1);
+    expect(julBundle.metrics.monthReceivedCount).toBe(1); // E-BST-JUL only (23:30 UTC on Jun 30 = 00:30 BST Jul 1!)
+    expect(julBundle.metrics.monthConvertedCount).toBe(1);
 
-    const junSources = await intakeRepo.listHomeReferralSourcesForMonth(ctx, 'P-000002', {
+    const junBundle = await intakeRepo.getHomeEnquiriesBundle(ctx, 'P-000002', {
       timeZone: 'Europe/London',
+      nowIso: '2026-06-30T23:00:00.000Z',
+      todayIso: '2026-06-30',
+      tomorrowIso: '2026-07-01',
       currentMonthKey: '2026-06',
+      ownPersonIds: ['P-000002'],
+      relevantPersonIds: ['P-000002'],
+      myTeamIds: [teamId],
+      myPracticeAreaIds: ['pa.1'],
+      wantReferralSources: true,
     });
-    expect(junSources).toHaveLength(1);
-    expect(junSources[0]?.channelId).toBe('ch.ref');
-    expect(junSources[0]?.count).toBe(1); // E-BST-JUN only!
+    expect(junBundle.referralSources).toHaveLength(1);
+    expect(junBundle.referralSources[0]?.channelId).toBe('ch.ref');
+    expect(junBundle.referralSources[0]?.count).toBe(1); // E-BST-JUN only!
   }, 30_000);
 
   it('respects legacySignOffStatus precedence over register_records.status for sign-offs (Correction 7)', async () => {
@@ -269,54 +299,39 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
     });
     expect(foundB.items.some((r) => r.id === 'HRO-OLD-250')).toBe(false);
 
-    const tasksB = await taskRepo.getHomeTaskSummary(ctxB, 'P-000001', {
+    const tasksB = await taskRepo.getHomeTasksBundle(ctxB, 'P-000001', {
+      activeRoleKey: 'partner',
       todayIso: '2026-12-31',
       tomorrowIso: '2027-01-01',
-      ownPersonIds: ['P-000001'],
-      effectiveWorkPersonId: 'P-000001',
-      supportedFeeEarnerIds: [],
-      myTeamIds: [],
-    });
-    expect(tasksB.allOpenCount).toBe(0);
-
-    const todoTasksB = await taskRepo.listHomeToDoTasksByBucket(ctxB, 'P-000001', {
-      todayIso: '2026-12-31',
-      tomorrowIso: '2027-01-01',
-      scope: 'all',
-      ownPersonIds: ['P-000001'],
-      supportedFeeEarnerIds: [],
-      myTeamIds: [],
-    });
-    expect(todoTasksB).toEqual([]);
-
-    const scopedTasksB = await taskRepo.listHomeScopedTasks(ctxB, 'P-000001', {
-      mode: 'unassigned_team',
-      ownPersonIds: ['P-000001'],
-      effectiveWorkPersonId: 'P-000001',
-      supportedFeeEarnerIds: [],
-      myTeamIds: [],
-      limit: 25,
-    });
-    expect(scopedTasksB).toEqual([]);
-
-    const workloadB = await taskRepo.listHomeTaskWorkloadByPerson(ctxB, 'P-000001', {
-      todayIso: '2026-12-31',
-    });
-    expect(workloadB).toEqual([]);
-
-    const compB = await taskRepo.listHomeComplianceTasksByTeam(ctxB, 'P-000001', {
-      todayIso: '2026-12-31',
       next7DaysIso: '2027-01-07',
+      ownPersonIds: ['P-000001'],
+      effectiveWorkPersonId: 'P-000001',
+      supportedFeeEarnerIds: [],
+      myTeamIds: [],
+      wantToDoList: true,
+      wantMyTasksToday: true,
+      wantLsQueue: true,
+      wantWaiting: true,
+      wantUnassignedTeam: true,
+      wantWorkload: true,
+      wantCompliance: true,
       complianceTaskTypeIds: ['task_type.conflict_check'],
     });
-    expect(compB).toEqual([]);
+    expect(tasksB.summary.allOpenCount).toBe(0);
+    expect(tasksB.toDoItems).toEqual([]);
+    expect(tasksB.myTasksTodayItems).toEqual([]);
+    expect(tasksB.lsQueueItems).toEqual([]);
+    expect(tasksB.waitingOnClientItems).toEqual([]);
+    expect(tasksB.unassignedTeamItems).toEqual([]);
+    expect(tasksB.workloadRows).toEqual([]);
+    expect(tasksB.complianceRows).toEqual([]);
 
     const signOffsB = await taskRepo.listHomePendingSignOffsWithCount(ctxB, 'P-000001', {
       hasRestrictedMatterAccess: true,
     });
     expect(signOffsB.items).toEqual([]);
 
-    const enqMetricsB = await intakeRepo.getHomeEnquiryMetrics(ctxB, 'P-000001', {
+    const enqB = await intakeRepo.getHomeEnquiriesBundle(ctxB, 'P-000001', {
       timeZone: 'Europe/London',
       nowIso: '2026-12-31T12:00:00.000Z',
       todayIso: '2026-12-31',
@@ -326,35 +341,27 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
       relevantPersonIds: ['P-000001'],
       myTeamIds: [],
       myPracticeAreaIds: [],
-      includeGlobalMetrics: true,
+      includeDashboardMetrics: true,
+      includePersonalQueues: true,
       includeSlaMetrics: true,
       includePartnerMetrics: true,
       includeToDoKeyDates: true,
+      wantReferralSources: true,
+      wantToDoList: true,
+      wantMyOpenList: true,
+      wantTeamUnassignedList: true,
+      wantCallbackSlaList: true,
+      wantUnassignedList: true,
+      wantAwaitingFeList: true,
     });
-    expect(enqMetricsB.totalCount).toBe(0);
-
-    const refB = await intakeRepo.listHomeReferralSourcesForMonth(ctxB, 'P-000001', {
-      timeZone: 'Europe/London',
-      currentMonthKey: '2026-12',
-    });
-    expect(refB).toEqual([]);
-
-    const todoEnqB = await intakeRepo.listHomeToDoEnquiriesByBucket(ctxB, 'P-000001', {
-      todayIso: '2026-12-31',
-      tomorrowIso: '2027-01-01',
-      scope: 'all',
-      relevantPersonIds: ['P-000001'],
-      myTeamIds: [],
-    });
-    expect(todoEnqB).toEqual([]);
-
-    const scopedEnqB = await intakeRepo.listHomeScopedEnquiries(ctxB, 'P-000001', {
-      mode: 'callback_sla',
-      ownPersonIds: ['P-000001'],
-      myTeamIds: [],
-      limit: 6,
-    });
-    expect(scopedEnqB).toEqual([]);
+    expect(enqB.metrics.totalCount).toBe(0);
+    expect(enqB.referralSources).toEqual([]);
+    expect(enqB.toDoItems).toEqual([]);
+    expect(enqB.myOpenItems).toEqual([]);
+    expect(enqB.teamUnassignedItems).toEqual([]);
+    expect(enqB.callbackSlaItems).toEqual([]);
+    expect(enqB.unassignedItems).toEqual([]);
+    expect(enqB.awaitingFeItems).toEqual([]);
 
     // Forged tenant context rejected (unknown database / non-existent tenant)
     const forgedCtx = {
@@ -365,6 +372,31 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
     await expect(
       regRepo.listVisiblePendingHroWithCount(forgedCtx, 'P-000001', {
         statuses: ['pending_partner'],
+      }),
+    ).rejects.toThrow();
+    await expect(
+      taskRepo.getHomeTasksBundle(forgedCtx, 'P-000001', {
+        activeRoleKey: 'partner',
+        todayIso: '2026-12-31',
+        tomorrowIso: '2027-01-01',
+        next7DaysIso: '2027-01-07',
+        ownPersonIds: ['P-000001'],
+        effectiveWorkPersonId: 'P-000001',
+        supportedFeeEarnerIds: [],
+        myTeamIds: [],
+      }),
+    ).rejects.toThrow();
+    await expect(
+      intakeRepo.getHomeEnquiriesBundle(forgedCtx, 'P-000001', {
+        timeZone: 'Europe/London',
+        nowIso: '2026-12-31T12:00:00.000Z',
+        todayIso: '2026-12-31',
+        tomorrowIso: '2027-01-01',
+        currentMonthKey: '2026-12',
+        ownPersonIds: ['P-000001'],
+        relevantPersonIds: ['P-000001'],
+        myTeamIds: [],
+        myPracticeAreaIds: [],
       }),
     ).rejects.toThrow();
   }, 30_000);
