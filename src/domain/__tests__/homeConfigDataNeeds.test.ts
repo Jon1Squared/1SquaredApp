@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  HOME_LS_QUEUE_VIEW_ALL_HREF,
   createDefaultRoleConfigs,
   resolveHomeRoleDataNeeds,
+  resolveHomeToDoEnquiriesViewAllHref,
+  resolveHomeToDoTasksViewAllHref,
 } from '@/domain/homeConfig';
 import type { HomePagesConfig } from '@/domain/types';
 
@@ -116,5 +119,15 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     expect(needs.needsHighRiskOpenings).toBe(false);
     expect(needs.needsRegisters).toBe(false);
     expect(needs.needsFinanceClientLinks).toBe(false);
+  });
+
+  it('R1057: resolves To Do and support-staff View all links so no matching items are left out', () => {
+    expect(HOME_LS_QUEUE_VIEW_ALL_HREF).toBe('/tasks?tab=all');
+    expect(resolveHomeToDoTasksViewAllHref('legal_secretary')).toBe('/tasks?tab=all');
+    expect(resolveHomeToDoTasksViewAllHref('all')).toBe('/tasks?tab=all');
+    expect(resolveHomeToDoTasksViewAllHref('team')).toBe('/tasks?tab=team');
+    expect(resolveHomeToDoTasksViewAllHref('own')).toBe('/tasks');
+    expect(resolveHomeToDoTasksViewAllHref(undefined)).toBe('/tasks');
+    expect(resolveHomeToDoEnquiriesViewAllHref()).toBe('/enquiries?tab=open');
   });
 });

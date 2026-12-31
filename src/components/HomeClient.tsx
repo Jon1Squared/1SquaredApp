@@ -35,6 +35,11 @@ import {
   isDueTimestampOverdue,
   isEnquiryOpen,
 } from '@/domain/enquiries';
+import {
+  HOME_LS_QUEUE_VIEW_ALL_HREF,
+  resolveHomeToDoEnquiriesViewAllHref,
+  resolveHomeToDoTasksViewAllHref,
+} from '@/domain/homeConfig';
 import { selectHomeCandidateTasks } from '@/domain/homeTasks';
 import { resolveLabel } from '@/domain/lists';
 import { formatConversionConflictWarningsNotice } from '@/domain/matterConflicts';
@@ -1852,14 +1857,8 @@ export function HomeClient({
       (bTasks ? bTasks.toDoCounts.overdue : overdueItems.filter((i) => i.kind === 'task').length) +
       (bEnqs ? bEnqs.toDoCounts.overdue : overdueItems.filter((i) => i.id.startsWith('kd-enq-')).length) +
       matterKeyDateOverdue;
-    const toDoTasksViewAllHref =
-      bTasks && (bTasks.toDoScope === 'team' || bTasks.toDoScope === 'legal_secretary')
-        ? '/tasks?tab=team'
-        : bTasks && bTasks.toDoScope === 'all'
-          ? '/tasks?tab=all'
-          : '/tasks';
-    const toDoEnqsViewAllHref =
-      bEnqs && bEnqs.toDoScope === 'all' ? '/enquiries?tab=open' : '/enquiries?tab=mine';
+    const toDoTasksViewAllHref = resolveHomeToDoTasksViewAllHref(bTasks?.toDoScope);
+    const toDoEnqsViewAllHref = resolveHomeToDoEnquiriesViewAllHref();
     const isToDoTruncated = unifiedItems.length < exactToDoTotal;
     const toDoEnqsTruncated = Boolean(
       bEnqs &&
@@ -2812,7 +2811,7 @@ export function HomeClient({
             ? {
                 totalCount: bTasks.lsQueueTasks.totalCount,
                 overdueCount: bTasks.lsQueueTasks.overdueCount,
-                viewAllHref: taskViewAllHref,
+                viewAllHref: HOME_LS_QUEUE_VIEW_ALL_HREF,
               }
             : undefined,
         );

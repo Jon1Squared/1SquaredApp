@@ -40,7 +40,11 @@ import type {
   Task,
   Team,
 } from '@/domain/types';
-import { loadHomePageData } from '@/server/pageLoaders';
+import {
+  loadEnquiriesListPageData,
+  loadHomePageData,
+  loadTasksListPageData,
+} from '@/server/pageLoaders';
 import {
   resetAllDemoData,
   saveHomePagesConfig,
@@ -1355,5 +1359,67 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
     } finally {
       origProto.withTenantReadTransaction = origReadTx as (...a: unknown[]) => Promise<unknown>;
     }
+  }, 60_000);
+
+  it('R1057: linked pages include team-less supported-FE tasks and team-assigned key-date enquiries', async () => {
+    const adminCtx = testTenantCtx('P-000004');
+    const taskRepo = new TenantTaskWorkflowRepository();
+    const intakeRepo = new TenantIntakeQuoteRepository();
+    const hrRepo = new TenantHrAndRbacRepository();
+    const teams = await hrRepo.listAllTeams<Team>(adminCtx);
+    const feTeam = teams.find((t) => t.active && t.memberIds.includes('P-000002')) ?? teams[0]!;
+
+    // Team-less task assigned to supported fee earner P-000002 (supported by P-000010)
+    await taskRepo.withTenantTransaction(adminCtx, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.tasks (
+           tenant_id, id, reference, title, description, status,
+           task_type_id, priority_id, due_at, assigned_team_id, assigned_person_id,
+           created_by_id, updated_by_id, created_at, updated_at,
+           assigned_person_ids_json, linked_records_json, comments_json, checklist_json, profile_json
+         ) VALUES (
+           $1, 'T-R1057-NOTEAM', 'T-R1057', 'Supported FE no-team task', 'Check', 'To do',
+           'task_type.general', 'task_priority.normal', '2026-12-31', NULL, 'P-000002',
+           'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb
+         )`,
+        [adminCtx.tenantId],
+      );
+    });
+
+    const lsAllPage = await runAs('P-000010', ['legal_secretary'], false, () =>
+      loadTasksListPageData('P-000010', { tab: 'all', pageSize: 200 }),
+    );
+    const lsTeamPage = await runAs('P-000010', ['legal_secretary'], false, () =>
+      loadTasksListPageData('P-000010', { tab: 'team', pageSize: 200 }),
+    );
+    expect(lsAllPage.tasks.some((t) => t.id === 'T-R1057-NOTEAM')).toBe(true);
+    expect(lsTeamPage.tasks.some((t) => t.id === 'T-R1057-NOTEAM')).toBe(false);
+
+    // Team-assigned open enquiry with keyDate (assigned_to_id = NULL)
+    await intakeRepo.withTenantTransaction(adminCtx, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.enquiries (
+           tenant_id, id, reference, status, first_name, last_name,
+           channel_id, practice_area_id, assigned_team_id, assigned_to_id,
+           created_by_id, taken_by_id, received_at, first_contact_due_at,
+           contact_log_json, profile_json
+         ) VALUES (
+           $1, 'E-R1057-TEAMKD', 'ENQ-R1057', 'New', 'Team', 'KeyDate',
+           'enquiry_channel.website', $3, $2, NULL,
+           'P-000001', 'P-000001', '2026-12-20T10:00:00Z', '2026-12-31T10:00:00Z',
+           '[]'::jsonb, '{"keyDate":"2026-12-31","keyDateLabel":"Team deadline"}'::jsonb
+         )`,
+        [adminCtx.tenantId, feTeam.id, feTeam.practiceAreaIds[0] ?? 'work_type.employment_and_hr'],
+      );
+    });
+
+    const feOpenEnqs = await runAs('P-000002', ['fee_earner'], false, () =>
+      loadEnquiriesListPageData('P-000002', { tab: 'open', pageSize: 200 }),
+    );
+    const feMineEnqs = await runAs('P-000002', ['fee_earner'], false, () =>
+      loadEnquiriesListPageData('P-000002', { tab: 'mine', pageSize: 200 }),
+    );
+    expect(feOpenEnqs.enquiries.some((e) => e.id === 'E-R1057-TEAMKD')).toBe(true);
+    expect(feMineEnqs.enquiries.some((e) => e.id === 'E-R1057-TEAMKD')).toBe(false);
   }, 60_000);
 });

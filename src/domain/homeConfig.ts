@@ -1138,3 +1138,25 @@ export function resolveHomeRoleDataNeeds(
     activePanelIds,
   };
 }
+
+/**
+ * Support staff (`legal_secretary`) task lists include tasks assigned to the user and
+ * to supported fee earners, which may have no team (`R1057`). `/tasks?tab=team` omits those.
+ */
+export const HOME_LS_QUEUE_VIEW_ALL_HREF = '/tasks?tab=all';
+
+export function resolveHomeToDoTasksViewAllHref(
+  toDoScope: 'own' | 'team' | 'all' | 'legal_secretary' | undefined,
+): string {
+  if (toDoScope === 'team') return '/tasks?tab=team';
+  if (toDoScope === 'all' || toDoScope === 'legal_secretary') return '/tasks?tab=all';
+  return '/tasks';
+}
+
+/**
+ * Personal To Do enquiries include enquiries assigned to the user's teams, which
+ * `/enquiries?tab=mine` omits (`R1057`). Always link to `/enquiries?tab=open`.
+ */
+export function resolveHomeToDoEnquiriesViewAllHref(): string {
+  return '/enquiries?tab=open';
+}
