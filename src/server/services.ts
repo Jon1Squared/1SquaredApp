@@ -78,8 +78,11 @@ import {
   verifyUndertakingDischargeEvidenceInTx,
 } from './undertakingServices';
 import {
+  MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+  MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
   lockMatterAndAssertNotClosedInTx,
   lockMatterAndAssertNotClosedUsingTx,
+  lockMatterAndReadClosedStatusUsingTx,
   validateMatterClosurePreconditionsInTx,
 } from './matterClosureServices';
 import {
@@ -25289,7 +25292,7 @@ export async function createOrProposeKeyDateRecord(
   calendarSyncWarning?: string;
   error?: string;
   denied?: true;
-  code?: ActionDenied['code'];
+  code?: ActionDenied['code'] | typeof MATTER_CLOSED_MUTATION_FORBIDDEN_CODE;
   message?: string;
 }> {
   try {
@@ -25303,9 +25306,9 @@ export async function createOrProposeKeyDateRecord(
     const txResult = await keyDateRepo.withTenantTransaction(
       prelimCtx,
       async (tx) => {
-        if (input.matterId?.trim()) {
-          await lockMatterAndAssertNotClosedUsingTx(tx, prelimCtx, input.matterId);
-        }
+        const matterLock = input.matterId?.trim()
+          ? await lockMatterAndReadClosedStatusUsingTx(tx, prelimCtx, input.matterId)
+          : null;
         const resolved = await resolveKeyDatesActorAndData(null, byId, {
           matterId: input.matterId,
         });
@@ -25357,6 +25360,13 @@ export async function createOrProposeKeyDateRecord(
             ))
         ) {
           return { ok: false as const, error: 'Matter not found or restricted.' };
+        }
+        if (matterLock?.isClosed) {
+          return {
+            ok: false as const,
+            code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+            error: MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+          };
         }
 
         const resolvedSource = resolveKeyDateSource({
@@ -25502,6 +25512,13 @@ export async function createOrProposeKeyDateRecord(
         : {}),
     };
   } catch (err) {
+    if ((err as { code?: string })?.code === MATTER_CLOSED_MUTATION_FORBIDDEN_CODE) {
+      return {
+        ok: false,
+        code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+        error: err instanceof Error ? err.message : MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+      };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to create key date.',
@@ -25517,6 +25534,7 @@ export async function proposeProvisionalKeyDateRecord(
   ok: boolean;
   keyDate?: KeyDate;
   calendarSyncWarning?: string;
+  code?: typeof MATTER_CLOSED_MUTATION_FORBIDDEN_CODE;
   error?: string;
 }> {
   try {
@@ -25542,11 +25560,12 @@ export async function proposeProvisionalKeyDateRecord(
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
 
-        // R608: Lock matter (if not closed) and acquire advisory scope lock BEFORE row-locking key_dates
+        // R608 & R1098: Lock matter (reading closed status without throwing) and acquire advisory
+        // scope lock BEFORE row-locking key_dates, then refuse closed matters only after access checks.
         const preScope = await keyDateRepo.getKeyDateScopeSummary(ctx, keyDateId);
-        if (preScope?.matterId) {
-          await lockMatterAndAssertNotClosedUsingTx(tx, ctx, preScope.matterId);
-        }
+        const matterLock = preScope?.matterId
+          ? await lockMatterAndReadClosedStatusUsingTx(tx, ctx, preScope.matterId)
+          : null;
         if (preScope) {
           await acquireKeyDateScopeAdvisoryLock(ctx, preScope);
         }
@@ -25567,6 +25586,13 @@ export async function proposeProvisionalKeyDateRecord(
         );
         if (!loaded.kd) {
           return { ok: false as const, error: loaded.error ?? 'Key date not found.' };
+        }
+        if (matterLock?.isClosed) {
+          return {
+            ok: false as const,
+            code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+            error: MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+          };
         }
         const { kd, matter, enquiry } = loaded;
         const expectedVersion = kd.version;
@@ -25680,6 +25706,13 @@ export async function proposeProvisionalKeyDateRecord(
         : {}),
     };
   } catch (err) {
+    if ((err as { code?: string })?.code === MATTER_CLOSED_MUTATION_FORBIDDEN_CODE) {
+      return {
+        ok: false,
+        code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+        error: err instanceof Error ? err.message : MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+      };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to propose key date.',
@@ -25762,6 +25795,7 @@ export async function verifyProposedKeyDateRecord(
   ok: boolean;
   keyDate?: KeyDate;
   calendarSyncWarning?: string;
+  code?: typeof MATTER_CLOSED_MUTATION_FORBIDDEN_CODE;
   error?: string;
 }> {
   try {
@@ -25787,11 +25821,12 @@ export async function verifyProposedKeyDateRecord(
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
 
-        // R608: Lock matter (if not closed) and acquire advisory scope lock BEFORE row-locking key_dates
+        // R608 & R1098: Lock matter (reading closed status without throwing) and acquire advisory
+        // scope lock BEFORE row-locking key_dates, then refuse closed matters only after access checks.
         const preScope = await keyDateRepo.getKeyDateScopeSummary(ctx, keyDateId);
-        if (preScope?.matterId) {
-          await lockMatterAndAssertNotClosedUsingTx(tx, ctx, preScope.matterId);
-        }
+        const matterLock = preScope?.matterId
+          ? await lockMatterAndReadClosedStatusUsingTx(tx, ctx, preScope.matterId)
+          : null;
         if (preScope) {
           await acquireKeyDateScopeAdvisoryLock(ctx, preScope);
         }
@@ -25809,6 +25844,13 @@ export async function verifyProposedKeyDateRecord(
         );
         if (!loaded.kd) {
           return { ok: false as const, error: loaded.error ?? 'Key date not found.' };
+        }
+        if (matterLock?.isClosed) {
+          return {
+            ok: false as const,
+            code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+            error: MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+          };
         }
         const { kd, matter, enquiry } = loaded;
         const expectedVersion = kd.version;
@@ -25932,6 +25974,13 @@ export async function verifyProposedKeyDateRecord(
         : {}),
     };
   } catch (err) {
+    if ((err as { code?: string })?.code === MATTER_CLOSED_MUTATION_FORBIDDEN_CODE) {
+      return {
+        ok: false,
+        code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+        error: err instanceof Error ? err.message : MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+      };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to verify key date.',
@@ -25951,11 +26000,8 @@ export async function rejectProposedKeyDateRecord(
     }
     const keyDateRepo = getKeyDateRepository();
 
-    return await keyDateRepo.withTenantTransaction(prelimCtx, async (tx) => {
-      const preScope = await keyDateRepo.getKeyDateScopeSummary(prelimCtx, keyDateId);
-      if (preScope?.matterId) {
-        await lockMatterAndAssertNotClosedUsingTx(tx, prelimCtx, preScope.matterId);
-      }
+    return await keyDateRepo.withTenantTransaction(prelimCtx, async () => {
+      // R1102: Rejecting a proposed key date remains allowed on closed, archived, or aborted matters.
       const resolved = await resolveKeyDatesActorAndData(null, byId);
       if (!resolved || !resolved.actor) {
         return { ok: false, error: `Unknown or unauthenticated user "${byId}".` };
@@ -26039,7 +26085,7 @@ export async function supersedeConfirmedKeyDateRecord(
   calendarSyncWarning?: string;
   error?: string;
   denied?: true;
-  code?: ActionDenied['code'];
+  code?: ActionDenied['code'] | typeof MATTER_CLOSED_MUTATION_FORBIDDEN_CODE;
   message?: string;
 }> {
   try {
@@ -26065,11 +26111,12 @@ export async function supersedeConfirmedKeyDateRecord(
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
 
-        // R608: Lock matter (if not closed) and acquire advisory scope lock BEFORE row-locking key_dates
+        // R608 & R1098: Lock matter (reading closed status without throwing) and acquire advisory
+        // scope lock BEFORE row-locking key_dates, then refuse closed matters only after access checks.
         const preScope = await keyDateRepo.getKeyDateScopeSummary(ctx, keyDateId);
-        if (preScope?.matterId) {
-          await lockMatterAndAssertNotClosedUsingTx(tx, ctx, preScope.matterId);
-        }
+        const matterLock = preScope?.matterId
+          ? await lockMatterAndReadClosedStatusUsingTx(tx, ctx, preScope.matterId)
+          : null;
         if (preScope) {
           await acquireKeyDateScopeAdvisoryLock(ctx, preScope);
         }
@@ -26087,6 +26134,13 @@ export async function supersedeConfirmedKeyDateRecord(
         );
         if (!loaded.kd) {
           return { ok: false as const, error: loaded.error ?? 'Key date not found.' };
+        }
+        if (matterLock?.isClosed) {
+          return {
+            ok: false as const,
+            code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+            error: MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+          };
         }
         const { kd: existing, matter, enquiry } = loaded;
         const expectedSupersededVersion = existing.version;
@@ -26303,6 +26357,13 @@ export async function supersedeConfirmedKeyDateRecord(
         : {}),
     };
   } catch (err) {
+    if ((err as { code?: string })?.code === MATTER_CLOSED_MUTATION_FORBIDDEN_CODE) {
+      return {
+        ok: false,
+        code: MATTER_CLOSED_MUTATION_FORBIDDEN_CODE,
+        error: err instanceof Error ? err.message : MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
+      };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to supersede key date.',

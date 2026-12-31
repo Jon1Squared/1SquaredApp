@@ -3,6 +3,7 @@ import {
   CORE_TENANT_MIGRATIONS,
   REGISTER_DOMAIN_ERROR_CODES,
   SharePointDocumentStoreProvider,
+  TenantInformationBarrierRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
   TenantMigrationRunner,
@@ -14,6 +15,8 @@ import {
   type TenantContext,
   type TenantRegistry,
 } from '../src/index';
+import { getKeyDatesConfig } from '@/server/keyDateCalendarSyncService';
+import { MATTER_CLOSED_MUTATION_FORBIDDEN_CODE } from '@/server/matterClosureServices';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import {
   getActiveTenantRawBaseConfig,
@@ -31,15 +34,20 @@ import {
   getRepositorySingleton,
 } from '@/server/documentStoreServices';
 import {
+  createOrProposeKeyDateRecord,
   createRegisterRecordService,
   executeRegisterRemindersForTenant,
+  proposeProvisionalKeyDateRecord,
+  rejectProposedKeyDateRecord,
   resetAllDemoData,
   runScheduledRegisterRemindersJobSweep,
   saveMatterRecord,
+  supersedeConfirmedKeyDateRecord,
   transitionRegisterRecordService,
   updateMatterLifecycleStatusRecord,
   updateRegisterRecordDetailsService,
   uploadEvidenceArtifactRecord,
+  verifyProposedKeyDateRecord,
 } from '@/server/services';
 import { runAsTestActor, setTestActorSession } from '@/server/testSupport/auditTestSupport';
 import { testDataResetContext } from '@/test/testTenantContexts';
@@ -862,6 +870,273 @@ describe('S2-05 fixes (R1094-R1100)', () => {
       releaseProvider();
       await flushDocumentLifecycleSyncForTesting();
       slowSpy.mockRestore();
+    }
+  });
+
+  it('R1098: key date routes return identical replies for hidden open vs closed matters across staff matters and information barriers', async () => {
+    const matterRepo = new TenantMatterRepository();
+    const kdRepo = new TenantKeyDateRepository();
+    const barrierRepo = new TenantInformationBarrierRepository();
+    const ctxAAdmin = makeCtx(tenantA, 'P-000001', ['admin']);
+    const kdCfg = await getKeyDatesConfig({ ctx: ctxAAdmin });
+    const firstKdTypeId = kdCfg.keyDateTypes?.[0]?.id;
+    if (!firstKdTypeId) throw new Error('Expected at least one keyDateType');
+
+    const matters = await matterRepo.listAllMattersUnfiltered<import('@/domain/types').Matter>(ctxAPartner);
+    const activeMatters = matters.filter(
+      (m) =>
+        m.matterStatusId === 'matter_status.active' &&
+        Boolean(m.openedAt?.trim()) &&
+        !m.matterNumber.startsWith('DRAFT') &&
+        !m.isStaffMatter &&
+        !m.hasEthicalWall,
+    );
+    const staffMatter = activeMatters[0]!;
+    const barrierMatter = activeMatters[1]!;
+
+    // Restrict staffMatter to partnerId only
+    await matterRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+      await tx.query(
+        `UPDATE public.matters
+            SET is_staff_matter = true,
+                restricted_access_user_ids_json = $3::jsonb
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, staffMatter.id, JSON.stringify([partnerId])],
+      );
+    });
+
+    // Place an active information barrier on barrierMatter denying P-000005 (non-restricted fee earner)
+    const probeActorId = 'P-000005';
+    await barrierRepo.withTenantTransaction(ctxAAdmin, async (tx) => {
+      await barrierRepo.createBarrierInTx(tx, ctxAAdmin, {
+        name: 'R1098 Test Wall',
+        reason: 'Opacity check on closed matter',
+        sourceKind: 'manual',
+        approvedByPersonId: 'P-000001',
+        approvedAtIso: '2026-12-01T10:00:00.000Z',
+        createdByPersonId: 'P-000001',
+        targets: [{ targetType: 'matter', targetId: barrierMatter.id }],
+        principals: [{ personId: probeActorId, effect: 'deny' }],
+      });
+    });
+
+    // Seed one provisional, one awaiting_verification, and one confirmed key date on each matter
+    const seedKds = async (matterId: string, prefix: string) => {
+      await kdRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+        for (const [suffix, status] of [
+          ['prov', 'provisional'],
+          ['prop', 'awaiting_verification'],
+          ['conf', 'confirmed'],
+        ] as const) {
+          await tx.query(
+            `INSERT INTO public.key_dates (
+               id, tenant_id, matter_id, key_date_type_id, category, title, due_date,
+               status, source, team_id, verification_json, created_by_id, created_at,
+               updated_by_id, updated_at, version
+             ) VALUES (
+               $1, $2, $3, $4, 'custom', $5, '2027-06-01',
+               $6, 'manual', 'T-000001', '{}'::jsonb, $7, NOW(), $7, NOW(), 1
+             )`,
+            [`KD-R1098-${prefix}-${suffix}`, tenantA, matterId, firstKdTypeId, `R1098 ${prefix} ${suffix}`, status, partnerId],
+          );
+        }
+      });
+      return {
+        provId: `KD-R1098-${prefix}-prov`,
+        propId: `KD-R1098-${prefix}-prop`,
+        confId: `KD-R1098-${prefix}-conf`,
+      };
+    };
+
+    const callAllRoutes = async (matterId: string, ids: { provId: string; propId: string; confId: string }) => {
+      const opts = { tenantId: tenantA, roles: ['fee_earner'] };
+      const createRes = await asActor(
+        probeActorId,
+        () =>
+          createOrProposeKeyDateRecord(
+            { matterId, keyDateTypeId: firstKdTypeId, title: 'Probe', dueDate: '2027-07-01', intent: 'provisional' },
+            probeActorId,
+          ),
+        opts,
+      );
+      const proposeRes = await asActor(probeActorId, () => proposeProvisionalKeyDateRecord(ids.provId, probeActorId), opts);
+      const verifyRes = await asActor(probeActorId, () => verifyProposedKeyDateRecord(ids.propId, probeActorId), opts);
+      const rejectRes = await asActor(probeActorId, () => rejectProposedKeyDateRecord(ids.propId, 'probe', probeActorId), opts);
+      const supersedeRes = await asActor(
+        probeActorId,
+        () => supersedeConfirmedKeyDateRecord(ids.confId, { dueDate: '2027-08-01', intent: 'provisional' }, 'probe', probeActorId),
+        opts,
+      );
+      const norm = (r: Record<string, unknown>) => ({ ok: r.ok, error: r.error, code: r.code });
+      return {
+        create: norm(createRes),
+        propose: norm(proposeRes),
+        verify: norm(verifyRes),
+        reject: norm(rejectRes),
+        supersede: norm(supersedeRes),
+      };
+    };
+
+    const closeMatter = async (matterId: string) => {
+      await matterRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+        await tx.query(
+          `UPDATE public.matters SET status_id = 'matter_status.closed', closed_on = '2026-12-01' WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, matterId],
+        );
+      });
+    };
+
+    for (const [label, matterId] of [
+      ['staff', staffMatter.id],
+      ['barrier', barrierMatter.id],
+    ] as const) {
+      const ids = await seedKds(matterId, label);
+      const openReplies = await callAllRoutes(matterId, ids);
+      await closeMatter(matterId);
+      const closedReplies = await callAllRoutes(matterId, ids);
+      expect(closedReplies, `${label} matter open vs closed parity`).toEqual(openReplies);
+      for (const reply of Object.values(closedReplies)) {
+        expect(reply.ok).toBe(false);
+        expect(reply.code).not.toBe(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+        expect(String(reply.error ?? '')).not.toContain(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+      }
+    }
+  });
+
+  it('R1102: allows rejecting proposed key date on closed matter and returns plain sentences without code prefixes', async () => {
+    const matterRepo = new TenantMatterRepository();
+    const kdRepo = new TenantKeyDateRepository();
+    const ctxAAdmin = makeCtx(tenantA, 'P-000001', ['admin']);
+    const kdCfg = await getKeyDatesConfig({ ctx: ctxAAdmin });
+    const firstKdTypeId = kdCfg.keyDateTypes?.[0]?.id;
+    if (!firstKdTypeId) throw new Error('Expected at least one keyDateType');
+
+    const matters = await matterRepo.listAllMattersUnfiltered<import('@/domain/types').Matter>(ctxAPartner);
+    const matter = matters.find(
+      (m) =>
+        m.matterStatusId === 'matter_status.active' &&
+        Boolean(m.openedAt?.trim()) &&
+        !m.matterNumber.startsWith('DRAFT') &&
+        !m.isStaffMatter &&
+        !m.hasEthicalWall,
+    )!;
+
+    // Create proposed key date while matter is open (isCritical forces awaiting_verification), then close the matter
+    const propCreated = await asActor(
+      'P-000005',
+      () =>
+        createOrProposeKeyDateRecord(
+          {
+            matterId: matter.id,
+            keyDateTypeId: firstKdTypeId,
+            title: 'R1102 Proposed',
+            dueDate: '2027-06-01',
+            isCritical: true,
+            intent: 'propose',
+            responsiblePersonIds: ['P-000005'],
+          },
+          'P-000005',
+        ),
+      { tenantId: tenantA, roles: ['fee_earner'] },
+    );
+    if (!propCreated.ok || !propCreated.keyDate) {
+      throw new Error(`Expected proposed KD created: ${propCreated.error}`);
+    }
+    const propKdId = propCreated.keyDate.id;
+    await kdRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+      await tx.query(
+        `UPDATE public.key_dates SET status = 'awaiting_verification' WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, propKdId],
+      );
+      await tx.query(
+        `UPDATE public.matters SET status_id = 'matter_status.closed', closed_on = '2026-12-01' WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, matter.id],
+      );
+    });
+
+    // 1. Rejecting a proposed key date on a closed matter MUST succeed
+    const rejRes = await asActor(
+      partnerId,
+      () => rejectProposedKeyDateRecord(propKdId, 'No longer required', partnerId),
+      { tenantId: tenantA, roles: ['partner', 'risk_compliance'] },
+    );
+    expect(rejRes.ok, rejRes.ok ? '' : rejRes.error).toBe(true);
+    expect(rejRes.keyDate?.status).toBe('provisional');
+
+    // 2. Closed-matter key date create returns plain sentence with code separate
+    const kdBlocked = await asActor(
+      partnerId,
+      () =>
+        createOrProposeKeyDateRecord(
+          { matterId: matter.id, keyDateTypeId: firstKdTypeId, title: 'Blocked', dueDate: '2027-06-01', intent: 'provisional' },
+          partnerId,
+        ),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(kdBlocked.ok).toBe(false);
+    expect(kdBlocked.code).toBe(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+    expect(kdBlocked.error).not.toContain(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+
+    // 3. Closed-matter undertaking create returns plain sentence with code separate
+    const undBlocked = await asActor(
+      partnerId,
+      () =>
+        createRegisterRecordService({
+          registerTypeKey: 'undertaking',
+          title: 'Blocked undertaking',
+          matterId: matter.id,
+          fieldValues: { recipientName: 'R1102 Bank', undertakingTerms: 'Hold.', givenByPersonId: partnerId },
+        }),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(undBlocked.ok).toBe(false);
+    if (!undBlocked.ok) {
+      expect(undBlocked.code).toBe(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+      expect(undBlocked.message).not.toContain(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+    }
+
+    // 4. REGISTER_IMMUTABLE_FIELD and UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED return plain sentences
+    const createdOpen = await asActor(
+      partnerId,
+      () =>
+        createRegisterRecordService({
+          registerTypeKey: 'undertaking',
+          title: 'R1102 Open Undertaking',
+          fieldValues: { recipientName: 'R1102 Bank', undertakingTerms: 'Hold.', givenByPersonId: partnerId },
+        }),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    if (!createdOpen.ok) throw new Error(createdOpen.message);
+
+    const immutRes = await asActor(
+      partnerId,
+      () =>
+        updateRegisterRecordDetailsService(
+          { recordId: createdOpen.record.id, fieldValues: { givenByPersonId: feeEarnerId } },
+          partnerId,
+        ),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(immutRes.ok).toBe(false);
+    if (!immutRes.ok) {
+      expect(immutRes.code).toBe(REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD);
+      expect(immutRes.message).not.toContain(REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD);
+    }
+
+    const noEvidRes = await asActor(
+      partnerId,
+      () =>
+        transitionRegisterRecordService({
+          recordId: createdOpen.record.id,
+          transitionKey: 'discharge',
+          expectedRowVersion: createdOpen.record.rowVersion,
+        }),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    expect(noEvidRes.ok).toBe(false);
+    if (!noEvidRes.ok) {
+      expect(noEvidRes.code).toBe(REGISTER_DOMAIN_ERROR_CODES.UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED);
+      expect(noEvidRes.message).not.toContain(REGISTER_DOMAIN_ERROR_CODES.UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED);
     }
   });
 });

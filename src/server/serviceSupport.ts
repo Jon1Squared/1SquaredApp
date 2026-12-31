@@ -585,8 +585,18 @@ export function mapRegisterErrorToDenial(err: unknown): RegisterServiceDenialOrE
     );
   }
   if (EXPOSED_REGISTER_SERVICE_ERROR_CODES.has(rawCode)) {
-    const msg =
+    let msg =
       rawErr?.message || (err instanceof Error ? err.message : 'Register operation failed.');
+    if (
+      rawCode === 'MATTER_CLOSED_MUTATION_FORBIDDEN' ||
+      rawCode === REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD ||
+      rawCode === REGISTER_DOMAIN_ERROR_CODES.UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED
+    ) {
+      const prefix = `${rawCode}: `;
+      if (msg.startsWith(prefix)) {
+        msg = msg.slice(prefix.length);
+      }
+    }
     return registerServiceFailure(rawCode, msg);
   }
   return registerServiceFailure(

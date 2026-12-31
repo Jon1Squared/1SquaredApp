@@ -20,6 +20,7 @@ import {
   getKeyDatesConfig,
 } from '@/server/keyDateCalendarSyncService';
 import * as docStoreServices from '@/server/documentStoreServices';
+import * as matterClosureServices from '@/server/matterClosureServices';
 import {
   HIDDEN_ADDITIONAL_CLOSURE_BLOCKER_SENTENCE,
   HIDDEN_ONLY_CLOSURE_BLOCKER_MESSAGE,
@@ -509,6 +510,43 @@ describe('S2-05: Unified matter closure, abort, R957 opening gate, concurrent lo
 
     // R957 opening gate: evaluates hidden key date type IDs even when acting user cannot view the matter
     const requiredKdId = firstKdTypeId;
+    const gateCfg = {
+      ...kdCfg,
+      enabled: true,
+      matterTypes: [
+        ...(kdCfg.matterTypes ?? []).filter(
+          (mt) => mt.matterTypeId !== (target.matterTypeId || target.practiceAreaId),
+        ),
+        {
+          matterTypeId: target.matterTypeId || target.practiceAreaId,
+          requiredKeyDateTypeIds: [requiredKdId],
+          blockClosureWithOpenDates: true,
+        },
+      ],
+    };
+    // Ensure no pre-existing key date or N/A satisfies the required type before the hidden row is added
+    await kdRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+      await tx.query(
+        `DELETE FROM public.key_dates WHERE tenant_id = $1 AND matter_id = $2 AND key_date_type_id = $3`,
+        [tenantA, target.id, requiredKdId],
+      );
+      await tx.query(
+        `DELETE FROM public.key_date_not_applicable WHERE tenant_id = $1 AND matter_id = $2 AND key_date_type_id = $3`,
+        [tenantA, target.id, requiredKdId],
+      );
+    });
+    // Persist the required key date config so the opening gate actually enforces it (R1101)
+    await kdRepo.putKeyDatesTenantConfig(ctxAAdmin, gateCfg);
+
+    const hiddenViewerCtx = makeCtx(tenantA, feeEarnerId, ['fee_earner']);
+    const beforeHiddenKdGate = await evaluateRequiredKeyDatesForMatter({
+      ctx: hiddenViewerCtx,
+      matter: target,
+      isNewMatter: false,
+      hasRestrictedMatterAccess: false,
+    });
+    expect(beforeHiddenKdGate.canOpen).toBe(false);
+
     await kdRepo.withTenantTransaction(ctxAPartner, async (tx) => {
       await tx.query(
         `INSERT INTO public.key_dates (
@@ -522,31 +560,15 @@ describe('S2-05: Unified matter closure, abort, R957 opening gate, concurrent lo
         ['KD-R957-OPEN-1', tenantA, target.id, requiredKdId, target.owningTeamId || 'T-000001', partnerId],
       );
     });
-    const gateCfg = {
-      ...kdCfg,
-      matterTypes: [
-        ...(kdCfg.matterTypes ?? []).filter(
-          (mt) => mt.matterTypeId !== (target.matterTypeId || target.practiceAreaId),
-        ),
-        {
-          matterTypeId: target.matterTypeId || target.practiceAreaId,
-          requiredKeyDateTypeIds: [requiredKdId],
-          blockClosureWithOpenDates: true,
-        },
-      ],
-    };
-    const hiddenViewerCtx = makeCtx(tenantA, feeEarnerId, ['fee_earner']);
     const r957Gate = await evaluateRequiredKeyDatesForMatter({
       ctx: hiddenViewerCtx,
       matter: target,
       isNewMatter: false,
       hasRestrictedMatterAccess: false,
     });
-    // Also verify directly with required config via listMatterKeyDateOpeningGateFacts
     const facts = await kdRepo.listMatterKeyDateOpeningGateFacts(hiddenViewerCtx, target.id);
     expect(facts.keyDates.some((k) => k.keyDateTypeId === requiredKdId)).toBe(true);
     expect(r957Gate.canOpen).toBe(true);
-    expect(gateCfg.matterTypes.length).toBeGreaterThan(0);
   });
 
   it('blocks creating/reopening undertakings & key dates on closed/aborted matters and blocks engagement send in-TX, while allowing discharge/cancel/transfer', async () => {
@@ -623,7 +645,8 @@ describe('S2-05: Unified matter closure, abort, R957 opening gate, concurrent lo
       { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
     );
     expect(blockedKd.ok).toBe(false);
-    expect(blockedKd.error).toContain(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+    expect(blockedKd.code).toBe(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+    expect(blockedKd.error).not.toContain(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
 
     // Cancelling existing undertaking on closed matter MUST still succeed (R1066)
     const cancelOk = await asActor(
@@ -647,51 +670,184 @@ describe('S2-05: Unified matter closure, abort, R957 opening gate, concurrent lo
     expect(engRes.ok).toBe(false);
   });
 
-  it('handles concurrent close and child undertaking creation without deadlock, plus two-tenant forged-claim isolation', async () => {
-    const matter = await findOpenedMatter();
-
-    // Race close and create undertaking concurrently
-    const [closeOutcome, createOutcome] = await Promise.all([
-      asActor(
-        partnerId,
-        () =>
-          updateMatterLifecycleStatusRecord(
-            matter.id,
-            'close',
-            { closedAt: '2026-12-30', reason: 'Concurrent close race' },
-            partnerId,
-          ),
-        { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
-      ),
-      asActor(
-        feeEarnerId,
-        () =>
-          createRegisterRecordService({
-            registerTypeKey: 'undertaking',
-            title: 'Concurrent undertaking race',
-            matterId: matter.id,
-            fieldValues: {
-              recipientName: 'Race Recipient',
-              undertakingTerms: 'Must serialise cleanly.',
-              givenByPersonId: feeEarnerId,
-            },
-          }),
-        { tenantId: tenantA, roles: ['fee_earner'] },
-      ),
-    ]);
-
-    // Invariant: NEVER both closed AND newly created open undertaking!
-    expect(Boolean(closeOutcome.matter) && createOutcome.ok).toBe(false);
-
-    // Forged tenant claim rejection on new repo methods
+  it('handles concurrent close and child undertaking/key date creation in both lock orders without deadlock, plus two-tenant forged-claim isolation', async () => {
     const kdRepo = new TenantKeyDateRepository();
     const regRepo = new TenantRegisterRepository();
+    const matterRepo = new TenantMatterRepository();
+    const kdCfg = await getKeyDatesConfig({ ctx: ctxAAdmin });
+    const firstKdTypeId = kdCfg.keyDateTypes?.[0]?.id;
+    if (!firstKdTypeId) throw new Error('Expected at least one keyDateType in config');
+
+    const getState = async (matterId: string) => {
+      const m = await matterRepo.getMatterById<Matter>(ctxAPartner, matterId, { includeRestricted: true });
+      const unds = await regRepo.countOpenUndertakingsForMatter(ctxAPartner, matterId, partnerId, { hasRestrictedMatterAccess: true });
+      const openKds = await kdRepo.withTenantReadTransaction(ctxAPartner, async (tx) => {
+        const res = await tx.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM public.key_dates WHERE tenant_id = $1 AND matter_id = $2 AND status IN ('provisional', 'awaiting_verification', 'confirmed')`,
+          [tenantA, matterId],
+        );
+        return Number(res.rows[0]?.cnt ?? '0');
+      });
+      return { statusId: m?.matterStatusId, openUnds: unds.totalOpen, openKds };
+    };
+
+    const runCloseVsChildRace = async (
+      kind: 'undertaking' | 'key_date',
+      first: 'close' | 'child',
+    ) => {
+      await resetAllDemoData(partnerId, testDataResetContext());
+      const matter = await findOpenedMatter({ withoutOpenKeyDates: true });
+      const startClose = () =>
+        asActor(
+          partnerId,
+          () =>
+            updateMatterLifecycleStatusRecord(
+              matter.id,
+              'close',
+              { closedAt: '2026-12-30', reason: `Concurrent ${kind} (${first} first)` },
+              partnerId,
+            ),
+          { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+        );
+      const startChild = () =>
+        kind === 'undertaking'
+          ? asActor(
+              feeEarnerId,
+              () =>
+                createRegisterRecordService({
+                  registerTypeKey: 'undertaking',
+                  title: `Concurrent undertaking (${first} first)`,
+                  matterId: matter.id,
+                  fieldValues: {
+                    recipientName: 'Race Recipient',
+                    undertakingTerms: 'Must serialise cleanly.',
+                    givenByPersonId: feeEarnerId,
+                  },
+                }),
+              { tenantId: tenantA, roles: ['fee_earner'] },
+            )
+          : asActor(
+              partnerId,
+              () =>
+                createOrProposeKeyDateRecord(
+                  {
+                    matterId: matter.id,
+                    keyDateTypeId: firstKdTypeId,
+                    title: `Concurrent KD (${first} first)`,
+                    dueDate: '2027-07-01',
+                    intent: 'provisional',
+                  },
+                  partnerId,
+                ),
+              { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+            );
+
+      // Hold the first transaction after it acquires the row lock while the second starts and waits on PG FOR UPDATE
+      let releaseFirst!: () => void;
+      let firstLockedResolve!: () => void;
+      const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+      const firstLocked = new Promise<void>((r) => { firstLockedResolve = r; });
+
+      const spies: Array<{ mockRestore: () => void }> = [];
+      let closePromise: ReturnType<typeof startClose>;
+      let childPromise: ReturnType<typeof startChild>;
+
+      if (first === 'close') {
+        const origValidate = matterClosureServices.validateMatterClosurePreconditionsInTx;
+        let held = false;
+        spies.push(
+          vi.spyOn(matterClosureServices, 'validateMatterClosurePreconditionsInTx').mockImplementation(async (params) => {
+            const out = await origValidate(params);
+            if (!held && params.nextStatusId === 'matter_status.closed') {
+              held = true;
+              firstLockedResolve();
+              await firstGate;
+            }
+            return out;
+          }),
+        );
+        closePromise = startClose();
+        await firstLocked;
+        childPromise = startChild();
+        await new Promise((r) => setTimeout(r, 80));
+        releaseFirst();
+      } else {
+        if (kind === 'undertaking') {
+          const origLock = matterClosureServices.lockMatterAndAssertNotClosedUsingTx;
+          let held = false;
+          spies.push(
+            vi.spyOn(matterClosureServices, 'lockMatterAndAssertNotClosedUsingTx').mockImplementation(async (tx, ctx, mId) => {
+              const out = await origLock(tx, ctx, mId);
+              if (!held && mId === matter.id) {
+                held = true;
+                firstLockedResolve();
+                await firstGate;
+              }
+              return out;
+            }),
+          );
+        } else {
+          const origLock = matterClosureServices.lockMatterAndReadClosedStatusUsingTx;
+          let held = false;
+          spies.push(
+            vi.spyOn(matterClosureServices, 'lockMatterAndReadClosedStatusUsingTx').mockImplementation(async (tx, ctx, mId) => {
+              const out = await origLock(tx, ctx, mId);
+              if (!held && mId === matter.id) {
+                held = true;
+                firstLockedResolve();
+                await firstGate;
+              }
+              return out;
+            }),
+          );
+        }
+        childPromise = startChild();
+        await firstLocked;
+        closePromise = startClose();
+        await new Promise((r) => setTimeout(r, 80));
+        releaseFirst();
+      }
+
+      try {
+        const [closeOutcome, childOutcome] = await Promise.all([closePromise, childPromise]);
+        const closeWon = Boolean(closeOutcome.matter);
+        const childWon = childOutcome.ok;
+        expect(closeWon !== childWon, `${kind} (${first} first): exactly one must succeed`).toBe(true);
+        const state = await getState(matter.id);
+        if (first === 'close') {
+          expect(closeWon).toBe(true);
+          expect(childOutcome.ok).toBe(false);
+          if (!childOutcome.ok) {
+            expect(childOutcome.code).toBe(MATTER_CLOSED_MUTATION_FORBIDDEN_CODE);
+          }
+          expect(state.statusId).toBe('matter_status.closed');
+          expect(kind === 'undertaking' ? state.openUnds : state.openKds).toBe(0);
+        } else {
+          expect(childWon).toBe(true);
+          expect(closeOutcome.code).toBe(
+            kind === 'undertaking' ? MATTER_CLOSURE_BLOCKED_CODE : 'OPEN_KEY_DATES_BLOCK_CLOSURE',
+          );
+          expect(state.statusId).not.toBe('matter_status.closed');
+          expect(kind === 'undertaking' ? state.openUnds : state.openKds).toBe(1);
+        }
+        return matter.id;
+      } finally {
+        for (const s of spies) s.mockRestore();
+      }
+    };
+
+    await runCloseVsChildRace('undertaking', 'close');
+    await runCloseVsChildRace('undertaking', 'child');
+    await runCloseVsChildRace('key_date', 'close');
+    const lastMatterId = await runCloseVsChildRace('key_date', 'child');
+
+    // Forged tenant claim rejection on new repo methods
     const forgedCtxB: TenantContext = { ...ctxAPartner, tenantId: tenantB };
     await expect(
-      kdRepo.listMatterKeyDateOpeningGateFacts(forgedCtxB, matter.id),
+      kdRepo.listMatterKeyDateOpeningGateFacts(forgedCtxB, lastMatterId),
     ).rejects.toThrow();
     await expect(
-      regRepo.countOpenUndertakingsForMatter(forgedCtxB, matter.id, partnerId),
+      regRepo.countOpenUndertakingsForMatter(forgedCtxB, lastMatterId, partnerId),
     ).rejects.toThrow();
   });
 });

@@ -14,7 +14,10 @@ import {
 
 export const MATTER_CLOSURE_BLOCKED_CODE = 'MATTER_CLOSURE_BLOCKED';
 export const MATTER_CLOSED_MUTATION_FORBIDDEN_CODE =
-  'MATTER_CLOSED_MUTATION_FORBIDDEN';
+  'MATTER_CLOSED_MUTATION_FORBIDDEN' as const;
+
+export const MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE =
+  'This matter is closed, archived, or aborted and cannot accept new or reopened key dates or undertakings.';
 
 export const HIDDEN_ONLY_CLOSURE_BLOCKER_MESSAGE =
   'This matter cannot be closed because an item you cannot view is still open. Contact Risk & Compliance or the supervising partner.';
@@ -23,11 +26,9 @@ export const HIDDEN_ADDITIONAL_CLOSURE_BLOCKER_SENTENCE =
   ' Another item you cannot view is also still open. Contact Risk & Compliance or the supervising partner.';
 
 export function createMatterClosedMutationError(
-  message = 'This matter is closed, archived, or aborted and cannot accept new or reopened key dates or undertakings.',
+  message = MATTER_CLOSED_MUTATION_FORBIDDEN_MESSAGE,
 ): Error & { code: string } {
-  const err = new Error(
-    `${MATTER_CLOSED_MUTATION_FORBIDDEN_CODE}: ${message}`,
-  ) as Error & { code: string };
+  const err = new Error(message) as Error & { code: string };
   err.code = MATTER_CLOSED_MUTATION_FORBIDDEN_CODE;
   return err;
 }
@@ -80,6 +81,68 @@ export async function lockMatterAndAssertNotClosedInTx(
     throw createMatterClosedMutationError();
   }
   return { exists: true, matterStatusId: row.status_id };
+}
+
+/**
+ * Locks a matter row FOR UPDATE first (matching closure lock order) and returns
+ * whether the matter is closed, archived, or aborted WITHOUT throwing, so callers
+ * can check actor access before revealing closed status (S2-05, R1098).
+ */
+export async function lockMatterAndReadClosedStatusUsingTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  matterId: string | null | undefined,
+): Promise<{ exists: boolean; matterStatusId: string | null; isClosed: boolean }> {
+  if (!matterId || !matterId.trim()) {
+    return { exists: false, matterStatusId: null, isClosed: false };
+  }
+  const statusRes = await tx.query<{
+    id: string;
+    list_key: string;
+    metadata_json: Record<string, unknown> | null;
+  }>(
+    `SELECT id, list_key, metadata_json
+       FROM public.choice_values
+      WHERE tenant_id = $1
+        AND list_key = 'matter_status'`,
+    [ctx.tenantId],
+  );
+  const dbValues: Array<Pick<ChoiceValue, 'id' | 'listKey' | 'systemKey'>> =
+    statusRes.rows.map((r) => ({
+      id: r.id,
+      listKey: r.list_key as ChoiceValue['listKey'],
+      systemKey:
+        r.metadata_json && typeof r.metadata_json.systemKey === 'string'
+          ? r.metadata_json.systemKey
+          : undefined,
+    }));
+  const res = await tx.query<{
+    tenant_id: string;
+    id: string;
+    status_id: string | null;
+  }>(
+    `SELECT tenant_id, id, status_id
+       FROM public.matters
+      WHERE tenant_id = $1 AND id = $2
+      FOR UPDATE`,
+    [ctx.tenantId, matterId.trim()],
+  );
+  const row = res.rows[0];
+  if (!row) {
+    return { exists: false, matterStatusId: null, isClosed: false };
+  }
+  if (row.tenant_id !== ctx.tenantId) {
+    const err = new Error(
+      'TENANCY_FORGERY_DETECTED: Cross-tenant matter row encountered during closure lock.',
+    ) as Error & { code?: string };
+    err.code = 'TENANCY_FORGERY_DETECTED';
+    throw err;
+  }
+  return {
+    exists: true,
+    matterStatusId: row.status_id,
+    isClosed: isClosedArchivedOrAbortedMatterStatus(row.status_id, dbValues),
+  };
 }
 
 /**
