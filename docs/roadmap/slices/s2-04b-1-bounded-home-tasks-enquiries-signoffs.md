@@ -12,6 +12,30 @@
 | Depends on | `S2-04a` |
 | Blocking manual tasks | None |
 
+## As-built status & corrections (`f84d661` → branch tip)
+
+This slice was built against `develop` at `f84d661` with the following 15 approved corrections taking priority over the original draft plan below:
+
+1. **Exact legacy rules govern every figure** (`HomeClient.tsx`, `homeTasks.ts`, `enquiries.ts`, `tasks.ts`), including `ls_tasks_queue` matching `effectiveWorkPerson` while support staff `to_do` matches both `effectiveWorkPerson` and `currentUser`. All orchestration lives in `src/server/homeQueryServices.ts` (zero imports from `services.ts`).
+2. **Task & enquiry To Do choice before date filtering:** own open tasks if any; otherwise team's open tasks even when 0 (no fallthrough to all); otherwise all visible open tasks when user has no team. Enquiry key dates check personal (relevant people or user's teams) before falling back to all visible open enquiries with a key date.
+3. **Enquiry rules:** open excludes only the 4 closed statuses (includes `Draft`); `ec_callbacks_due` and overdue callbacks include `nextActionDate` (overdue counts even with contact logged); `enquiries_conversion_and_pipeline` month-scopes received/converted only while SLA % and overdue span all visible enquiries; `referral_sources_this_month` groups by channel ID in SQL and merges matching labels in legacy traversal order on ties.
+4. **Column vs `profile_json` precedence helpers:** `keyDate`/`nextActionDate` from `profile_json` only; `receivedAt`/`firstContactDueAt` from `profile_json` first then column (with native `TIMESTAMPTZ` fast-paths); task `dueAt` and enquiry `contactLog` from column first then `profile_json`, guarded by `jsonb_typeof(...) = 'array'`.
+5. **Task dates compared as text (`COLLATE "C"`):** no `due_at::date` cast; blank `dueAt` counts as overdue (existing oddity kept and noted in report); `overdue_compliance_tasks_by_team` compares full text so a timestamp on day 7 is excluded.
+6. **Single server clock:** `serverNowIso` and `serverTodayIso` computed once on the server, passed to every query and to `HomeClient`.
+7. **Sign-offs:** `HOME_SIGN_OFF_EFFECTIVE_STATUS_SQL` checks non-empty `legacySignOffStatus` first, matching `mapRowToSignOff`, across both `listVisibleSignOffs` and `listHomePendingSignOffsWithCount`.
+8. **R1054 pending high-risk openings:** `listVisiblePendingHroWithCount` queries `high_risk_opening` (`pending_partner` / `pending_compliance`) across the whole tenant with barriers, role status filtering, exact count, and `listMattersByIds` for `isUserBlockedFromHroApproval`. The remaining three 200-record Home register panels are logged as **`B47`**.
+9. **Urgent / oldest-first ordering on cut lists** (tie-broken by ID): tasks earliest due first; enquiries earliest `firstContactDueAt ?? receivedAt` first; sign-offs and HROs oldest first.
+10. **To Do per-bucket limit:** up to 50 tasks and 50 enquiry key dates **per bucket** (Overdue, Due today, Due tomorrow) ordered by date, high/urgent, title, ID, with exact totals.
+11. **Complete records kept:** full mapped tasks and enquiries returned so completing a task from a cut list preserves `description` and `linkedRecords`; `sanitizeEnquiryConflictSnapshotForViewer` retained.
+12. **Labels & links preserved:** task-linked enquiries loaded via `extraTaskLinkedEnquiryIds` inside the enquiry bundle (barriers applied); finance `clientHrefForCode` targets hydrated via `PmsLink.entityType`.
+13. **Tab-specific "View all" links & "Showing X of Y":** `/tasks?tab=team` (or `all`), `/enquiries?tab=mine` / `open` / `team`, `/registers?type=sign_off` / `high_risk_opening` (with no dead link and batched full loading when register access is absent). Drafts remain counted on Home and excluded on `/enquiries` tabs (explained in Help).
+14. **Role-driven loading:** `resolveHomeRoleDataNeeds` uses first 5 cards and all panels, splitting `needsEnquiryDashboardMetrics` and `needsEnquiryPersonalQueues`. Roles showing none run 0 Home bounded queries (including custom roles and `?previewRole=`).
+15. **Single transaction & 8-role performance gate:** `getHomeTasksBundle` and `getHomeEnquiriesBundle` execute inside one `withTenantReadTransaction` (1 DB connection, 0 nested connections) with `COUNT(*) OVER()` on `offset === 0` sign-off/HRO queries. All 8 built-in roles are faster in wall-clock time, lower in DB time, fewer in query count, and ~48–50% smaller in payload size than `f84d661`.
+
+Backlog updates: **`B40`** stays **Partly built** (pending `S2-04b-2`), **`B46`** added (`getDocumentGenerationSnapshotForUser` unbounded `listDocuments`), **`B47`** added (3 remaining 200-record Home register panels; note `S2-05` also changes undertakings).
+
+---
+
 ### 1. What exists today (`develop` at `c3bd5a4`)
 
 **Module headroom:** `src/server/services.ts` is at 40,962 lines (ceiling `40,977`). All new Home query orchestration goes in `src/server/homeQueryServices.ts` registered in `EXTRACTED_SERVICE_MODULES`.
@@ -86,8 +110,9 @@
 
 ### 5. Help and backlog changes
 
-- No `B40` status change yet (still `Not started` / `Partly built` until `S2-04b-2` removes `listVisibleMatters`).
-- Note in `src/docs/articles/home-and-profile-screens.ts` that task, enquiry and sign-off panels show the most urgent items with exact totals and **View all** links (final wording completed in `S2-04b-2`).
+- `B40` stays **Partly built** until `S2-04b-2` removes `listVisibleMatters` from `loadHomePageData` (`B15_TAIL_ALLOW_LIST`).
+- Added **`B46`** (*Not started* — `getDocumentGenerationSnapshotForUser` unbounded `listDocuments`) and **`B47`** (*Not started* — 3 Home register panels on 200-record slice; `S2-05` also changes undertakings). Updated backlog range to `B1–B47` in `feature-list.md`, `CLAUDE.md`, and `AGENTS.md`.
+- Updated `src/docs/articles/home-and-profile-screens.ts` in plain British English (urgent/oldest-first ordering, exact totals, **“Showing X of Y”**, **View all** tab links and register-access fallback, Drafts counted on Home vs `/enquiries` tabs, and direct loading of pending high-risk openings).
 
 ### 6. Tests
 

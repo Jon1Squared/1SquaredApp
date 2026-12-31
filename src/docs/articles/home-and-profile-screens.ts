@@ -6,7 +6,7 @@ export const homeAndProfileScreensArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'How role-based Home panels, matter intake and compliance cards, and person and organisation compliance displays derive their values from stored records and show honest empty states when a module or screening integration is not yet connected.',
-  updated: '2026-12-29',
+  updated: '2026-12-31',
   body: `
 1Squared displays only stored, tenant-scoped records and practice management system (PMS) figures on every workspace screen. Product screens never fall back to invented client names, hard-coded figures, or fabricated compliance statuses.
 
@@ -27,6 +27,13 @@ Each role’s Home page renders a configurable set of panels (\`data-panel-id\` 
 
    - **\`undertakings_and_file_reviews\`** and **\`complaints_incidents_and_breaches\`**: list active undertakings, scheduled periodic file reviews, open complaints, and SRA breaches from visible register records in \`TenantRegisterRepository\` (respecting restricted-matter access and linking straight to \`/registers?record=...\`), falling back to neutral empty states when no open records exist.
    - **AML & CDD queue**: displays active client-level **Client Due Diligence** records that are in progress or due for review (including overdue checks) across clients the signed-in user is permitted to inspect (excluding hidden employee-client records for non-permitted viewers).
+   - **Shortened Home lists, exact totals and “View all” links**: Home task, enquiry, sign-off, and pending high-risk opening panels load the most urgent or oldest items first so important work is never pushed out:
+     - **Tasks** (team tasks for supported fee earners, waiting on client, unassigned team tasks) are ordered earliest due first.
+     - **Enquiries** (unassigned, awaiting fee earner, team queue, callback SLA queue) are ordered earliest callback deadline (or received date) first.
+     - **Sign-offs and pending high-risk matter openings** are ordered oldest first. Pending high-risk matter openings are now loaded directly across the whole register, so older approvals always appear and are counted accurately.
+     - **To Do** shows up to 50 tasks and 50 enquiry deadlines for each group (**Overdue**, **Due today**, and **Due tomorrow**), ordered by date, priority, and title, while the badge and overdue count show the exact totals across all matching items.
+     - Every headline card, badge, and panel count shows the **exact total** across all items you are permitted to see. Whenever a panel shows fewer items than the total, it displays **“Showing X of Y”** alongside a **View all** link to the matching tab: team/unassigned tasks open \`/tasks?tab=team\` (or \`/tasks?tab=all\` if you have no team); your enquiries open \`/enquiries?tab=mine\`; firm-wide enquiry queues open \`/enquiries?tab=open\`; team enquiry queues open \`/enquiries?tab=team\`; sign-offs open \`/registers?type=sign_off\`; and high-risk openings open \`/registers?type=high_risk_opening\`. If you do not have access to open a register, Home omits the link and shows all of your pending items instead.
+     - **Draft enquiries on Home vs Enquiries tabs**: Home’s open enquiry totals include your own **Draft** enquiries (other people’s drafts are always hidden). The **Enquiries** list tabs (\`open\`, \`mine\`, \`team\`) leave drafts out, so a total on Home may be slightly higher than the list tab if you have drafts in progress.
 
 2. **Empty-state panels for upcoming modules**: Where a register or workflow is scheduled for a later roadmap stage — the Risk & Compliance AML pending summary card, the Documents & Correspondence panels (including Legal Secretary letters & documents), the Risk & Compliance SRA breaches card, and the firm risk and exceptions register — the panel remains in the layout and renders a neutral empty state (*"Not yet available"*) with no positive status badge rather than invented rows or a fake *"0 pending"* / *"0 items"* badge.
 
