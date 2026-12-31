@@ -13,12 +13,14 @@ export default async function RegistersPage({
     record?: string;
     type?: string;
     status?: string;
+    openMatters?: string;
     q?: string;
     page?: string;
   }>;
 }) {
   const resolvedSearch = await searchParams;
-  const { record, type, status, q, page } = resolvedSearch;
+  const { record, type, status, openMatters, q, page } = resolvedSearch;
+  const openOnMattersOnly = openMatters === '1' && type === 'undertaking';
   const parsedPage = page ? Number.parseInt(page, 10) : undefined;
   const safePage =
     parsedPage !== undefined && Number.isFinite(parsedPage) && parsedPage > 0
@@ -30,6 +32,7 @@ export default async function RegistersPage({
       {
         registerTypeKey: type && type !== 'all' ? type : undefined,
         status: status && status !== 'all' ? status : undefined,
+        openUndertakingsOnMattersOnly: openOnMattersOnly,
         search: q?.trim() || undefined,
         page: safePage,
         selectedRecordId: record?.trim() || undefined,
@@ -69,6 +72,7 @@ export default async function RegistersPage({
         initialRecordId={record}
         initialTypeKey={type}
         initialStatusFilter={status}
+        initialOpenOnMattersOnly={openOnMattersOnly}
         initialSearchQuery={q}
         pagination={{
           page: data.page,

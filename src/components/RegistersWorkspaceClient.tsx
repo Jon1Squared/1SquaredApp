@@ -33,6 +33,7 @@ import { EntitySearchSelect } from './useEntityPicker';
 const REGISTERS_PARAM_DEFAULTS = {
   type: 'all',
   status: 'all',
+  openMatters: '',
   q: '',
   page: 1,
   record: '',
@@ -68,6 +69,7 @@ interface RegistersWorkspaceClientProps {
   initialRecordId?: string;
   initialTypeKey?: string;
   initialStatusFilter?: string;
+  initialOpenOnMattersOnly?: boolean;
   initialSearchQuery?: string;
   initialOpenCreateTypeKey?: string;
   pagination?: RegistersWorkspacePagination;
@@ -171,6 +173,7 @@ export function RegistersWorkspaceClient({
   initialRecordId,
   initialTypeKey,
   initialStatusFilter,
+  initialOpenOnMattersOnly = false,
   initialSearchQuery,
   initialOpenCreateTypeKey,
   pagination,
@@ -226,6 +229,9 @@ export function RegistersWorkspaceClient({
   );
   const [statusFilter, setStatusFilter] = useState<string>(
     initialStatusFilter && initialStatusFilter.trim().length > 0 ? initialStatusFilter : 'all',
+  );
+  const [openOnMattersOnly, setOpenOnMattersOnly] = useState<boolean>(
+    initialOpenOnMattersOnly,
   );
   const [searchQuery, setSearchQuery] = useState<string>(initialSearchQuery ?? '');
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(() => {
@@ -320,6 +326,11 @@ export function RegistersWorkspaceClient({
         : 'all',
     );
   }
+  const [prevOpenMattersProp, setPrevOpenMattersProp] = useState(initialOpenOnMattersOnly);
+  if (isServerPaged && prevOpenMattersProp !== initialOpenOnMattersOnly) {
+    setPrevOpenMattersProp(initialOpenOnMattersOnly);
+    setOpenOnMattersOnly(initialOpenOnMattersOnly);
+  }
 
   const normalizedInitialSearch = initialSearchQuery ?? '';
   const prevSearchPropRef = useRef(normalizedInitialSearch);
@@ -344,12 +355,19 @@ export function RegistersWorkspaceClient({
   const toQueryMap = (overrides: {
     type?: string;
     status?: string;
+    openMatters?: string;
     q?: string;
     page?: number;
     record?: string;
   }) => ({
     type: overrides.type ?? activeTypeFilter,
     status: overrides.status ?? statusFilter,
+    openMatters:
+      overrides.openMatters !== undefined
+        ? overrides.openMatters
+        : openOnMattersOnly && (overrides.type ?? activeTypeFilter) === 'undertaking'
+          ? '1'
+          : '',
     q: overrides.q !== undefined ? overrides.q : searchQueryRef.current,
     page: overrides.page ?? pagination?.page ?? 1,
     record: overrides.record ?? '',
@@ -402,7 +420,6 @@ export function RegistersWorkspaceClient({
   >([]);
   const [uploadingDischargeFile, setUploadingDischargeFile] = useState<boolean>(false);
   const [submittingTransition, setSubmittingTransition] = useState<boolean>(false);
-  const [openOnMattersOnly, setOpenOnMattersOnly] = useState<boolean>(false);
   const [transferOwnerId, setTransferOwnerId] = useState<string>('');
   const [transferReason, setTransferReason] = useState<string>('');
   const [transferModalOpen, setTransferModalOpen] = useState<boolean>(false);
@@ -422,6 +439,7 @@ export function RegistersWorkspaceClient({
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return records.filter((rec) => {
+      if (isServerPaged) return true;
       if (
         openOnMattersOnly &&
         rec.registerTypeKey === 'undertaking' &&
@@ -429,7 +447,6 @@ export function RegistersWorkspaceClient({
       ) {
         return false;
       }
-      if (isServerPaged) return true;
       if (lockedMatterId && rec.matterId !== lockedMatterId) return false;
       if (activeTypeFilter !== 'all' && rec.registerTypeKey !== activeTypeFilter) return false;
       if (statusFilter !== 'all' && rec.status !== statusFilter) return false;
@@ -823,9 +840,10 @@ export function RegistersWorkspaceClient({
           className={`tab-btn ${activeTypeFilter === 'all' ? 'tab-btn--active' : ''}`}
           onClick={() => {
             setActiveTypeFilter('all');
+            setOpenOnMattersOnly(false);
             setPinnedSelectedRecord(null);
             if (isServerPaged) {
-              navigateNow(toQueryMap({ type: 'all', page: 1, record: '' }), 'replace');
+              navigateNow(toQueryMap({ type: 'all', openMatters: '', page: 1, record: '' }), 'replace');
             }
           }}
         >
@@ -854,9 +872,21 @@ export function RegistersWorkspaceClient({
               onClick={() => {
                 setActiveTypeFilter(regType.key);
                 setStatusFilter('all');
+                if (regType.key !== 'undertaking') {
+                  setOpenOnMattersOnly(false);
+                }
                 setPinnedSelectedRecord(null);
                 if (isServerPaged) {
-                  navigateNow(toQueryMap({ type: regType.key, status: 'all', page: 1, record: '' }), 'replace');
+                  navigateNow(
+                    toQueryMap({
+                      type: regType.key,
+                      status: 'all',
+                      openMatters: regType.key === 'undertaking' && openOnMattersOnly ? '1' : '',
+                      page: 1,
+                      record: '',
+                    }),
+                    'replace',
+                  );
                 }
               }}
             >
@@ -1090,7 +1120,21 @@ export function RegistersWorkspaceClient({
             <input
               type="checkbox"
               checked={openOnMattersOnly}
-              onChange={(e) => setOpenOnMattersOnly(e.target.checked)}
+              onChange={(e) => {
+                const nextChecked = e.target.checked;
+                setOpenOnMattersOnly(nextChecked);
+                setPinnedSelectedRecord(null);
+                if (isServerPaged) {
+                  navigateNow(
+                    toQueryMap({
+                      openMatters: nextChecked ? '1' : '',
+                      page: 1,
+                      record: '',
+                    }),
+                    'replace',
+                  );
+                }
+              }}
               data-testid="filter-open-undertakings-on-matters"
             />
             <span>Open undertakings on matters</span>

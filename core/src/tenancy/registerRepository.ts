@@ -137,6 +137,8 @@ export interface ListVisibleRegisterRecordsOptions {
   registerTypeKeys?: readonly string[];
   excludeRegisterTypeKeys?: readonly string[];
   status?: string;
+  openUndertakingsOnMattersOnly?: boolean;
+  terminalUndertakingStatuses?: readonly string[];
   search?: string;
   dueOrInProgressFilter?: {
     inProgressStatus: string;
@@ -796,6 +798,16 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     if (options?.status) {
       params.push(options.status);
       clauses.push(`r.status = $${params.length}`);
+    }
+    if (options?.openUndertakingsOnMattersOnly) {
+      const terminalStatuses =
+        options.terminalUndertakingStatuses && options.terminalUndertakingStatuses.length > 0
+          ? [...options.terminalUndertakingStatuses]
+          : ['discharged', 'cancelled'];
+      clauses.push(`r.register_type_key = 'undertaking'`);
+      clauses.push(`r.matter_id IS NOT NULL`);
+      params.push(terminalStatuses);
+      clauses.push(`NOT (r.status = ANY($${params.length}::text[]))`);
     }
     if (options?.dueOrInProgressFilter) {
       const f = options.dueOrInProgressFilter;

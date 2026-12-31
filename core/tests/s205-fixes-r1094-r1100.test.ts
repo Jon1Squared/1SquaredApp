@@ -17,6 +17,7 @@ import {
 } from '../src/index';
 import { getKeyDatesConfig } from '@/server/keyDateCalendarSyncService';
 import { MATTER_CLOSED_MUTATION_FORBIDDEN_CODE } from '@/server/matterClosureServices';
+import { listRegistersWorkspaceDataRecord } from '@/server/registerWorkspaceServices';
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import {
   getActiveTenantRawBaseConfig,
@@ -1138,5 +1139,101 @@ describe('S2-05 fixes (R1094-R1100)', () => {
       expect(noEvidRes.code).toBe(REGISTER_DOMAIN_ERROR_CODES.UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED);
       expect(noEvidRes.message).not.toContain(REGISTER_DOMAIN_ERROR_CODES.UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED);
     }
+  });
+
+  it('R1099: openUndertakingsOnMattersOnly filters server-side across pages with exact total and visibility rules', async () => {
+    const matterRepo = new TenantMatterRepository();
+    const regRepo = new TenantRegisterRepository();
+    const viewerId = 'P-000005';
+
+    const matters = await matterRepo.listAllMattersUnfiltered<import('@/domain/types').Matter>(ctxAPartner);
+    const nonRestricted = matters.filter((m) => !m.isStaffMatter && !m.hasEthicalWall && (m.restrictedAccessUserIds?.length ?? 0) === 0);
+    const visibleMatter = nonRestricted[0]!;
+    const hiddenMatter = nonRestricted[1]!;
+
+    // Restrict hiddenMatter to partnerId only so P-000005 cannot view it
+    await matterRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+      await tx.query(
+        `UPDATE public.matters
+            SET is_staff_matter = true,
+                restricted_access_user_ids_json = $3::jsonb
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, hiddenMatter.id, JSON.stringify([partnerId])],
+      );
+      // Clear any pre-existing undertakings so our expected total is exact
+      await tx.query(
+        `DELETE FROM public.register_records WHERE tenant_id = $1 AND register_type_key = 'undertaking'`,
+        [tenantA],
+      );
+    });
+
+    // Insert 55 newer non-matching undertakings (standalone with matter_id = NULL) to fill page 1
+    for (let i = 1; i <= 55; i++) {
+      await regRepo.createRegisterRecord(ctxAPartner, {
+        id: `REG-R1099-FILL-${i}`,
+        registerTypeKey: 'undertaking',
+        reference: `UND-R1099-F${i}`,
+        title: `Standalone filler ${i}`,
+        status: 'open',
+        matterId: null,
+        ownerId: viewerId,
+        createdById: viewerId,
+        fieldValues: { recipientName: 'Filler LLP', undertakingTerms: 'Standalone', givenByPersonId: viewerId },
+      });
+    }
+    // Insert 1 visible match on page 2 (older updated_at) and 1 hidden match on page 2
+    const visibleMatchId = 'REG-R1099-MATCH-VIS';
+    const hiddenMatchId = 'REG-R1099-MATCH-HID';
+    await regRepo.createRegisterRecord(ctxAPartner, {
+      id: visibleMatchId,
+      registerTypeKey: 'undertaking',
+      reference: 'UND-R1099-VIS',
+      title: 'Visible page-2 match',
+      status: 'open',
+      matterId: visibleMatter.id,
+      ownerId: viewerId,
+      createdById: viewerId,
+      fieldValues: { recipientName: 'Visible Bank', undertakingTerms: 'Hold deed', givenByPersonId: viewerId },
+    });
+    await regRepo.createRegisterRecord(ctxAPartner, {
+      id: hiddenMatchId,
+      registerTypeKey: 'undertaking',
+      reference: 'UND-R1099-HID',
+      title: 'Hidden page-2 match',
+      status: 'open',
+      matterId: hiddenMatter.id,
+      ownerId: partnerId,
+      createdById: partnerId,
+      fieldValues: { recipientName: 'Hidden Bank', undertakingTerms: 'Secret', givenByPersonId: partnerId },
+    });
+    await regRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+      await tx.query(
+        `UPDATE public.register_records
+            SET updated_at = '2026-01-01T00:00:00.000Z',
+                created_at = '2026-01-01T00:00:00.000Z'
+          WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+        [tenantA, [visibleMatchId, hiddenMatchId]],
+      );
+    });
+
+    const pageRes = await asActor(
+      viewerId,
+      () =>
+        listRegistersWorkspaceDataRecord(
+          {
+            registerTypeKey: 'undertaking',
+            openUndertakingsOnMattersOnly: true,
+            page: 1,
+            pageSize: 50,
+          },
+          viewerId,
+        ),
+      { tenantId: tenantA, roles: ['fee_earner'] },
+    );
+    expect(pageRes.ok).toBe(true);
+    if (!pageRes.ok) throw new Error(pageRes.message);
+    expect(pageRes.totalCount).toBe(1);
+    expect(pageRes.totalPages).toBe(1);
+    expect(pageRes.records.map((r) => r.id)).toEqual([visibleMatchId]);
   });
 });

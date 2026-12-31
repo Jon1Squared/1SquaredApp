@@ -5026,6 +5026,7 @@ export async function loadKeyDatesPageData(
 export interface LoadRegistersPageOptions extends LoaderOptions {
   registerTypeKey?: string;
   status?: string;
+  openUndertakingsOnMattersOnly?: boolean;
   search?: string;
   page?: number;
   pageSize?: number;
@@ -5041,6 +5042,7 @@ export async function loadRegistersPageData(
     {
       registerTypeKey: options?.registerTypeKey,
       status: options?.status,
+      openUndertakingsOnMattersOnly: options?.openUndertakingsOnMattersOnly,
       search: options?.search,
       page: options?.page,
       pageSize: options?.pageSize,
