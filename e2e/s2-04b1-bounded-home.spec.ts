@@ -130,7 +130,7 @@ test.describe('S2-04b-1: Bounded Home cut list and View all link', () => {
 
       await lsViewAll.click();
       await expect(page).toHaveURL(/\/tasks\?tab=all/);
-      await expect(page.getByText(taskTitle)).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByText(taskTitle).first()).toBeVisible({ timeout: 15_000 });
 
       expect(pageErrors).toEqual([]);
     } finally {
