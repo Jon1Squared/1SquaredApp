@@ -9,18 +9,15 @@ import {
 } from '@platform/core';
 import { isLeaverPerson } from '@/domain/employment';
 import { resolvePersonPermissionSet } from '@/domain/rbac';
-import type { Matter, Person, Team } from '@/domain/types';
+import type { Matter } from '@/domain/types';
 import {
   getAuditRepository,
-  getHrAndRbacRepository,
   getMatterRepository,
-  getPartyRepository,
   getRegisterRepository,
 } from '@/platform/tenantRuntime';
 import { hydrateViewerBarrierContext } from './informationBarrierServices';
 import { canPersonAccessMatter } from './rbacRuntime';
 import {
-  loadEffectiveTenantRbacConfig,
   mapRegisterErrorToDenial,
   registerServiceFailure,
   resolveRegisterActorAndConfig,
@@ -184,8 +181,6 @@ export async function transferUndertakingOwnerService(
     }
 
     const registerRepo = getRegisterRepository();
-    const partyRepo = getPartyRepository();
-    const hrRepo = getHrAndRbacRepository();
     const matterRepo = getMatterRepository();
 
     const hasRestrictedMatterAccess = permSet.permissions.has('matter:restricted:access');
@@ -227,10 +222,7 @@ export async function transferUndertakingOwnerService(
       }
     }
 
-    const allPeople = await partyRepo.listAllPeople<Person>(ctx);
-    const allTeams = await hrRepo.listAllTeams<Team>(ctx);
-    const effectiveRbac = await loadEffectiveTenantRbacConfig(ctx, undefined, tenantCfg);
-    const incomingOwner = allPeople.find((p) => p.id === newOwnerId);
+    const incomingOwner = people.find((p) => p.id === newOwnerId);
     if (!incomingOwner || incomingOwner.mergedIntoId || isLeaverPerson(incomingOwner)) {
       return registerServiceFailure(
         'VALIDATION_ERROR',
@@ -239,9 +231,9 @@ export async function transferUndertakingOwnerService(
     }
 
     const incomingPerms = resolvePersonPermissionSet(incomingOwner, {
-      allPeople,
-      teams: allTeams,
-      config: { ...tenantCfg, rbac: effectiveRbac },
+      allPeople: people,
+      teams,
+      config: { ...tenantCfg, rbac: rbacConfig },
       context: ctx,
     });
     if (!incomingPerms.permissions.has('undertaking:manage')) {
@@ -260,7 +252,7 @@ export async function transferUndertakingOwnerService(
           preMatter,
           incomingOwner.id,
           incomingOwner,
-          { allPeople, teams: allTeams, config: { rbac: effectiveRbac } },
+          { allPeople: people, teams, config: { rbac: rbacConfig } },
           incomingBarrierCtx,
         )
       ) {

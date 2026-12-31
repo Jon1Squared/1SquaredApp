@@ -71,6 +71,7 @@ import {
   updateEmployeeRolesAndSupports,
   updatePersonPermissionOverrides,
   updateRegisterRecordDetailsService,
+  uploadEvidenceArtifactRecord,
 } from '@/server/services';
 import { getAppSnapshot } from '@/server/__tests__/testAppSnapshot';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
@@ -451,7 +452,26 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
       expect(staleRes.code).toBe(REGISTER_DOMAIN_ERROR_CODES.CONCURRENCY_CONFLICT);
     }
 
-    // Fee earner discharges undertaking directly -> terminal state
+    // Fee earner discharges undertaking directly with required clean discharge evidence (S2-05, S2-D8)
+    const uploadRes = await runAsActionActor(
+      'P-000002',
+      () =>
+        uploadEvidenceArtifactRecord(
+          {
+            subjectType: 'register',
+            subjectId: uRec.id,
+            purpose: 'undertaking_discharge',
+            fileName: 'lender-release.pdf',
+            contentType: 'application/pdf',
+            bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a]),
+          },
+          'P-000002',
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(uploadRes.ok).toBe(true);
+    if (!uploadRes.ok) throw new Error('Expected discharge evidence upload to succeed');
+
     const dischargeRes = await runAsActionActor(
       'P-000002',
       () =>
@@ -460,6 +480,7 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
           transitionKey: 'discharge',
           comment: 'Written release received from lender.',
           expectedRowVersion: 2,
+          fieldUpdates: { dischargeEvidenceRefs: [uploadRes.evidenceRef] },
         }),
       { roles: ['fee_earner'], mfaVerified: false },
     );
@@ -883,6 +904,25 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
       },
     });
 
+    const hookUploadRes = await runAsActionActor(
+      'P-000002',
+      () =>
+        uploadEvidenceArtifactRecord(
+          {
+            subjectType: 'register',
+            subjectId: enrichedCreate.record.id,
+            purpose: 'undertaking_discharge',
+            fileName: 'hook-release.pdf',
+            contentType: 'application/pdf',
+            bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a]),
+          },
+          'P-000002',
+        ),
+      { roles: ['fee_earner'], mfaVerified: false },
+    );
+    expect(hookUploadRes.ok).toBe(true);
+    if (!hookUploadRes.ok) throw new Error('Expected hook test discharge evidence upload to succeed');
+
     const committedDespiteAfterErr = await runAsActionActor(
       'P-000002',
       () =>
@@ -892,6 +932,7 @@ describe('S0-24: Configurable Registers Engine, Direct Undertakings, RBAC, Hooks
             transitionKey: 'discharge',
             comment: 'Must commit despite afterTransition failure',
             expectedRowVersion: variedWithHooks.record.rowVersion,
+            fieldUpdates: { dischargeEvidenceRefs: [hookUploadRes.evidenceRef] },
           },
           'P-000002',
         ),

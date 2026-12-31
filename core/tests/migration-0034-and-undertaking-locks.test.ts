@@ -318,20 +318,22 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
     // Separate rollout tables (independent dates) and forged-claim rejection
     const regRepo = new TenantRegisterRepository();
     const taskRepo = new TenantTaskWorkflowRepository();
-    const undDate = await regRepo.getOrInitUndertakingReminderRolloutDate(ctxAReg, '2026-12-25');
-    expect(undDate).toBe('2026-12-25');
+    // executeRegisterRemindersForTenant initialized undertaking_reminder_rollout to today (2026-12-31)
+    expect(await regRepo.getOrInitUndertakingReminderRolloutDate(ctxAReg, '2026-12-25')).toBe('2026-12-31');
     const taskDate = await taskRepo.getOrInitReminderRolloutDate(ctxATask, '2026-12-29');
     expect(taskDate).toBe('2026-12-31');
 
+    // Forged-claim rejection
     const forgedCtxB: TenantContext = { ...ctxAReg, tenantId: tenantB };
     await expect(
       regRepo.getOrInitUndertakingReminderRolloutDate(forgedCtxB, '2026-12-31'),
     ).rejects.toThrow();
 
-    // clearTenantData removes undertaking_reminder_rollout for this tenant
+    // clearTenantData removes undertaking_reminder_rollout without affecting tenant_reminder_rollout
     await regRepo.clearTenantData(ctxAReg);
     const reInitDate = await regRepo.getOrInitUndertakingReminderRolloutDate(ctxAReg, '2027-01-05');
     expect(reInitDate).toBe('2027-01-05');
+    expect(await taskRepo.getOrInitReminderRolloutDate(ctxATask, '2027-01-05')).toBe('2026-12-31');
   });
 
   it('R1070: clamps weakened undertaking overrides on read (logs warning, never throws) and refuses them on save', async () => {
