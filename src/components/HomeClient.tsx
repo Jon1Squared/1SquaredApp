@@ -370,6 +370,7 @@ export function HomeClient({
   const bEnqs = homeBoundedData?.enquiries ?? null;
   const bSignOffs = homeBoundedData?.signOffs ?? null;
   const bHro = homeBoundedData?.pendingHro ?? null;
+  const bUndertakings = homeBoundedData?.openUndertakings ?? null;
   const bMatters = homeBoundedData?.matters ?? null;
   const bPostFin = homeBoundedData?.matterPostFinance ?? null;
   const isViewingOther = effectiveWorkPerson.id !== currentUser.id;
@@ -385,8 +386,11 @@ export function HomeClient({
     for (const m of bPostFin?.registerLinkedMatters ?? []) {
       if (!map.has(m.id)) map.set(m.id, m);
     }
+    for (const m of bUndertakings?.linkedMatters ?? []) {
+      if (!map.has(m.id)) map.set(m.id, m);
+    }
     return map;
-  }, [matters, bHro?.linkedMatters, bPostFin?.registerLinkedMatters]);
+  }, [matters, bHro?.linkedMatters, bPostFin?.registerLinkedMatters, bUndertakings?.linkedMatters]);
   const linkedMatterRefById = useMemo(() => {
     const map = new Map<string, { id: string; matterNumber: string; title: string }>();
     for (const ref of bMatters?.linkedMatterRefs ?? []) {
@@ -5440,11 +5444,11 @@ export function HomeClient({
       }
 
       // ================================================================
-      // 34. undertakings_and_file_reviews (06 Risk & Compliance)
+      // 34. undertakings_and_file_reviews (01/02/06 Bounded SQL, S2-D19)
       // ================================================================
       case 'undertakings_and_file_reviews': {
         const typeByKey = new Map(registerTypes.map((t) => [t.key, t]));
-        const openItems = registerRecords.filter((rec) => {
+        const fallbackOpenItems = registerRecords.filter((rec) => {
           if (rec.registerTypeKey !== 'undertaking' && rec.registerTypeKey !== 'file_review') {
             return false;
           }
@@ -5453,55 +5457,82 @@ export function HomeClient({
             ?.states.find((s) => s.key === rec.status);
           return stateDef?.isTerminal !== true;
         });
+        const shownItems = bUndertakings ? bUndertakings.items : fallbackOpenItems.slice(0, 8);
+        const totalOpenCount = bUndertakings ? bUndertakings.totalCount : fallbackOpenItems.length;
+        const canOpenUndertakings = bUndertakings ? bUndertakings.canOpenRegister : true;
+        const isRiskView = activeRoleKey === 'risk_compliance';
         return (
-          <section key={panelId} className="home-panel" data-panel-id={panelId}>
+          <section
+            key={panelId}
+            className="home-panel"
+            data-panel-id={panelId}
+            data-testid="home-undertakings-panel"
+          >
             <div className="panel-header">
               <div className="panel-title-group">
-                <h2 className="panel-title">Undertakings &amp; periodic file reviews</h2>
-                <span className="pill">{openItems.length}</span>
+                <h2 className="panel-title">
+                  {isRiskView ? 'Undertakings & periodic file reviews' : 'Open undertakings'}
+                </h2>
+                <span className="pill" data-testid="home-undertakings-count">
+                  {totalOpenCount}
+                </span>
               </div>
-              <Link href="/registers" className="panel-more">
-                Open registers
-              </Link>
+              {canOpenUndertakings ? (
+                <Link href="/registers?type=undertaking" className="panel-more">
+                  View all
+                </Link>
+              ) : null}
             </div>
             <div className="panel-body">
-              {openItems.length === 0 ? (
+              {totalOpenCount === 0 ? (
                 <div className="panel-body padded muted">
-                  No open undertakings or scheduled periodic file reviews.
+                  {isRiskView
+                    ? 'No open undertakings or scheduled periodic file reviews.'
+                    : 'No open undertakings linked to your matters.'}
                 </div>
               ) : (
-                <ul className="worklist">
-                  {openItems.slice(0, 8).map((rec) => {
-                    const typeDef = typeByKey.get(rec.registerTypeKey);
-                    const stateDef = typeDef?.states.find((s) => s.key === rec.status);
-                    const linkedMatter = rec.matterId ? matterById.get(rec.matterId) : undefined;
-                    const targetDate = rec.dueAt ?? rec.reviewAt;
-                    return (
-                      <li key={rec.id} className="worklist-row">
-                        <div className="worklist-main">
-                          <div className="worklist-title">
-                            <Link href={`/registers?record=${encodeURIComponent(rec.id)}`}>
-                              {rec.reference} · {rec.title}
-                            </Link>
+                <>
+                  <ul className="worklist">
+                    {shownItems.map((rec) => {
+                      const typeDef = typeByKey.get(rec.registerTypeKey);
+                      const stateDef = typeDef?.states.find((s) => s.key === rec.status);
+                      const linkedMatter = rec.matterId ? matterById.get(rec.matterId) : undefined;
+                      const targetDate = rec.dueAt ?? rec.reviewAt;
+                      return (
+                        <li key={rec.id} className="worklist-row">
+                          <div className="worklist-main">
+                            <div className="worklist-title">
+                              <Link href={`/registers?record=${encodeURIComponent(rec.id)}`}>
+                                {rec.reference} · {rec.title}
+                              </Link>
+                            </div>
+                            <div className="worklist-meta">
+                              <span>{typeDef?.label ?? rec.registerTypeKey}</span>
+                              {linkedMatter && (
+                                <span>
+                                  {' '}
+                                  · {linkedMatter.matterNumber} — {linkedMatter.title}
+                                </span>
+                              )}
+                              {targetDate && <span> · Due {formatDate(targetDate)}</span>}
+                            </div>
                           </div>
-                          <div className="worklist-meta">
-                            <span>{typeDef?.label ?? rec.registerTypeKey}</span>
-                            {linkedMatter && (
-                              <span>
-                                {' '}
-                                · {linkedMatter.matterNumber} — {linkedMatter.title}
-                              </span>
-                            )}
-                            {targetDate && <span> · Due {formatDate(targetDate)}</span>}
+                          <div className="worklist-right">
+                            <span className="pill">{stateDef?.label ?? rec.status}</span>
                           </div>
-                        </div>
-                        <div className="worklist-right">
-                          <span className="pill">{stateDef?.label ?? rec.status}</span>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {totalOpenCount > shownItems.length ? (
+                    <div
+                      className="panel-footer muted"
+                      style={{ padding: '8px 14px', fontSize: 12 }}
+                    >
+                      Showing {shownItems.length} of {totalOpenCount}
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>

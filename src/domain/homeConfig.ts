@@ -442,7 +442,7 @@ export function createDefaultRoleConfigs(primaryDomain?: string): RoleHomeConfig
         'my_active_matters',
         'team_enquiries_and_unassigned_tasks',
       ],
-      summaryPanels: ['my_time_and_wip', 'waiting_on_client'],
+      summaryPanels: ['my_time_and_wip', 'waiting_on_client', 'undertakings_and_file_reviews'],
       isBuiltIn: true,
     },
     {
@@ -465,6 +465,7 @@ export function createDefaultRoleConfigs(primaryDomain?: string): RoleHomeConfig
         'my_enquiries_awaiting_contact',
         'enquiries_and_conversion_by_practice_area',
         'key_client_and_referrer_touchpoints',
+        'undertakings_and_file_reviews',
       ],
       isBuiltIn: true,
     },
@@ -938,8 +939,9 @@ export type HeadlineCardId = RoleHomeConfig['headlineCardIds'][number];
 export interface HomeRoleDataNeeds {
   readonly needsFullMatterFinance: boolean;
   readonly needsFinanceClientLinks: boolean;
-  /** True when any of the 3 B47 register panels (still reading the 200-row slice) is shown. */
+  /** True when any of the 2 remaining B47 register panels (still reading the 200-row slice) is shown. */
   readonly needsRegisters: boolean;
+  readonly needsUndertakingsPanel: boolean;
   readonly needsTasks: boolean;
   readonly needsEnquiries: boolean;
   readonly needsSignOffs: boolean;
@@ -997,12 +999,12 @@ const HOME_FINANCE_CLIENT_LINK_PANEL_IDS: ReadonlySet<PanelId> = new Set([
 ]);
 
 /**
- * The 3 Home register panels still served by the legacy 200-record slice (`B47`).
- * `sign_offs_and_approvals` now reads pending HRO openings directly (`R1054`).
+ * The 2 Home register panels still served by the legacy 200-record slice (`B47`).
+ * `sign_offs_and_approvals` reads pending HRO openings directly (`R1054`), and
+ * `undertakings_and_file_reviews` uses a bounded SQL query (`S2-D19`, `S2-05`).
  */
 const HOME_REGISTER_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'high_risk_matters_and_pep_register',
-  'undertakings_and_file_reviews',
   'complaints_incidents_and_breaches',
 ]);
 
@@ -1091,7 +1093,6 @@ const HOME_FINANCE_MATTER_LOOKUP_PANEL_IDS: ReadonlySet<PanelId> = new Set([
 
 const HOME_REGISTER_LINKED_MATTER_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'high_risk_matters_and_pep_register',
-  'undertakings_and_file_reviews',
   'complaints_incidents_and_breaches',
 ]);
 
@@ -1113,6 +1114,7 @@ export function resolveHomeRoleDataNeeds(
       needsFullMatterFinance: false,
       needsFinanceClientLinks: false,
       needsRegisters: false,
+      needsUndertakingsPanel: false,
       needsTasks: false,
       needsEnquiries: false,
       needsSignOffs: false,
@@ -1208,6 +1210,7 @@ export function resolveHomeRoleDataNeeds(
       HOME_FINANCE_CLIENT_LINK_PANEL_IDS.has(pid),
     ),
     needsRegisters: activePanelIds.some((pid) => HOME_REGISTER_PANEL_IDS.has(pid)),
+    needsUndertakingsPanel: activePanelIds.includes('undertakings_and_file_reviews'),
     needsTasks,
     needsEnquiries:
       needsEnquiryDashboardMetrics ||

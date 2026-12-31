@@ -2010,6 +2010,192 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * Lists open undertakings (and tenant `file_review` records for `all_visible` scope)
+   * with an exact visibility-filtered SQL count and bounded limit (`S2-D19`, `B47` partial).
+   * Reuses any ambient tenant read transaction (zero nested connections).
+   */
+  public async listHomeOpenUndertakingsWithCount(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly scope: 'all_visible' | 'fee_earner' | 'partner';
+      readonly targetPersonIds?: readonly string[];
+      readonly terminalUndertakingStatuses?: readonly string[];
+      readonly terminalFileReviewStatuses?: readonly string[];
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly limit?: number;
+    },
+  ): Promise<{ items: RegisterRecord[]; totalCount: number }> {
+    const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 8)));
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const targetPersonIds = Array.from(
+      new Set((options.targetPersonIds ?? [viewerId]).filter(Boolean)),
+    );
+    const terminalUndertakingStatuses = Array.from(
+      new Set(
+        (options.terminalUndertakingStatuses ?? ['discharged', 'cancelled']).filter(Boolean),
+      ),
+    );
+    const terminalFileReviewStatuses = Array.from(
+      new Set(
+        (
+          options.terminalFileReviewStatuses ?? [
+            'closed',
+            'completed',
+            'resolved',
+            'cancelled',
+            'discharged',
+            'approved',
+            'rejected',
+            'withdrawn',
+          ]
+        ).filter(Boolean),
+      ),
+    );
+    if (options.scope !== 'all_visible' && targetPersonIds.length === 0) {
+      return { items: [], totalCount: 0 };
+    }
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'register',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const params: unknown[] = [
+        ctx.tenantId,
+        viewerId,
+        hasRestrictedMatterAccess,
+        terminalUndertakingStatuses,
+      ];
+      const clauses: string[] = [
+        'r.tenant_id = $1',
+        buildCteRegisterRecordVisibleSql('r'),
+      ];
+
+      if (options.scope === 'all_visible') {
+        params.push(terminalFileReviewStatuses);
+        const frParam = params.length;
+        clauses.push(
+          `(
+            (r.register_type_key = 'undertaking' AND r.status <> ALL($4::text[]))
+            OR (r.register_type_key = 'file_review' AND r.status <> ALL($${frParam}::text[]))
+          )`,
+        );
+      } else {
+        params.push(targetPersonIds);
+        const tpParam = `$${params.length}::text[]`;
+        clauses.push("r.register_type_key = 'undertaking'");
+        clauses.push('r.status <> ALL($4::text[])');
+        if (options.scope === 'partner') {
+          clauses.push(
+            `(
+              r.owner_id = ANY(${tpParam})
+              OR COALESCE(r.field_values_json->>'givenByPersonId', '') = ANY(${tpParam})
+              OR EXISTS (
+                SELECT 1
+                FROM public.matters um
+                WHERE um.tenant_id = r.tenant_id
+                  AND um.id = r.matter_id
+                  AND (
+                    COALESCE(um.supervisor_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.responsible_partner_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.opening_record_json->>'relationshipPartnerId', '') = ANY(${tpParam})
+                  )
+              )
+            )`,
+          );
+        } else {
+          clauses.push(
+            `(
+              r.owner_id = ANY(${tpParam})
+              OR COALESCE(r.field_values_json->>'givenByPersonId', '') = ANY(${tpParam})
+              OR EXISTS (
+                SELECT 1
+                FROM public.matters um
+                WHERE um.tenant_id = r.tenant_id
+                  AND um.id = r.matter_id
+                  AND (
+                    COALESCE(um.responsible_fee_earner_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.supervisor_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.responsible_partner_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.opening_record_json->>'relationshipPartnerId', '') = ANY(${tpParam})
+                    OR (
+                      jsonb_typeof(um.opening_record_json->'teamMemberIds') = 'array'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM jsonb_array_elements_text(um.opening_record_json->'teamMemberIds') AS tm(val)
+                        WHERE tm.val = ANY(${tpParam})
+                      )
+                    )
+                  )
+              )
+            )`,
+          );
+        }
+      }
+
+      params.push(limit);
+      const limitParam = params.length;
+
+      const res = await tx.query<DbRegisterRecordRow & { _total_count: number }>(
+        `${ctePrefix}SELECT r.*, COUNT(*) OVER()::int AS _total_count
+         FROM public.register_records r
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY COALESCE(r.due_at, r.review_at) ASC NULLS LAST, r.created_at ASC, r.id ASC
+         LIMIT $${limitParam}`,
+        params,
+      );
+      if (res.rows.length === 0) {
+        return { items: [], totalCount: 0 };
+      }
+      const totalCount = Number(res.rows[0]?._total_count ?? 0);
+      const items = res.rows.map((row) => {
+        this.assertRowTenant(ctx, row.tenant_id, 'register_records.listHomeOpenUndertakingsWithCount');
+        return mapRegisterRecordRow(row);
+      });
+      return { items, totalCount };
+    });
+  }
+
+  /**
+   * Returns a strictly viewer-filtered count of open undertakings for Administration.
+   * Never reveals undertakings linked to barred or staff matters hidden from the viewer.
+   */
+  public async countVisibleOpenUndertakingsForAdmin(
+    ctx: TenantContext,
+    viewerId: string,
+    options?: {
+      readonly terminalStatuses?: readonly string[];
+      readonly hasRestrictedMatterAccess?: boolean;
+    },
+  ): Promise<number> {
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    const terminalStatuses = Array.from(
+      new Set((options?.terminalStatuses ?? ['discharged', 'cancelled']).filter(Boolean)),
+    );
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'register',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const res = await tx.query<{ cnt: number }>(
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt
+         FROM public.register_records r
+         WHERE r.tenant_id = $1
+           AND r.register_type_key = 'undertaking'
+           AND r.status <> ALL($4::text[])
+           AND ${buildCteRegisterRecordVisibleSql('r')}`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, terminalStatuses],
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
+    });
+  }
+
   public async countAllTenantRegisterRows(ctx: TenantContext): Promise<{
     registerRecords: number;
     registerTransitions: number;

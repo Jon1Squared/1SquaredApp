@@ -1146,6 +1146,7 @@ export async function loadHomePageData(
   const needsRegisterMeta =
     canReadRegisters &&
     (roleDataNeeds.needsRegisters ||
+      roleDataNeeds.needsUndertakingsPanel ||
       roleDataNeeds.needsSignOffs ||
       roleDataNeeds.needsHighRiskOpenings);
   const summaryOnlyHomeFinance = !roleDataNeeds.needsFullMatterFinance;
@@ -1255,6 +1256,7 @@ export async function loadHomePageData(
     ...(matterPostFinance?.partnerAttentionCdd.items ?? []),
     ...(matterPostFinance?.registerLinkedMatters ?? []),
     ...(homeBoundedData.pendingHro?.linkedMatters ?? []),
+    ...(homeBoundedData.openUndertakings?.linkedMatters ?? []),
   ]);
 
   const tasks = dedupeById([
@@ -1275,6 +1277,7 @@ export async function loadHomePageData(
   ]);
   const signOffs = homeBoundedData.signOffs?.items ?? [];
   const hroRecords = homeBoundedData.pendingHro?.items ?? [];
+  const undertakingRecords = homeBoundedData.openUndertakings?.items ?? [];
   const cddQueueRecords = cddRecordsRaw;
 
   // Correction 12: Preserve `clientHrefForCode` links for finance panels (`overdue_invoices_worklist`
@@ -1322,6 +1325,14 @@ export async function loadHomePageData(
         r.ownerId,
         r.assignedApproverId,
         r.createdById,
+      ]),
+      ...undertakingRecords.flatMap((r) => [
+        r.ownerId,
+        r.assignedApproverId,
+        r.createdById,
+        typeof r.fieldValues?.['givenByPersonId'] === 'string'
+          ? r.fieldValues['givenByPersonId']
+          : null,
       ]),
       ...cddQueueRecords.map((r) => r.personId),
       ...financeClientPersonIds,
@@ -5125,6 +5136,7 @@ export async function loadAdminPageData(
       entraEnvStatus: ReturnType<typeof getEntraEnvStatus>;
       firmAuditPage: Awaited<ReturnType<typeof listFirmAuditEntriesPage>>;
       activeBarrierCount: number;
+      visibleOpenUndertakingsCount?: number;
     }
 > {
   return withPageShell(actorId, options, async (shell) => {
@@ -5187,6 +5199,7 @@ export async function loadAdminPageData(
     effectiveEngagementConfig,
     effectiveMoneyOnAccountConfig,
     activeBarrierCount,
+    visibleOpenUndertakingsCount,
   ] = await Promise.all([
     listFirmAuditEntriesPage(actorId, {
       limit: 250,
@@ -5206,6 +5219,12 @@ export async function loadAdminPageData(
     resolveEffectiveEngagementConfig(ctx, activeTenantCfg),
     resolveEffectiveMoneyOnAccountConfigRecord(ctx, activeTenantCfg),
     getInformationBarrierRepository().countActiveBarriers(ctx),
+    shell.currentUserPermissions.includes('register:view') ||
+    shell.currentUserPermissions.includes('undertaking:manage')
+      ? getRegisterRepository().countVisibleOpenUndertakingsForAdmin(ctx, shell.currentUserId, {
+          hasRestrictedMatterAccess: shell.hasRestrictedMatterAccess,
+        })
+      : Promise.resolve(undefined),
   ]);
 
   const pmsAdmin = isActionDenied(pmsAdminResult) ? undefined : pmsAdminResult;
@@ -5316,6 +5335,7 @@ export async function loadAdminPageData(
     entraEnvStatus: getEntraEnvStatus(),
     firmAuditPage,
     activeBarrierCount,
+    visibleOpenUndertakingsCount,
   };
   });
 }

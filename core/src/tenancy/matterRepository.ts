@@ -329,6 +329,7 @@ export interface HomePartnerAttentionCddOptions {
   readonly highRiskRatingIds: readonly string[];
   readonly closedStatusIds?: readonly string[];
   readonly excludeMatterNumbers: readonly string[];
+  readonly excludeMatterIds?: readonly string[];
   readonly limit?: number;
 }
 
@@ -5175,6 +5176,9 @@ export class TenantMatterRepository extends TenantScopedRepository {
     const excludeMatterNumbers = Array.from(
       new Set(options.excludeMatterNumbers.filter(Boolean)),
     );
+    const excludeMatterIds = Array.from(
+      new Set((options.excludeMatterIds ?? []).filter(Boolean)),
+    );
     const limitVal = Math.max(1, Math.min(options.limit ?? 6, 50));
     const hiddenSql = buildMatterHiddenFromViewerSql('m', 2, 3);
     const openSql = buildMatterOpenSql('m', 6);
@@ -5185,6 +5189,25 @@ export class TenantMatterRepository extends TenantScopedRepository {
         ctx.tenantId,
         options.closedStatusIds,
       );
+      const queryParams: unknown[] = [
+        ctx.tenantId,
+        viewerId,
+        hasRestricted,
+        options.effectiveWorkPersonId,
+        highRiskRatingIds,
+        closedStatusIds,
+      ];
+      let excludeSql = '';
+      if (excludeMatterNumbers.length > 0) {
+        queryParams.push(excludeMatterNumbers);
+        excludeSql += ` AND COALESCE(m.matter_number, '') <> ALL($${queryParams.length}::text[])`;
+      }
+      if (excludeMatterIds.length > 0) {
+        queryParams.push(excludeMatterIds);
+        excludeSql += ` AND m.id <> ALL($${queryParams.length}::text[])`;
+      }
+      queryParams.push(limitVal);
+      const limitParamIndex = queryParams.length;
       const res = await tx.query<DbMatterRow & { total_cnt: number }>(
         // Visibility is checked per row (`NOT ${hiddenSql}`) after `_candidates AS MATERIALIZED`
         // because the supervised open high-risk candidate set is already small, avoiding
@@ -5199,7 +5222,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
              AND (m.supervisor_id = $4 OR m.responsible_partner_id = $4)
              AND m.risk_rating_id = ANY($5::text[])
              AND COALESCE(m.opening_record_json->>'amlStatus', '') NOT IN ('Verified', 'Not required', 'Not available to you')
-             ${excludeMatterNumbers.length > 0 ? "AND COALESCE(m.matter_number, '') <> ALL($7::text[])" : ''}
+             ${excludeSql}
          ),
          _attn AS (
            SELECT m.*, COUNT(*) OVER()::int AS total_cnt
@@ -5208,27 +5231,8 @@ export class TenantMatterRepository extends TenantScopedRepository {
          )
          SELECT * FROM _attn
          ORDER BY id ASC
-         LIMIT $${excludeMatterNumbers.length > 0 ? 8 : 7}`,
-        excludeMatterNumbers.length > 0
-          ? [
-              ctx.tenantId,
-              viewerId,
-              hasRestricted,
-              options.effectiveWorkPersonId,
-              highRiskRatingIds,
-              closedStatusIds,
-              excludeMatterNumbers,
-              limitVal,
-            ]
-          : [
-              ctx.tenantId,
-              viewerId,
-              hasRestricted,
-              options.effectiveWorkPersonId,
-              highRiskRatingIds,
-              closedStatusIds,
-              limitVal,
-            ],
+         LIMIT $${limitParamIndex}`,
+        queryParams,
       );
       for (const row of res.rows) {
         this.assertRowTenant(ctx, row.tenant_id, 'Matter');

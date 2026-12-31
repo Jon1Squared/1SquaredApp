@@ -18266,8 +18266,12 @@ export async function resetHomePagesConfig(
       }
 
       const preservedViewing = store.homePagesConfig?.lastViewingRoleByUserId ?? {};
+      const preservedRollouts = store.homePagesConfig?.defaultPanelRollouts;
       const defaults = createDefaultHomePagesConfig(nowIso, primaryDomain);
       defaults.lastViewingRoleByUserId = preservedViewing;
+      if (preservedRollouts) {
+        defaults.defaultPanelRollouts = { ...preservedRollouts };
+      }
       defaults.firmSettings.demoMode = isDemoModeEnabled();
       defaults.updatedById = byId;
 

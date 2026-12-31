@@ -1772,6 +1772,8 @@ export interface HomePagesConfig {
   firmSettings: HomeFirmSettings;
   /** Per-user remembered "Viewing as" role key. */
   lastViewingRoleByUserId: Record<string, string>;
+  /** One-time default panel rollout markers written by migrations (never on page load). */
+  defaultPanelRollouts?: Record<string, string>;
   updatedAt: string;
   updatedById: string;
 }
