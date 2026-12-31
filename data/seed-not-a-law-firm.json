@@ -23173,7 +23173,8 @@
         ],
         "summaryPanels": [
           "my_time_and_wip",
-          "waiting_on_client"
+          "waiting_on_client",
+          "undertakings_and_file_reviews"
         ],
         "isBuiltIn": true
       },
@@ -23202,7 +23203,8 @@
           "to_do",
           "my_enquiries_awaiting_contact",
           "enquiries_and_conversion_by_practice_area",
-          "key_client_and_referrer_touchpoints"
+          "key_client_and_referrer_touchpoints",
+          "undertakings_and_file_reviews"
         ],
         "isBuiltIn": true
       },
