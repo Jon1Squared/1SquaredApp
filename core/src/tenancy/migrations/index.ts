@@ -5049,6 +5049,9 @@ DROP TABLE IF EXISTS public.tenant_reminder_rollout;
 `.trim(),
 };
 
+// R1103: Note that the one-time additive `home_pages` update in 0034 is deliberately not undone
+// by `downSql` because existing panel configs remain valid under earlier builds and rolling back
+// must not overwrite subsequent user customisations.
 export const UNDERTAKING_EVIDENCE_AND_ROLLOUT_MIGRATION_0034: TenantMigrationDefinition = {
   version: '0034',
   name: '0034_undertaking_evidence_and_rollout_expand',
