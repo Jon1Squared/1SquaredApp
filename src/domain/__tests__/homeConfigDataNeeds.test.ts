@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   HOME_LS_QUEUE_VIEW_ALL_HREF,
+  HOME_MATTERS_FOCUS_HREFS,
   createDefaultRoleConfigs,
   resolveHomeRoleDataNeeds,
   resolveHomeToDoEnquiriesViewAllHref,
   resolveHomeToDoTasksViewAllHref,
+  resolveMyActiveMattersViewAllHref,
 } from '@/domain/homeConfig';
 import type { HomePagesConfig } from '@/domain/types';
 
@@ -129,5 +131,77 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     expect(resolveHomeToDoTasksViewAllHref('own')).toBe('/tasks');
     expect(resolveHomeToDoTasksViewAllHref(undefined)).toBe('/tasks');
     expect(resolveHomeToDoEnquiriesViewAllHref()).toBe('/enquiries?tab=open');
+  });
+
+  it('S2-04b-2: maps matter data needs across all 8 built-in roles, empty custom role, and focus hrefs', () => {
+    const cfg = makeDefaultConfig();
+
+    const fe = resolveHomeRoleDataNeeds(cfg, 'fee_earner');
+    expect(fe.needsMatters).toBe(true);
+    expect(fe.needsMyActiveMatters).toBe(true);
+    expect(fe.needsFinanceMatterLookup).toBe(true);
+    expect(fe.needsMatterOpenings).toBe(false);
+    expect(fe.needsMatterConflicts).toBe(false);
+    expect(fe.needsMatterHighRisk).toBe(false);
+
+    const pt = resolveHomeRoleDataNeeds(cfg, 'partner');
+    expect(pt.needsMatters).toBe(true);
+    expect(pt.needsPartnerAttention).toBe(true);
+    expect(pt.needsMatterWorkload).toBe(true);
+    expect(pt.needsFinanceMatterLookup).toBe(true);
+    expect(pt.needsRegisterLinkedMatters).toBe(false);
+
+    const ls = resolveHomeRoleDataNeeds(cfg, 'legal_secretary');
+    expect(ls.needsMatters).toBe(true);
+    expect(ls.needsMatterOpenings).toBe(true);
+    expect(ls.needsMatterUpcoming7d).toBe(true);
+    expect(ls.needsMatterCompletions7dAllCount).toBe(true);
+    expect(ls.needsFinanceMatterLookup).toBe(true);
+
+    const ec = resolveHomeRoleDataNeeds(cfg, 'enquiries_coordinator');
+    expect(ec.needsMatters).toBe(true); // to_do matter dates + task linked matter refs
+    expect(ec.needsFinanceMatterLookup).toBe(false);
+    expect(ec.needsPartnerAttention).toBe(false);
+    expect(ec.needsRegisterLinkedMatters).toBe(false);
+
+    const fin = resolveHomeRoleDataNeeds(cfg, 'finance');
+    expect(fin.needsMatters).toBe(true);
+    expect(fin.needsFinanceMatterLookup).toBe(true);
+
+    const rc = resolveHomeRoleDataNeeds(cfg, 'risk_compliance');
+    expect(rc.needsMatters).toBe(true);
+    expect(rc.needsMatterOpenings).toBe(true);
+    expect(rc.needsMatterConflicts).toBe(true);
+    expect(rc.needsMatterHighRisk).toBe(true);
+    expect(rc.needsRegisterLinkedMatters).toBe(true);
+    expect(rc.needsFinanceMatterLookup).toBe(false);
+
+    const mp = resolveHomeRoleDataNeeds(cfg, 'managing_partner');
+    expect(mp.needsMatters).toBe(true);
+    expect(mp.needsMatterSummary).toBe(true);
+    expect(mp.needsFinanceMatterLookup).toBe(true);
+
+    cfg.roles.push({
+      key: 'custom_no_matters',
+      label: 'Custom No Matters',
+      headlineCardIds: ['ls_letters_docs', 'rc_aml_pending', 'rc_sra_breaches', 'ls_letters_docs', 'rc_aml_pending', 'fe_active_matters'],
+      primaryPanels: ['documents_and_correspondence_queue'],
+      summaryPanels: ['firm_risk_and_exceptions_register'],
+    } as HomePagesConfig['roles'][number]);
+    const empty = resolveHomeRoleDataNeeds(cfg, 'custom_no_matters');
+    expect(empty.needsMatters).toBe(false);
+    expect(empty.needsMatterSummary).toBe(false);
+    expect(empty.needsFinanceMatterLookup).toBe(false);
+    expect(empty.needsPartnerAttention).toBe(false);
+    expect(empty.needsRegisterLinkedMatters).toBe(false);
+
+    expect(HOME_MATTERS_FOCUS_HREFS).toEqual({
+      openings: '/matters?focus=openings',
+      conflicts: '/matters?focus=conflicts',
+      highRisk: '/matters?focus=high-risk',
+      dates: '/matters?focus=dates',
+    });
+    expect(resolveMyActiveMattersViewAllHref(false)).toBe('/matters?tab=mine');
+    expect(resolveMyActiveMattersViewAllHref(true)).toBe('/matters');
   });
 });

@@ -19,13 +19,21 @@ import type {
 import {
   actorCanViewRegisterType,
   type HomeEnquiryMetricsResult,
+  type HomeMatterCriticalDateRow,
+  type HomeMatterFinanceMatchRow,
+  type HomeMatterLinkRef,
+  type HomeMatterSummaryCounts,
   type HomeTaskSummaryCounts,
 } from '@platform/core';
 import type { HomeRoleDataNeeds } from '@/domain/homeConfig';
 import { addDays, toIsoDate } from '@/domain/dates';
 import { formatLondonDateIso } from '@/domain/enquiries';
-import { resolveLabel } from '@/domain/lists';
-import { valueBySystemKey } from '@/domain/lists';
+import { resolveLabel, valueBySystemKey } from '@/domain/lists';
+import { getAllCriticalDateFields } from '@/domain/matters';
+import {
+  HIGH_RISK_RATING_IDS,
+  HIGH_RISK_SYSTEM_KEYS,
+} from '@/domain/matterOpeningRecord';
 import type {
   ChoiceValue,
   Enquiry,
@@ -53,6 +61,8 @@ export const HOME_COMPACT_QUEUE_LIMIT = 6;
 export const HOME_LIST_QUEUE_LIMIT = 25;
 export const HOME_SIGN_OFF_LIMIT = 50;
 export const HOME_HRO_LIMIT = 50;
+export const HOME_MATTER_LIST_LIMIT = 25;
+export const HOME_PARTNER_ATTENTION_LIMIT = 6;
 const HOME_UNLINKED_BATCH_SIZE = 200;
 
 export interface HomeBoundedList<T> {
@@ -104,11 +114,33 @@ export interface HomeEnquiriesBoundedData {
   readonly referralSourcesThisMonth: HomeReferralSourceMergedRow[];
 }
 
+export interface HomeMattersBoundedData {
+  readonly summary: HomeMatterSummaryCounts;
+  readonly toDoScope: 'personal' | 'all';
+  readonly toDoCounts: HomeToDoBucketCounts;
+  readonly toDoDateItems: HomeMatterCriticalDateRow[];
+  readonly myActiveMatters: HomeBoundedList<Matter>;
+  readonly matterOpenings: HomeBoundedList<Matter>;
+  readonly conflictChecks: HomeBoundedList<Matter>;
+  readonly highRiskMatters: HomeBoundedList<Matter>;
+  readonly keyDates14d: HomeBoundedList<HomeMatterCriticalDateRow>;
+  readonly upcomingCompletions7d: HomeBoundedList<HomeMatterCriticalDateRow>;
+  readonly workloadOpenMattersByPersonId: Record<string, number>;
+  readonly linkedMatterRefs: HomeMatterLinkRef[];
+}
+
+export interface HomeMatterPostFinanceData {
+  readonly financeMatches: HomeMatterFinanceMatchRow[];
+  readonly partnerAttentionCdd: HomeBoundedList<Matter>;
+  readonly registerLinkedMatters: Matter[];
+}
+
 export interface HomeBoundedData {
   readonly nowIso: string;
   readonly todayIso: string;
   readonly tomorrowIso: string;
   readonly next7DaysIso: string;
+  readonly next14DaysIso: string;
   readonly currentMonthKey: string;
   readonly tasks: HomeTasksBoundedData | null;
   readonly enquiries: HomeEnquiriesBoundedData | null;
@@ -124,6 +156,8 @@ export interface HomeBoundedData {
     readonly canOpenRegister: boolean;
     readonly linkedMatters: Matter[];
   } | null;
+  readonly matters: HomeMattersBoundedData | null;
+  readonly matterPostFinance: HomeMatterPostFinanceData | null;
 }
 
 export interface LoadHomeBoundedBundleInput {
@@ -156,11 +190,42 @@ function addDaysToIso(baseIso: string, days: number): string {
   return toIsoDate(addDays(d, days));
 }
 
-function computeHomeClocks(rawNowIso?: string): {
+export function resolveHomeMatterStatusAndRiskIds(values: readonly ChoiceValue[]): {
+  openingStatusIds: string[];
+  highRiskRatingIds: string[];
+  criticalRiskRatingIds: string[];
+} {
+  const mutable = values as ChoiceValue[];
+  const prospectiveId = valueBySystemKey(mutable, 'matter_status', 'prospective')?.id;
+  const cmiIncompleteId = valueBySystemKey(mutable, 'matter_status', 'cmi_incomplete')?.id;
+  const openingStatusIds = [prospectiveId, cmiIncompleteId].filter(
+    (id): id is string => Boolean(id),
+  );
+
+  const highRiskSet = new Set<string>(HIGH_RISK_RATING_IDS);
+  const criticalSet = new Set<string>(['risk_rating.critical']);
+  for (const v of values) {
+    if (v.listKey !== 'risk_rating') continue;
+    if (v.systemKey && HIGH_RISK_SYSTEM_KEYS.has(v.systemKey)) {
+      highRiskSet.add(v.id);
+    }
+    if (v.systemKey === 'critical') {
+      criticalSet.add(v.id);
+    }
+  }
+  return {
+    openingStatusIds,
+    highRiskRatingIds: Array.from(highRiskSet),
+    criticalRiskRatingIds: Array.from(criticalSet),
+  };
+}
+
+export function computeHomeClocks(rawNowIso?: string): {
   nowIso: string;
   todayIso: string;
   tomorrowIso: string;
   next7DaysIso: string;
+  next14DaysIso: string;
   currentMonthKey: string;
 } {
   const nowIso =
@@ -171,6 +236,7 @@ function computeHomeClocks(rawNowIso?: string): {
     todayIso,
     tomorrowIso: addDaysToIso(todayIso, 1),
     next7DaysIso: addDaysToIso(todayIso, 7),
+    next14DaysIso: addDaysToIso(todayIso, 14),
     currentMonthKey: todayIso.slice(0, 7),
   };
 }
@@ -255,7 +321,7 @@ export async function loadHomeBoundedBundle(
   } = input;
 
   const clocks = computeHomeClocks(input.nowIso);
-  const { nowIso, todayIso, tomorrowIso, next7DaysIso, currentMonthKey } = clocks;
+  const { nowIso, todayIso, tomorrowIso, next7DaysIso, next14DaysIso, currentMonthKey } = clocks;
 
   const canReadRegisters =
     currentUserPermissions.includes('register:view') ||
@@ -269,6 +335,7 @@ export async function loadHomeBoundedBundle(
     roleDataNeeds.needsTasks ||
     roleDataNeeds.needsEnquiries ||
     roleDataNeeds.needsSignOffs ||
+    roleDataNeeds.needsMatters ||
     needsHroNow;
 
   if (!needsAnything) {
@@ -279,6 +346,8 @@ export async function loadHomeBoundedBundle(
       taskLinkedEnquiries: [],
       signOffs: null,
       pendingHro: null,
+      matters: null,
+      matterPostFinance: null,
     };
   }
 
@@ -663,6 +732,109 @@ export async function loadHomeBoundedBundle(
       }
     }
 
+    let mattersBundle: HomeMattersBoundedData | null = null;
+    if (roleDataNeeds.needsMatters) {
+      const { openingStatusIds, highRiskRatingIds, criticalRiskRatingIds } =
+        resolveHomeMatterStatusAndRiskIds(values);
+      const extraMatterIds = Array.from(
+        new Set(
+          loadedTasksForLinks.flatMap((t) =>
+            (t.linkedRecords ?? [])
+              .filter((r) => r.recordType === 'matter' && r.recordId)
+              .map((r) => r.recordId),
+          ),
+        ),
+      );
+      const extraMatterNumbers = Array.from(
+        new Set(
+          (signOffsBundle?.items ?? [])
+            .map((s) => s.matterNumber)
+            .filter((n): n is string => Boolean(n && n.trim().length > 0)),
+        ),
+      );
+      const rawMatters = await matterRepo.getHomeMattersBundle<Matter>(ctx, currentUserId, {
+        hasRestrictedMatterAccess,
+        canViewCdd,
+        activeStatusIds,
+        effectiveWorkPersonId: effectiveWorkPerson.id,
+        relevantPersonIds,
+        supportedFeeEarnerIds,
+        openingStatusIds,
+        highRiskRatingIds,
+        criticalRiskRatingIds,
+        criticalDateFields: getAllCriticalDateFields(),
+        todayIso,
+        tomorrowIso,
+        next7DaysIso,
+        next14DaysIso,
+        wantSummary: roleDataNeeds.needsMatterSummary,
+        wantMyActiveList: roleDataNeeds.needsMyActiveMatters,
+        myActiveLimit: HOME_MATTER_LIST_LIMIT,
+        wantOpeningsList: roleDataNeeds.needsMatterOpenings,
+        openingsLimit: HOME_MATTER_LIST_LIMIT,
+        wantConflictsList: roleDataNeeds.needsMatterConflicts,
+        conflictsLimit: HOME_MATTER_LIST_LIMIT,
+        wantHighRiskList: roleDataNeeds.needsMatterHighRisk,
+        highRiskLimit: HOME_MATTER_LIST_LIMIT,
+        wantToDoDates: roleDataNeeds.needsMatterToDoDates,
+        toDoLimitPerBucket: HOME_TODO_LIMIT_PER_BUCKET,
+        wantKeyDates14d: roleDataNeeds.needsMatterKeyDates14d,
+        keyDates14dLimit: HOME_MATTER_LIST_LIMIT,
+        wantUpcomingCompletions7d: roleDataNeeds.needsMatterUpcoming7d,
+        upcomingCompletions7dLimit: HOME_MATTER_LIST_LIMIT,
+        wantCompletions7dAllCount: roleDataNeeds.needsMatterCompletions7dAllCount,
+        wantWorkload: roleDataNeeds.needsMatterWorkload,
+        extraMatterIds,
+        extraMatterNumbers,
+      });
+
+      const workloadOpenMattersByPersonId: Record<string, number> = {};
+      for (const row of rawMatters.workloadRows) {
+        workloadOpenMattersByPersonId[row.personId] = row.openCount;
+      }
+
+      mattersBundle = {
+        summary: rawMatters.summary,
+        toDoScope: rawMatters.summary.toDoScope,
+        toDoCounts: {
+          overdue: rawMatters.summary.toDoOverdueCount,
+          today: rawMatters.summary.toDoTodayCount,
+          tomorrow: rawMatters.summary.toDoTomorrowCount,
+          total:
+            rawMatters.summary.toDoOverdueCount +
+            rawMatters.summary.toDoTodayCount +
+            rawMatters.summary.toDoTomorrowCount,
+        },
+        toDoDateItems: rawMatters.toDoDateItems,
+        myActiveMatters: {
+          items: rawMatters.myActiveItems,
+          totalCount: rawMatters.summary.myActiveCount,
+        },
+        matterOpenings: {
+          items: rawMatters.openingsItems,
+          totalCount: rawMatters.summary.openingsCount,
+        },
+        conflictChecks: {
+          items: rawMatters.conflictsItems,
+          totalCount: rawMatters.summary.conflictsPendingCount,
+        },
+        highRiskMatters: {
+          items: rawMatters.highRiskItems,
+          totalCount: rawMatters.summary.highRiskOpenCount,
+        },
+        keyDates14d: {
+          items: rawMatters.keyDates14dItems,
+          totalCount: rawMatters.summary.keyDates14dCount,
+        },
+        upcomingCompletions7d: {
+          items: rawMatters.upcomingCompletions7dItems,
+          totalCount: rawMatters.summary.upcomingCompletions7dCount,
+        },
+        workloadOpenMattersByPersonId,
+        linkedMatterRefs: rawMatters.linkedMatterRefs,
+      };
+    }
+
     return {
       ...clocks,
       tasks: tasksBundle,
@@ -670,6 +842,139 @@ export async function loadHomeBoundedBundle(
       taskLinkedEnquiries,
       signOffs: signOffsBundle,
       pendingHro: pendingHroBundle,
+      matters: mattersBundle,
+      matterPostFinance: null,
+    };
+  });
+}
+
+export interface LoadHomePostFinanceMatterLookupInput {
+  readonly ctx: TenantContext;
+  readonly currentUserId: string;
+  readonly currentUser: Pick<Person, 'id' | 'supportsIds'>;
+  readonly effectiveWorkPerson: Pick<Person, 'id' | 'supportsIds'>;
+  readonly hasRestrictedMatterAccess: boolean;
+  readonly canViewCdd: boolean;
+  readonly activeStatusIds: readonly string[];
+  readonly values: readonly ChoiceValue[];
+  readonly roleDataNeeds: HomeRoleDataNeeds;
+  readonly allMatterFins: ReadonlyArray<{
+    readonly matter_code: string;
+    readonly max_invoice_days_past_due?: number | null;
+    readonly outstanding_debt: number;
+    readonly estimate_used_pct?: number | null;
+  }>;
+  readonly pmsAllDisbursements: ReadonlyArray<{ readonly matter_code: string }>;
+  readonly pmsAgedDebt: ReadonlyArray<{ readonly matter_code: string }>;
+  readonly pmsLinks: ReadonlyArray<{
+    readonly entityType: string;
+    readonly pmsCode: string;
+    readonly onesquaredId: string;
+  }>;
+  readonly registerRecords: ReadonlyArray<Pick<RegisterRecord, 'matterId'>>;
+}
+
+/**
+ * Second sequential read for Home (`S2-04b-2`, Corrections 10 & 11).
+ * NEVER nested inside another read transaction; skipped completely (0 DB queries) when
+ * no panel on the active Home role needs finance matches, partner attention CDD rows,
+ * or register-linked matters.
+ */
+export async function loadHomePostFinanceMatterLookup(
+  input: LoadHomePostFinanceMatterLookupInput,
+): Promise<HomeMatterPostFinanceData | null> {
+  const { roleDataNeeds, ctx, currentUserId, hasRestrictedMatterAccess, canViewCdd } = input;
+  const wantFin = roleDataNeeds.needsFinanceMatterLookup;
+  const wantAttn = roleDataNeeds.needsPartnerAttention && canViewCdd;
+  const wantReg = roleDataNeeds.needsRegisterLinkedMatters;
+  if (!wantFin && !wantAttn && !wantReg) {
+    return null;
+  }
+
+  const matterRepo = getMatterRepository();
+  const supportedFeeEarnerIds =
+    input.effectiveWorkPerson.supportsIds && input.effectiveWorkPerson.supportsIds.length > 0
+      ? input.effectiveWorkPerson.supportsIds
+      : input.currentUser.supportsIds && input.currentUser.supportsIds.length > 0
+        ? input.currentUser.supportsIds
+        : [];
+
+  return matterRepo.withTenantReadTransaction(ctx, async () => {
+    let financeMatches: HomeMatterFinanceMatchRow[] = [];
+    if (wantFin) {
+      const candidateNumbers = new Set<string>();
+      for (const mf of input.allMatterFins) {
+        if (mf.matter_code) candidateNumbers.add(mf.matter_code);
+      }
+      for (const d of input.pmsAllDisbursements) {
+        if (d.matter_code) candidateNumbers.add(d.matter_code);
+      }
+      for (const inv of input.pmsAgedDebt) {
+        if (inv.matter_code) candidateNumbers.add(inv.matter_code);
+      }
+      const candidateIds: string[] = [];
+      for (const link of input.pmsLinks) {
+        if (link.entityType !== 'matter' || !candidateNumbers.has(link.pmsCode)) continue;
+        if (link.onesquaredId) candidateIds.push(link.onesquaredId);
+      }
+      financeMatches = await matterRepo.listHomeMatterFinanceMatches(ctx, currentUserId, {
+        hasRestrictedMatterAccess,
+        effectiveWorkPersonId: input.effectiveWorkPerson.id,
+        supportedFeeEarnerIds,
+        candidateMatterIds: candidateIds,
+        candidateMatterNumbers: Array.from(candidateNumbers),
+      });
+    }
+
+    let partnerAttentionCdd: HomeBoundedList<Matter> = { items: [], totalCount: 0 };
+    if (wantAttn) {
+      const { highRiskRatingIds } = resolveHomeMatterStatusAndRiskIds(input.values);
+      const excludeMatterNumbers: string[] = [];
+      for (const mf of input.allMatterFins) {
+        const overdueDays = mf.max_invoice_days_past_due ?? 0;
+        const estPct = mf.estimate_used_pct ? Math.round(mf.estimate_used_pct * 100) : 0;
+        if ((overdueDays > 60 && mf.outstanding_debt > 0) || estPct >= 85) {
+          excludeMatterNumbers.push(mf.matter_code);
+        }
+      }
+      partnerAttentionCdd = await matterRepo.listHomePartnerAttentionCddMatters<Matter>(
+        ctx,
+        currentUserId,
+        {
+          hasRestrictedMatterAccess,
+          canViewCdd,
+          activeStatusIds: input.activeStatusIds,
+          effectiveWorkPersonId: input.effectiveWorkPerson.id,
+          highRiskRatingIds,
+          excludeMatterNumbers,
+          limit: HOME_PARTNER_ATTENTION_LIMIT,
+        },
+      );
+    }
+
+    let registerLinkedMatters: Matter[] = [];
+    if (wantReg) {
+      const regMatterIds = Array.from(
+        new Set(
+          input.registerRecords
+            .map((r) => r.matterId)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      );
+      if (regMatterIds.length > 0) {
+        registerLinkedMatters = await matterRepo.listMattersByIds<Matter>(ctx, regMatterIds, {
+          viewerId: currentUserId,
+          hasRestrictedMatterAccess,
+          canViewCdd,
+          activeStatusIds: input.activeStatusIds,
+        });
+      }
+    }
+
+    return {
+      financeMatches,
+      partnerAttentionCdd,
+      registerLinkedMatters,
     };
   });
 }

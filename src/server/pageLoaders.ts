@@ -134,6 +134,7 @@ import {
 } from './informationBarrierServices';
 import {
   loadHomeBoundedBundle,
+  loadHomePostFinanceMatterLookup,
   type HomeBoundedData,
 } from './homeQueryServices';
 import {
@@ -1111,7 +1112,6 @@ export async function loadHomePageData(
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess, activeTenantCfg, currentUserPermissions } =
     shell;
-  const matterRepo = getMatterRepository();
 
   const requestedRole = searchParams?.previewRole || searchParams?.view;
   const activeRoleKey =
@@ -1176,8 +1176,7 @@ export async function loadHomePageData(
 
   const [
     registersMeta,
-    homeBoundedData,
-    matters,
+    homeBoundedBase,
     registerRecords,
     cddRecordsRaw,
     matterFinanceRes,
@@ -1186,12 +1185,6 @@ export async function loadHomePageData(
   ] = await Promise.all([
     registersMetaPromise,
     homeBoundedPromise,
-    matterRepo.listVisibleMatters<Matter>(ctx, {
-      viewerId: currentUserId,
-      hasRestrictedMatterAccess,
-      canViewCdd,
-      activeStatusIds,
-    }),
     needsRegistersOnHome
       ? getRegisterRepository().listVisibleRegisterRecords(ctx, currentUserId, {
           hasRestrictedMatterAccess,
@@ -1218,6 +1211,42 @@ export async function loadHomePageData(
       : Promise.resolve(null),
     shell.finance.canViewMatter ? getMyFinanceFigures(ctx) : Promise.resolve(null),
     shell.finance.canViewFirm ? getFirmFinance(ctx) : Promise.resolve(null),
+  ]);
+
+  // S2-04b-2 (Correction 10 & 11): Sequential post-finance lookup (at most 1 DB connection,
+  // never nested, skipped completely when no active panel needs finance matches, partner
+  // attention CDD rows, or register-linked matters).
+  const okMatterFinance =
+    matterFinanceRes && !isActionDenied(matterFinanceRes) ? matterFinanceRes : undefined;
+  const matterPostFinance = await loadHomePostFinanceMatterLookup({
+    ctx,
+    currentUserId,
+    currentUser: shell.currentUser,
+    effectiveWorkPerson: shell.effectiveWorkPerson,
+    hasRestrictedMatterAccess,
+    canViewCdd,
+    activeStatusIds,
+    values: shell.values,
+    roleDataNeeds,
+    allMatterFins: okMatterFinance?.allMatterFins ?? [],
+    pmsAllDisbursements: okMatterFinance?.pmsAllDisbursements ?? [],
+    pmsAgedDebt: okMatterFinance?.pmsAgedDebt ?? [],
+    pmsLinks: okMatterFinance?.pmsLinks ?? [],
+    registerRecords,
+  });
+  const homeBoundedData: HomeBoundedData = {
+    ...homeBoundedBase,
+    matterPostFinance,
+  };
+
+  const matters = dedupeById([
+    ...(homeBoundedData.matters?.myActiveMatters.items ?? []),
+    ...(homeBoundedData.matters?.matterOpenings.items ?? []),
+    ...(homeBoundedData.matters?.conflictChecks.items ?? []),
+    ...(homeBoundedData.matters?.highRiskMatters.items ?? []),
+    ...(matterPostFinance?.partnerAttentionCdd.items ?? []),
+    ...(matterPostFinance?.registerLinkedMatters ?? []),
+    ...(homeBoundedData.pendingHro?.linkedMatters ?? []),
   ]);
 
   const tasks = dedupeById([
