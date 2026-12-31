@@ -3194,6 +3194,11 @@ export class TenantMatterRepository extends TenantScopedRepository {
       responsiblePartnerId?: string;
       leadFeeEarnerId?: string;
       staffRestrictedOnly?: boolean;
+      focus?: 'openings' | 'conflicts' | 'high-risk' | 'dates';
+      focusOpeningStatusIds?: readonly string[];
+      focusHighRiskRatingIds?: readonly string[];
+      focusNext14DaysIso?: string;
+      focusCriticalDateFields?: readonly HomeMatterCriticalDateFieldDef[];
       sortOrder?: 'id_asc' | 'updated_desc';
       sortBy?: 'matter' | 'status' | 'openedAt';
       sortDir?: 'asc' | 'desc';
@@ -3273,9 +3278,63 @@ export class TenantMatterRepository extends TenantScopedRepository {
       const params: unknown[] = includeRestricted
         ? [ctx.tenantId]
         : [ctx.tenantId, viewerId, hasRestrictedMatterAccess];
+      const visPrefix = !includeRestricted
+        ? buildVisibilityCtePrefix({
+            scope: 'matter',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          })
+        : '';
+      let ctePrefix = visPrefix;
       const clauses = ['m.tenant_id = $1', "m.client_id <> 'O-KEYDATE-STUB'"];
       if (!includeRestricted) {
-        clauses.push(`NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}`);
+        clauses.push(buildCteMatterVisibleSql('m'));
+      }
+      const focus = viewerOrOptions?.focus;
+      if (focus === 'openings') {
+        const openingIds = Array.from(
+          new Set((viewerOrOptions?.focusOpeningStatusIds ?? []).filter(Boolean)),
+        );
+        if (openingIds.length === 0) {
+          clauses.push('FALSE');
+        } else {
+          params.push(openingIds);
+          clauses.push(`m.status_id = ANY($${params.length}::text[])`);
+        }
+      } else if (focus === 'conflicts') {
+        params.push(NON_REFERRED_LEGACY_CONFLICT_STATUSES);
+        clauses.push(buildMatterConflictAwaitingSql('m', params.length));
+      } else if (focus === 'high-risk') {
+        const highRiskIds = Array.from(
+          new Set((viewerOrOptions?.focusHighRiskRatingIds ?? []).filter(Boolean)),
+        );
+        if (highRiskIds.length === 0) {
+          clauses.push('FALSE');
+        } else {
+          params.push(highRiskIds);
+          clauses.push(`${buildMatterOpenSql('m')} AND m.risk_rating_id = ANY($${params.length}::text[])`);
+        }
+      } else if (focus === 'dates') {
+        const next14Iso = viewerOrOptions?.focusNext14DaysIso?.trim() ?? '';
+        const critFields = viewerOrOptions?.focusCriticalDateFields ?? [];
+        if (!next14Iso) {
+          clauses.push('FALSE');
+        } else {
+          params.push(
+            critFields.map((f) => f.fieldId),
+            critFields.map((f) => f.label),
+            next14Iso,
+          );
+          const fIdIdx = params.length - 2;
+          const fLabelIdx = params.length - 1;
+          const next14Idx = params.length;
+          const critCte = `_crit_fields AS MATERIALIZED (SELECT unnest($${fIdIdx}::text[]) AS field_id, unnest($${fLabelIdx}::text[]) AS label)`;
+          ctePrefix = visPrefix ? `${visPrefix}, ${critCte}` : `WITH ${critCte}`;
+          clauses.push(
+            `${buildMatterOpenSql('m')} AND EXISTS (SELECT 1 FROM ${buildMatterCriticalDatesLateralSql('m', '_crit_fields')} cd WHERE cd.date_iso COLLATE "C" <= $${next14Idx}::text COLLATE "C")`,
+          );
+        }
       }
       if (viewerOrOptions?.includeMerged === false) {
         clauses.push(
@@ -3407,7 +3466,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
 
       const whereSql = clauses.join(' AND ');
       const countRes = await tx.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM public.matters m WHERE ${whereSql}`,
+        `${ctePrefix} SELECT COUNT(*)::int AS cnt FROM public.matters m WHERE ${whereSql}`,
         params,
       );
       const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
@@ -3438,7 +3497,8 @@ export class TenantMatterRepository extends TenantScopedRepository {
 
       pageParams.push(limit, effectiveOffset);
       const res = await tx.query<DbMatterRow>(
-        `SELECT m.*
+        `${ctePrefix}
+         SELECT m.*
          FROM public.matters m
          WHERE ${whereSql}
          ORDER BY ${sortSql}

@@ -1083,7 +1083,6 @@ const HOME_FINANCE_MATTER_LOOKUP_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'my_active_matters',
   'disbursements_and_invoices_to_log',
   'matters_needing_partner_attention',
-  'sign_offs_and_approvals',
   'wip_ready_to_bill_and_aged_debt',
   'overdue_invoices_worklist',
   'wip_ready_to_bill',
@@ -1192,7 +1191,8 @@ export function resolveHomeRoleDataNeeds(
     needsMatterToDoDates ||
     needsMatterKeyDates14d ||
     needsMatterUpcoming7d ||
-    needsPartnerAttention;
+    needsPartnerAttention ||
+    activePanelIds.includes('wip_ready_to_bill_and_aged_debt');
   const needsMatters =
     needsMatterSummary ||
     needsMatterCompletions7dAllCount ||

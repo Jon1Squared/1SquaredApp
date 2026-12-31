@@ -57,6 +57,7 @@ import {
   isWorkingAtFirm,
 } from '@/domain/employment';
 import type { EnquiriesQueueTab } from '@/domain/enquiries';
+import { getAllCriticalDateFields } from '@/domain/matters';
 import {
   createDefaultRoleConfigs,
   resolveActiveViewingRole,
@@ -133,8 +134,10 @@ import {
   splitPartiesByBarrierVisibility,
 } from './informationBarrierServices';
 import {
+  computeHomeClocks,
   loadHomeBoundedBundle,
   loadHomePostFinanceMatterLookup,
+  resolveHomeMatterStatusAndRiskIds,
   type HomeBoundedData,
 } from './homeQueryServices';
 import {
@@ -2546,12 +2549,36 @@ export type MattersListTabFilter =
   | 'Contentious'
   | 'Advisory';
 
+export type MattersListFocusFilter =
+  | 'openings'
+  | 'conflicts'
+  | 'high-risk'
+  | 'dates';
+
+const VALID_MATTERS_FOCUS_FILTERS = new Set<MattersListFocusFilter>([
+  'openings',
+  'conflicts',
+  'high-risk',
+  'dates',
+]);
+
+export function parseMattersFocusParam(
+  raw?: string | null,
+): MattersListFocusFilter | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  return VALID_MATTERS_FOCUS_FILTERS.has(trimmed as MattersListFocusFilter)
+    ? (trimmed as MattersListFocusFilter)
+    : null;
+}
+
 export interface MattersListLoaderOptions extends ListQueryOptions {
   readonly tab?: MattersListTabFilter;
   readonly practiceAreaId?: string;
   readonly statusFilter?: string;
   readonly feeEarnerFilter?: string;
   readonly billingBasisFilter?: string;
+  readonly focus?: MattersListFocusFilter | null;
 }
 
 export type MattersListSortColumn = 'matter' | 'status' | 'openedAt';
@@ -2585,6 +2612,7 @@ export async function loadMattersListPageData(
     readonly statusFilter: string;
     readonly feeEarnerFilter: string;
     readonly billingBasisFilter: string;
+    readonly focus: MattersListFocusFilter | null;
     readonly sortBy: MattersListSortColumn | null;
     readonly sortDir: SortDirection | null;
   };
@@ -2598,6 +2626,7 @@ export async function loadMattersListPageData(
   const statusFilter = options?.statusFilter?.trim() || 'all';
   const feeEarnerFilter = options?.feeEarnerFilter?.trim() || 'all';
   const billingBasisFilter = options?.billingBasisFilter?.trim() || 'all';
+  const focus = parseMattersFocusParam(options?.focus);
   const parsedSort = parseAllowListedSort<MattersListSortColumn>(
     options?.sortBy,
     options?.sortDir,
@@ -2643,6 +2672,9 @@ export async function loadMattersListPageData(
         .map((v) => v.id)
     : [];
 
+  const focusIds = focus ? resolveHomeMatterStatusAndRiskIds(shell.values) : null;
+  const focusClocks = focus === 'dates' ? computeHomeClocks() : null;
+
   const pageRes = await matterRepo.listVisibleMattersPageWithCount<Matter>(
     shell.ctx,
     {
@@ -2672,6 +2704,11 @@ export async function loadMattersListPageData(
         feeEarnerFilter !== 'all' ? feeEarnerFilter : undefined,
       billingBasisId:
         billingBasisFilter !== 'all' ? billingBasisFilter : undefined,
+      focus: focus ?? undefined,
+      focusOpeningStatusIds: focusIds?.openingStatusIds,
+      focusHighRiskRatingIds: focusIds?.highRiskRatingIds,
+      focusNext14DaysIso: focusClocks?.next14DaysIso,
+      focusCriticalDateFields: focus === 'dates' ? getAllCriticalDateFields() : undefined,
     },
   );
   const matters = pageRes.items;
@@ -2717,6 +2754,7 @@ export async function loadMattersListPageData(
       statusFilter,
       feeEarnerFilter,
       billingBasisFilter,
+      focus,
       sortBy: parsedSort?.columnId ?? null,
       sortDir: parsedSort?.direction ?? null,
     },
