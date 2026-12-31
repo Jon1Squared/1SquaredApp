@@ -268,18 +268,9 @@ export interface B15TailAllowListEntry extends AllowListEntry {
  * R702: Residual unbounded request-path visible-list loaders tracked explicitly against B40 (D6).
  * Must stay empty of any newly guarded S1-02b reader and must never exceed MAX_B15_TAIL_ALLOW_LIST_COUNT.
  */
-export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
-  {
-    file: 'src/server/pageLoaders.ts',
-    fn: 'loadHomePageData',
-    callees: ['listVisibleMatters'],
-    reason:
-      'S2-04b-1 bounded tasks, enquiries, sign-offs, and pending HROs; only listVisibleMatters remains pending S2-04b-2.',
-    backlogItem: 'B40',
-  },
-];
+export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [];
 
-export const MAX_B15_TAIL_ALLOW_LIST_COUNT = 1;
+export const MAX_B15_TAIL_ALLOW_LIST_COUNT = 0;
 
 interface AstCallFinding {
   readonly file: string;
@@ -837,10 +828,9 @@ describe('S1-02a B15 AST guard: no whole-tenant loads in server request paths', 
       ).toEqual([]);
     }
 
-    expect(B15_TAIL_ALLOW_LIST.length).toBeLessThanOrEqual(
-      MAX_B15_TAIL_ALLOW_LIST_COUNT,
-    );
-    expect(b15TailMatched.length).toBeGreaterThan(0);
+    expect(B15_TAIL_ALLOW_LIST).toEqual([]);
+    expect(MAX_B15_TAIL_ALLOW_LIST_COUNT).toBe(0);
+    expect(b15TailMatched).toEqual([]);
 
     expect(deferred.length).toBeLessThanOrEqual(
       MAX_DEFERRED_S1_02B_BASELINE_COUNT,

@@ -451,7 +451,7 @@ async function seedR812Fixture(): Promise<TestFixtureIds> {
           responsiblePartnerId: 'P-000001',
           supervisingPartnerId: 'P-000001',
           leadFeeEarnerId: personFeeEarnerId,
-          teamMemberIds: ['P-000001', personFeeEarnerId],
+          teamMemberIds: ['P-000001', personFeeEarnerId, 'P-000009', enquiriesActorId],
           conflictCheckRecord: makeConflictRecord('P-000001', 'Rhian Morgan', 'Cleared'),
           riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
         },
@@ -813,7 +813,7 @@ describe('R812: Shared CDD redaction choke point across all page loaders & serve
   }> = [
     {
       name: 'loadHomePageData',
-      run: (actorId) => loadHomePageData(actorId),
+      run: (actorId) => loadHomePageData(actorId, { previewRole: 'fee_earner' }),
       expectTargetForFinance: true,
       expectTargetForEnquiries: true,
       targetField: 'verifiedMatterId',
@@ -1508,11 +1508,42 @@ describe('R816 / R819: Legacy active + CMI incomplete pill & filter parity witho
       });
     }
 
-    const homeFinance = await runAsActionActor(
-      'P-000009',
-      () => loadHomePageData('P-000009'),
-      { roles: ['finance'], mfaVerified: false },
-    );
+    // S2-04b-2: Put Finance (P-000009) temporarily on M-000002's team so my_active_matters returns it on Home.
+    const m2Repo = new TenantMatterRepository();
+    const m2Ctx = testTenantCtx('P-000001', { roles: ['partner'] });
+    const prevM2Team = await m2Repo.withTenantTransaction(m2Ctx, async (tx) => {
+      const prev = await tx.query<{ opening_record_json: Record<string, unknown> | null }>(
+        'SELECT opening_record_json FROM public.matters WHERE tenant_id = $1 AND id = $2',
+        [m2Ctx.tenantId, 'M-000002'],
+      );
+      const origTeam = Array.isArray(prev.rows[0]?.opening_record_json?.teamMemberIds)
+        ? (prev.rows[0]!.opening_record_json!.teamMemberIds as string[])
+        : [];
+      await tx.query(
+        `UPDATE public.matters
+         SET opening_record_json = jsonb_set(COALESCE(opening_record_json, '{}'::jsonb), '{teamMemberIds}', $3::jsonb)
+         WHERE tenant_id = $1 AND id = $2`,
+        [m2Ctx.tenantId, 'M-000002', JSON.stringify(Array.from(new Set([...origTeam, 'P-000009'])))],
+      );
+      return origTeam;
+    });
+    let homeFinance: Awaited<ReturnType<typeof loadHomePageData>>;
+    try {
+      homeFinance = await runAsActionActor(
+        'P-000009',
+        () => loadHomePageData('P-000009', { previewRole: 'fee_earner' }),
+        { roles: ['finance'], mfaVerified: false },
+      );
+    } finally {
+      await m2Repo.withTenantTransaction(m2Ctx, async (tx) => {
+        await tx.query(
+          `UPDATE public.matters
+           SET opening_record_json = jsonb_set(COALESCE(opening_record_json, '{}'::jsonb), '{teamMemberIds}', $3::jsonb)
+           WHERE tenant_id = $1 AND id = $2`,
+          [m2Ctx.tenantId, 'M-000002', JSON.stringify(prevM2Team)],
+        );
+      });
+    }
     const m2Home = homeFinance.matters.find((m) => m.id === 'M-000002');
     expect(m2Home?.isLegacyCmiIncomplete).toBe(true);
     expect(m2Home?.amlStatus).toBe(REDACTED_MATTER_CDD_STATUS);

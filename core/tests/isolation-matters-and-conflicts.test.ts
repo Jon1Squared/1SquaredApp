@@ -662,12 +662,12 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
       expect(wallRes.matter?.hasEthicalWall).toBe(true);
       const wallMatterId = wallRes.matter!.id;
 
-      // Participant (Carys) sees both matters in Home and Matters loaders
+      // Participant (Carys) sees both matters in Home (via fee_earner my_active_matters) and Matters loaders
       const [carysHome, carysMattersList] = await runWithActiveActorSession(
         carysSession,
         async () =>
           Promise.all([
-            loadHomePageData(carys.id),
+            loadHomePageData(carys.id, { previewRole: 'fee_earner' }),
             loadMattersListPageData(carys.id, { pageSize: 200 }),
           ]),
       );

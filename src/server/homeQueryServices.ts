@@ -192,6 +192,7 @@ function addDaysToIso(baseIso: string, days: number): string {
 
 export function resolveHomeMatterStatusAndRiskIds(values: readonly ChoiceValue[]): {
   openingStatusIds: string[];
+  closedStatusIds: string[];
   highRiskRatingIds: string[];
   criticalRiskRatingIds: string[];
 } {
@@ -201,6 +202,9 @@ export function resolveHomeMatterStatusAndRiskIds(values: readonly ChoiceValue[]
   const openingStatusIds = [prospectiveId, cmiIncompleteId].filter(
     (id): id is string => Boolean(id),
   );
+  const closedStatusIds = values
+    .filter((v) => v.listKey === 'matter_status' && v.systemKey === 'closed')
+    .map((v) => v.id);
 
   const highRiskSet = new Set<string>(HIGH_RISK_RATING_IDS);
   const criticalSet = new Set<string>(['risk_rating.critical']);
@@ -215,6 +219,7 @@ export function resolveHomeMatterStatusAndRiskIds(values: readonly ChoiceValue[]
   }
   return {
     openingStatusIds,
+    closedStatusIds,
     highRiskRatingIds: Array.from(highRiskSet),
     criticalRiskRatingIds: Array.from(criticalSet),
   };
@@ -734,7 +739,7 @@ export async function loadHomeBoundedBundle(
 
     let mattersBundle: HomeMattersBoundedData | null = null;
     if (roleDataNeeds.needsMatters) {
-      const { openingStatusIds, highRiskRatingIds, criticalRiskRatingIds } =
+      const { openingStatusIds, closedStatusIds, highRiskRatingIds, criticalRiskRatingIds } =
         resolveHomeMatterStatusAndRiskIds(values);
       const extraMatterIds = Array.from(
         new Set(
@@ -760,6 +765,7 @@ export async function loadHomeBoundedBundle(
         relevantPersonIds,
         supportedFeeEarnerIds,
         openingStatusIds,
+        closedStatusIds,
         highRiskRatingIds,
         criticalRiskRatingIds,
         criticalDateFields: getAllCriticalDateFields(),
@@ -871,7 +877,10 @@ export interface LoadHomePostFinanceMatterLookupInput {
     readonly pmsCode: string;
     readonly onesquaredId: string;
   }>;
-  readonly registerRecords: ReadonlyArray<Pick<RegisterRecord, 'matterId'>>;
+  readonly registerTypes?: readonly RegisterTypeDefinition[];
+  readonly registerRecords: ReadonlyArray<
+    Pick<RegisterRecord, 'matterId' | 'registerTypeKey' | 'status'>
+  >;
 }
 
 /**
@@ -892,6 +901,7 @@ export async function loadHomePostFinanceMatterLookup(
   }
 
   const matterRepo = getMatterRepository();
+  const { closedStatusIds, highRiskRatingIds } = resolveHomeMatterStatusAndRiskIds(input.values);
   const supportedFeeEarnerIds =
     input.effectiveWorkPerson.supportsIds && input.effectiveWorkPerson.supportsIds.length > 0
       ? input.effectiveWorkPerson.supportsIds
@@ -923,12 +933,12 @@ export async function loadHomePostFinanceMatterLookup(
         supportedFeeEarnerIds,
         candidateMatterIds: candidateIds,
         candidateMatterNumbers: Array.from(candidateNumbers),
+        closedStatusIds,
       });
     }
 
     let partnerAttentionCdd: HomeBoundedList<Matter> = { items: [], totalCount: 0 };
     if (wantAttn) {
-      const { highRiskRatingIds } = resolveHomeMatterStatusAndRiskIds(input.values);
       const excludeMatterNumbers: string[] = [];
       for (const mf of input.allMatterFins) {
         const overdueDays = mf.max_invoice_days_past_due ?? 0;
@@ -946,6 +956,7 @@ export async function loadHomePostFinanceMatterLookup(
           activeStatusIds: input.activeStatusIds,
           effectiveWorkPersonId: input.effectiveWorkPerson.id,
           highRiskRatingIds,
+          closedStatusIds,
           excludeMatterNumbers,
           limit: HOME_PARTNER_ATTENTION_LIMIT,
         },
@@ -954,9 +965,41 @@ export async function loadHomePostFinanceMatterLookup(
 
     let registerLinkedMatters: Matter[] = [];
     if (wantReg) {
+      const typeByKey = new Map((input.registerTypes ?? []).map((t) => [t.key, t]));
+      const terminalFallback = new Set([
+        'closed',
+        'discharged',
+        'completed',
+        'resolved',
+        'withdrawn',
+        'rejected',
+        'approved',
+      ]);
       const regMatterIds = Array.from(
         new Set(
           input.registerRecords
+            .filter((r) => {
+              if (!r.matterId) return false;
+              const typeKey = r.registerTypeKey;
+              const status = (r.status ?? '').toLowerCase();
+              if (typeKey === 'high_risk_opening') {
+                return status === 'pending_partner' || status === 'pending_compliance';
+              }
+              if (
+                typeKey === 'undertaking' ||
+                typeKey === 'file_review' ||
+                typeKey === 'complaint' ||
+                typeKey === 'breach' ||
+                typeKey === 'sra_breach'
+              ) {
+                const stateDef = typeByKey
+                  .get(typeKey)
+                  ?.states.find((s) => s.key === r.status);
+                if (stateDef) return stateDef.isTerminal !== true;
+                return !terminalFallback.has(status);
+              }
+              return false;
+            })
             .map((r) => r.matterId)
             .filter((id): id is string => Boolean(id)),
         ),

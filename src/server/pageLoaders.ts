@@ -1235,6 +1235,7 @@ export async function loadHomePageData(
     pmsAllDisbursements: okMatterFinance?.pmsAllDisbursements ?? [],
     pmsAgedDebt: okMatterFinance?.pmsAgedDebt ?? [],
     pmsLinks: okMatterFinance?.pmsLinks ?? [],
+    registerTypes: registersMeta.registerTypes,
     registerRecords,
   });
   const homeBoundedData: HomeBoundedData = {
@@ -2707,6 +2708,7 @@ export async function loadMattersListPageData(
       focus: focus ?? undefined,
       focusOpeningStatusIds: focusIds?.openingStatusIds,
       focusHighRiskRatingIds: focusIds?.highRiskRatingIds,
+      focusClosedStatusIds: focusIds?.closedStatusIds,
       focusNext14DaysIso: focusClocks?.next14DaysIso,
       focusCriticalDateFields: focus === 'dates' ? getAllCriticalDateFields() : undefined,
     },
