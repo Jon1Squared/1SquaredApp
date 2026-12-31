@@ -22,8 +22,10 @@ import { switchUserAction } from '@/app/actions';
 import { setTestEntraSessionOverride } from '@/server/entraAuth';
 import {
   getActiveTenantRawBaseConfig,
+  getTaskWorkflowRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
+import { testTenantCtx } from '@/server/testSupport/auditTestSupport';
 import {
   addChoiceValue,
   addHomeRole,
@@ -517,8 +519,15 @@ describe('Role-based Home pages & configuration', () => {
     expect(discRes.ok).toBe(true);
 
     const homeAfter = await loadHomePageData('P-000001');
-    expect(homeAfter.signOffs.find((s) => s.id === 'SO-000001')?.status).toBe('Approved');
-    expect(homeAfter.signOffs.find((s) => s.id === 'SO-000002')?.status).toBe('Discussing');
+    // S2-04b-1: loadHomePageData returns only Pending sign-offs; decided/discussing items leave the Home queue.
+    expect(homeAfter.signOffs.find((s) => s.id === 'SO-000001')).toBeUndefined();
+    expect(homeAfter.signOffs.find((s) => s.id === 'SO-000002')).toBeUndefined();
+    const persistedSignOffs = await getTaskWorkflowRepository().listVisibleSignOffs<{
+      id: string;
+      status: string;
+    }>(testTenantCtx('P-000001'), 'P-000001', { hasRestrictedMatterAccess: true });
+    expect(persistedSignOffs.find((s) => s.id === 'SO-000001')?.status).toBe('Approved');
+    expect(persistedSignOffs.find((s) => s.id === 'SO-000002')?.status).toBe('Discussing');
 
     // Request bill on PEN001-0001 by partner (finance:credit_control) creates a Billing task
     const billRes = await requestMatterBill('PEN001-0001', 'P-000001');
