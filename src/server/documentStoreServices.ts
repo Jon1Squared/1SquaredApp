@@ -70,7 +70,7 @@ import {
 import { toMatterAccessSubject } from '@/domain/documentGeneration';
 import { resolveEmployeeRoles } from '@/domain/homeConfig';
 import { personDisplayName } from '@/domain/names';
-import { isClosedOrArchivedMatterStatus } from '@/domain/workTypeConfig';
+import { isClosedArchivedOrAbortedMatterStatus } from '@/domain/workTypeConfig';
 import {
   canPersonAccessMatter,
   getActiveActorSession,
@@ -452,7 +452,7 @@ export function buildMatterRoutingSubject(
     clientOrg?.clientReference || matter.clientId || 'CLI-001';
 
   const isClosed =
-    isClosedOrArchivedMatterStatus(matter.matterStatusId, store.values) ||
+    isClosedArchivedOrAbortedMatterStatus(matter.matterStatusId, store.values) ||
     Boolean(matter.closedAt);
 
   const activeOnly = activeBarriers.filter((b) => b.status === 'active');

@@ -1309,6 +1309,139 @@ export class TenantKeyDateRepository extends TenantScopedRepository {
       : this.withTenantReadTransaction(ctx, run);
   }
 
+  /**
+   * System-scoped in-transaction count of open key dates on a matter for closure checks (R957).
+   * Never exposes hidden titles, IDs, or counts beyond `hasHiddenOpen: boolean`.
+   */
+  public async countOpenKeyDatesForMatterInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterId: string,
+    viewerId: string,
+    options?: {
+      hasRestrictedMatterAccess?: boolean;
+    },
+  ): Promise<{
+    totalOpen: number;
+    visibleOpenItems: Array<{
+      id: string;
+      title: string;
+      status: string;
+      dueDate: string;
+    }>;
+    hasHiddenOpen: boolean;
+  }> {
+    const isVisible = await this.checkMatterVisibleInTx(
+      tx,
+      ctx,
+      matterId,
+      viewerId,
+      Boolean(options?.hasRestrictedMatterAccess),
+    );
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      title: string;
+      status: string;
+      due_date: string | Date;
+    }>(
+      `SELECT tenant_id, id, title, status, due_date
+         FROM public.key_dates
+        WHERE tenant_id = $1
+          AND matter_id = $2
+          AND status IN ('provisional', 'awaiting_verification', 'confirmed')
+        ORDER BY due_date ASC, id ASC`,
+      [ctx.tenantId, matterId],
+    );
+    const visibleOpenItems: Array<{
+      id: string;
+      title: string;
+      status: string;
+      dueDate: string;
+    }> = [];
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'KeyDate.closureCount');
+      if (isVisible) {
+        visibleOpenItems.push({
+          id: row.id,
+          title: row.title,
+          status: row.status,
+          dueDate:
+            row.due_date instanceof Date
+              ? row.due_date.toISOString().slice(0, 10)
+              : String(row.due_date).slice(0, 10),
+        });
+      }
+    }
+    const totalOpen = res.rows.length;
+    return {
+      totalOpen,
+      visibleOpenItems,
+      hasHiddenOpen: !isVisible && totalOpen > 0,
+    };
+  }
+
+  /**
+   * System-scoped opening-gate facts for a matter (R957).
+   * Returns only key date type IDs, statuses, and non-empty N/A flags (zero titles/reasons).
+   */
+  public async listMatterKeyDateOpeningGateFactsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterId: string,
+  ): Promise<{
+    keyDates: Array<{ keyDateTypeId: string; status: string }>;
+    notApplicableTypeIds: string[];
+  }> {
+    const kdRes = await tx.query<{
+      tenant_id: string;
+      key_date_type_id: string;
+      status: string;
+    }>(
+      `SELECT tenant_id, key_date_type_id, status
+         FROM public.key_dates
+        WHERE tenant_id = $1
+          AND matter_id = $2`,
+      [ctx.tenantId, matterId],
+    );
+    const naRes = await tx.query<{
+      tenant_id: string;
+      key_date_type_id: string;
+    }>(
+      `SELECT tenant_id, key_date_type_id
+         FROM public.key_date_not_applicable
+        WHERE tenant_id = $1
+          AND matter_id = $2
+          AND COALESCE(TRIM(reason), '') <> ''`,
+      [ctx.tenantId, matterId],
+    );
+    for (const row of kdRes.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'KeyDate.openingGateFacts');
+    }
+    for (const row of naRes.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'KeyDateNotApplicable.openingGateFacts');
+    }
+    return {
+      keyDates: kdRes.rows.map((r) => ({
+        keyDateTypeId: r.key_date_type_id,
+        status: r.status,
+      })),
+      notApplicableTypeIds: naRes.rows.map((r) => r.key_date_type_id),
+    };
+  }
+
+  public async listMatterKeyDateOpeningGateFacts(
+    ctx: TenantContext,
+    matterId: string,
+  ): Promise<{
+    keyDates: Array<{ keyDateTypeId: string; status: string }>;
+    notApplicableTypeIds: string[];
+  }> {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listMatterKeyDateOpeningGateFactsInTx(tx, ctx, matterId),
+    );
+  }
+
   public async listKeyDatesForEnquiry(
     ctx: TenantContext,
     enquiryId: string,

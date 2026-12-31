@@ -63,7 +63,11 @@ import {
   type MatterOpeningGateView,
   type OpeningGatePreconditionKey,
 } from '@/domain/openingGate';
-import { isClosedMatterStatus, isProspectiveMatterStatus } from '@/domain/workTypeConfig';
+import {
+  isClosedArchivedOrAbortedMatterStatus,
+  isCompletedMatterStatus,
+  isProspectiveMatterStatus,
+} from '@/domain/workTypeConfig';
 import { resolveLabel, resolveLabels } from '@/domain/lists';
 import {
   formatMatterStageStatusText,
@@ -193,6 +197,7 @@ interface MatterProfileClientProps {
   firmName?: string;
   notes: Note[];
   audit: AuditEntry[];
+  matterOpenBlockersBanner?: { visibleOpenCount: number; hasHiddenOpen: boolean } | null;
 }
 
 type MatterTab =
@@ -434,6 +439,7 @@ export function MatterProfileClient({
   firmName,
   notes,
   audit,
+  matterOpenBlockersBanner = null,
 }: MatterProfileClientProps) {
   const router = useRouter();
   const { showToast } = useToast();
@@ -477,6 +483,8 @@ export function MatterProfileClient({
     matter.rowVersion ?? 1,
   );
   const [lifecycleDrawerOpen, setLifecycleDrawerOpen] = useState(false);
+  const [lifecycleActionMode, setLifecycleActionMode] = useState<'close' | 'abort' | 'reopen'>('close');
+  const [lifecycleWarning, setLifecycleWarning] = useState<string | null>(null);
   const [lifecycleClosedOn, setLifecycleClosedOn] = useState(() =>
     (matter.closedAt ?? new Date().toISOString()).slice(0, 10),
   );
@@ -631,7 +639,8 @@ export function MatterProfileClient({
         currentUserId === matter.responsiblePartnerId),
   );
   const canViewRegisters = userPermissions.includes('register:view');
-  const isMatterCurrentlyClosed = isClosedMatterStatus(matter.matterStatusId, values);
+  const isMatterCurrentlyClosed = isClosedArchivedOrAbortedMatterStatus(matter.matterStatusId, values);
+  const isMatterCompleted = isCompletedMatterStatus(matter.matterStatusId, values);
 
   const canViewMatterRegisters = Boolean(
     registersConfig &&
@@ -1354,9 +1363,9 @@ export function MatterProfileClient({
     e.preventDefault();
     setSavingLifecycle(true);
     setLifecycleError(null);
-    const action = isMatterCurrentlyClosed ? 'reopen' : 'close';
+    const action = isMatterCurrentlyClosed ? 'reopen' : lifecycleActionMode;
     const res = await updateMatterLifecycleStatusAction(matter.id, action, {
-      closedAt: action === 'close' ? lifecycleClosedOn || null : null,
+      closedAt: action === 'close' || action === 'abort' ? lifecycleClosedOn || null : null,
       reason: lifecycleReason.trim() || undefined,
       expectedRowVersion: matterRowVersion,
     });
@@ -1372,12 +1381,19 @@ export function MatterProfileClient({
     if (res.matter?.rowVersion != null) {
       setMatterRowVersion(res.matter.rowVersion);
     }
+    if ('lifecycleWarning' in res && typeof res.lifecycleWarning === 'string' && res.lifecycleWarning) {
+      setLifecycleWarning(res.lifecycleWarning);
+    } else {
+      setLifecycleWarning(null);
+    }
     setLifecycleDrawerOpen(false);
     setLifecycleReason('');
     showToast(
       action === 'close'
         ? `Matter closed — destruction due ${res.matter?.destructionDueAt ? formatDate(res.matter.destructionDueAt) : 'scheduled'}`
-        : 'Matter reopened — closure and destruction dates cleared',
+        : action === 'abort'
+          ? `Matter aborted — destruction due ${res.matter?.destructionDueAt ? formatDate(res.matter.destructionDueAt) : 'scheduled'}`
+          : 'Matter reopened — closure and destruction dates cleared',
     );
     router.refresh();
   }
@@ -1469,17 +1485,39 @@ export function MatterProfileClient({
             (!isProspectiveMatterStatus(matter.matterStatusId, values) &&
               Boolean(matter.openedAt?.trim()) &&
               !matter.matterNumber.startsWith('DRAFT'))) ? (
-            <button
-              type="button"
-              className="btn btn--secondary"
-              onClick={() => {
-                setLifecycleError(null);
-                setLifecycleDrawerOpen((o) => !o);
-              }}
-            >
-              <CalendarClock size={16} />
-              <span>{isMatterCurrentlyClosed ? 'Reopen matter' : 'Close matter'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={() => {
+                  setLifecycleError(null);
+                  setLifecycleActionMode(isMatterCurrentlyClosed ? 'reopen' : 'close');
+                  setLifecycleDrawerOpen((o) =>
+                    o && lifecycleActionMode === (isMatterCurrentlyClosed ? 'reopen' : 'close')
+                      ? false
+                      : true,
+                  );
+                }}
+              >
+                <CalendarClock size={16} />
+                <span>{isMatterCurrentlyClosed ? 'Reopen matter' : 'Close matter'}</span>
+              </button>
+              {!isMatterCurrentlyClosed ? (
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  onClick={() => {
+                    setLifecycleError(null);
+                    setLifecycleActionMode('abort');
+                    setLifecycleDrawerOpen((o) =>
+                      o && lifecycleActionMode === 'abort' ? false : true,
+                    );
+                  }}
+                >
+                  <span>Abort matter</span>
+                </button>
+              ) : null}
+            </>
           ) : null}
           <Link href={`/matters/${matter.id}/edit`} className="btn btn--primary">
             <Edit3 size={16} />
@@ -1488,19 +1526,71 @@ export function MatterProfileClient({
         </div>
       </div>
 
-      {/* Close / Reopen Matter Lifecycle Drawer */}
+      {/* S2-05: Non-blocking SharePoint lifecycle warning */}
+      {lifecycleWarning ? (
+        <div
+          role="status"
+          data-testid="matter-lifecycle-warning-banner"
+          style={{
+            marginBottom: 16,
+            padding: '10px 14px',
+            borderRadius: 8,
+            background: '#fffbeb',
+            border: '1px solid #f59e0b',
+            color: '#92400e',
+            fontSize: 13,
+          }}
+        >
+          {lifecycleWarning}
+        </div>
+      ) : null}
+
+      {/* S2-05 (S2-D15): Non-blocking open-items banner on Completed or legacy closed matters */}
+      {(isMatterCompleted || isMatterCurrentlyClosed) &&
+      matterOpenBlockersBanner &&
+      (matterOpenBlockersBanner.visibleOpenCount > 0 ||
+        matterOpenBlockersBanner.hasHiddenOpen) ? (
+        <div
+          role="status"
+          data-testid="matter-open-blockers-banner"
+          style={{
+            marginBottom: 16,
+            padding: '10px 14px',
+            borderRadius: 8,
+            background: '#fffbeb',
+            border: '1px solid #f59e0b',
+            color: '#92400e',
+            fontSize: 13,
+          }}
+        >
+          {matterOpenBlockersBanner.hasHiddenOpen &&
+          matterOpenBlockersBanner.visibleOpenCount === 0
+            ? 'An item you cannot view is still open on this matter. Contact Risk & Compliance or the supervising partner before closing.'
+            : matterOpenBlockersBanner.hasHiddenOpen
+              ? `${matterOpenBlockersBanner.visibleOpenCount} open key date(s) or undertaking(s) remain on this matter. Another item you cannot view is also still open. Contact Risk & Compliance or the supervising partner.`
+              : `${matterOpenBlockersBanner.visibleOpenCount} open key date(s) or undertaking(s) remain on this matter. Resolve, discharge, or cancel them before closing.`}
+        </div>
+      ) : null}
+
+      {/* Close / Abort / Reopen Matter Lifecycle Drawer */}
       {lifecycleDrawerOpen && canEditMatter ? (
         <div
           className="home-panel"
           style={{ padding: '18px 22px', marginBottom: 22 }}
         >
           <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 8 }}>
-            {isMatterCurrentlyClosed ? 'Reopen closed matter' : 'Close matter & calculate file retention'}
+            {isMatterCurrentlyClosed
+              ? 'Reopen closed, archived, or aborted matter'
+              : lifecycleActionMode === 'abort'
+                ? 'Abort matter & calculate file retention'
+                : 'Close matter & calculate file retention'}
           </div>
           <p className="muted" style={{ fontSize: 13, marginBottom: 12 }}>
             {isMatterCurrentlyClosed
               ? 'Reopening restores active status and clears the closure date and scheduled destruction date. This action is audited.'
-              : 'Closing records the closure date, checks any matter-closure key-date gates, and computes destruction_date from the work-type retention policy. Matters are never deleted automatically.'}
+              : lifecycleActionMode === 'abort'
+                ? 'Aborting records the closure date, checks open key-date and undertaking gates, stops active chases, and computes destruction_date from the work-type retention policy.'
+                : 'Closing records the closure date, checks open key-date and undertaking gates, stops active chases, and computes destruction_date from the work-type retention policy. Matters are never deleted automatically.'}
           </p>
           {lifecycleError ? (
             <div
@@ -1557,7 +1647,9 @@ export function MatterProfileClient({
                 ? 'Saving…'
                 : isMatterCurrentlyClosed
                   ? 'Confirm reopen'
-                  : 'Confirm close'}
+                  : lifecycleActionMode === 'abort'
+                    ? 'Confirm abort'
+                    : 'Confirm close'}
             </button>
             <button
               type="button"

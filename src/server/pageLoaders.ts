@@ -39,6 +39,10 @@ import {
   type WorkTypesConfiguration,
 } from '@platform/core';
 import { isActionDenied } from '@/domain/actionResult';
+import {
+  loadMatterOpenBlockersSummaryForBanner,
+  type MatterOpenBlockersBannerSummary,
+} from './matterClosureServices';
 import { attentionList, type AttentionItem } from '@/domain/attention';
 import { buildLoginRedirectPath } from '@/domain/authReturnTo';
 import {
@@ -2844,6 +2848,7 @@ export async function loadMatterDetailPageData(
       keyDateReminderStates: KeyDateReminderState[];
       keyDateCalendarSyncs: KeyDateCalendarSync[];
       canVerifyByKeyDateId: Record<string, { allowed: boolean; reason?: string }>;
+      matterOpenBlockersBanner?: MatterOpenBlockersBannerSummary | null;
       registersConfig: RegistersConfiguration;
       registerTypes: RegisterTypeDefinition[];
       matterRegisterRecords: RegisterRecord[];
@@ -3366,6 +3371,17 @@ export async function loadMatterDetailPageData(
     keyDateReminderStates: matterKeyDates.keyDateReminderStates,
     keyDateCalendarSyncs: matterKeyDates.keyDateCalendarSyncs,
     canVerifyByKeyDateId: matterKeyDates.canVerifyByKeyDateId,
+    matterOpenBlockersBanner: await loadMatterOpenBlockersSummaryForBanner({
+      ctx,
+      matter,
+      viewerId: shell.currentUserId,
+      values: shell.values,
+      kdConfig: shell.keyDatesConfig,
+      hasRestrictedMatterAccess: shell.currentUserPermissions.includes(
+        'matter:restricted:access',
+      ),
+      canViewCdd: shell.currentUserPermissions.includes('cdd:view'),
+    }),
     registersConfig: registersMeta.registersConfig,
     registerTypes: registersMeta.registerTypes,
     matterRegisterRecords:
@@ -3480,6 +3496,7 @@ export async function loadMatterFormPageData(
   keyDateReminderStates: KeyDateReminderState[];
   keyDateCalendarSyncs: KeyDateCalendarSync[];
   canVerifyByKeyDateId: Record<string, { allowed: boolean; reason?: string }>;
+  matterOpenBlockersBanner?: MatterOpenBlockersBannerSummary | null;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess } = shell;
@@ -3697,6 +3714,19 @@ export async function loadMatterFormPageData(
     keyDateReminderStates: matterKeyDates.keyDateReminderStates,
     keyDateCalendarSyncs: matterKeyDates.keyDateCalendarSyncs,
     canVerifyByKeyDateId: matterKeyDates.canVerifyByKeyDateId,
+    matterOpenBlockersBanner: existingMatter
+      ? await loadMatterOpenBlockersSummaryForBanner({
+          ctx,
+          matter: existingMatter,
+          viewerId: shell.currentUserId,
+          values: shell.values,
+          kdConfig: shell.keyDatesConfig,
+          hasRestrictedMatterAccess: shell.currentUserPermissions.includes(
+            'matter:restricted:access',
+          ),
+          canViewCdd: shell.currentUserPermissions.includes('cdd:view'),
+        })
+      : null,
   };
   });
 }

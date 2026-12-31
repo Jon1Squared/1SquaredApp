@@ -1253,6 +1253,128 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * System-scoped in-transaction count of open undertakings on a matter for closure checks (R957).
+   * Returns visible open undertaking items plus `hasHiddenOpen: boolean` without leaking hidden details.
+   */
+  public async countOpenUndertakingsForMatterInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterId: string,
+    viewerId: string,
+    options?: {
+      hasRestrictedMatterAccess?: boolean;
+      canViewCdd?: boolean;
+      canBypassEmployeeCddVisibility?: boolean;
+    },
+  ): Promise<{
+    totalOpen: number;
+    visibleOpenItems: Array<{
+      id: string;
+      reference: string;
+      title: string;
+      status: string;
+      dueAt: string | null;
+    }>;
+    hasHiddenOpen: boolean;
+  }> {
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    const canViewCdd = Boolean(options?.canViewCdd);
+    const canBypassCdd =
+      Boolean(options?.canBypassEmployeeCddVisibility) || hasRestrictedMatterAccess;
+
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      reference: string;
+      title: string;
+      status: string;
+      due_at: string | Date | null;
+      is_visible: boolean;
+    }>(
+      `${buildVisibilityCtePrefix({
+         scope: 'register',
+         tenantParamIndex: 1,
+         viewerParamIndex: 2,
+         hasRestrictedAccessExpr: 6,
+       })}SELECT r.tenant_id,
+              r.id,
+              r.reference,
+              r.title,
+              r.status,
+              r.due_at,
+              (
+                ${buildCteRegisterRecordVisibleSql('r')}
+                AND ${buildRegisterEmployeeClientVisibleSqlPredicate({
+                  viewerParamIndex: 2,
+                  canViewCddParamIndex: 4,
+                  canBypassEmployeeCddParamIndex: 5,
+                })}
+              ) AS is_visible
+         FROM public.register_records r
+        WHERE r.tenant_id = $1
+          AND r.matter_id = $3
+          AND r.register_type_key = 'undertaking'
+          AND r.status NOT IN ('discharged', 'cancelled')
+        ORDER BY r.due_at ASC NULLS LAST, r.id ASC`,
+      [
+        ctx.tenantId,
+        viewerId,
+        matterId,
+        canViewCdd,
+        canBypassCdd,
+        hasRestrictedMatterAccess,
+      ],
+    );
+    const visibleOpenItems: Array<{
+      id: string;
+      reference: string;
+      title: string;
+      status: string;
+      dueAt: string | null;
+    }> = [];
+    let hasHiddenOpen = false;
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'register_records.closureUndertakingsCount');
+      if (row.is_visible) {
+        visibleOpenItems.push({
+          id: row.id,
+          reference: row.reference,
+          title: row.title,
+          status: row.status,
+          dueAt:
+            row.due_at instanceof Date
+              ? row.due_at.toISOString()
+              : row.due_at
+                ? String(row.due_at)
+                : null,
+        });
+      } else {
+        hasHiddenOpen = true;
+      }
+    }
+    return {
+      totalOpen: res.rows.length,
+      visibleOpenItems,
+      hasHiddenOpen,
+    };
+  }
+
+  public async countOpenUndertakingsForMatter(
+    ctx: TenantContext,
+    matterId: string,
+    viewerId: string,
+    options?: {
+      hasRestrictedMatterAccess?: boolean;
+      canViewCdd?: boolean;
+      canBypassEmployeeCddVisibility?: boolean;
+    },
+  ) {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.countOpenUndertakingsForMatterInTx(tx, ctx, matterId, viewerId, options),
+    );
+  }
+
   public async listRegisterRecordsForClientInTx(
     tx: TenantSqlClient,
     ctx: TenantContext,

@@ -74,6 +74,11 @@ import {
   resolveTenantContextForStoreUser,
 } from './documentGenerationServices';
 import {
+  lockMatterAndAssertNotClosedInTx,
+  lockMatterAndAssertNotClosedUsingTx,
+  validateMatterClosurePreconditionsInTx,
+} from './matterClosureServices';
+import {
   guardedJob,
   type GuardedJobOptions,
 } from './authorize';
@@ -316,6 +321,7 @@ import {
   sanitizeEnquiryEmailHtml,
 } from '@/domain/emailHtmlSanitizer';
 import {
+  isClosedArchivedOrAbortedMatterStatus,
   isClosedOrArchivedMatterStatus,
   isProspectiveMatterStatus,
   resolveEffectiveWorkTypesConfig,
@@ -6458,6 +6464,7 @@ export async function saveMatterRecord(
   message?: string;
   errors?: Record<string, string>;
   warnings?: string[];
+  lifecycleWarning?: string;
   openingGate?: OpeningGateEvaluation;
 }> {
   let resolvedMatterCtx: TenantContext | null = null;
@@ -8252,6 +8259,20 @@ export async function saveMatterRecord(
   }
 
   // S1-05 / B37 (R744, R944; ADR 0040 amended 2 Dec 2026): Pre-validate closure preconditions and
+  const preTxKdConfig = await getKeyDatesConfig({ ctx: extensionCtx });
+  const preTxSaveActorPermSet = resolvePersonPermissionSet(actingUser, {
+    allPeople: allPeopleWithPending,
+    teams,
+    tokenRoles: extensionCtx.actorRoles,
+    tokenRolesActorId: actingUser.id,
+    config: { rbac: matterRbacConfig },
+    context: extensionCtx,
+    mfaVerified: extensionCtx.mfaVerified,
+  });
+  const saveActorHasRestrictedMatterAccess =
+    preTxSaveActorPermSet.permissions.has('matter:restricted:access');
+  const saveActorCanViewCdd = preTxSaveActorPermSet.permissions.has('cdd:view');
+
   // allocate the permanent matter number BEFORE the main write transaction so allocation never needs
   // a second connection. Validation failures waste no numbers; an in-TX concurrent-change race may use one.
   const needsPermanentMatterNumber =
@@ -8270,9 +8291,11 @@ export async function saveMatterRecord(
       values: store.values,
       tenantTodayIso: preTxTodayIso,
       timeZone: tenantCfg.timeZone || 'Europe/London',
-      loadKeyDatesConfig: () => getKeyDatesConfig({ ctx: extensionCtx }),
+      loadKeyDatesConfig: () => Promise.resolve(preTxKdConfig),
       loadKeyDatesForMatter: (mId) =>
-        getKeyDateRepository().listKeyDatesForMatter(extensionCtx, mId, extensionCtx.actorId),
+        getKeyDateRepository().listKeyDatesForMatter(extensionCtx, mId, extensionCtx.actorId, {
+          hasRestrictedMatterAccess: saveActorHasRestrictedMatterAccess,
+        }),
     });
     if (!preClosureCheck.ok) return preClosureCheck.failure;
     const allocated = await generateMatterNumberWithConfig(
@@ -8366,8 +8389,11 @@ export async function saveMatterRecord(
         tenantCfg.timeZone || 'Europe/London',
       ).localDate;
 
-      // R495 & R497: Enforce Key Dates closure gate and closedAt bounds inside TX
-      const inTxClosureCheck = await validateMatterClosurePreconditions({
+      // S2-05 & R957: Unified closure gate (key dates + undertakings) and closedAt bounds inside TX after FOR UPDATE
+      const inTxClosureCheck = await validateMatterClosurePreconditionsInTx({
+        tx,
+        ctx: extensionCtx,
+        viewerId: extensionCtx.actorId,
         prevMatter: inTxExisting,
         nextStatusId: matter.matterStatusId,
         nextOpenedAt: matter.openedAt,
@@ -8377,11 +8403,27 @@ export async function saveMatterRecord(
         values: inTxDbValues,
         tenantTodayIso: inTxTenantTodayIso,
         timeZone: tenantCfg.timeZone || 'Europe/London',
-        loadKeyDatesConfig: () => getKeyDatesConfig({ ctx: extensionCtx }),
-        loadKeyDatesForMatter: (mId) =>
-          getKeyDateRepository().listKeyDatesForMatter(extensionCtx, mId, extensionCtx.actorId),
+        hasRestrictedMatterAccess: saveActorHasRestrictedMatterAccess,
+        canViewCdd: saveActorCanViewCdd,
+        kdConfig: preTxKdConfig,
       });
-      if (!inTxClosureCheck.ok) return inTxClosureCheck.failure;
+      if (!inTxClosureCheck.ok) {
+        if (inTxClosureCheck.failure.logMeta) {
+          console.info(
+            JSON.stringify({
+              level: 'info',
+              event: 'matter.closure_blocked',
+              tenantId: extensionCtx.tenantId,
+              correlationId: extensionCtx.correlationId,
+              matterId: inTxExisting?.id ?? matter.id,
+              reason: inTxClosureCheck.failure.logMeta.reason,
+              hasVisibleBlockers: inTxClosureCheck.failure.logMeta.hasVisibleBlockers,
+              hasHiddenBlockers: inTxClosureCheck.failure.logMeta.hasHiddenBlockers,
+            }),
+          );
+        }
+        return inTxClosureCheck.failure;
+      }
       const validatedClosedAtInput = inTxClosureCheck.validatedClosedAtInput;
 
       const inTxWorkTypesOverride =
@@ -8569,7 +8611,7 @@ export async function saveMatterRecord(
           savedWarnings = Array.from(new Set([...gateEval.blockingReasons, ...(gateResult?.errors.keyDates ? [gateResult.errors.keyDates] : [])]));
         } else {
           await assertRequiredKeyDatesForActiveSave({
-            ctx: extensionCtx, matter, isNewMatter: !existing,
+            ctx: extensionCtx, tx, matter, isNewMatter: !existing,
             hasRestrictedMatterAccess: saveActorPermSet.permissions.has('matter:restricted:access'), tenantConfig: effectiveTenantCfg,
           });
           openedViaGateInTx = true;
@@ -8712,7 +8754,7 @@ export async function saveMatterRecord(
         matter = (await matterRepo.getMatterById<Matter>(extensionCtx, matter.id, { includeRestricted: true })) ?? matter;
       }
 
-      if (isClosedOrArchivedMatterStatus(matter.matterStatusId, inTxDbValues)) {
+      if (isClosedArchivedOrAbortedMatterStatus(matter.matterStatusId, inTxDbValues)) {
         const stoppedChases = await getChasingRepository().stopActiveChasesForMatterInTx(
           tx,
           extensionCtx,
@@ -9150,6 +9192,7 @@ export async function saveMatterRecord(
     ...(postTxOpeningGate ? { openingGate: postTxOpeningGate } : {}),
   };
   });
+  let lifecycleWarning: string | undefined;
   if (pendingLifecycleSync) {
     const syncItem = pendingLifecycleSync as {
       matter: Matter;
@@ -9158,18 +9201,31 @@ export async function saveMatterRecord(
     };
     const syncCorrelationId = `corr-lifecycle-sync-${syncItem.matter.id}-${Date.now()}`;
     try {
-      void syncMatterLifecycleOnSaveSync({
+      await syncMatterLifecycleOnSaveSync({
         matter: syncItem.matter,
         previousMatter: syncItem.previousMatter,
         userId: opts.byId,
         correlationId: syncCorrelationId,
         store: syncItem.store,
-      }).catch((err) => {
-        logDocumentLifecycleSyncError(err, syncCorrelationId);
       });
     } catch (err) {
       logDocumentLifecycleSyncError(err, syncCorrelationId);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'document_store.lifecycle_sync_failed',
+          tenantId: (resolvedMatterCtx as TenantContext | null)?.tenantId ?? '',
+          correlationId: syncCorrelationId,
+          matterId: syncItem.matter.id,
+        }),
+      );
+      lifecycleWarning =
+        'The matter was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.';
     }
+  }
+  if (lifecycleWarning && res.matter) {
+    const mergedWarnings = [...(res.warnings ?? []), lifecycleWarning];
+    return { ...res, warnings: mergedWarnings, lifecycleWarning };
   }
   return res;
 }
@@ -10191,7 +10247,7 @@ export async function updateMatterConflictRecord(
             organisations,
           });
           const gateEval = gateResultTx.evaluation;
-          const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx: conflictCtx, matter: freshMatter, isNewMatter: false, hasRestrictedMatterAccess: conflictViewerCddAccess.hasRestrictedMatterAccess, tenantConfig: tenantCfgForConflict });
+          const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx: conflictCtx, tx, matter: freshMatter, isNewMatter: false, hasRestrictedMatterAccess: conflictViewerCddAccess.hasRestrictedMatterAccess, tenantConfig: tenantCfgForConflict });
           const hasPassedOpeningGate = Boolean(
             freshMatter.matterNumber !== 'DRAFT' && !freshMatter.matterNumber.startsWith('DRAFT') && !freshWasDraft && freshConflictGateResult?.allowProceed && gateEval.canOpen && inTxKdGate.canOpen,
           );
@@ -10877,7 +10933,7 @@ export async function signOffMatterCostsRecord(
             organisations,
           });
           const gateEval = gateResultTx.evaluation;
-          const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx: extensionCtx, matter: freshMatter, isNewMatter: false, hasRestrictedMatterAccess: signOffViewerCddAccess.hasRestrictedMatterAccess, tenantConfig: effectiveTenantCfg });
+          const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx: extensionCtx, tx, matter: freshMatter, isNewMatter: false, hasRestrictedMatterAccess: signOffViewerCddAccess.hasRestrictedMatterAccess, tenantConfig: effectiveTenantCfg });
           if (gateResult.allowProceed && gateEval.canOpen && inTxKdGate.canOpen) {
             const activeStatusId = requireActiveChoiceValueId(
               inTxDbValues,
@@ -25206,7 +25262,10 @@ export async function createOrProposeKeyDateRecord(
 
     const txResult = await keyDateRepo.withTenantTransaction(
       prelimCtx,
-      async () => {
+      async (tx) => {
+        if (input.matterId?.trim()) {
+          await lockMatterAndAssertNotClosedUsingTx(tx, prelimCtx, input.matterId);
+        }
         const resolved = await resolveKeyDatesActorAndData(null, byId, {
           matterId: input.matterId,
         });
@@ -25430,7 +25489,7 @@ export async function proposeProvisionalKeyDateRecord(
 
     const txResult = await keyDateRepo.withTenantTransaction(
       prelimCtx,
-      async () => {
+      async (tx) => {
         const resolved = await resolveKeyDatesActorAndData(null, byId);
         if (!resolved || !resolved.actor) {
           return {
@@ -25443,8 +25502,11 @@ export async function proposeProvisionalKeyDateRecord(
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
 
-        // R608: Acquire advisory scope lock BEFORE row-locking key_dates
+        // R608: Lock matter (if not closed) and acquire advisory scope lock BEFORE row-locking key_dates
         const preScope = await keyDateRepo.getKeyDateScopeSummary(ctx, keyDateId);
+        if (preScope?.matterId) {
+          await lockMatterAndAssertNotClosedUsingTx(tx, ctx, preScope.matterId);
+        }
         if (preScope) {
           await acquireKeyDateScopeAdvisoryLock(ctx, preScope);
         }
@@ -25672,7 +25734,7 @@ export async function verifyProposedKeyDateRecord(
 
     const txResult = await keyDateRepo.withTenantTransaction(
       prelimCtx,
-      async () => {
+      async (tx) => {
         const resolved = await resolveKeyDatesActorAndData(null, byId);
         if (!resolved || !resolved.actor) {
           return {
@@ -25685,8 +25747,11 @@ export async function verifyProposedKeyDateRecord(
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
 
-        // R608: Acquire advisory scope lock BEFORE row-locking key_dates
+        // R608: Lock matter (if not closed) and acquire advisory scope lock BEFORE row-locking key_dates
         const preScope = await keyDateRepo.getKeyDateScopeSummary(ctx, keyDateId);
+        if (preScope?.matterId) {
+          await lockMatterAndAssertNotClosedUsingTx(tx, ctx, preScope.matterId);
+        }
         if (preScope) {
           await acquireKeyDateScopeAdvisoryLock(ctx, preScope);
         }
@@ -25846,7 +25911,11 @@ export async function rejectProposedKeyDateRecord(
     }
     const keyDateRepo = getKeyDateRepository();
 
-    return await keyDateRepo.withTenantTransaction(prelimCtx, async () => {
+    return await keyDateRepo.withTenantTransaction(prelimCtx, async (tx) => {
+      const preScope = await keyDateRepo.getKeyDateScopeSummary(prelimCtx, keyDateId);
+      if (preScope?.matterId) {
+        await lockMatterAndAssertNotClosedUsingTx(tx, prelimCtx, preScope.matterId);
+      }
       const resolved = await resolveKeyDatesActorAndData(null, byId);
       if (!resolved || !resolved.actor) {
         return { ok: false, error: `Unknown or unauthenticated user "${byId}".` };
@@ -25956,8 +26025,11 @@ export async function supersedeConfirmedKeyDateRecord(
         const disabledErr = assertKeyDatesModuleEnabled(config);
         if (disabledErr) return disabledErr;
 
-        // R608: Acquire advisory scope lock BEFORE row-locking key_dates
+        // R608: Lock matter (if not closed) and acquire advisory scope lock BEFORE row-locking key_dates
         const preScope = await keyDateRepo.getKeyDateScopeSummary(ctx, keyDateId);
+        if (preScope?.matterId) {
+          await lockMatterAndAssertNotClosedUsingTx(tx, ctx, preScope.matterId);
+        }
         if (preScope) {
           await acquireKeyDateScopeAdvisoryLock(ctx, preScope);
         }
@@ -28132,7 +28204,7 @@ export async function saveWorkTypesConfigRecord(
 
 export async function updateMatterLifecycleStatusRecord(
   matterId: string,
-  action: 'close' | 'reopen',
+  action: 'close' | 'reopen' | 'abort',
   opts: {
     closedAt?: string | null;
     reason?: string;
@@ -28144,6 +28216,7 @@ export async function updateMatterLifecycleStatusRecord(
   errors?: Record<string, string>;
   code?: string;
   message?: string;
+  lifecycleWarning?: string;
 }> {
   let ctx: TenantContext;
   try {
@@ -28164,11 +28237,14 @@ export async function updateMatterLifecycleStatusRecord(
   const catalogueRepo = getCatalogueRepository();
   const tenantCfg = getActiveTenantConfiguration();
 
+  const preTxKdConfig = await getKeyDatesConfig({ ctx });
+
   return runWithAuditStagingScope(async () => {
     const stagedAuditMark = getStagedAuditWatermark();
     let auditFlushed = false;
+    let pendingLifecycleSync: { matter: Matter; previousMatter: Matter } | null = null;
     try {
-      return await matterRepo.withTenantTransaction(
+      const txOutcome = await matterRepo.withTenantTransaction(
         ctx,
         async (
           tx,
@@ -28266,7 +28342,7 @@ export async function updateMatterLifecycleStatusRecord(
 
         const trimmedSuppliedClosedAt =
           typeof opts.closedAt === 'string' ? opts.closedAt.trim() : '';
-        const currentlyClosedOrArchived = isClosedOrArchivedMatterStatus(
+        const currentlyClosedOrArchived = isClosedArchivedOrAbortedMatterStatus(
           existing.matterStatusId,
           dbMatterStatusValues,
         );
@@ -28298,7 +28374,7 @@ export async function updateMatterLifecycleStatusRecord(
           }
           if (!currentlyClosedOrArchived) {
             const msg =
-              'MATTER_NOT_CLOSED: Only closed or archived matters can be reopened.';
+              'MATTER_NOT_CLOSED: Only closed, archived, or aborted matters can be reopened.';
             return {
               matter: null,
               code: 'MATTER_NOT_CLOSED',
@@ -28309,7 +28385,7 @@ export async function updateMatterLifecycleStatusRecord(
         } else {
           if (currentlyClosedOrArchived) {
             const msg =
-              'MATTER_ALREADY_CLOSED: Matter is already closed; reopen it before recording a new closure date.';
+              'MATTER_ALREADY_CLOSED: Matter is already closed, archived, or aborted; reopen it before recording a new closure date.';
             return {
               matter: null,
               code: 'MATTER_ALREADY_CLOSED',
@@ -28334,7 +28410,8 @@ export async function updateMatterLifecycleStatusRecord(
         }
 
         // R496: Resolve target status strictly by systemKey / canonical ID, never display label; fail closed if absent/inactive
-        const targetSystemKey = action === 'close' ? 'closed' : 'active';
+        const targetSystemKey =
+          action === 'close' ? 'closed' : action === 'abort' ? 'aborted' : 'active';
         const nextStatusId = resolveMatterLifecycleTargetStatusId(
           dbMatterStatusValues,
           targetSystemKey,
@@ -28354,47 +28431,56 @@ export async function updateMatterLifecycleStatusRecord(
           tenantCfg.timeZone || 'Europe/London',
         ).localDate;
 
-        // R495: Validate closure date bounds against openedAt and today in the tenant time zone
+        // S2-05 & R957: Unified closure gate (key dates + undertakings) and closedAt bounds inside TX
         let validatedClosedAt: string | undefined;
-        if (action === 'close') {
-          const dateCheck = validateMatterClosureDate({
+        if (action === 'close' || action === 'abort') {
+          const closeRestricted = hasPersonPermission(actingUser, 'matter:restricted:access', {
+            allPeople: people,
+            teams,
+            config: { rbac: rbacConfig },
+            tenantId: ctx.tenantId,
+          });
+          const closeCanViewCdd = hasPersonPermission(actingUser, 'cdd:view', {
+            allPeople: people,
+            teams,
+            config: { rbac: rbacConfig },
+            tenantId: ctx.tenantId,
+          });
+          const closureCheck = await validateMatterClosurePreconditionsInTx({
+            tx,
+            ctx,
+            viewerId: actorId,
+            prevMatter: existing,
+            nextStatusId,
+            nextOpenedAt: existing.openedAt,
             rawClosedAt: opts.closedAt,
-            openedAt: existing.openedAt,
+            matterTypeId: existing.matterTypeId || existing.practiceAreaId,
+            isDraftSave: false,
+            values: allDbValues,
             tenantTodayIso: todayIso,
             timeZone: tenantCfg.timeZone || 'Europe/London',
+            hasRestrictedMatterAccess: closeRestricted,
+            canViewCdd: closeCanViewCdd,
+            kdConfig: preTxKdConfig,
           });
-          if (!dateCheck.ok) {
-            return {
-              matter: null,
-              code: dateCheck.code,
-              message: dateCheck.message,
-              errors: { closedAt: dateCheck.message },
-            };
-          }
-          validatedClosedAt = dateCheck.closedAt;
-
-          // R497: Enforce Key Dates closure gate inside the active transaction
-          const kdConfig = await getKeyDatesConfig({ ctx });
-          if (kdConfig.enabled) {
-            const targetMatterTypeId =
-              existing.matterTypeId || existing.practiceAreaId;
-            const closeRestricted = hasPersonPermission(actingUser, 'matter:restricted:access', { allPeople: people, teams, config: { rbac: rbacConfig }, tenantId: ctx.tenantId });
-            const matterKds = await getKeyDateRepository().listKeyDatesForMatter(ctx, existing.id, actorId, { hasRestrictedMatterAccess: closeRestricted });
-            const closeGate = evaluateMatterKeyDateClosureGate(
-              kdConfig,
-              targetMatterTypeId,
-              matterKds,
-            );
-            if (!closeGate.canClose) {
-              const msg = `Cannot close matter while ${closeGate.openKeyDates.length} key date(s) remain open (${closeGate.openKeyDates.map((d) => `${d.title} [${d.status}]`).join(', ')}). Resolve them as met, missed, or waived first.`;
-              return {
-                matter: null,
-                code: 'OPEN_KEY_DATES_BLOCK_CLOSURE',
-                message: `OPEN_KEY_DATES_BLOCK_CLOSURE: ${msg}`,
-                errors: { keyDates: msg },
-              };
+          if (!closureCheck.ok) {
+            if (closureCheck.failure.logMeta) {
+              console.info(
+                JSON.stringify({
+                  level: 'info',
+                  event: 'matter.closure_blocked',
+                  tenantId: ctx.tenantId,
+                  correlationId: ctx.correlationId,
+                  matterId: existing.id,
+                  reason: closureCheck.failure.logMeta.reason,
+                  hasVisibleBlockers: closureCheck.failure.logMeta.hasVisibleBlockers,
+                  hasHiddenBlockers: closureCheck.failure.logMeta.hasHiddenBlockers,
+                }),
+              );
             }
+            return closureCheck.failure;
           }
+          validatedClosedAt = closureCheck.validatedClosedAtInput;
         }
 
         const workTypeConfigsOverride =
@@ -28408,7 +28494,7 @@ export async function updateMatterLifecycleStatusRecord(
         const retentionOutcome = computeServerWorkTypeRetentionState({
           prevMatter: existing,
           nextStatusId,
-          closedAtInput: action === 'close' ? validatedClosedAt : undefined,
+          closedAtInput: action === 'close' || action === 'abort' ? validatedClosedAt : undefined,
           workTypeSubcategoryId: existing.workTypeSubcategoryId,
           practiceAreaId: existing.practiceAreaId,
           workTypesConfig,
@@ -28434,7 +28520,7 @@ export async function updateMatterLifecycleStatusRecord(
               : null,
         });
 
-        if (action === 'close') {
+        if (action === 'close' || action === 'abort') {
           const stoppedChases = await getChasingRepository().stopActiveChasesForMatterInTx(
             tx,
             ctx,
@@ -28469,7 +28555,9 @@ export async function updateMatterLifecycleStatusRecord(
           field:
             action === 'close'
               ? 'Matter closed & retention scheduled'
-              : 'Matter reopened & destruction date cleared',
+              : action === 'abort'
+                ? 'Matter aborted & retention scheduled'
+                : 'Matter reopened & destruction date cleared',
           oldValue: `${resolveLabel(allDbValues, existing.matterStatusId)} (Retention: ${existing.retentionPeriod || 'None'}; Closed: ${existing.closedAt ?? 'None'}; Destruction due: ${existing.destructionDueAt ?? 'None'})`,
           newValue: `${resolveLabel(allDbValues, saved.matterStatusId)} (Retention: ${saved.retentionPeriod}; Closed: ${saved.closedAt ?? 'Cleared'}; Destruction due: ${saved.destructionDueAt ?? 'Cleared'})`,
           byId: actorId,
@@ -28478,8 +28566,41 @@ export async function updateMatterLifecycleStatusRecord(
         });
         await flushStagedAuditEntries(ctx);
         auditFlushed = true;
+        pendingLifecycleSync = { matter: saved, previousMatter: existing };
         return { matter: saved };
       });
+      if (pendingLifecycleSync && txOutcome.matter) {
+        const syncItem = pendingLifecycleSync as {
+          matter: Matter;
+          previousMatter: Matter;
+        };
+        const syncCorrelationId = `corr-lifecycle-sync-${syncItem.matter.id}-${Date.now()}`;
+        try {
+          await syncMatterLifecycleOnSaveSync({
+            matter: syncItem.matter,
+            previousMatter: syncItem.previousMatter,
+            userId: actorId,
+            correlationId: syncCorrelationId,
+          });
+        } catch (err) {
+          logDocumentLifecycleSyncError(err, syncCorrelationId);
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'document_store.lifecycle_sync_failed',
+              tenantId: ctx.tenantId,
+              correlationId: syncCorrelationId,
+              matterId: syncItem.matter.id,
+            }),
+          );
+          return {
+            ...txOutcome,
+            lifecycleWarning:
+              'The matter status was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.',
+          };
+        }
+      }
+      return txOutcome;
     } catch (err) {
       if (
         (err as { code?: string })?.code === MATTER_CONCURRENCY_CONFLICT_CODE
@@ -29798,7 +29919,10 @@ export async function createRegisterRecordService(
     }
 
     let notificationsQueued = false;
-    const createdRecord = await registerRepo.withTenantTransaction(ctx, async () => {
+    const createdRecord = await registerRepo.withTenantTransaction(ctx, async (tx) => {
+      if (registerTypePre.key === 'undertaking' && matterIdClean) {
+        await lockMatterAndAssertNotClosedUsingTx(tx, ctx, matterIdClean);
+      }
       const dbOverrideTx = await catRepo.getModuleConfig<RegistersConfiguration>(ctx, 'registers');
       const registerTypeTx = findEffectiveRegisterType(
         registerTypePre.key,
@@ -30292,7 +30416,7 @@ export async function transitionRegisterRecordService(
     let finalRegisterType = registerTypePre;
     let notificationsQueued = false;
     const txOutcome = await registerRepo.withTenantTransaction(ctx, async (tx) => {
-      // Global lock order when compliance_approve touches the matter: matters -> register_records -> overrides.
+      // Global lock order: matters -> register_records -> overrides.
       if (
         existingPre.registerTypeKey === 'high_risk_opening' &&
         input.transitionKey === 'compliance_approve' &&
@@ -30302,6 +30426,23 @@ export async function transitionRegisterRecordService(
           'SELECT id FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
           [ctx.tenantId, existingPre.matterId],
         );
+      }
+      if (
+        existingPre.registerTypeKey === 'undertaking' &&
+        existingPre.matterId &&
+        (() => {
+          const fromState = registerTypePre.states.find((s) => s.key === existingPre.status);
+          const trDef = registerTypePre.transitions.find((t) => t.key === input.transitionKey);
+          const toState = trDef
+            ? registerTypePre.states.find((s) => s.key === trDef.toStatus)
+            : undefined;
+          return (
+            input.transitionKey === 'reopen' ||
+            Boolean(fromState?.isTerminal && toState && !toState.isTerminal)
+          );
+        })()
+      ) {
+        await lockMatterAndAssertNotClosedUsingTx(tx, ctx, existingPre.matterId);
       }
       const outcome = await registerRepo.lockAndExecuteTransitionInTx(tx, ctx, {
         recordId: existingPre.id,
@@ -30648,7 +30789,7 @@ export async function transitionRegisterRecordService(
               organisations: preComplianceHroContext?.organisations,
             });
             const gateEval = gateResultTx.evaluation;
-            const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx, matter: lockedMatter, isNewMatter: false, hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'), tenantConfig: tenantCfg });
+            const inTxKdGate = await evaluateRequiredKeyDatesForMatter({ ctx, tx, matter: lockedMatter, isNewMatter: false, hasRestrictedMatterAccess: permSet.permissions.has('matter:restricted:access'), tenantConfig: tenantCfg });
             const preGateOk = preComplianceHroContext
               ? preComplianceHroContext.preGateResult.allowProceed
               : true;
@@ -38235,7 +38376,7 @@ export async function sendEngagementLetterRecord(
     const store = await loadTenantCatalogueStoreView(ctx, {
       includePmsLinks: false,
     });
-    if (isClosedOrArchivedMatterStatus(matterPre.matterStatusId, store.values)) {
+    if (isClosedArchivedOrAbortedMatterStatus(matterPre.matterStatusId, store.values)) {
       return registerServiceFailure(
         'VALIDATION_ERROR',
         'Client care letters cannot be sent on closed or archived matters.',
@@ -38600,6 +38741,28 @@ export async function sendEngagementLetterRecord(
       );
       if (!lockedMatter) {
         return registerServiceFailure('NOT_FOUND', 'Matter was not found.');
+      }
+      const inTxStatusRows = await tx.query<{
+        id: string;
+        list_key: string;
+        metadata_json: Record<string, unknown> | null;
+      }>(
+        `SELECT id, list_key, metadata_json FROM public.choice_values WHERE tenant_id = $1 AND list_key = 'matter_status'`,
+        [ctx.tenantId],
+      );
+      const inTxStatusValues = inTxStatusRows.rows.map((r) => ({
+        id: r.id,
+        listKey: r.list_key as ChoiceValue['listKey'],
+        systemKey:
+          r.metadata_json && typeof r.metadata_json.systemKey === 'string'
+            ? r.metadata_json.systemKey
+            : undefined,
+      }));
+      if (isClosedArchivedOrAbortedMatterStatus(lockedMatter.matterStatusId, inTxStatusValues)) {
+        return registerServiceFailure(
+          'VALIDATION_ERROR',
+          'Cannot send an engagement letter for a closed, archived, or aborted matter.',
+        );
       }
       if (isMatterEngagementSignedForGate(lockedMatter)) {
         return registerServiceFailure(

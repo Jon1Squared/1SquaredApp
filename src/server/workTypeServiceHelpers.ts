@@ -36,6 +36,7 @@ import type { KeyDate, KeyDatesConfig } from '@/domain/keyDates.types';
 import {
   calculateDestructionDate,
   formatRetentionPeriodLabel,
+  isClosedArchivedOrAbortedMatterStatus,
   isClosedOrArchivedMatterStatus,
   resolveWorkTypeAutoTaskTemplates,
   resolveWorkTypeRetention,
@@ -452,9 +453,9 @@ export function computeServerWorkTypeRetentionState(params: {
   } = params;
 
   const wasClosed = prevMatter
-    ? isClosedOrArchivedMatterStatus(prevMatter.matterStatusId, values)
+    ? isClosedArchivedOrAbortedMatterStatus(prevMatter.matterStatusId, values)
     : false;
-  const isClosedNow = isClosedOrArchivedMatterStatus(nextStatusId, values);
+  const isClosedNow = isClosedArchivedOrAbortedMatterStatus(nextStatusId, values);
   const isClosingTransition = isClosedNow && !wasClosed;
   const isReopeningTransition = wasClosed && !isClosedNow;
 
@@ -595,6 +596,7 @@ export async function validateMatterClosurePreconditions(params: {
   if (
     params.prevMatter &&
     !params.isDraftSave &&
+    !wasClosedOrArchived &&
     isClosedOrArchivedNow &&
     params.loadKeyDatesConfig &&
     params.loadKeyDatesForMatter

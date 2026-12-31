@@ -1868,7 +1868,7 @@ export async function saveWorkTypesConfigAction(
 
 export async function updateMatterLifecycleStatusAction(
   matterId: string,
-  action: 'close' | 'reopen',
+  action: 'close' | 'reopen' | 'abort',
   opts: {
     closedAt?: string | null;
     reason?: string;

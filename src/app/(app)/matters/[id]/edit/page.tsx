@@ -67,6 +67,7 @@ export default async function EditMatterPage({
         keyDateCalendarSyncs={data.keyDateCalendarSyncs}
         userKeyDatePermissions={shell.currentUserKeyDatePermissions}
         canVerifyByKeyDateId={data.canVerifyByKeyDateId}
+        matterOpenBlockersBanner={data.matterOpenBlockersBanner}
         teams={shell.teams}
       />
     );

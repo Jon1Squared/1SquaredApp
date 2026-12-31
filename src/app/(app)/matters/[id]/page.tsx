@@ -105,6 +105,7 @@ export default async function MatterProfilePage({
         openingGateState={data.openingGateState}
         canViewClientCdd={data.canViewClientCdd}
         canVerifyByKeyDateId={data.canVerifyByKeyDateId}
+        matterOpenBlockersBanner={data.matterOpenBlockersBanner}
         canTakeByTaskId={data.canTakeByTaskId}
         canViewFinance={shell.finance.canViewMatter}
         canLiftRestriction={shell.currentUserPermissions.includes(

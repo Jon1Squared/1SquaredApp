@@ -14,6 +14,7 @@ import {
   validateKeyDatesConfig,
   type TenantConfiguration,
   type TenantContext,
+  type TenantSqlClient,
 } from '@platform/core';
 import {
   getInformationBarrierRepository,
@@ -586,6 +587,7 @@ export async function syncKeyDateCalendarsForMatterIds(
 
 export async function evaluateRequiredKeyDatesForMatter(params: {
   readonly ctx: TenantContext;
+  readonly tx?: TenantSqlClient;
   readonly matter: Pick<Matter, 'id' | 'matterTypeId' | 'practiceAreaId'>;
   readonly isNewMatter?: boolean;
   readonly hasRestrictedMatterAccess?: boolean;
@@ -596,7 +598,7 @@ export async function evaluateRequiredKeyDatesForMatter(params: {
   readonly missingKeyDateTypes: ReadonlyArray<{ readonly id: string; readonly label: string }>;
   readonly errorMessage: string | null;
 }> {
-  const { ctx, matter, isNewMatter = false, hasRestrictedMatterAccess = false, tenantConfig } = params;
+  const { ctx, tx, matter, isNewMatter = false, tenantConfig } = params;
   const kdConfig = await getKeyDatesConfig({ ctx, tenantConfig });
   if (!kdConfig.enabled) {
     return {
@@ -608,22 +610,27 @@ export async function evaluateRequiredKeyDatesForMatter(params: {
   }
   const keyDateRepo = getKeyDateRepository();
   const hasPersistedMatterId = Boolean(!isNewMatter && matter.id && matter.id !== 'M-PENDING');
-  const matterKds = hasPersistedMatterId
-    ? await keyDateRepo.listKeyDatesForMatter(ctx, matter.id, ctx.actorId, {
-        hasRestrictedMatterAccess,
-      })
-    : [];
-  const matterNas = hasPersistedMatterId
-    ? await keyDateRepo.listNotApplicableForMatter(ctx, matter.id, ctx.actorId, {
-        hasRestrictedMatterAccess,
-      })
-    : [];
+  // R957: System-scoped opening-gate facts read only type IDs, statuses, and non-empty N/A flags
+  // so hidden key dates and N/A decisions cannot be bypassed by the acting user's view.
+  const facts = hasPersistedMatterId
+    ? tx
+      ? await keyDateRepo.listMatterKeyDateOpeningGateFactsInTx(tx, ctx, matter.id)
+      : await keyDateRepo.listMatterKeyDateOpeningGateFacts(ctx, matter.id)
+    : { keyDates: [], notApplicableTypeIds: [] };
+  const matterKds = facts.keyDates.map((kd) => ({
+    keyDateTypeId: kd.keyDateTypeId,
+    status: kd.status,
+  })) as KeyDate[];
+  const matterNas = facts.notApplicableTypeIds.map((keyDateTypeId) => ({
+    keyDateTypeId,
+    reason: 'recorded',
+  })) as Array<{ keyDateTypeId: string; reason: string }>;
   const targetMatterTypeId = matter.matterTypeId || matter.practiceAreaId;
   const openGate = evaluateMatterKeyDateOpeningGate(
     kdConfig,
     targetMatterTypeId,
     matterKds,
-    matterNas,
+    matterNas as never,
   );
   const missingKeyDateTypes = openGate.missingKeyDateTypes.map((t) => ({
     id: t.id,
@@ -644,6 +651,7 @@ export async function evaluateRequiredKeyDatesForMatter(params: {
 
 export async function assertRequiredKeyDatesForActiveSave(params: {
   readonly ctx: TenantContext;
+  readonly tx?: TenantSqlClient;
   readonly matter: Pick<Matter, 'id' | 'matterTypeId' | 'practiceAreaId'>;
   readonly isNewMatter: boolean;
   readonly hasRestrictedMatterAccess: boolean;
