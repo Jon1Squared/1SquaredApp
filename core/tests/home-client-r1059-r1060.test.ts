@@ -7,6 +7,7 @@ import {
   TenantPmsRepository,
   TenantRegisterRepository,
 } from '@platform/core';
+import { importPmsWorkbookToPostgres } from '@/pms/importPms';
 import { loadHomePageData } from '@/server/pageLoaders';
 import { resetAllDemoData } from '@/server/services';
 import { runAsTestActor, testTenantCtx } from '@/server/testSupport/auditTestSupport';
@@ -122,6 +123,7 @@ function renderHomeFromLoader(
 
 describe('R1059 & R1060: rendered Home draft links, dedupe, and link labels', () => {
   afterEach(async () => {
+    await importPmsWorkbookToPostgres(testDataResetContext());
     await resetAllDemoData('P-000004', testDataResetContext());
   });
 
