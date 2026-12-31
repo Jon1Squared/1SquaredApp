@@ -37,6 +37,142 @@ import {
   assertValidPostgresTenantContext,
   type TenantPostgresPoolManager,
 } from './postgresPoolManager';
+
+// ============================================================================
+// Shared Home SQL field-precedence helpers (S2-04b-1, Corrections 3, 4 & 5)
+// ============================================================================
+
+export const HOME_ENQUIRY_STATUS_SQL =
+  "COALESCE(NULLIF(e.status, ''), CASE WHEN jsonb_typeof(e.profile_json->'status') = 'string' THEN NULLIF(e.profile_json->>'status', '') ELSE NULL END, 'New')";
+
+/**
+ * Matches `isEnquiryOpen`: status not in the 4 closed values — intentionally includes `'Draft'`.
+ */
+export const HOME_ENQUIRY_OPEN_SQL =
+  `(${HOME_ENQUIRY_STATUS_SQL} NOT IN ('Converted', 'Declined', 'Referred out', 'No response'))`;
+
+export const HOME_ENQUIRY_RECEIVED_AT_SQL =
+  "COALESCE(NULLIF(CASE WHEN jsonb_typeof(e.profile_json->'receivedAt') = 'string' THEN e.profile_json->>'receivedAt' ELSE NULL END, ''), to_char(e.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))";
+
+/**
+ * Matches `toNullableIsoString(row.first_contact_due_at, profile.firstContactDueAt)`:
+ * any non-null string in `profile_json` (including `""`) wins over the column.
+ */
+export const HOME_ENQUIRY_FIRST_CONTACT_DUE_AT_SQL =
+  "CASE WHEN jsonb_typeof(e.profile_json->'firstContactDueAt') = 'string' THEN e.profile_json->>'firstContactDueAt' WHEN e.first_contact_due_at IS NOT NULL THEN to_char(e.first_contact_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') ELSE NULL END";
+
+export const HOME_ENQUIRY_KEY_DATE_SQL =
+  "CASE WHEN jsonb_typeof(e.profile_json->'keyDate') = 'string' THEN NULLIF(e.profile_json->>'keyDate', '') ELSE NULL END";
+
+export const HOME_ENQUIRY_KEY_DATE_LABEL_SQL =
+  "COALESCE(NULLIF(CASE WHEN jsonb_typeof(e.profile_json->'keyDateLabel') = 'string' THEN e.profile_json->>'keyDateLabel' ELSE NULL END, ''), 'Key date')";
+
+export const HOME_ENQUIRY_NEXT_ACTION_DATE_SQL =
+  "CASE WHEN jsonb_typeof(e.profile_json->'nextActionDate') = 'string' THEN NULLIF(e.profile_json->>'nextActionDate', '') ELSE NULL END";
+
+export const HOME_ENQUIRY_CHANNEL_ID_SQL =
+  "COALESCE(e.channel_id, CASE WHEN jsonb_typeof(e.profile_json->'channelId') = 'string' THEN e.profile_json->>'channelId' ELSE NULL END, '')";
+
+export const HOME_ENQUIRY_PRACTICE_AREA_ID_SQL =
+  "COALESCE(e.practice_area_id, CASE WHEN jsonb_typeof(e.profile_json->'practiceAreaId') = 'string' THEN e.profile_json->>'practiceAreaId' ELSE NULL END, '')";
+
+export const HOME_ENQUIRY_URGENCY_ID_SQL =
+  "COALESCE(e.urgency_id, CASE WHEN jsonb_typeof(e.profile_json->'urgencyId') = 'string' THEN e.profile_json->>'urgencyId' ELSE NULL END, '')";
+
+export const HOME_ENQUIRY_CONTACT_LOG_SQL =
+  "CASE WHEN jsonb_typeof(e.contact_log_json) = 'array' THEN e.contact_log_json WHEN jsonb_typeof(e.profile_json->'contactLog') = 'array' THEN e.profile_json->'contactLog' ELSE '[]'::jsonb END";
+
+export const HOME_ENQUIRY_SORT_DUE_SQL =
+  `COALESCE(${HOME_ENQUIRY_FIRST_CONTACT_DUE_AT_SQL}, ${HOME_ENQUIRY_RECEIVED_AT_SQL})`;
+
+export const HOME_ENQUIRY_DISPLAY_NAME_SQL = `CASE
+  WHEN e.anonymised_at IS NOT NULL OR (jsonb_typeof(e.profile_json->'anonymisedAt') = 'string' AND NULLIF(e.profile_json->>'anonymisedAt', '') IS NOT NULL)
+    THEN 'Anonymised enquirer'
+  ELSE COALESCE(
+    NULLIF(
+      btrim(
+        concat_ws(
+          ' ',
+          NULLIF(btrim(COALESCE(e.first_name, CASE WHEN jsonb_typeof(e.profile_json->'firstName') = 'string' THEN e.profile_json->>'firstName' ELSE '' END, '')), ''),
+          NULLIF(btrim(COALESCE(e.last_name, CASE WHEN jsonb_typeof(e.profile_json->'lastName') = 'string' THEN e.profile_json->>'lastName' ELSE '' END, '')), '')
+        )
+      ),
+      ''
+    ),
+    'Unknown caller'
+  )
+END`;
+
+/**
+ * Matches `formatLondonDateIso` using a bound `$timeZone` parameter (never hardcoded in core SQL).
+ */
+export function buildEnquiryLocalDateIsoSql(expr: string, tzParamIndex: number): string {
+  return `CASE
+    WHEN (${expr}) IS NULL OR btrim(${expr}) = '' THEN ''
+    WHEN btrim(${expr}) ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN btrim(${expr})
+    WHEN pg_input_is_valid(btrim(${expr}), 'timestamptz') THEN to_char((btrim(${expr})::timestamptz) AT TIME ZONE $${tzParamIndex}, 'YYYY-MM-DD')
+    ELSE ''
+  END`;
+}
+
+/**
+ * Matches `isDueTimestampOverdue(dueIso, nowIso, todayIso)` with bound params.
+ */
+export function buildEnquiryDueOverdueSql(
+  expr: string,
+  nowIsoParamIndex: number,
+  todayIsoParamIndex: number,
+): string {
+  return `(CASE
+    WHEN (${expr}) IS NULL OR btrim(${expr}) = '' THEN FALSE
+    WHEN btrim(${expr}) ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN btrim(${expr}) COLLATE "C" < $${todayIsoParamIndex}::text COLLATE "C"
+    WHEN pg_input_is_valid(btrim(${expr}), 'timestamptz') THEN (btrim(${expr})::timestamptz < $${nowIsoParamIndex}::text::timestamptz)
+    ELSE btrim(${expr}) COLLATE "C" < $${nowIsoParamIndex}::text COLLATE "C"
+  END)`;
+}
+
+export interface HomeEnquiryMetricsResult {
+  readonly totalCount: number;
+  readonly totalConvertedCount: number;
+  readonly openCount: number;
+  readonly unassignedOpenCount: number;
+  readonly awaitingFeCount: number;
+  readonly noResponseCount: number;
+  readonly myOpenCount: number;
+  readonly teamUnassignedOpenCount: number;
+  readonly monthReceivedCount: number;
+  readonly monthConvertedCount: number;
+  readonly monthOpenCount: number;
+  readonly monthInContactCount: number;
+  readonly monthUnassignedCount: number;
+  readonly monthDeclinedCount: number;
+  readonly monthReferredCount: number;
+  readonly monthNoResponseCount: number;
+  readonly callbacksDueTodayCount: number;
+  readonly overdueCallbacksCount: number;
+  readonly overdueSlaCount: number;
+  readonly slaEvaluatedCount: number;
+  readonly slaMetCount: number;
+  readonly partnerMonthReceivedCount: number;
+  readonly partnerMonthConvertedCount: number;
+  readonly partnerMonthOpenCount: number;
+  readonly partnerMonthInContactCount: number;
+  readonly partnerMonthUnassignedCount: number;
+  readonly personalKeyDateTotalCount: number;
+  readonly personalKeyDateOverdueCount: number;
+  readonly personalKeyDateTodayCount: number;
+  readonly personalKeyDateTomorrowCount: number;
+  readonly allKeyDateOverdueCount: number;
+  readonly allKeyDateTodayCount: number;
+  readonly allKeyDateTomorrowCount: number;
+}
+
+export interface HomeReferralSourceChannelRow {
+  readonly channelId: string;
+  readonly count: number;
+  readonly convertedCount: number;
+  readonly firstSeenRank: number;
+}
 import {
   TenantScopedRepository,
   type TenantSqlClient,
@@ -4028,6 +4164,404 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
         enquiries: Number(enqRes.rows[0]?.count ?? 0),
         quotes: Number(qteRes.rows[0]?.count ?? 0),
       };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // S2-04b-1 Bounded Home Enquiry Queries
+  // ---------------------------------------------------------------------------
+
+  public async getHomeEnquiryMetrics(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly timeZone: string;
+      readonly nowIso: string;
+      readonly todayIso: string;
+      readonly tomorrowIso: string;
+      readonly currentMonthKey: string;
+      readonly ownPersonIds: readonly string[];
+      readonly relevantPersonIds: readonly string[];
+      readonly myTeamIds: readonly string[];
+      readonly myPracticeAreaIds: readonly string[];
+      readonly includeGlobalMetrics?: boolean;
+      readonly includeSlaMetrics?: boolean;
+      readonly includePartnerMetrics?: boolean;
+      readonly includeToDoKeyDates?: boolean;
+    },
+  ): Promise<HomeEnquiryMetricsResult> {
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const ownPersonIds = Array.from(new Set(options.ownPersonIds.filter(Boolean)));
+    const relevantPersonIds = Array.from(new Set(options.relevantPersonIds.filter(Boolean)));
+    const myTeamIds = Array.from(new Set(options.myTeamIds.filter(Boolean)));
+    const myPracticeAreaIds = Array.from(new Set(options.myPracticeAreaIds.filter(Boolean)));
+    const hasNoTeams = myTeamIds.length === 0;
+    const onlyToDoKeyDates =
+      Boolean(options.includeToDoKeyDates) &&
+      !options.includeGlobalMetrics &&
+      !options.includeSlaMetrics &&
+      !options.includePartnerMetrics;
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const cteDefs = buildVisibilityCteDefinitions({
+        scope: 'enquiry',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const status = HOME_ENQUIRY_STATUS_SQL;
+      const isOpen = HOME_ENQUIRY_OPEN_SQL;
+      const receivedAt = HOME_ENQUIRY_RECEIVED_AT_SQL;
+      const firstContactDueAt = HOME_ENQUIRY_FIRST_CONTACT_DUE_AT_SQL;
+      const keyDate = HOME_ENQUIRY_KEY_DATE_SQL;
+      const nextActionDate = HOME_ENQUIRY_NEXT_ACTION_DATE_SQL;
+      const contactLog = HOME_ENQUIRY_CONTACT_LOG_SQL;
+      const contactLen = `jsonb_array_length(${contactLog})`;
+      const localReceivedDate = buildEnquiryLocalDateIsoSql(receivedAt, 4);
+      const localFirstDueDate = buildEnquiryLocalDateIsoSql(firstContactDueAt, 4);
+      const localNextActionDate = buildEnquiryLocalDateIsoSql(nextActionDate, 4);
+      const firstDueOverdue = buildEnquiryDueOverdueSql(firstContactDueAt, 5, 6);
+      const keyDate10 = `left(COALESCE(${keyDate}, ''), 10)`;
+
+      const isMyOpen = `(${isOpen} AND e.assigned_to_id = ANY($9::text[]))`;
+      const isTeamUnassigned = hasNoTeams
+        ? `(${isOpen} AND e.assigned_to_id IS NULL)`
+        : `(${isOpen} AND e.assigned_to_id IS NULL AND e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($11::text[]))`;
+      const isMonth = `(${localReceivedDate} <> '' AND left(${localReceivedDate}, 7) = $8)`;
+      const isPartnerScope = `((${HOME_ENQUIRY_PRACTICE_AREA_ID_SQL} = ANY($12::text[])) OR (e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($11::text[])))`;
+      const isPersonalKeyDate = `(${isOpen} AND ${keyDate} IS NOT NULL AND (e.assigned_to_id = ANY($10::text[]) OR (e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($11::text[]))))`;
+      const isAllKeyDate = `(${isOpen} AND ${keyDate} IS NOT NULL)`;
+
+      const earliestContactExpr = options.includeSlaMetrics
+        ? `(SELECT min(elem->>'at') FROM jsonb_array_elements(CASE WHEN ${contactLen} > 0 THEN ${contactLog} ELSE '[]'::jsonb END) AS elem WHERE jsonb_typeof(elem) = 'object' AND jsonb_typeof(elem->'at') = 'string' AND elem->>'at' <> '')`
+        : 'NULL::text';
+
+      const baseWhere = onlyToDoKeyDates
+        ? `e.tenant_id = $1 AND ${isAllKeyDate} AND ${buildCteEnquiryVisibleSql('e')}`
+        : `e.tenant_id = $1 AND ${buildCteEnquiryVisibleSql('e')}`;
+
+      const slaSelect = options.includeSlaMetrics
+        ? `COUNT(*) FILTER (WHERE b._is_open AND b._has_due AND b._earliest_contact IS NULL AND b._first_due_overdue)::int AS "overdueSlaCount",
+           COUNT(*) FILTER (WHERE b._has_due AND (b._earliest_contact IS NOT NULL OR b._first_due_overdue))::int AS "slaEvaluatedCount",
+           COUNT(*) FILTER (WHERE b._has_due AND b._earliest_contact IS NOT NULL AND b._earliest_contact COLLATE "C" <= b._first_due_text COLLATE "C")::int AS "slaMetCount",`
+        : `0::int AS "overdueSlaCount",
+           0::int AS "slaEvaluatedCount",
+           0::int AS "slaMetCount",`;
+
+      const res = await tx.query<Record<string, number>>(
+        `WITH ${cteDefs},
+         b AS (
+           SELECT
+             ${status} AS _status,
+             ${isOpen} AS _is_open,
+             ${contactLen} AS _contact_len,
+             ${isMonth} AS _is_month,
+             ${isPartnerScope} AS _is_partner,
+             ${isMyOpen} AS _is_my_open,
+             ${isTeamUnassigned} AS _is_team_unassigned,
+             ${isPersonalKeyDate} AS _is_personal_kd,
+             ${isAllKeyDate} AS _is_all_kd,
+             ${keyDate10} AS _kd10,
+             (e.assigned_to_id IS NULL) AS _unassigned,
+             (COALESCE(${firstContactDueAt}, '') <> '') AS _has_due,
+             COALESCE(${firstContactDueAt}, '') AS _first_due_text,
+             ${firstDueOverdue} AS _first_due_overdue,
+             ${localFirstDueDate} AS _local_first_due,
+             ${localNextActionDate} AS _local_next_action,
+             (COALESCE(${nextActionDate}, '') <> '') AS _has_next_action,
+             ${earliestContactExpr} AS _earliest_contact
+           FROM enquiries e
+           WHERE ${baseWhere}
+         )
+         SELECT
+           COUNT(*)::int AS "totalCount",
+           COUNT(*) FILTER (WHERE b._status = 'Converted')::int AS "totalConvertedCount",
+           COUNT(*) FILTER (WHERE b._is_open)::int AS "openCount",
+           COUNT(*) FILTER (WHERE b._is_open AND b._unassigned)::int AS "unassignedOpenCount",
+           COUNT(*) FILTER (WHERE b._is_open AND NOT b._unassigned AND b._status = 'Assigned')::int AS "awaitingFeCount",
+           COUNT(*) FILTER (WHERE b._contact_len >= 3)::int AS "noResponseCount",
+           COUNT(*) FILTER (WHERE b._is_my_open)::int AS "myOpenCount",
+           COUNT(*) FILTER (WHERE b._is_team_unassigned)::int AS "teamUnassignedOpenCount",
+           COUNT(*) FILTER (WHERE b._is_month)::int AS "monthReceivedCount",
+           COUNT(*) FILTER (WHERE b._is_month AND b._status = 'Converted')::int AS "monthConvertedCount",
+           COUNT(*) FILTER (WHERE b._is_month AND b._is_open)::int AS "monthOpenCount",
+           COUNT(*) FILTER (WHERE b._is_month AND b._status = 'In contact')::int AS "monthInContactCount",
+           COUNT(*) FILTER (WHERE b._is_month AND b._is_open AND b._unassigned)::int AS "monthUnassignedCount",
+           COUNT(*) FILTER (WHERE b._is_month AND b._status = 'Declined')::int AS "monthDeclinedCount",
+           COUNT(*) FILTER (WHERE b._is_month AND b._status = 'Referred out')::int AS "monthReferredCount",
+           COUNT(*) FILTER (WHERE b._is_month AND b._status = 'No response')::int AS "monthNoResponseCount",
+           COUNT(*) FILTER (WHERE b._is_open AND b._contact_len = 0 AND (b._local_first_due = $6 OR b._local_next_action = $6))::int AS "callbacksDueTodayCount",
+           COUNT(*) FILTER (WHERE b._is_open AND ((b._has_due AND b._first_due_overdue AND b._contact_len = 0) OR (b._has_next_action AND b._local_next_action <> '' AND b._local_next_action COLLATE "C" < $6 COLLATE "C")))::int AS "overdueCallbacksCount",
+           ${slaSelect}
+           COUNT(*) FILTER (WHERE b._is_partner AND b._is_month)::int AS "partnerMonthReceivedCount",
+           COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._status = 'Converted')::int AS "partnerMonthConvertedCount",
+           COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._is_open)::int AS "partnerMonthOpenCount",
+           COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._status = 'In contact')::int AS "partnerMonthInContactCount",
+           COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._is_open AND b._unassigned)::int AS "partnerMonthUnassignedCount",
+           COUNT(*) FILTER (WHERE b._is_personal_kd)::int AS "personalKeyDateTotalCount",
+           COUNT(*) FILTER (WHERE b._is_personal_kd AND b._kd10 COLLATE "C" < $6 COLLATE "C")::int AS "personalKeyDateOverdueCount",
+           COUNT(*) FILTER (WHERE b._is_personal_kd AND b._kd10 COLLATE "C" = $6 COLLATE "C")::int AS "personalKeyDateTodayCount",
+           COUNT(*) FILTER (WHERE b._is_personal_kd AND b._kd10 COLLATE "C" = $7 COLLATE "C")::int AS "personalKeyDateTomorrowCount",
+           COUNT(*) FILTER (WHERE b._is_all_kd AND b._kd10 COLLATE "C" < $6 COLLATE "C")::int AS "allKeyDateOverdueCount",
+           COUNT(*) FILTER (WHERE b._is_all_kd AND b._kd10 COLLATE "C" = $6 COLLATE "C")::int AS "allKeyDateTodayCount",
+           COUNT(*) FILTER (WHERE b._is_all_kd AND b._kd10 COLLATE "C" = $7 COLLATE "C")::int AS "allKeyDateTomorrowCount"
+         FROM b`,
+        [
+          ctx.tenantId,
+          viewerId,
+          hasRestrictedMatterAccess,
+          options.timeZone,
+          options.nowIso,
+          options.todayIso,
+          options.tomorrowIso,
+          options.currentMonthKey,
+          ownPersonIds,
+          relevantPersonIds,
+          myTeamIds,
+          myPracticeAreaIds,
+        ],
+      );
+      const r = res.rows[0] ?? {};
+      return {
+        totalCount: Number(r.totalCount ?? 0),
+        totalConvertedCount: Number(r.totalConvertedCount ?? 0),
+        openCount: Number(r.openCount ?? 0),
+        unassignedOpenCount: Number(r.unassignedOpenCount ?? 0),
+        awaitingFeCount: Number(r.awaitingFeCount ?? 0),
+        noResponseCount: Number(r.noResponseCount ?? 0),
+        myOpenCount: Number(r.myOpenCount ?? 0),
+        teamUnassignedOpenCount: Number(r.teamUnassignedOpenCount ?? 0),
+        monthReceivedCount: Number(r.monthReceivedCount ?? 0),
+        monthConvertedCount: Number(r.monthConvertedCount ?? 0),
+        monthOpenCount: Number(r.monthOpenCount ?? 0),
+        monthInContactCount: Number(r.monthInContactCount ?? 0),
+        monthUnassignedCount: Number(r.monthUnassignedCount ?? 0),
+        monthDeclinedCount: Number(r.monthDeclinedCount ?? 0),
+        monthReferredCount: Number(r.monthReferredCount ?? 0),
+        monthNoResponseCount: Number(r.monthNoResponseCount ?? 0),
+        callbacksDueTodayCount: Number(r.callbacksDueTodayCount ?? 0),
+        overdueCallbacksCount: Number(r.overdueCallbacksCount ?? 0),
+        overdueSlaCount: Number(r.overdueSlaCount ?? 0),
+        slaEvaluatedCount: Number(r.slaEvaluatedCount ?? 0),
+        slaMetCount: Number(r.slaMetCount ?? 0),
+        partnerMonthReceivedCount: Number(r.partnerMonthReceivedCount ?? 0),
+        partnerMonthConvertedCount: Number(r.partnerMonthConvertedCount ?? 0),
+        partnerMonthOpenCount: Number(r.partnerMonthOpenCount ?? 0),
+        partnerMonthInContactCount: Number(r.partnerMonthInContactCount ?? 0),
+        partnerMonthUnassignedCount: Number(r.partnerMonthUnassignedCount ?? 0),
+        personalKeyDateTotalCount: Number(r.personalKeyDateTotalCount ?? 0),
+        personalKeyDateOverdueCount: Number(r.personalKeyDateOverdueCount ?? 0),
+        personalKeyDateTodayCount: Number(r.personalKeyDateTodayCount ?? 0),
+        personalKeyDateTomorrowCount: Number(r.personalKeyDateTomorrowCount ?? 0),
+        allKeyDateOverdueCount: Number(r.allKeyDateOverdueCount ?? 0),
+        allKeyDateTodayCount: Number(r.allKeyDateTodayCount ?? 0),
+        allKeyDateTomorrowCount: Number(r.allKeyDateTomorrowCount ?? 0),
+      };
+    });
+  }
+
+  public async listHomeReferralSourcesForMonth(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly timeZone: string;
+      readonly currentMonthKey: string;
+    },
+  ): Promise<HomeReferralSourceChannelRow[]> {
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const cteDefs = buildVisibilityCteDefinitions({
+        scope: 'enquiry',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const localReceivedDate = buildEnquiryLocalDateIsoSql(HOME_ENQUIRY_RECEIVED_AT_SQL, 4);
+      const res = await tx.query<{
+        channel_id: string;
+        cnt: number;
+        converted_cnt: number;
+        first_seen_rank: number;
+      }>(
+        `WITH ${cteDefs},
+         ordered AS (
+           SELECT
+             ${HOME_ENQUIRY_CHANNEL_ID_SQL} AS channel_id,
+             (${HOME_ENQUIRY_STATUS_SQL} = 'Converted') AS is_converted,
+             ROW_NUMBER() OVER (ORDER BY e.received_at DESC, e.id ASC)::int AS rn
+           FROM enquiries e
+           WHERE e.tenant_id = $1
+             AND ${localReceivedDate} <> ''
+             AND left(${localReceivedDate}, 7) = $5
+             AND ${buildCteEnquiryVisibleSql('e')}
+         )
+         SELECT
+           channel_id,
+           COUNT(*)::int AS cnt,
+           COUNT(*) FILTER (WHERE is_converted)::int AS converted_cnt,
+           MIN(rn)::int AS first_seen_rank
+         FROM ordered
+         GROUP BY channel_id
+         ORDER BY cnt DESC, first_seen_rank ASC`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, options.timeZone, options.currentMonthKey],
+      );
+      return res.rows.map((r) => ({
+        channelId: r.channel_id,
+        count: Number(r.cnt ?? 0),
+        convertedCount: Number(r.converted_cnt ?? 0),
+        firstSeenRank: Number(r.first_seen_rank ?? 0),
+      }));
+    });
+  }
+
+  public async listHomeToDoEnquiriesByBucket<T = TenantEnquiryRecord>(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly todayIso: string;
+      readonly tomorrowIso: string;
+      readonly scope: 'personal' | 'all';
+      readonly relevantPersonIds: readonly string[];
+      readonly myTeamIds: readonly string[];
+      readonly limitPerBucket?: number;
+    },
+  ): Promise<T[]> {
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const limitPerBucket = Math.max(1, Math.min(200, Math.floor(options.limitPerBucket ?? 50)));
+    const relevantPersonIds = Array.from(new Set(options.relevantPersonIds.filter(Boolean)));
+    const myTeamIds = Array.from(new Set(options.myTeamIds.filter(Boolean)));
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const cteDefs = buildVisibilityCteDefinitions({
+        scope: 'enquiry',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const params: unknown[] = [
+        ctx.tenantId,
+        viewerId,
+        hasRestrictedMatterAccess,
+        options.todayIso,
+        options.tomorrowIso,
+        limitPerBucket,
+      ];
+      let scopeClause = 'TRUE';
+      if (options.scope === 'personal') {
+        params.push(relevantPersonIds);
+        const pIdx = params.length;
+        params.push(myTeamIds);
+        const tIdx = params.length;
+        scopeClause = `(e.assigned_to_id = ANY($${pIdx}::text[]) OR (e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($${tIdx}::text[])))`;
+      }
+      const keyDate = HOME_ENQUIRY_KEY_DATE_SQL;
+      const kd10 = `left(${keyDate}, 10)`;
+      const urg = `lower(${HOME_ENQUIRY_URGENCY_ID_SQL})`;
+      const titleExpr = `(${HOME_ENQUIRY_KEY_DATE_LABEL_SQL} || ' — ' || ${HOME_ENQUIRY_DISPLAY_NAME_SQL})`;
+
+      const res = await tx.query<EnquiryRow>(
+        `WITH ${cteDefs},
+         _ranked AS (
+           SELECT e.*,
+             ROW_NUMBER() OVER (
+               PARTITION BY CASE
+                 WHEN ${kd10} COLLATE "C" < $4 COLLATE "C" THEN 'overdue'
+                 WHEN ${kd10} COLLATE "C" = $4 COLLATE "C" THEN 'today'
+                 ELSE 'tomorrow'
+               END
+               ORDER BY ${kd10} COLLATE "C" ASC,
+                        (${kd10} COLLATE "C" <= $4 COLLATE "C" OR ${urg} LIKE '%emergency%' OR ${urg} LIKE '%urgent%') DESC,
+                        ${titleExpr} COLLATE "C" ASC,
+                        e.id ASC
+             ) AS _rn
+           FROM enquiries e
+           WHERE e.tenant_id = $1
+             AND ${HOME_ENQUIRY_OPEN_SQL}
+             AND ${keyDate} IS NOT NULL
+             AND ${kd10} COLLATE "C" <= $5 COLLATE "C"
+             AND ${scopeClause}
+             AND ${buildCteEnquiryVisibleSql('e')}
+         )
+         SELECT * FROM _ranked WHERE _rn <= $6
+         ORDER BY id ASC`,
+        params,
+      );
+      const mapped = res.rows.map((row) => {
+        this.assertRowTenant(ctx, row.tenant_id, 'enquiries.listHomeToDoEnquiriesByBucket');
+        return mapRowToEnquiry(row);
+      });
+      return (await this.sanitizeEnquiriesForViewerInTx(tx, ctx, mapped, {
+        viewerId,
+        hasRestrictedMatterAccess,
+        includeAll: false,
+      })) as unknown as T[];
+    });
+  }
+
+  public async listHomeScopedEnquiries<T = TenantEnquiryRecord>(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly mode: 'my_open' | 'team_unassigned' | 'callback_sla' | 'unassigned' | 'awaiting_fe';
+      readonly ownPersonIds: readonly string[];
+      readonly myTeamIds: readonly string[];
+      readonly limit: number;
+    },
+  ): Promise<T[]> {
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit)));
+    const ownPersonIds = Array.from(new Set(options.ownPersonIds.filter(Boolean)));
+    const myTeamIds = Array.from(new Set(options.myTeamIds.filter(Boolean)));
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'enquiry',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const params: unknown[] = [ctx.tenantId, viewerId, hasRestrictedMatterAccess, limit];
+      const clauses = [
+        'e.tenant_id = $1',
+        HOME_ENQUIRY_OPEN_SQL,
+        buildCteEnquiryVisibleSql('e'),
+      ];
+      if (options.mode === 'my_open') {
+        params.push(ownPersonIds);
+        clauses.push(`e.assigned_to_id = ANY($${params.length}::text[])`);
+      } else if (options.mode === 'team_unassigned') {
+        clauses.push('e.assigned_to_id IS NULL');
+        if (myTeamIds.length > 0) {
+          params.push(myTeamIds);
+          clauses.push(`(e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($${params.length}::text[]))`);
+        }
+      } else if (options.mode === 'unassigned') {
+        clauses.push('e.assigned_to_id IS NULL');
+      } else if (options.mode === 'awaiting_fe') {
+        clauses.push('e.assigned_to_id IS NOT NULL');
+        clauses.push(`${HOME_ENQUIRY_STATUS_SQL} = 'Assigned'`);
+      }
+
+      const res = await tx.query<EnquiryRow>(
+        `${ctePrefix}SELECT * FROM enquiries e
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY ${HOME_ENQUIRY_SORT_DUE_SQL} COLLATE "C" ASC, e.id ASC
+         LIMIT $4`,
+        params,
+      );
+      const mapped = res.rows.map((row) => {
+        this.assertRowTenant(ctx, row.tenant_id, 'enquiries.listHomeScopedEnquiries');
+        return mapRowToEnquiry(row);
+      });
+      return (await this.sanitizeEnquiriesForViewerInTx(tx, ctx, mapped, {
+        viewerId,
+        hasRestrictedMatterAccess,
+        includeAll: false,
+      })) as unknown as T[];
     });
   }
 
