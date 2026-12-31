@@ -13,6 +13,7 @@ export * from './domain/documents/index';
 export * from './domain/registers/index';
 export * from './domain/communication/index';
 export * from './domain/matterNumbering/index';
+export * from './domain/conflictStatus';
 export * from './integrations/document-stores/index';
 export * from './integrations/email/index';
 export * from './integrations/intake-checks/index';

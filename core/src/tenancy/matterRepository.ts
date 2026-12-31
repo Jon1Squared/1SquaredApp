@@ -33,6 +33,7 @@ import {
   type MatterNumberAllocationResult,
   type MatterNumberFormatContext,
 } from '../domain/matterNumbering/index';
+import { NON_REFERRED_LEGACY_CONFLICT_STATUSES } from '../domain/conflictStatus';
 import {
   getActiveTenantTransactionState,
   TenantScopedRepository,
@@ -57,6 +58,263 @@ export const MATTER_NUMBER_IMMUTABLE_CODE =
   MATTER_NUMBERING_ERROR_CODES.IMMUTABLE;
 
 export const REDACTED_MATTER_CDD_STATUS = 'Not available to you' as const;
+
+/**
+ * Shared Home & `/matters?focus=` SQL helpers (`S2-04b-2`, Corrections 2–7).
+ * Kept here so Home aggregates/lists and `/matters?focus=` can never drift apart.
+ */
+export function buildMatterTeamMembersJsonArraySql(alias: string): string {
+  return `(CASE WHEN jsonb_typeof(${alias}.opening_record_json->'teamMemberIds') = 'array' THEN ${alias}.opening_record_json->'teamMemberIds' ELSE '[]'::jsonb END)`;
+}
+
+export function buildMatterOpenSql(alias: string): string {
+  return `(${alias}.status_id IS DISTINCT FROM 'matter_status.closed')`;
+}
+
+export function buildMatterConflictAwaitingSql(
+  alias: string,
+  nonReferredParamIdx: number,
+): string {
+  return `(
+    (
+      ${alias}.conflict_check_record_json IS NOT NULL
+      AND jsonb_typeof(${alias}.conflict_check_record_json) = 'object'
+      AND (${alias}.conflict_check_record_json->>'status') = 'Referred'
+    )
+    OR (
+      (
+        ${alias}.conflict_check_record_json IS NULL
+        OR jsonb_typeof(${alias}.conflict_check_record_json) = 'null'
+        OR ${alias}.conflict_check_record_json = 'null'::jsonb
+      )
+      AND (
+        ${alias}.opening_record_json->'conflictDecision' IS NULL
+        OR ${alias}.opening_record_json->'conflictDecision' = 'null'::jsonb
+      )
+      AND btrim(COALESCE(${alias}.conflict_check_status, '')) <> ''
+      AND btrim(COALESCE(${alias}.conflict_check_status, '')) <> ALL($${nonReferredParamIdx}::text[])
+    )
+  )`;
+}
+
+/**
+ * Builds a LATERAL subquery returning one row per critical date matching `extractCriticalDates`:
+ * - `CORE-059`: `milestones_json->>'targetCompletionAt'`
+ * - `CORE-063`: `COALESCE(destruction_date, milestones_json->>'destructionDueAt')`
+ * - Dynamic `criticalDate: true` fields in `fields_json` (string or `{ primary, secondary, date }`)
+ * - `customKeyDates` array in `fields_json`
+ *
+ * Output columns: `field_id text`, `label text`, `date_raw text`, `date_iso text` (first 10 chars,
+ * compared strictly with `COLLATE "C"`, never cast to `::date` and never timezone-converted).
+ */
+export function buildMatterCriticalDatesLateralSql(
+  alias: string,
+  critFieldsCteName: string,
+): string {
+  const isoDateRe = '^\\d{4}-\\d{2}-\\d{2}$';
+  return `LATERAL (
+    SELECT
+      'CORE-059'::text AS field_id,
+      'Target completion / key date'::text AS label,
+      (${alias}.milestones_json->>'targetCompletionAt') AS date_raw,
+      left(${alias}.milestones_json->>'targetCompletionAt', 10) AS date_iso
+    WHERE COALESCE(${alias}.milestones_json->>'targetCompletionAt', '') <> ''
+
+    UNION ALL
+
+    SELECT
+      'CORE-063'::text AS field_id,
+      'File destruction due date'::text AS label,
+      COALESCE(${alias}.destruction_date, ${alias}.milestones_json->>'destructionDueAt') AS date_raw,
+      left(COALESCE(${alias}.destruction_date, ${alias}.milestones_json->>'destructionDueAt'), 10) AS date_iso
+    WHERE COALESCE(${alias}.destruction_date, ${alias}.milestones_json->>'destructionDueAt', '') <> ''
+
+    UNION ALL
+
+    SELECT
+      dyn.field_id,
+      dyn.label,
+      dyn.date_str AS date_raw,
+      dyn.date_str AS date_iso
+    FROM (
+      SELECT
+        cf.field_id,
+        cf.label,
+        CASE
+          WHEN jsonb_typeof(${alias}.fields_json->cf.field_id) = 'string'
+            AND btrim(${alias}.fields_json->>cf.field_id) ~ '${isoDateRe}'
+            THEN btrim(${alias}.fields_json->>cf.field_id)
+          WHEN jsonb_typeof(${alias}.fields_json->cf.field_id) = 'object' THEN
+            CASE
+              WHEN jsonb_typeof(${alias}.fields_json->cf.field_id->'primary') = 'string'
+                AND btrim(${alias}.fields_json->cf.field_id->>'primary') ~ '${isoDateRe}'
+                THEN btrim(${alias}.fields_json->cf.field_id->>'primary')
+              WHEN jsonb_typeof(${alias}.fields_json->cf.field_id->'secondary') = 'string'
+                AND btrim(${alias}.fields_json->cf.field_id->>'secondary') ~ '${isoDateRe}'
+                THEN btrim(${alias}.fields_json->cf.field_id->>'secondary')
+              WHEN jsonb_typeof(${alias}.fields_json->cf.field_id->'date') = 'string'
+                AND btrim(${alias}.fields_json->cf.field_id->>'date') ~ '${isoDateRe}'
+                THEN btrim(${alias}.fields_json->cf.field_id->>'date')
+              ELSE NULL
+            END
+          ELSE NULL
+        END AS date_str
+      FROM ${critFieldsCteName} cf
+      WHERE jsonb_typeof(${alias}.fields_json) = 'object'
+        AND ${alias}.fields_json ? cf.field_id
+    ) dyn
+    WHERE dyn.date_str IS NOT NULL
+
+    UNION ALL
+
+    SELECT
+      CASE
+        WHEN jsonb_typeof(ckd.item->'id') = 'string'
+          AND COALESCE(ckd.item->>'id', '') <> ''
+          THEN ckd.item->>'id'
+        ELSE 'RISK-DATE-' || btrim(ckd.item->>'date')
+      END AS field_id,
+      COALESCE(
+        NULLIF(
+          btrim(CASE WHEN jsonb_typeof(ckd.item->'label') = 'string' THEN ckd.item->>'label' ELSE '' END),
+          ''
+        ),
+        'Imminent deadline / key date'
+      ) AS label,
+      btrim(ckd.item->>'date') AS date_raw,
+      btrim(ckd.item->>'date') AS date_iso
+    FROM jsonb_array_elements(
+      CASE
+        WHEN jsonb_typeof(${alias}.fields_json->'customKeyDates') = 'array'
+          THEN ${alias}.fields_json->'customKeyDates'
+        ELSE '[]'::jsonb
+      END
+    ) AS ckd(item)
+    WHERE jsonb_typeof(ckd.item) = 'object'
+      AND jsonb_typeof(ckd.item->'date') = 'string'
+      AND btrim(ckd.item->>'date') ~ '${isoDateRe}'
+  )`;
+}
+
+export interface HomeMatterCriticalDateFieldDef {
+  readonly fieldId: string;
+  readonly label: string;
+}
+
+export interface HomeMatterCriticalDateRow {
+  readonly matterId: string;
+  readonly matterNumber: string;
+  readonly title: string;
+  readonly fieldId: string;
+  readonly label: string;
+  readonly date: string;
+  readonly dateIso: string;
+}
+
+export interface HomeMatterWorkloadRow {
+  readonly personId: string;
+  readonly openCount: number;
+}
+
+export interface HomeMatterLinkRef {
+  readonly id: string;
+  readonly matterNumber: string;
+  readonly title: string;
+}
+
+export interface HomeMatterFinanceMatchRow {
+  readonly id: string;
+  readonly matterNumber: string;
+  readonly isMyActive: boolean;
+  readonly isSupervised: boolean;
+  readonly isSupportedFeeEarner: boolean;
+}
+
+export interface HomeMatterSummaryCounts {
+  readonly openCount: number;
+  readonly closedCount: number;
+  readonly myActiveCount: number;
+  readonly supervisedCount: number;
+  readonly openingsCount: number;
+  readonly conflictsPendingCount: number;
+  readonly highRiskOpenCount: number;
+  readonly completions7dAllCount: number;
+  readonly toDoScope: 'personal' | 'all';
+  readonly toDoOverdueCount: number;
+  readonly toDoTodayCount: number;
+  readonly toDoTomorrowCount: number;
+  readonly keyDates14dCount: number;
+  readonly upcomingCompletions7dCount: number;
+}
+
+export interface HomeMattersBundleOptions {
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly canViewCdd?: boolean;
+  readonly activeStatusIds?: readonly string[];
+  readonly effectiveWorkPersonId: string;
+  readonly relevantPersonIds: readonly string[];
+  readonly supportedFeeEarnerIds: readonly string[];
+  readonly openingStatusIds: readonly string[];
+  readonly highRiskRatingIds: readonly string[];
+  readonly criticalRiskRatingIds: readonly string[];
+  readonly criticalDateFields: readonly HomeMatterCriticalDateFieldDef[];
+  readonly todayIso: string;
+  readonly tomorrowIso: string;
+  readonly next7DaysIso: string;
+  readonly next14DaysIso: string;
+  readonly wantSummary?: boolean;
+  readonly wantMyActiveList?: boolean;
+  readonly myActiveLimit?: number;
+  readonly wantOpeningsList?: boolean;
+  readonly openingsLimit?: number;
+  readonly wantConflictsList?: boolean;
+  readonly conflictsLimit?: number;
+  readonly wantHighRiskList?: boolean;
+  readonly highRiskLimit?: number;
+  readonly wantToDoDates?: boolean;
+  readonly toDoLimitPerBucket?: number;
+  readonly wantKeyDates14d?: boolean;
+  readonly keyDates14dLimit?: number;
+  readonly wantUpcomingCompletions7d?: boolean;
+  readonly upcomingCompletions7dLimit?: number;
+  readonly wantCompletions7dAllCount?: boolean;
+  readonly wantWorkload?: boolean;
+  readonly extraMatterIds?: readonly string[];
+  readonly extraMatterNumbers?: readonly string[];
+}
+
+export interface HomeMattersBundleResult<
+  TMatter extends TenantMatterRecord = TenantMatterRecord,
+> {
+  readonly summary: HomeMatterSummaryCounts;
+  readonly myActiveItems: TMatter[];
+  readonly openingsItems: TMatter[];
+  readonly conflictsItems: TMatter[];
+  readonly highRiskItems: TMatter[];
+  readonly toDoDateItems: HomeMatterCriticalDateRow[];
+  readonly keyDates14dItems: HomeMatterCriticalDateRow[];
+  readonly upcomingCompletions7dItems: HomeMatterCriticalDateRow[];
+  readonly workloadRows: HomeMatterWorkloadRow[];
+  readonly linkedMatterRefs: HomeMatterLinkRef[];
+}
+
+export interface HomeMatterFinanceMatchOptions {
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly effectiveWorkPersonId: string;
+  readonly supportedFeeEarnerIds: readonly string[];
+  readonly candidateMatterIds: readonly string[];
+  readonly candidateMatterNumbers: readonly string[];
+}
+
+export interface HomePartnerAttentionCddOptions {
+  readonly hasRestrictedMatterAccess?: boolean;
+  readonly canViewCdd: boolean;
+  readonly activeStatusIds?: readonly string[];
+  readonly effectiveWorkPersonId: string;
+  readonly highRiskRatingIds: readonly string[];
+  readonly excludeMatterNumbers: readonly string[];
+  readonly limit?: number;
+}
 
 /**
  * Redacts matter-level CDD fields (`amlStatus`, `amlCompletedAt`, and
@@ -4152,6 +4410,772 @@ export class TenantMatterRepository extends TenantScopedRepository {
           [ctx.tenantId],
         );
       }
+    });
+  }
+
+  /**
+   * Consolidated bounded Home matters loader (`S2-04b-2`, Corrections 2–9 & 11).
+   * Runs inside a single `withTenantReadTransaction` (reuses an active outer read TX)
+   * with `buildVisibilityCtePrefix` binding `viewerId` from the authenticated user.
+   *
+   * Note: merged matters are intentionally INCLUDED here to match existing Home counts;
+   * `O-KEYDATE-STUB` placeholder rows are always excluded.
+   */
+  public async getHomeMattersBundle<
+    TMatter extends TenantMatterRecord = TenantMatterRecord,
+  >(
+    ctx: TenantContext,
+    viewerId: string,
+    options: HomeMattersBundleOptions,
+  ): Promise<HomeMattersBundleResult<TMatter>> {
+    const hasRestricted = Boolean(options.hasRestrictedMatterAccess);
+    const canViewCdd = options.canViewCdd === true;
+    const activeStatusIds = options.activeStatusIds;
+    const effectiveWorkPersonId = options.effectiveWorkPersonId;
+    const relevantPersonIds = Array.from(new Set(options.relevantPersonIds.filter(Boolean)));
+    const supportedFeIds = Array.from(new Set(options.supportedFeeEarnerIds.filter(Boolean)));
+    const openingStatusIds = Array.from(new Set(options.openingStatusIds.filter(Boolean)));
+    const highRiskRatingIds = Array.from(new Set(options.highRiskRatingIds.filter(Boolean)));
+    const criticalRiskRatingIds = Array.from(
+      new Set(options.criticalRiskRatingIds.filter(Boolean)),
+    );
+    const critFieldIds = options.criticalDateFields.map((f) => f.fieldId);
+    const critFieldLabels = options.criticalDateFields.map((f) => f.label);
+    const nonReferred = NON_REFERRED_LEGACY_CONFLICT_STATUSES;
+
+    const myActiveLimit = Math.max(1, Math.min(options.myActiveLimit ?? 25, 200));
+    const openingsLimit = Math.max(1, Math.min(options.openingsLimit ?? 25, 200));
+    const conflictsLimit = Math.max(1, Math.min(options.conflictsLimit ?? 25, 200));
+    const highRiskLimit = Math.max(1, Math.min(options.highRiskLimit ?? 25, 200));
+    const toDoLimitPerBucket = Math.max(1, Math.min(options.toDoLimitPerBucket ?? 50, 200));
+    const keyDates14dLimit = Math.max(1, Math.min(options.keyDates14dLimit ?? 25, 200));
+    const upcomingCompletions7dLimit = Math.max(
+      1,
+      Math.min(options.upcomingCompletions7dLimit ?? 25, 200),
+    );
+
+    const extraMatterIds = Array.from(new Set((options.extraMatterIds ?? []).filter(Boolean)));
+    const extraMatterNumbers = Array.from(
+      new Set((options.extraMatterNumbers ?? []).filter(Boolean)),
+    );
+
+    const visPrefix = buildVisibilityCtePrefix({
+      scope: 'matter',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 3,
+    });
+    const visWhere = buildCteMatterVisibleSql('m');
+    const teamArr = buildMatterTeamMembersJsonArraySql('m');
+    const openSql = buildMatterOpenSql('m');
+
+    const myActivePred = `(${openSql} AND (
+      m.responsible_fee_earner_id = $4::text
+      OR m.responsible_partner_id = $4::text
+      OR ${teamArr} ? $4::text
+    ))`;
+    const supervisedPred = `(${openSql} AND (
+      m.supervisor_id = $4::text
+      OR m.responsible_partner_id = $4::text
+    ))`;
+    const toDoPersonalPred = `(${openSql} AND (
+      m.responsible_fee_earner_id = ANY($5::text[])
+      OR m.responsible_partner_id = ANY($5::text[])
+      OR m.supervisor_id = ANY($5::text[])
+      OR (m.opening_record_json->>'relationshipPartnerId') = ANY($5::text[])
+      OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(${teamArr}) AS tm(pid)
+        WHERE tm.pid = ANY($5::text[])
+      )
+    ))`;
+    const upcomingPred =
+      supportedFeIds.length === 0
+        ? openSql
+        : `(${openSql} AND (
+            m.responsible_fee_earner_id = ANY($6::text[])
+            OR EXISTS (
+              SELECT 1 FROM jsonb_array_elements_text(${teamArr}) AS tm(pid)
+              WHERE tm.pid = ANY($6::text[])
+            )
+          ))`;
+    const openingsPred = `(cardinality($7::text[]) > 0 AND m.status_id = ANY($7::text[]))`;
+    const highRiskPred = `(${openSql} AND cardinality($8::text[]) > 0 AND m.risk_rating_id = ANY($8::text[]))`;
+    const conflictPred = buildMatterConflictAwaitingSql('m', 9);
+
+    const critLateral = buildMatterCriticalDatesLateralSql('m', '_crit_fields');
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const baseParams: unknown[] = [
+        ctx.tenantId,
+        viewerId,
+        hasRestricted,
+        effectiveWorkPersonId,
+        relevantPersonIds,
+        supportedFeIds,
+        openingStatusIds,
+        highRiskRatingIds,
+        nonReferred,
+      ];
+
+      // 1. Summary counts (always run when summary, toDoDates, or any count-dependent section is requested)
+      const needSummary =
+        Boolean(options.wantSummary) ||
+        Boolean(options.wantToDoDates) ||
+        Boolean(options.wantMyActiveList) ||
+        Boolean(options.wantOpeningsList) ||
+        Boolean(options.wantConflictsList) ||
+        Boolean(options.wantHighRiskList);
+
+      let openCount = 0;
+      let closedCount = 0;
+      let myActiveCount = 0;
+      let supervisedCount = 0;
+      let openingsCount = 0;
+      let conflictsPendingCount = 0;
+      let highRiskOpenCount = 0;
+      let toDoPersonalOpenCount = 0;
+
+      if (needSummary) {
+        const sumRes = await tx.query<{
+          open_cnt: number;
+          closed_cnt: number;
+          my_active_cnt: number;
+          supervised_cnt: number;
+          openings_cnt: number;
+          conflicts_cnt: number;
+          high_risk_cnt: number;
+          todo_personal_open_cnt: number;
+        }>(
+          `${visPrefix}
+           SELECT
+             COUNT(*) FILTER (WHERE ${openSql})::int AS open_cnt,
+             COUNT(*) FILTER (WHERE m.status_id = 'matter_status.closed')::int AS closed_cnt,
+             COUNT(*) FILTER (WHERE ${myActivePred})::int AS my_active_cnt,
+             COUNT(*) FILTER (WHERE ${supervisedPred})::int AS supervised_cnt,
+             COUNT(*) FILTER (WHERE ${openingsPred})::int AS openings_cnt,
+             COUNT(*) FILTER (WHERE ${conflictPred})::int AS conflicts_cnt,
+             COUNT(*) FILTER (WHERE ${highRiskPred})::int AS high_risk_cnt,
+             COUNT(*) FILTER (WHERE ${toDoPersonalPred})::int AS todo_personal_open_cnt
+           FROM public.matters m
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'
+             AND ${visWhere}
+             AND cardinality($6::text[]) >= 0`,
+          baseParams,
+        );
+        const r = sumRes.rows[0];
+        openCount = Number(r?.open_cnt ?? 0);
+        closedCount = Number(r?.closed_cnt ?? 0);
+        myActiveCount = Number(r?.my_active_cnt ?? 0);
+        supervisedCount = Number(r?.supervised_cnt ?? 0);
+        openingsCount = Number(r?.openings_cnt ?? 0);
+        conflictsPendingCount = Number(r?.conflicts_cnt ?? 0);
+        highRiskOpenCount = Number(r?.high_risk_cnt ?? 0);
+        toDoPersonalOpenCount = Number(r?.todo_personal_open_cnt ?? 0);
+      }
+
+      const toDoScope: 'personal' | 'all' = toDoPersonalOpenCount > 0 ? 'personal' : 'all';
+
+      // Helper to map bounded matter rows inside the same read transaction
+      const loadMatterRows = async (
+        sqlPredicate: string,
+        orderSql: string,
+        limitVal: number,
+        extraParams: unknown[] = [],
+      ): Promise<TMatter[]> => {
+        const qParams = [...baseParams, ...extraParams, limitVal];
+        const limitIdx = qParams.length;
+        const res = await tx.query<DbMatterRow>(
+          `${visPrefix}
+           SELECT m.*
+           FROM public.matters m
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'
+             AND ${visWhere}
+             AND $4::text IS NOT NULL
+             AND cardinality($5::text[]) >= 0
+             AND cardinality($6::text[]) >= 0
+             AND cardinality($7::text[]) >= 0
+             AND cardinality($8::text[]) >= 0
+             AND cardinality($9::text[]) >= 0
+             AND ${sqlPredicate}
+           ORDER BY ${orderSql}
+           LIMIT $${limitIdx}`,
+          qParams,
+        );
+        for (const row of res.rows) {
+          this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+        }
+        if (res.rows.length === 0) return [];
+        const partiesMap = await this.loadPartiesByMatterIdsInTx(
+          tx,
+          ctx,
+          res.rows.map((r) => r.id),
+        );
+        return res.rows.map((row) =>
+          this.applyMatterCddVisibility(
+            mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
+              activeStatusIds,
+            }),
+            canViewCdd,
+          ),
+        );
+      };
+
+      const myActiveItems =
+        options.wantMyActiveList && (!needSummary || myActiveCount > 0)
+          ? await loadMatterRows(myActivePred, 'm.id ASC', myActiveLimit)
+          : [];
+      const openingsItems =
+        options.wantOpeningsList && openingStatusIds.length > 0 && (!needSummary || openingsCount > 0)
+          ? await loadMatterRows(
+              openingsPred,
+              "COALESCE(m.created_at, '9999-12-31'::timestamptz) ASC, m.id ASC",
+              openingsLimit,
+            )
+          : [];
+      const conflictsItems =
+        options.wantConflictsList && (!needSummary || conflictsPendingCount > 0)
+          ? await loadMatterRows(
+              conflictPred,
+              "COALESCE(m.created_at, '9999-12-31'::timestamptz) ASC, m.id ASC",
+              conflictsLimit,
+            )
+          : [];
+      const highRiskItems =
+        options.wantHighRiskList && highRiskRatingIds.length > 0 && (!needSummary || highRiskOpenCount > 0)
+          ? await loadMatterRows(
+              highRiskPred,
+              'CASE WHEN m.risk_rating_id = ANY($10::text[]) THEN 0 ELSE 1 END ASC, m.id ASC',
+              highRiskLimit,
+              [criticalRiskRatingIds],
+            )
+          : [];
+
+      // 2. Workload by person (`responsible_fee_earner_id` UNION `teamMemberIds`, NOT `responsible_partner_id`)
+      let workloadRows: HomeMatterWorkloadRow[] = [];
+      if (options.wantWorkload) {
+        const wlRes = await tx.query<{ person_id: string; open_cnt: number }>(
+          `${visPrefix}
+           SELECT person_id, COUNT(DISTINCT matter_id)::int AS open_cnt
+           FROM (
+             SELECT m.id AS matter_id, m.responsible_fee_earner_id AS person_id
+             FROM public.matters m
+             WHERE m.tenant_id = $1
+               AND m.client_id <> 'O-KEYDATE-STUB'
+               AND ${visWhere}
+               AND ${openSql}
+               AND COALESCE(m.responsible_fee_earner_id, '') <> ''
+             UNION
+             SELECT m.id AS matter_id, tm.pid AS person_id
+             FROM public.matters m
+             CROSS JOIN LATERAL jsonb_array_elements_text(${teamArr}) AS tm(pid)
+             WHERE m.tenant_id = $1
+               AND m.client_id <> 'O-KEYDATE-STUB'
+               AND ${visWhere}
+               AND ${openSql}
+               AND COALESCE(tm.pid, '') <> ''
+           ) assigned
+           GROUP BY person_id
+           ORDER BY person_id ASC`,
+          [ctx.tenantId, viewerId, hasRestricted],
+        );
+        workloadRows = wlRes.rows.map((r) => ({
+          personId: r.person_id,
+          openCount: Number(r.open_cnt ?? 0),
+        }));
+      }
+
+      // 3. Critical-date queries (`COLLATE "C"` text comparison only, NO timezone conversion, NO `::date` cast)
+      let completions7dAllCount = 0;
+      let toDoOverdueCount = 0;
+      let toDoTodayCount = 0;
+      let toDoTomorrowCount = 0;
+      let toDoDateItems: HomeMatterCriticalDateRow[] = [];
+      let keyDates14dCount = 0;
+      let keyDates14dItems: HomeMatterCriticalDateRow[] = [];
+      let upcomingCompletions7dCount = 0;
+      let upcomingCompletions7dItems: HomeMatterCriticalDateRow[] = [];
+
+      const mapDateRow = (r: {
+        matter_id: string;
+        matter_number: string | null;
+        title: string | null;
+        field_id: string;
+        label: string;
+        date_raw: string;
+        date_iso: string;
+      }): HomeMatterCriticalDateRow => ({
+        matterId: r.matter_id,
+        matterNumber: r.matter_number ?? r.matter_id,
+        title: r.title ?? '',
+        fieldId: r.field_id,
+        label: r.label,
+        date: r.date_raw,
+        dateIso: r.date_iso,
+      });
+
+      const critBaseParams: unknown[] = [
+        ctx.tenantId,
+        viewerId,
+        hasRestricted,
+        effectiveWorkPersonId,
+        relevantPersonIds,
+        supportedFeIds,
+        critFieldIds,
+        critFieldLabels,
+        options.todayIso,
+        options.tomorrowIso,
+        options.next7DaysIso,
+        options.next14DaysIso,
+      ];
+      const critPrefix = `${visPrefix},
+        _crit_fields AS MATERIALIZED (
+          SELECT unnest($7::text[]) AS field_id, unnest($8::text[]) AS label
+        )`;
+
+      const critTypeGuard = `AND $4::text IS NOT NULL AND cardinality($5::text[]) >= 0 AND cardinality($6::text[]) >= 0 AND $9::text IS NOT NULL AND $10::text IS NOT NULL AND $11::text IS NOT NULL AND $12::text IS NOT NULL`;
+
+      if (options.wantCompletions7dAllCount) {
+        const c7Res = await tx.query<{ cnt: number }>(
+          `${critPrefix}
+           SELECT COUNT(*)::int AS cnt
+           FROM public.matters m
+           CROSS JOIN ${critLateral} cd
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'
+             AND ${visWhere}
+             AND ${openSql}
+             ${critTypeGuard}
+             AND cd.date_iso COLLATE "C" >= $9::text COLLATE "C"
+             AND cd.date_iso COLLATE "C" <= $11::text COLLATE "C"`,
+          critBaseParams,
+        );
+        completions7dAllCount = Number(c7Res.rows[0]?.cnt ?? 0);
+      }
+
+      if (options.wantToDoDates) {
+        const toDoScopePred = toDoScope === 'personal' ? toDoPersonalPred : openSql;
+        const tdCountRes = await tx.query<{
+          overdue_cnt: number;
+          today_cnt: number;
+          tomorrow_cnt: number;
+        }>(
+          `${critPrefix}
+           SELECT
+             COUNT(*) FILTER (WHERE cd.date_iso COLLATE "C" < $9::text COLLATE "C")::int AS overdue_cnt,
+             COUNT(*) FILTER (WHERE cd.date_iso COLLATE "C" = $9::text COLLATE "C")::int AS today_cnt,
+             COUNT(*) FILTER (WHERE cd.date_iso COLLATE "C" = $10::text COLLATE "C")::int AS tomorrow_cnt
+           FROM public.matters m
+           CROSS JOIN ${critLateral} cd
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'
+             AND ${visWhere}
+             AND ${toDoScopePred}
+             ${critTypeGuard}
+             AND cd.date_iso COLLATE "C" <= $10::text COLLATE "C"`,
+          critBaseParams,
+        );
+        const tdr = tdCountRes.rows[0];
+        toDoOverdueCount = Number(tdr?.overdue_cnt ?? 0);
+        toDoTodayCount = Number(tdr?.today_cnt ?? 0);
+        toDoTomorrowCount = Number(tdr?.tomorrow_cnt ?? 0);
+
+        if (toDoOverdueCount + toDoTodayCount + toDoTomorrowCount > 0) {
+          const tdRowsRes = await tx.query<{
+            matter_id: string;
+            matter_number: string | null;
+            title: string | null;
+            field_id: string;
+            label: string;
+            date_raw: string;
+            date_iso: string;
+          }>(
+            `${critPrefix},
+             _scoped_dates AS (
+               SELECT
+                 m.id AS matter_id,
+                 m.matter_number,
+                 m.title,
+                 cd.field_id,
+                 cd.label,
+                 cd.date_raw,
+                 cd.date_iso,
+                 CASE
+                   WHEN cd.date_iso COLLATE "C" < $9::text COLLATE "C" THEN 0
+                   WHEN cd.date_iso COLLATE "C" = $9::text COLLATE "C" THEN 1
+                   ELSE 2
+                 END AS bucket,
+                 CASE WHEN cd.date_iso COLLATE "C" <= $9::text COLLATE "C" THEN 0 ELSE 1 END AS urg_rank
+               FROM public.matters m
+               CROSS JOIN ${critLateral} cd
+               WHERE m.tenant_id = $1
+                 AND m.client_id <> 'O-KEYDATE-STUB'
+                 AND ${visWhere}
+                 AND ${toDoScopePred}
+                 ${critTypeGuard}
+                 AND cd.date_iso COLLATE "C" <= $10::text COLLATE "C"
+             ),
+             _ranked AS (
+               SELECT *,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY bucket
+                   ORDER BY
+                     date_iso COLLATE "C" ASC,
+                     urg_rank ASC,
+                     (label || ' — ' || COALESCE(title, '')) COLLATE "C" ASC,
+                     matter_id COLLATE "C" ASC,
+                     field_id COLLATE "C" ASC
+                 ) AS rn
+               FROM _scoped_dates
+             )
+             SELECT matter_id, matter_number, title, field_id, label, date_raw, date_iso
+             FROM _ranked
+             WHERE rn <= $13
+             ORDER BY bucket ASC, rn ASC`,
+            [...critBaseParams, toDoLimitPerBucket],
+          );
+          toDoDateItems = tdRowsRes.rows.map(mapDateRow);
+        }
+      }
+
+      if (options.wantKeyDates14d) {
+        const kdRes = await tx.query<{
+          matter_id: string;
+          matter_number: string | null;
+          title: string | null;
+          field_id: string;
+          label: string;
+          date_raw: string;
+          date_iso: string;
+          total_cnt: number;
+        }>(
+          `${critPrefix},
+           _kd AS (
+             SELECT
+               m.id AS matter_id,
+               m.matter_number,
+               m.title,
+               cd.field_id,
+               cd.label,
+               cd.date_raw,
+               cd.date_iso,
+               COUNT(*) OVER()::int AS total_cnt
+             FROM public.matters m
+             CROSS JOIN ${critLateral} cd
+             WHERE m.tenant_id = $1
+               AND m.client_id <> 'O-KEYDATE-STUB'
+               AND ${visWhere}
+               AND ${myActivePred}
+               ${critTypeGuard}
+               AND cd.date_iso COLLATE "C" >= $9::text COLLATE "C"
+               AND cd.date_iso COLLATE "C" <= $12::text COLLATE "C"
+           )
+           SELECT * FROM _kd
+           ORDER BY date_iso COLLATE "C" ASC, matter_id COLLATE "C" ASC, field_id COLLATE "C" ASC
+           LIMIT $13`,
+          [...critBaseParams, keyDates14dLimit],
+        );
+        if (kdRes.rows.length > 0) {
+          keyDates14dCount = Number(kdRes.rows[0]!.total_cnt ?? 0);
+          keyDates14dItems = kdRes.rows.map(mapDateRow);
+        }
+      }
+
+      if (options.wantUpcomingCompletions7d) {
+        const upRes = await tx.query<{
+          matter_id: string;
+          matter_number: string | null;
+          title: string | null;
+          field_id: string;
+          label: string;
+          date_raw: string;
+          date_iso: string;
+          total_cnt: number;
+        }>(
+          `${critPrefix},
+           _up AS (
+             SELECT
+               m.id AS matter_id,
+               m.matter_number,
+               m.title,
+               cd.field_id,
+               cd.label,
+               cd.date_raw,
+               cd.date_iso,
+               COUNT(*) OVER()::int AS total_cnt
+             FROM public.matters m
+             CROSS JOIN ${critLateral} cd
+             WHERE m.tenant_id = $1
+               AND m.client_id <> 'O-KEYDATE-STUB'
+               AND ${visWhere}
+               AND ${upcomingPred}
+               ${critTypeGuard}
+               AND cd.date_iso COLLATE "C" >= $9::text COLLATE "C"
+               AND cd.date_iso COLLATE "C" <= $11::text COLLATE "C"
+           )
+           SELECT * FROM _up
+           ORDER BY date_iso COLLATE "C" ASC, matter_id COLLATE "C" ASC, field_id COLLATE "C" ASC
+           LIMIT $13`,
+          [...critBaseParams, upcomingCompletions7dLimit],
+        );
+        if (upRes.rows.length > 0) {
+          upcomingCompletions7dCount = Number(upRes.rows[0]!.total_cnt ?? 0);
+          upcomingCompletions7dItems = upRes.rows.map(mapDateRow);
+        }
+      }
+
+      // 4. Visibility-filtered matter link refs (for task-linked matter numbers & sign-off matter numbers)
+      let linkedMatterRefs: HomeMatterLinkRef[] = [];
+      if (extraMatterIds.length > 0 || extraMatterNumbers.length > 0) {
+        const refRes = await tx.query<{
+          tenant_id: string;
+          id: string;
+          matter_number: string | null;
+          title: string | null;
+        }>(
+          `${visPrefix}
+           SELECT m.tenant_id, m.id, m.matter_number, m.title
+           FROM public.matters m
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'
+             AND ${visWhere}
+             AND (
+               m.id = ANY($4::text[])
+               OR m.matter_number = ANY($5::text[])
+             )
+           ORDER BY m.id ASC`,
+          [ctx.tenantId, viewerId, hasRestricted, extraMatterIds, extraMatterNumbers],
+        );
+        for (const row of refRes.rows) {
+          this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+        }
+        linkedMatterRefs = refRes.rows.map((r) => ({
+          id: r.id,
+          matterNumber: r.matter_number ?? r.id,
+          title: r.title ?? '',
+        }));
+      }
+
+      return {
+        summary: {
+          openCount,
+          closedCount,
+          myActiveCount,
+          supervisedCount,
+          openingsCount,
+          conflictsPendingCount,
+          highRiskOpenCount,
+          completions7dAllCount,
+          toDoScope,
+          toDoOverdueCount,
+          toDoTodayCount,
+          toDoTomorrowCount,
+          keyDates14dCount,
+          upcomingCompletions7dCount,
+        },
+        myActiveItems,
+        openingsItems,
+        conflictsItems,
+        highRiskItems,
+        toDoDateItems,
+        keyDates14dItems,
+        upcomingCompletions7dItems,
+        workloadRows,
+        linkedMatterRefs,
+      };
+    });
+  }
+
+  /**
+   * Targeted post-finance lookup (`S2-04b-2`, Corrections 10 & 11).
+   * Returns visibility-filtered match flags ONLY for matter IDs / numbers referenced by loaded
+   * PMS finance rows so `my_active_matters`, `wip_ready_to_bill_and_aged_debt`,
+   * `disbursements_and_invoices_to_log`, and `matterHrefForCode` never lose rows when Home's
+   * matter lists are bounded.
+   *
+   * Note: `isSupportedFeeEarner` intentionally INCLUDES closed matters to match legacy Home.
+   */
+  public async listHomeMatterFinanceMatches(
+    ctx: TenantContext,
+    viewerId: string,
+    options: HomeMatterFinanceMatchOptions,
+  ): Promise<HomeMatterFinanceMatchRow[]> {
+    const candidateIds = Array.from(new Set(options.candidateMatterIds.filter(Boolean)));
+    const candidateNumbers = Array.from(
+      new Set(options.candidateMatterNumbers.filter(Boolean)),
+    );
+    if (candidateIds.length === 0 && candidateNumbers.length === 0) {
+      return [];
+    }
+    const hasRestricted = Boolean(options.hasRestrictedMatterAccess);
+    const supportedFeIds = Array.from(new Set(options.supportedFeeEarnerIds.filter(Boolean)));
+    const visPrefix = buildVisibilityCtePrefix({
+      scope: 'matter',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 3,
+    });
+    const visWhere = buildCteMatterVisibleSql('m');
+    const teamArr = buildMatterTeamMembersJsonArraySql('m');
+    const openSql = buildMatterOpenSql('m');
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{
+        tenant_id: string;
+        id: string;
+        matter_number: string | null;
+        is_my_active: boolean;
+        is_supervised: boolean;
+        is_supported_fe: boolean;
+      }>(
+        `${visPrefix}
+         SELECT
+           m.tenant_id,
+           m.id,
+           m.matter_number,
+           (${openSql} AND (
+             m.responsible_fee_earner_id = $4
+             OR m.responsible_partner_id = $4
+             OR ${teamArr} ? $4
+           )) AS is_my_active,
+           (${openSql} AND (
+             m.supervisor_id = $4
+             OR m.responsible_partner_id = $4
+           )) AS is_supervised,
+           (${
+             supportedFeIds.length === 0
+               ? 'TRUE'
+               : `(
+                   m.responsible_fee_earner_id = ANY($5::text[])
+                   OR EXISTS (
+                     SELECT 1 FROM jsonb_array_elements_text(${teamArr}) AS tm(pid)
+                     WHERE tm.pid = ANY($5::text[])
+                   )
+                 )`
+           }) AS is_supported_fe
+         FROM public.matters m
+         WHERE m.tenant_id = $1
+           AND m.client_id <> 'O-KEYDATE-STUB'
+           AND ${visWhere}
+           AND (
+             m.id = ANY($6::text[])
+             OR m.matter_number = ANY($7::text[])
+           )
+         ORDER BY m.id ASC`,
+        [
+          ctx.tenantId,
+          viewerId,
+          hasRestricted,
+          options.effectiveWorkPersonId,
+          supportedFeIds,
+          candidateIds,
+          candidateNumbers,
+        ],
+      );
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+      }
+      return res.rows.map((r) => ({
+        id: r.id,
+        matterNumber: r.matter_number ?? r.id,
+        isMyActive: Boolean(r.is_my_active),
+        isSupervised: Boolean(r.is_supervised),
+        isSupportedFeeEarner: Boolean(r.is_supported_fe),
+      }));
+    });
+  }
+
+  /**
+   * Loads supervised open High/Critical matters missing verified CDD for
+   * `matters_needing_partner_attention` (`S2-04b-2`, Correction 9 & 15).
+   * Returns `{ items: [], totalCount: 0 }` immediately when `!canViewCdd`.
+   */
+  public async listHomePartnerAttentionCddMatters<
+    TMatter extends TenantMatterRecord = TenantMatterRecord,
+  >(
+    ctx: TenantContext,
+    viewerId: string,
+    options: HomePartnerAttentionCddOptions,
+  ): Promise<{ readonly items: TMatter[]; readonly totalCount: number }> {
+    const highRiskRatingIds = Array.from(new Set(options.highRiskRatingIds.filter(Boolean)));
+    if (!options.canViewCdd || highRiskRatingIds.length === 0) {
+      return { items: [], totalCount: 0 };
+    }
+    const hasRestricted = Boolean(options.hasRestrictedMatterAccess);
+    const excludeMatterNumbers = Array.from(
+      new Set(options.excludeMatterNumbers.filter(Boolean)),
+    );
+    const limitVal = Math.max(1, Math.min(options.limit ?? 6, 50));
+    const visPrefix = buildVisibilityCtePrefix({
+      scope: 'matter',
+      tenantParamIndex: 1,
+      viewerParamIndex: 2,
+      hasRestrictedAccessExpr: 3,
+    });
+    const visWhere = buildCteMatterVisibleSql('m');
+    const openSql = buildMatterOpenSql('m');
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<DbMatterRow & { total_cnt: number }>(
+        `${visPrefix},
+         _attn AS (
+           SELECT m.*, COUNT(*) OVER()::int AS total_cnt
+           FROM public.matters m
+           WHERE m.tenant_id = $1
+             AND m.client_id <> 'O-KEYDATE-STUB'
+             AND ${visWhere}
+             AND ${openSql}
+             AND (m.supervisor_id = $4 OR m.responsible_partner_id = $4)
+             AND m.risk_rating_id = ANY($5::text[])
+             AND COALESCE(m.opening_record_json->>'amlStatus', '') NOT IN ('Verified', 'Not required', 'Not available to you')
+             ${excludeMatterNumbers.length > 0 ? 'AND COALESCE(m.matter_number, \'\') <> ALL($6::text[])' : ''}
+         )
+         SELECT * FROM _attn
+         ORDER BY id ASC
+         LIMIT $${excludeMatterNumbers.length > 0 ? 7 : 6}`,
+        excludeMatterNumbers.length > 0
+          ? [
+              ctx.tenantId,
+              viewerId,
+              hasRestricted,
+              options.effectiveWorkPersonId,
+              highRiskRatingIds,
+              excludeMatterNumbers,
+              limitVal,
+            ]
+          : [
+              ctx.tenantId,
+              viewerId,
+              hasRestricted,
+              options.effectiveWorkPersonId,
+              highRiskRatingIds,
+              limitVal,
+            ],
+      );
+      for (const row of res.rows) {
+        this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+      }
+      if (res.rows.length === 0) {
+        return { items: [], totalCount: 0 };
+      }
+      const totalCount = Number(res.rows[0]!.total_cnt ?? 0);
+      const partiesMap = await this.loadPartiesByMatterIdsInTx(
+        tx,
+        ctx,
+        res.rows.map((r) => r.id),
+      );
+      return {
+        items: res.rows.map((row) =>
+          this.applyMatterCddVisibility(
+            mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
+              activeStatusIds: options.activeStatusIds,
+            }),
+            options.canViewCdd,
+          ),
+        ),
+        totalCount,
+      };
     });
   }
 }
