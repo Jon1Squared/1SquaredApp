@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
   REGISTER_DOMAIN_ERROR_CODES,
+  SharePointDocumentStoreProvider,
+  TenantKeyDateRepository,
+  TenantMatterRepository,
   TenantMigrationRunner,
   TenantRegisterRepository,
   TenantTaskWorkflowRepository,
@@ -23,11 +26,18 @@ import {
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 import {
+  ensureMatterDocumentStoreProvisioned,
+  flushDocumentLifecycleSyncForTesting,
+  getRepositorySingleton,
+} from '@/server/documentStoreServices';
+import {
   createRegisterRecordService,
   executeRegisterRemindersForTenant,
   resetAllDemoData,
   runScheduledRegisterRemindersJobSweep,
+  saveMatterRecord,
   transitionRegisterRecordService,
+  updateMatterLifecycleStatusRecord,
   updateRegisterRecordDetailsService,
   uploadEvidenceArtifactRecord,
 } from '@/server/services';
@@ -704,5 +714,154 @@ describe('S2-05 fixes (R1094-R1100)', () => {
     const bravoNotifs2 = await taskRepo.listNotificationsForUser(ctxBravo, partnerId);
     expect(alphaNotifs2.filter((n) => n.kind === 'register_reminder' && n.recordId === 'REG-R1100-A-OK')).toHaveLength(1);
     expect(bravoNotifs2.filter((n) => n.kind === 'register_reminder' && n.recordId === 'REG-R1100-B-OK')).toHaveLength(1);
+  });
+
+  it('R1097: real provider failure surfaces lifecycleWarning with 1 failed job on both routes, and ordinary saves return without waiting for a slow provider', async () => {
+    const matterRepo = new TenantMatterRepository();
+    const kdRepo = new TenantKeyDateRepository();
+    const regRepo = new TenantRegisterRepository();
+    const docRepo = getRepositorySingleton();
+
+    const matters = await matterRepo.listAllMattersUnfiltered<import('@/domain/types').Matter>(ctxAPartner);
+    let target: import('@/domain/types').Matter | undefined;
+    for (const m of matters) {
+      if (m.matterStatusId !== 'matter_status.active' || !m.openedAt?.trim() || m.matterNumber.startsWith('DRAFT')) continue;
+      if (m.isStaffMatter || m.hasEthicalWall) continue;
+      const openKds = await kdRepo.withTenantReadTransaction(ctxAPartner, async (tx) => {
+        const res = await tx.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM public.key_dates WHERE tenant_id = $1 AND matter_id = $2 AND status NOT IN ('met', 'rejected', 'superseded', 'not_applicable', 'cancelled')`,
+          [tenantA, m.id],
+        );
+        return Number(res.rows[0]?.cnt ?? '0');
+      });
+      const openUnds = await regRepo.countOpenUndertakingsForMatter(ctxAPartner, m.id, partnerId, { hasRestrictedMatterAccess: true });
+      if (openKds === 0 && openUnds.totalOpen === 0) {
+        target = m;
+        break;
+      }
+    }
+    if (!target) {
+      const candidate = matters.find((m) => m.matterStatusId === 'matter_status.active' && Boolean(m.openedAt?.trim()) && !m.matterNumber.startsWith('DRAFT') && !m.isStaffMatter && !m.hasEthicalWall)!;
+      await kdRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+        await tx.query(`UPDATE public.key_dates SET status = 'met' WHERE tenant_id = $1 AND matter_id = $2`, [tenantA, candidate.id]);
+      });
+      await regRepo.withTenantTransaction(ctxAPartner, async (tx) => {
+        await tx.query(`UPDATE public.register_records SET status = 'cancelled' WHERE tenant_id = $1 AND matter_id = $2 AND register_type_key = 'undertaking'`, [tenantA, candidate.id]);
+      });
+      target = candidate;
+    }
+
+    await asActor(partnerId, () => ensureMatterDocumentStoreProvisioned(target!.id, partnerId), { tenantId: tenantA, roles: ['partner', 'fee_earner', 'admin'] });
+    const countFailedJobs = async () =>
+      (await docRepo.listLifecycleJobs(ctxAPartner, target!.id)).filter((j) => j.status === 'failed').length;
+    const baseFailed = await countFailedJobs();
+
+    // 1. Failing provider on updateMatterLifecycleStatusRecord (close)
+    const failSpy = vi
+      .spyOn(SharePointDocumentStoreProvider.prototype, 'setPermissions')
+      .mockRejectedValue(new Error('Simulated SharePoint 503 failure'));
+    let closedViaProfile;
+    try {
+      closedViaProfile = await asActor(
+        partnerId,
+        () =>
+          updateMatterLifecycleStatusRecord(
+            target!.id,
+            'close',
+            { closedAt: '2026-12-10', reason: 'R1097 close test' },
+            partnerId,
+          ),
+        { tenantId: tenantA, roles: ['partner', 'fee_earner', 'admin'] },
+      );
+      await flushDocumentLifecycleSyncForTesting();
+    } finally {
+      failSpy.mockRestore();
+    }
+    expect(closedViaProfile.matter?.matterStatusId, JSON.stringify(closedViaProfile)).toBe('matter_status.closed');
+    expect(closedViaProfile.lifecycleWarning).toBeTruthy();
+    expect(await countFailedJobs()).toBe(baseFailed + 1);
+
+    // 2. Failing provider on updateMatterLifecycleStatusRecord (reopen)
+    const failSpy2 = vi
+      .spyOn(SharePointDocumentStoreProvider.prototype, 'setPermissions')
+      .mockRejectedValue(new Error('Simulated SharePoint 503 reopen failure'));
+    let reopenedViaProfile;
+    try {
+      reopenedViaProfile = await asActor(
+        partnerId,
+        () => updateMatterLifecycleStatusRecord(target!.id, 'reopen', { reason: 'R1097 reopen' }, partnerId),
+        { tenantId: tenantA, roles: ['partner', 'fee_earner', 'admin'] },
+      );
+      await flushDocumentLifecycleSyncForTesting();
+    } finally {
+      failSpy2.mockRestore();
+    }
+    expect(reopenedViaProfile.matter?.matterStatusId).not.toBe('matter_status.closed');
+    expect(reopenedViaProfile.lifecycleWarning).toBeTruthy();
+    expect(await countFailedJobs()).toBe(baseFailed + 2);
+
+    // 3. Failing provider on saveMatterRecord (closing transition)
+    const failSpy3 = vi
+      .spyOn(SharePointDocumentStoreProvider.prototype, 'setPermissions')
+      .mockRejectedValue(new Error('Simulated SharePoint 503 save-close failure'));
+    let closedViaSave;
+    try {
+      closedViaSave = await asActor(
+        partnerId,
+        () =>
+          saveMatterRecord(
+            {
+              ...reopenedViaProfile.matter!,
+              matterStatusId: 'matter_status.closed',
+              closedAt: '2026-12-10',
+            },
+            { id: target!.id, byId: partnerId },
+          ),
+        { tenantId: tenantA, roles: ['partner', 'fee_earner', 'admin'] },
+      );
+      await flushDocumentLifecycleSyncForTesting();
+    } finally {
+      failSpy3.mockRestore();
+    }
+    expect(closedViaSave.errors).toBeUndefined();
+    expect(closedViaSave.matter?.matterStatusId).toBe('matter_status.closed');
+    expect(closedViaSave.lifecycleWarning).toBeTruthy();
+    expect(await countFailedJobs()).toBe(baseFailed + 3);
+
+    // 4. Ordinary save (already closed -> title edit, no lifecycle transition) returns WITHOUT waiting for slow provider
+    let releaseProvider!: () => void;
+    let providerFinished = false;
+    const gate = new Promise<void>((resolve) => {
+      releaseProvider = resolve;
+    });
+    const origSetPerms = SharePointDocumentStoreProvider.prototype.setPermissions;
+    const slowSpy = vi
+      .spyOn(SharePointDocumentStoreProvider.prototype, 'setPermissions')
+      .mockImplementation(async function (this: SharePointDocumentStoreProvider, ...args) {
+        await gate;
+        const snap = await origSetPerms.apply(this, args);
+        providerFinished = true;
+        return snap;
+      });
+    try {
+      const ordinarySave = await asActor(
+        partnerId,
+        () =>
+          saveMatterRecord(
+            {
+              ...closedViaSave.matter!,
+              title: `${closedViaSave.matter!.title} (edited)`,
+            },
+            { id: target!.id, byId: partnerId },
+          ),
+        { tenantId: tenantA, roles: ['partner', 'fee_earner', 'admin'] },
+      );
+      expect(ordinarySave.errors).toBeUndefined();
+      expect(providerFinished).toBe(false);
+    } finally {
+      releaseProvider();
+      await flushDocumentLifecycleSyncForTesting();
+      slowSpy.mockRestore();
+    }
   });
 });

@@ -5291,8 +5291,20 @@ export function MatterFormClient({
         if (res.matter.rowVersion != null) {
           setSavedMatterRowVersion(res.matter.rowVersion);
         }
-        showToast(`Saved changes to ${res.matter.matterNumber}`);
-        router.push(`/matters/${res.matter.id}`);
+        const warning =
+          'lifecycleWarning' in res && typeof res.lifecycleWarning === 'string' && res.lifecycleWarning
+            ? res.lifecycleWarning
+            : null;
+        showToast(
+          warning
+            ? `Saved changes to ${res.matter.matterNumber}. ${warning}`
+            : `Saved changes to ${res.matter.matterNumber}`,
+        );
+        router.push(
+          warning
+            ? `/matters/${res.matter.id}?lifecycleWarning=1`
+            : `/matters/${res.matter.id}`,
+        );
         router.refresh();
       }
     } catch {

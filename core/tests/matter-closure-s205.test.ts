@@ -127,7 +127,7 @@ describe('S2-05: Unified matter closure, abort, R957 opening gate, concurrent lo
     const matter = await findOpenedMatter({ withoutOpenKeyDates: true });
     const syncSpy = vi
       .spyOn(docStoreServices, 'syncMatterLifecycleOnSaveSync')
-      .mockResolvedValue();
+      .mockResolvedValue({ ok: true });
 
     // Create an open undertaking linked to this matter
     const uRes = await asActor(

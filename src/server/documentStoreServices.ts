@@ -1183,7 +1183,7 @@ export async function syncMatterLifecycleToDocumentStore(params: {
   });
 }
 
-const pendingLifecycleSyncPromises = new Set<Promise<void>>();
+const pendingLifecycleSyncPromises = new Set<Promise<unknown>>();
 
 export async function flushDocumentLifecycleSyncForTesting(): Promise<void> {
   if (process.env.NODE_ENV !== 'test') {
@@ -1212,7 +1212,7 @@ export function syncMatterLifecycleOnSaveSync(params: {
   session?: VerifiedEntraSessionPayload;
   correlationId?: string;
   store?: DocStoreCatalogueView;
-}): Promise<void> {
+}): Promise<{ ok: boolean; errorCode?: DocumentStoreErrorCode }> {
   const trimmedUserId = (params.userId ?? '').trim();
   if (!trimmedUserId) {
     const err = new Error(
@@ -1257,7 +1257,7 @@ export function syncMatterLifecycleOnSaveSync(params: {
       params.matter.id,
     );
     if (existingLocs.length === 0) {
-      return;
+      return { ok: true };
     }
 
     const jobIdsBefore = new Set(
@@ -1295,12 +1295,13 @@ export function syncMatterLifecycleOnSaveSync(params: {
             ? 'reopened'
             : 'updated';
 
+      let jobRes: { jobs: Array<{ status: string; lastErrorCode: string | null }> };
       if (event === 'closed') {
-        await closeMatterFolderJob({ ctx, deps, subject });
+        jobRes = await closeMatterFolderJob({ ctx, deps, subject });
       } else if (event === 'reopened') {
-        await reopenMatterFolderJob({ ctx, deps, subject });
+        jobRes = await reopenMatterFolderJob({ ctx, deps, subject });
       } else {
-        await recalculateMatterPermissionsJob({
+        jobRes = await recalculateMatterPermissionsJob({
           ctx,
           deps,
           subject,
@@ -1308,6 +1309,16 @@ export function syncMatterLifecycleOnSaveSync(params: {
             params.departmentChangeStrategy ?? 'repermission_in_place',
         });
       }
+      const failedJob = jobRes.jobs.find((j) => j.status === 'failed');
+      if (failedJob) {
+        return {
+          ok: false,
+          errorCode:
+            (failedJob.lastErrorCode as DocumentStoreErrorCode | null) ??
+            'unavailable',
+        };
+      }
+      return { ok: true };
     } catch (err) {
       const normalised = normaliseDocumentStoreError(err);
       console.error(
@@ -1354,6 +1365,7 @@ export function syncMatterLifecycleOnSaveSync(params: {
           updatedAt: nowIso,
         });
       }
+      return { ok: false, errorCode: normalised.code };
     }
   })();
 

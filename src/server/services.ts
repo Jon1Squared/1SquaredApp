@@ -9207,27 +9207,56 @@ export async function saveMatterRecord(
       store: FirmStore;
     };
     const syncCorrelationId = `corr-lifecycle-sync-${syncItem.matter.id}-${Date.now()}`;
-    try {
-      await syncMatterLifecycleOnSaveSync({
-        matter: syncItem.matter,
-        previousMatter: syncItem.previousMatter,
-        userId: opts.byId,
-        correlationId: syncCorrelationId,
-        store: syncItem.store,
-      });
-    } catch (err) {
-      logDocumentLifecycleSyncError(err, syncCorrelationId);
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          event: 'document_store.lifecycle_sync_failed',
-          tenantId: (resolvedMatterCtx as TenantContext | null)?.tenantId ?? '',
-          correlationId: syncCorrelationId,
-          matterId: syncItem.matter.id,
-        }),
+    const isLifecycleTransition =
+      isClosedArchivedOrAbortedMatterStatus(
+        syncItem.previousMatter.matterStatusId,
+        syncItem.store.values,
+      ) !==
+      isClosedArchivedOrAbortedMatterStatus(
+        syncItem.matter.matterStatusId,
+        syncItem.store.values,
       );
-      lifecycleWarning =
-        'The matter was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.';
+    if (isLifecycleTransition) {
+      try {
+        const syncRes = await syncMatterLifecycleOnSaveSync({
+          matter: syncItem.matter,
+          previousMatter: syncItem.previousMatter,
+          userId: opts.byId,
+          correlationId: syncCorrelationId,
+          store: syncItem.store,
+        });
+        if (!syncRes.ok) {
+          lifecycleWarning =
+            'The matter was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.';
+        }
+      } catch (err) {
+        logDocumentLifecycleSyncError(err, syncCorrelationId);
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'document_store.lifecycle_sync_failed',
+            tenantId: (resolvedMatterCtx as TenantContext | null)?.tenantId ?? '',
+            correlationId: syncCorrelationId,
+            matterId: syncItem.matter.id,
+          }),
+        );
+        lifecycleWarning =
+          'The matter was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.';
+      }
+    } else {
+      try {
+        void syncMatterLifecycleOnSaveSync({
+          matter: syncItem.matter,
+          previousMatter: syncItem.previousMatter,
+          userId: opts.byId,
+          correlationId: syncCorrelationId,
+          store: syncItem.store,
+        }).catch((err) => {
+          logDocumentLifecycleSyncError(err, syncCorrelationId);
+        });
+      } catch (err) {
+        logDocumentLifecycleSyncError(err, syncCorrelationId);
+      }
     }
   }
   if (lifecycleWarning && res.matter) {
@@ -28587,12 +28616,19 @@ export async function updateMatterLifecycleStatusRecord(
         };
         const syncCorrelationId = `corr-lifecycle-sync-${syncItem.matter.id}-${Date.now()}`;
         try {
-          await syncMatterLifecycleOnSaveSync({
+          const syncRes = await syncMatterLifecycleOnSaveSync({
             matter: syncItem.matter,
             previousMatter: syncItem.previousMatter,
             userId: actorId,
             correlationId: syncCorrelationId,
           });
+          if (!syncRes.ok) {
+            return {
+              ...txOutcome,
+              lifecycleWarning:
+                'The matter status was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.',
+            };
+          }
         } catch (err) {
           logDocumentLifecycleSyncError(err, syncCorrelationId);
           console.error(

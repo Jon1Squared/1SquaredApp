@@ -198,6 +198,7 @@ interface MatterProfileClientProps {
   notes: Note[];
   audit: AuditEntry[];
   matterOpenBlockersBanner?: { visibleOpenCount: number; hasHiddenOpen: boolean } | null;
+  initialLifecycleWarning?: string | null;
 }
 
 type MatterTab =
@@ -440,6 +441,7 @@ export function MatterProfileClient({
   notes,
   audit,
   matterOpenBlockersBanner = null,
+  initialLifecycleWarning = null,
 }: MatterProfileClientProps) {
   const router = useRouter();
   const { showToast } = useToast();
@@ -484,7 +486,7 @@ export function MatterProfileClient({
   );
   const [lifecycleDrawerOpen, setLifecycleDrawerOpen] = useState(false);
   const [lifecycleActionMode, setLifecycleActionMode] = useState<'close' | 'abort' | 'reopen'>('close');
-  const [lifecycleWarning, setLifecycleWarning] = useState<string | null>(null);
+  const [lifecycleWarning, setLifecycleWarning] = useState<string | null>(initialLifecycleWarning);
   const [lifecycleClosedOn, setLifecycleClosedOn] = useState(() =>
     (matter.closedAt ?? new Date().toISOString()).slice(0, 10),
   );
