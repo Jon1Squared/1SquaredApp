@@ -5118,6 +5118,7 @@ export class TenantMatterRepository extends TenantScopedRepository {
          WHERE m.tenant_id = $1
            AND m.client_id <> 'O-KEYDATE-STUB'
            AND ${visWhere}
+           AND cardinality($5::text[]) >= 0
            AND (
              m.id = ANY($6::text[])
              OR m.matter_number = ANY($7::text[])
