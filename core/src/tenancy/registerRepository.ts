@@ -1656,6 +1656,25 @@ export class TenantRegisterRepository extends TenantScopedRepository {
         'r.status = ANY($4::text[])',
         buildCteRegisterRecordVisibleSql('r'),
       ].join(' AND ');
+      if (offset === 0) {
+        const res = await tx.query<DbRegisterRecordRow & { _total_count: number }>(
+          `${ctePrefix}SELECT r.*, COUNT(*) OVER()::int AS _total_count
+           FROM public.register_records r
+           WHERE ${whereSql}
+           ORDER BY r.created_at ASC, r.id ASC
+           LIMIT $5`,
+          [ctx.tenantId, viewerId, hasRestrictedMatterAccess, cleanStatuses, limit],
+        );
+        if (res.rows.length === 0) {
+          return { items: [], totalCount: 0 };
+        }
+        const totalCount = Number(res.rows[0]?._total_count ?? 0);
+        const items = res.rows.map((row) => {
+          this.assertRowTenant(ctx, row.tenant_id, 'register_records.listVisiblePendingHroWithCount');
+          return mapRegisterRecordRow(row);
+        });
+        return { items, totalCount };
+      }
       const countRes = await tx.query<{ cnt: number }>(
         `${ctePrefix}SELECT COUNT(*)::int AS cnt
          FROM public.register_records r

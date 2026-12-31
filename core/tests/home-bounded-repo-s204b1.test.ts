@@ -368,4 +368,131 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
       }),
     ).rejects.toThrow();
   }, 30_000);
+
+  it('getHomeTasksBundle & getHomeEnquiriesBundle match individual methods, hydrate closed task-linked enquiries, and respect profile_json overrides & tenant isolation', async () => {
+    const ctxA = testTenantCtx('P-000001');
+    const ctxB = makeTenantBCtx();
+    const taskRepo = new TenantTaskWorkflowRepository();
+    const intakeRepo = new TenantIntakeQuoteRepository();
+    const hrRepo = new TenantHrAndRbacRepository();
+    const teams = await hrRepo.listAllTeams<Team>(ctxA);
+    const teamId = teams[0]!.id;
+
+    await intakeRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query('DELETE FROM public.enquiries WHERE tenant_id = $1', [ctxA.tenantId]);
+      await tx.query(
+        `INSERT INTO public.enquiries (
+           tenant_id, id, reference, status, first_name, last_name,
+           channel_id, practice_area_id, assigned_team_id, assigned_to_id,
+           created_by_id, taken_by_id, received_at, first_contact_due_at,
+           contact_log_json, profile_json
+         ) VALUES
+         ($1, 'E-BND-CLOSED', 'ENQ-BC', 'Converted', 'Closed', 'Linked', 'ch.web', 'pa.1', $2, 'P-000002', 'P-000002', 'P-000002', '2026-12-01T12:00:00Z', '2026-12-02T12:00:00Z', '[{"at":"2026-12-01T15:00:00Z"}]'::jsonb, '{}'::jsonb),
+         ($1, 'E-BND-OVR', 'ENQ-BO', 'New', 'Override', 'Profile', 'ch.ref', 'pa.1', $2, 'P-000002', 'P-000002', 'P-000002', '2026-11-15T12:00:00Z', '2026-12-20T12:00:00Z', '[]'::jsonb, '{"receivedAt":"2026-12-10T10:00:00Z","firstContactDueAt":"2026-12-31T10:00:00Z","keyDate":"2026-12-31","keyDateLabel":"Review"}'::jsonb)`,
+        [ctxA.tenantId, teamId],
+      );
+    });
+
+    await taskRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query('DELETE FROM public.task_linked_records WHERE tenant_id = $1', [ctxA.tenantId]);
+      await tx.query('DELETE FROM public.tasks WHERE tenant_id = $1', [ctxA.tenantId]);
+      await tx.query(
+        `INSERT INTO public.tasks (
+           tenant_id, id, reference, title, description, status,
+           task_type_id, priority_id, due_at, assigned_team_id, assigned_person_id,
+           created_by_id, updated_by_id, created_at, updated_at,
+           assigned_person_ids_json, linked_records_json, comments_json, checklist_json, profile_json
+         ) VALUES
+         ($1, 'T-BND-1', 'T-B1', 'Task linked to closed enquiry', 'Keep description', 'To do', 'task_type.general', 'task_priority.high', '2026-12-31', $2, 'P-000002', 'P-000001', 'P-000001', NOW(), NOW(), '[]'::jsonb, '[{"recordType":"enquiry","recordId":"E-BND-CLOSED"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb)`,
+        [ctxA.tenantId, teamId],
+      );
+      await tx.query(
+        `INSERT INTO public.task_linked_records (tenant_id, task_id, record_type, record_id, sort_order)
+         VALUES ($1, 'T-BND-1', 'enquiry', 'E-BND-CLOSED', 0)`,
+        [ctxA.tenantId],
+      );
+    });
+
+    const taskBundle = await taskRepo.getHomeTasksBundle(ctxA, 'P-000002', {
+      activeRoleKey: 'fee_earner',
+      todayIso: '2026-12-31',
+      tomorrowIso: '2027-01-01',
+      next7DaysIso: '2027-01-07',
+      ownPersonIds: ['P-000002'],
+      effectiveWorkPersonId: 'P-000002',
+      supportedFeeEarnerIds: [],
+      myTeamIds: [teamId],
+      wantToDoList: true,
+      wantMyTasksToday: true,
+      wantWorkload: true,
+    });
+    expect(taskBundle.summary.ownOpenCount).toBe(1);
+    expect(taskBundle.toDoScope).toBe('own');
+    expect(taskBundle.toDoItems[0]?.id).toBe('T-BND-1');
+    expect(taskBundle.toDoItems[0]?.description).toBe('Keep description');
+    expect(taskBundle.toDoItems[0]?.linkedRecords).toEqual([
+      { recordType: 'enquiry', recordId: 'E-BND-CLOSED' },
+    ]);
+
+    const enqBundle = await intakeRepo.getHomeEnquiriesBundle(ctxA, 'P-000002', {
+      timeZone: 'Europe/London',
+      nowIso: '2026-12-31T12:00:00.000Z',
+      todayIso: '2026-12-31',
+      tomorrowIso: '2027-01-01',
+      currentMonthKey: '2026-12',
+      ownPersonIds: ['P-000002'],
+      relevantPersonIds: ['P-000002'],
+      myTeamIds: [teamId],
+      myPracticeAreaIds: ['pa.1'],
+      includeDashboardMetrics: true,
+      includePersonalQueues: true,
+      includeSlaMetrics: true,
+      includePartnerMetrics: true,
+      includeToDoKeyDates: true,
+      wantReferralSources: true,
+      wantToDoList: true,
+      wantMyOpenList: true,
+      wantCallbackSlaList: true,
+      extraTaskLinkedEnquiryIds: ['E-BND-CLOSED'],
+    });
+    // E-BND-OVR has profile_json.receivedAt in 2026-12 (overrides column 2026-11)
+    expect(enqBundle.metrics.monthReceivedCount).toBe(2);
+    // E-BND-OVR has profile_json.firstContactDueAt = 2026-12-31T10:00:00Z (overrides 2026-12-20, overdue at 12:00Z, due today)
+    expect(enqBundle.metrics.callbacksDueTodayCount).toBe(1);
+    expect(enqBundle.metrics.overdueCallbacksCount).toBe(1);
+    expect(enqBundle.taskLinkedItems.map((e) => e.id)).toEqual(['E-BND-CLOSED']);
+    expect(enqBundle.toDoItems.map((e) => e.id)).toEqual(['E-BND-OVR']);
+    expect(enqBundle.referralSources.reduce((s, r) => s + r.count, 0)).toBe(2);
+
+    // Tenant B isolation on bundle methods
+    const tasksB = await taskRepo.getHomeTasksBundle(ctxB, 'P-000002', {
+      activeRoleKey: 'fee_earner',
+      todayIso: '2026-12-31',
+      tomorrowIso: '2027-01-01',
+      next7DaysIso: '2027-01-07',
+      ownPersonIds: ['P-000002'],
+      effectiveWorkPersonId: 'P-000002',
+      supportedFeeEarnerIds: [],
+      myTeamIds: [teamId],
+      wantToDoList: true,
+    });
+    expect(tasksB.summary.allOpenCount).toBe(0);
+    expect(tasksB.toDoItems).toEqual([]);
+
+    const enqB = await intakeRepo.getHomeEnquiriesBundle(ctxB, 'P-000002', {
+      timeZone: 'Europe/London',
+      nowIso: '2026-12-31T12:00:00.000Z',
+      todayIso: '2026-12-31',
+      tomorrowIso: '2027-01-01',
+      currentMonthKey: '2026-12',
+      ownPersonIds: ['P-000002'],
+      relevantPersonIds: ['P-000002'],
+      myTeamIds: [teamId],
+      myPracticeAreaIds: ['pa.1'],
+      includeDashboardMetrics: true,
+      extraTaskLinkedEnquiryIds: ['E-BND-CLOSED'],
+    });
+    expect(enqB.metrics.totalCount).toBe(0);
+    expect(enqB.taskLinkedItems).toEqual([]);
+  }, 30_000);
 });

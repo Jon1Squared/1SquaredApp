@@ -18,10 +18,8 @@ import type {
 } from '@platform/core-api';
 import {
   actorCanViewRegisterType,
-  type HomeComplianceTasksByTeamRow,
   type HomeEnquiryMetricsResult,
   type HomeTaskSummaryCounts,
-  type HomeTaskWorkloadByPersonRow,
 } from '@platform/core';
 import type { HomeRoleDataNeeds } from '@/domain/homeConfig';
 import { addDays, toIsoDate } from '@/domain/dates';
@@ -323,21 +321,32 @@ export async function loadHomeBoundedBundle(
     const loadedTasksForLinks: Task[] = [];
 
     if (roleDataNeeds.needsTasks) {
-      const summary = await taskRepo.getHomeTaskSummary(ctx, currentUserId, {
+      const taskBundle = await taskRepo.getHomeTasksBundle<Task>(ctx, currentUserId, {
         hasRestrictedMatterAccess,
+        activeRoleKey,
         todayIso,
         tomorrowIso,
+        next7DaysIso,
         ownPersonIds,
         effectiveWorkPersonId: effectiveWorkPerson.id,
         supportedFeeEarnerIds,
         myTeamIds,
+        wantToDoList: activePanels.has('to_do'),
+        wantMyTasksToday: activePanels.has('my_tasks_today'),
+        wantLsQueue: activePanels.has('team_tasks_for_supported_fee_earners'),
+        wantWaiting: activePanels.has('waiting_on_client'),
+        wantUnassignedTeam: activePanels.has('team_enquiries_and_unassigned_tasks'),
+        wantWorkload: roleDataNeeds.needsTaskWorkload,
+        wantCompliance: roleDataNeeds.needsComplianceTasks,
+        complianceTaskTypeIds: roleDataNeeds.needsComplianceTasks
+          ? resolveComplianceTaskTypeIds(values)
+          : [],
+        toDoLimitPerBucket: HOME_TODO_LIMIT_PER_BUCKET,
+        compactQueueLimit: HOME_COMPACT_QUEUE_LIMIT,
+        listQueueLimit: HOME_LIST_QUEUE_LIMIT,
       });
 
-      const candidateScope: 'own' | 'team' | 'all' =
-        summary.ownOpenCount > 0 ? 'own' : myTeamIds.length > 0 ? 'team' : 'all';
-      const toDoScope: 'own' | 'team' | 'all' | 'legal_secretary' =
-        activeRoleKey === 'legal_secretary' ? 'legal_secretary' : candidateScope;
-
+      const { summary, toDoScope } = taskBundle;
       const toDoCounts: HomeToDoBucketCounts =
         toDoScope === 'legal_secretary'
           ? {
@@ -379,97 +388,15 @@ export async function loadHomeBoundedBundle(
                     summary.allToDoTomorrowCount,
                 };
 
-      const toDoItems = activePanels.has('to_do') && toDoCounts.total > 0
-        ? await taskRepo.listHomeToDoTasksByBucket<Task>(ctx, currentUserId, {
-            hasRestrictedMatterAccess,
-            todayIso,
-            tomorrowIso,
-            scope: toDoScope,
-            ownPersonIds,
-            supportedFeeEarnerIds,
-            myTeamIds,
-            limitPerBucket: HOME_TODO_LIMIT_PER_BUCKET,
-          })
-        : [];
-
-      const myTasksTodayItems =
-        activePanels.has('my_tasks_today') && summary.ownOpenCount > 0
-          ? await taskRepo.listHomeScopedTasks<Task>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'my_open',
-              ownPersonIds,
-              effectiveWorkPersonId: effectiveWorkPerson.id,
-              supportedFeeEarnerIds,
-              myTeamIds,
-              limit: HOME_COMPACT_QUEUE_LIMIT,
-            })
-          : [];
-
-      const lsQueueItems =
-        activePanels.has('team_tasks_for_supported_fee_earners') &&
-        summary.lsQueueTotalCount > 0
-          ? await taskRepo.listHomeScopedTasks<Task>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'ls_queue',
-              ownPersonIds,
-              effectiveWorkPersonId: effectiveWorkPerson.id,
-              supportedFeeEarnerIds,
-              myTeamIds,
-              limit: HOME_COMPACT_QUEUE_LIMIT,
-            })
-          : [];
-
-      const waitingItems =
-        activePanels.has('waiting_on_client') && summary.waitingOnClientCount > 0
-          ? await taskRepo.listHomeScopedTasks<Task>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'waiting',
-              ownPersonIds,
-              effectiveWorkPersonId: effectiveWorkPerson.id,
-              supportedFeeEarnerIds,
-              myTeamIds,
-              limit: HOME_LIST_QUEUE_LIMIT,
-            })
-          : [];
-
-      const unassignedItems =
-        activePanels.has('team_enquiries_and_unassigned_tasks') &&
-        summary.unassignedTeamTasksCount > 0
-          ? await taskRepo.listHomeScopedTasks<Task>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'unassigned_team',
-              ownPersonIds,
-              effectiveWorkPersonId: effectiveWorkPerson.id,
-              supportedFeeEarnerIds,
-              myTeamIds,
-              limit: HOME_LIST_QUEUE_LIMIT,
-            })
-          : [];
-
-      const workloadRows: HomeTaskWorkloadByPersonRow[] = roleDataNeeds.needsTaskWorkload
-        ? await taskRepo.listHomeTaskWorkloadByPerson(ctx, currentUserId, {
-            hasRestrictedMatterAccess,
-            todayIso,
-          })
-        : [];
       const workloadByPersonId: Record<string, { openCount: number; overdueCount: number }> = {};
-      for (const row of workloadRows) {
+      for (const row of taskBundle.workloadRows) {
         workloadByPersonId[row.personId] = {
           openCount: row.openCount,
           overdueCount: row.overdueCount,
         };
       }
-
-      const complianceRows: HomeComplianceTasksByTeamRow[] = roleDataNeeds.needsComplianceTasks
-        ? await taskRepo.listHomeComplianceTasksByTeam(ctx, currentUserId, {
-            hasRestrictedMatterAccess,
-            todayIso,
-            next7DaysIso,
-            complianceTaskTypeIds: resolveComplianceTaskTypeIds(values),
-          })
-        : [];
       const complianceByTeamId: Record<string, { overdueCount: number; dueThisWeekCount: number }> = {};
-      for (const row of complianceRows) {
+      for (const row of taskBundle.complianceRows) {
         complianceByTeamId[row.teamId] = {
           overdueCount: row.overdueCount,
           dueThisWeekCount: row.dueThisWeekCount,
@@ -477,34 +404,34 @@ export async function loadHomeBoundedBundle(
       }
 
       loadedTasksForLinks.push(
-        ...toDoItems,
-        ...myTasksTodayItems,
-        ...lsQueueItems,
-        ...waitingItems,
-        ...unassignedItems,
+        ...taskBundle.toDoItems,
+        ...taskBundle.myTasksTodayItems,
+        ...taskBundle.lsQueueItems,
+        ...taskBundle.waitingOnClientItems,
+        ...taskBundle.unassignedTeamItems,
       );
 
       tasksBundle = {
         summary,
         toDoScope,
-        toDoItems,
+        toDoItems: taskBundle.toDoItems,
         toDoCounts,
         myTasksToday: {
-          items: myTasksTodayItems,
+          items: taskBundle.myTasksTodayItems,
           totalCount: summary.ownOpenCount,
           overdueCount: summary.ownOverdueCount,
         },
         lsQueueTasks: {
-          items: lsQueueItems,
+          items: taskBundle.lsQueueItems,
           totalCount: summary.lsQueueTotalCount,
           overdueCount: summary.lsQueueOverdueCount,
         },
         waitingOnClient: {
-          items: waitingItems,
+          items: taskBundle.waitingOnClientItems,
           totalCount: summary.waitingOnClientCount,
         },
         unassignedTeamTasks: {
-          items: unassignedItems,
+          items: taskBundle.unassignedTeamItems,
           totalCount: summary.unassignedTeamTasksCount,
         },
         workloadByPersonId,
@@ -512,11 +439,24 @@ export async function loadHomeBoundedBundle(
       };
     }
 
+    // Correction 12: Collect enquiry IDs referenced by the bounded tasks shown so we can
+    // load them inside the same single-CTE enquiry bundle query (with barriers applied).
+    const rawTaskEnqIds = Array.from(
+      new Set(
+        loadedTasksForLinks.flatMap((t) =>
+          (t.linkedRecords ?? [])
+            .filter((r) => r.recordType === 'enquiry' && r.recordId)
+            .map((r) => r.recordId),
+        ),
+      ),
+    );
+
     let enquiriesBundle: HomeEnquiriesBoundedData | null = null;
+    let taskLinkedEnquiries: Enquiry[] = [];
     const loadedEnquiryIds = new Set<string>();
 
     if (roleDataNeeds.needsEnquiries) {
-      const metrics = await intakeRepo.getHomeEnquiryMetrics(ctx, currentUserId, {
+      const enqBundle = await intakeRepo.getHomeEnquiriesBundle<Enquiry>(ctx, currentUserId, {
         hasRestrictedMatterAccess,
         timeZone: HOME_DEFAULT_TIME_ZONE,
         nowIso,
@@ -527,14 +467,25 @@ export async function loadHomeBoundedBundle(
         relevantPersonIds,
         myTeamIds,
         myPracticeAreaIds,
-        includeGlobalMetrics: roleDataNeeds.needsEnquiryGlobalMetrics,
+        includeDashboardMetrics: roleDataNeeds.needsEnquiryDashboardMetrics,
+        includePersonalQueues: roleDataNeeds.needsEnquiryPersonalQueues,
         includeSlaMetrics: roleDataNeeds.needsEnquirySlaMetrics,
         includePartnerMetrics: roleDataNeeds.needsEnquiryPartnerMetrics,
         includeToDoKeyDates: roleDataNeeds.needsEnquiryToDoKeyDates,
+        wantReferralSources: roleDataNeeds.needsReferralSources,
+        wantToDoList: activePanels.has('to_do'),
+        wantMyOpenList: activePanels.has('my_enquiries_awaiting_contact'),
+        wantTeamUnassignedList: activePanels.has('team_enquiries_and_unassigned_tasks'),
+        wantCallbackSlaList: activePanels.has('callback_sla_queue'),
+        wantUnassignedList: activePanels.has('unassigned_enquiries'),
+        wantAwaitingFeList: activePanels.has('awaiting_fee_earner_response'),
+        toDoLimitPerBucket: HOME_TODO_LIMIT_PER_BUCKET,
+        compactQueueLimit: HOME_COMPACT_QUEUE_LIMIT,
+        listQueueLimit: HOME_LIST_QUEUE_LIMIT,
+        extraTaskLinkedEnquiryIds: rawTaskEnqIds,
       });
 
-      const toDoScope: 'personal' | 'all' =
-        metrics.personalKeyDateTotalCount > 0 ? 'personal' : 'all';
+      const { metrics, toDoScope } = enqBundle;
       const toDoCounts: HomeToDoBucketCounts =
         toDoScope === 'personal'
           ? {
@@ -556,145 +507,56 @@ export async function loadHomeBoundedBundle(
                 metrics.allKeyDateTomorrowCount,
             };
 
-      const toDoItems =
-        activePanels.has('to_do') && toDoCounts.total > 0
-          ? await intakeRepo.listHomeToDoEnquiriesByBucket<Enquiry>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              todayIso,
-              tomorrowIso,
-              scope: toDoScope,
-              relevantPersonIds,
-              myTeamIds,
-              limitPerBucket: HOME_TODO_LIMIT_PER_BUCKET,
-            })
-          : [];
-
-      const myOpenItems =
-        activePanels.has('my_enquiries_awaiting_contact') && metrics.myOpenCount > 0
-          ? await intakeRepo.listHomeScopedEnquiries<Enquiry>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'my_open',
-              ownPersonIds,
-              myTeamIds,
-              limit: HOME_LIST_QUEUE_LIMIT,
-            })
-          : [];
-
-      const teamUnassignedItems =
-        activePanels.has('team_enquiries_and_unassigned_tasks') &&
-        metrics.teamUnassignedOpenCount > 0
-          ? await intakeRepo.listHomeScopedEnquiries<Enquiry>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'team_unassigned',
-              ownPersonIds,
-              myTeamIds,
-              limit: HOME_LIST_QUEUE_LIMIT,
-            })
-          : [];
-
-      const callbackSlaItems =
-        activePanels.has('callback_sla_queue') && metrics.openCount > 0
-          ? await intakeRepo.listHomeScopedEnquiries<Enquiry>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'callback_sla',
-              ownPersonIds,
-              myTeamIds,
-              limit: HOME_COMPACT_QUEUE_LIMIT,
-            })
-          : [];
-
-      const unassignedItems =
-        activePanels.has('unassigned_enquiries') && metrics.unassignedOpenCount > 0
-          ? await intakeRepo.listHomeScopedEnquiries<Enquiry>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'unassigned',
-              ownPersonIds,
-              myTeamIds,
-              limit: HOME_LIST_QUEUE_LIMIT,
-            })
-          : [];
-
-      const awaitingFeItems =
-        activePanels.has('awaiting_fee_earner_response') && metrics.awaitingFeCount > 0
-          ? await intakeRepo.listHomeScopedEnquiries<Enquiry>(ctx, currentUserId, {
-              hasRestrictedMatterAccess,
-              mode: 'awaiting_fe',
-              ownPersonIds,
-              myTeamIds,
-              limit: HOME_LIST_QUEUE_LIMIT,
-            })
-          : [];
-
-      const referralRows = roleDataNeeds.needsReferralSources
-        ? await intakeRepo.listHomeReferralSourcesForMonth(ctx, currentUserId, {
-            hasRestrictedMatterAccess,
-            timeZone: HOME_DEFAULT_TIME_ZONE,
-            currentMonthKey,
-          })
-        : [];
-
       for (const e of [
-        ...toDoItems,
-        ...myOpenItems,
-        ...teamUnassignedItems,
-        ...callbackSlaItems,
-        ...unassignedItems,
-        ...awaitingFeItems,
+        ...enqBundle.toDoItems,
+        ...enqBundle.myOpenItems,
+        ...enqBundle.teamUnassignedItems,
+        ...enqBundle.callbackSlaItems,
+        ...enqBundle.unassignedItems,
+        ...enqBundle.awaitingFeItems,
       ]) {
         loadedEnquiryIds.add(e.id);
       }
+
+      taskLinkedEnquiries = enqBundle.taskLinkedItems.filter((e) => !loadedEnquiryIds.has(e.id));
 
       enquiriesBundle = {
         metrics,
         hasPartnerScope,
         toDoScope,
-        toDoItems,
+        toDoItems: enqBundle.toDoItems,
         toDoCounts,
         myOpenEnquiries: {
-          items: myOpenItems,
+          items: enqBundle.myOpenItems,
           totalCount: metrics.myOpenCount,
         },
         teamUnassignedEnquiries: {
-          items: teamUnassignedItems,
+          items: enqBundle.teamUnassignedItems,
           totalCount: metrics.teamUnassignedOpenCount,
         },
         callbackSlaQueue: {
-          items: callbackSlaItems,
+          items: enqBundle.callbackSlaItems,
           totalCount: metrics.openCount,
         },
         unassignedEnquiries: {
-          items: unassignedItems,
+          items: enqBundle.unassignedItems,
           totalCount: metrics.unassignedOpenCount,
         },
         awaitingFeEnquiries: {
-          items: awaitingFeItems,
+          items: enqBundle.awaitingFeItems,
           totalCount: metrics.awaitingFeCount,
         },
         referralSourcesThisMonth: mergeReferralSourcesByLabel(
-          referralRows,
+          enqBundle.referralSources,
           values as ChoiceValue[],
         ),
       };
+    } else if (rawTaskEnqIds.length > 0) {
+      taskLinkedEnquiries = await intakeRepo.listEnquiriesByIds<Enquiry>(ctx, rawTaskEnqIds, {
+        viewerId: currentUserId,
+        hasRestrictedMatterAccess,
+      });
     }
-
-    // Correction 12: Load enquiries linked to the bounded tasks shown (with barriers applied)
-    // so task rows keep showing enquiry references when visible.
-    const missingTaskEnqIds = Array.from(
-      new Set(
-        loadedTasksForLinks.flatMap((t) =>
-          (t.linkedRecords ?? [])
-            .filter((r) => r.recordType === 'enquiry' && r.recordId && !loadedEnquiryIds.has(r.recordId))
-            .map((r) => r.recordId),
-        ),
-      ),
-    );
-    const taskLinkedEnquiries =
-      missingTaskEnqIds.length > 0
-        ? await intakeRepo.listEnquiriesByIds<Enquiry>(ctx, missingTaskEnqIds, {
-            viewerId: currentUserId,
-            hasRestrictedMatterAccess,
-          })
-        : [];
 
     let signOffsBundle: HomeBoundedData['signOffs'] = null;
     if (roleDataNeeds.needsSignOffs) {

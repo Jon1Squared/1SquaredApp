@@ -944,7 +944,8 @@ export interface HomeRoleDataNeeds {
   readonly needsEnquiries: boolean;
   readonly needsSignOffs: boolean;
   readonly needsHighRiskOpenings: boolean;
-  readonly needsEnquiryGlobalMetrics: boolean;
+  readonly needsEnquiryDashboardMetrics: boolean;
+  readonly needsEnquiryPersonalQueues: boolean;
   readonly needsEnquirySlaMetrics: boolean;
   readonly needsEnquiryPartnerMetrics: boolean;
   readonly needsEnquiryToDoKeyDates: boolean;
@@ -1011,8 +1012,7 @@ const HOME_TASK_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'overdue_compliance_tasks_by_team',
 ]);
 
-const HOME_ENQUIRY_GLOBAL_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
-  'fe_enquiries_contact',
+const HOME_ENQUIRY_DASHBOARD_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
   'ec_callbacks_due',
   'ec_unassigned',
   'ec_awaiting_fe',
@@ -1021,15 +1021,21 @@ const HOME_ENQUIRY_GLOBAL_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
   'mp_open_matters',
 ]);
 
-const HOME_ENQUIRY_GLOBAL_PANEL_IDS: ReadonlySet<PanelId> = new Set([
-  'my_enquiries_awaiting_contact',
-  'team_enquiries_and_unassigned_tasks',
+const HOME_ENQUIRY_DASHBOARD_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'callback_sla_queue',
   'unassigned_enquiries',
   'awaiting_fee_earner_response',
   'todays_outcomes_and_conversion',
-  'referral_sources_this_month',
   'enquiries_conversion_and_pipeline',
+]);
+
+const HOME_ENQUIRY_PERSONAL_QUEUE_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
+  'fe_enquiries_contact',
+]);
+
+const HOME_ENQUIRY_PERSONAL_QUEUE_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'my_enquiries_awaiting_contact',
+  'team_enquiries_and_unassigned_tasks',
 ]);
 
 const HOME_ENQUIRY_PARTNER_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
@@ -1070,7 +1076,8 @@ export function resolveHomeRoleDataNeeds(
       needsEnquiries: false,
       needsSignOffs: false,
       needsHighRiskOpenings: false,
-      needsEnquiryGlobalMetrics: false,
+      needsEnquiryDashboardMetrics: false,
+      needsEnquiryPersonalQueues: false,
       needsEnquirySlaMetrics: false,
       needsEnquiryPartnerMetrics: false,
       needsEnquiryToDoKeyDates: false,
@@ -1084,9 +1091,12 @@ export function resolveHomeRoleDataNeeds(
   const activeCardIds = roleConfig.headlineCardIds.slice(0, 5);
   const activePanelIds = [...roleConfig.primaryPanels, ...roleConfig.summaryPanels];
 
-  const needsEnquiryGlobalMetrics =
-    activeCardIds.some((cid) => HOME_ENQUIRY_GLOBAL_CARD_IDS.has(cid)) ||
-    activePanelIds.some((pid) => HOME_ENQUIRY_GLOBAL_PANEL_IDS.has(pid));
+  const needsEnquiryDashboardMetrics =
+    activeCardIds.some((cid) => HOME_ENQUIRY_DASHBOARD_CARD_IDS.has(cid)) ||
+    activePanelIds.some((pid) => HOME_ENQUIRY_DASHBOARD_PANEL_IDS.has(pid));
+  const needsEnquiryPersonalQueues =
+    activeCardIds.some((cid) => HOME_ENQUIRY_PERSONAL_QUEUE_CARD_IDS.has(cid)) ||
+    activePanelIds.some((pid) => HOME_ENQUIRY_PERSONAL_QUEUE_PANEL_IDS.has(pid));
   const needsEnquirySlaMetrics = activePanelIds.includes('enquiries_conversion_and_pipeline');
   const needsEnquiryPartnerMetrics =
     activeCardIds.some((cid) => HOME_ENQUIRY_PARTNER_CARD_IDS.has(cid)) ||
@@ -1106,7 +1116,8 @@ export function resolveHomeRoleDataNeeds(
       activeCardIds.some((cid) => HOME_TASK_CARD_IDS.has(cid)) ||
       activePanelIds.some((pid) => HOME_TASK_PANEL_IDS.has(pid)),
     needsEnquiries:
-      needsEnquiryGlobalMetrics ||
+      needsEnquiryDashboardMetrics ||
+      needsEnquiryPersonalQueues ||
       needsEnquirySlaMetrics ||
       needsEnquiryPartnerMetrics ||
       needsEnquiryToDoKeyDates ||
@@ -1115,7 +1126,8 @@ export function resolveHomeRoleDataNeeds(
       activeCardIds.some((cid) => HOME_SIGN_OFF_CARD_IDS.has(cid)) ||
       activePanelIds.some((pid) => HOME_SIGN_OFF_PANEL_IDS.has(pid)),
     needsHighRiskOpenings: activePanelIds.some((pid) => HOME_HRO_PANEL_IDS.has(pid)),
-    needsEnquiryGlobalMetrics,
+    needsEnquiryDashboardMetrics,
+    needsEnquiryPersonalQueues,
     needsEnquirySlaMetrics,
     needsEnquiryPartnerMetrics,
     needsEnquiryToDoKeyDates,

@@ -28,6 +28,8 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     const fe = resolveHomeRoleDataNeeds(cfg, 'fee_earner');
     expect(fe.needsTasks).toBe(true);
     expect(fe.needsEnquiries).toBe(true);
+    expect(fe.needsEnquiryPersonalQueues).toBe(true);
+    expect(fe.needsEnquiryDashboardMetrics).toBe(false);
     expect(fe.needsSignOffs).toBe(false);
     expect(fe.needsHighRiskOpenings).toBe(false);
     expect(fe.needsRegisters).toBe(false);
@@ -45,7 +47,8 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     const ls = resolveHomeRoleDataNeeds(cfg, 'legal_secretary');
     expect(ls.needsTasks).toBe(true);
     expect(ls.needsEnquiries).toBe(true);
-    expect(ls.needsEnquiryGlobalMetrics).toBe(false);
+    expect(ls.needsEnquiryDashboardMetrics).toBe(false);
+    expect(ls.needsEnquiryPersonalQueues).toBe(false);
     expect(ls.needsEnquiryToDoKeyDates).toBe(true); // to_do only!
     expect(ls.needsSignOffs).toBe(false);
     expect(ls.needsHighRiskOpenings).toBe(false);
@@ -53,13 +56,15 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     const ec = resolveHomeRoleDataNeeds(cfg, 'enquiries_coordinator');
     expect(ec.needsTasks).toBe(true);
     expect(ec.needsEnquiries).toBe(true);
+    expect(ec.needsEnquiryDashboardMetrics).toBe(true);
     expect(ec.needsReferralSources).toBe(true);
     expect(ec.needsSignOffs).toBe(false);
 
     const fin = resolveHomeRoleDataNeeds(cfg, 'finance');
     expect(fin.needsTasks).toBe(true);
     expect(fin.needsEnquiries).toBe(true);
-    expect(fin.needsEnquiryGlobalMetrics).toBe(false);
+    expect(fin.needsEnquiryDashboardMetrics).toBe(false);
+    expect(fin.needsEnquiryPersonalQueues).toBe(false);
     expect(fin.needsEnquiryToDoKeyDates).toBe(true);
     expect(fin.needsFinanceClientLinks).toBe(true);
     expect(fin.needsSignOffs).toBe(false);
@@ -68,7 +73,8 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     expect(rc.needsTasks).toBe(true);
     expect(rc.needsComplianceTasks).toBe(true);
     expect(rc.needsEnquiries).toBe(true);
-    expect(rc.needsEnquiryGlobalMetrics).toBe(false);
+    expect(rc.needsEnquiryDashboardMetrics).toBe(false);
+    expect(rc.needsEnquiryPersonalQueues).toBe(false);
     expect(rc.needsEnquiryToDoKeyDates).toBe(true);
     expect(rc.needsSignOffs).toBe(false);
     expect(rc.needsHighRiskOpenings).toBe(true);
@@ -77,6 +83,7 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     const mp = resolveHomeRoleDataNeeds(cfg, 'managing_partner');
     expect(mp.needsTasks).toBe(false);
     expect(mp.needsEnquiries).toBe(true);
+    expect(mp.needsEnquiryDashboardMetrics).toBe(true);
     expect(mp.needsEnquirySlaMetrics).toBe(true);
     expect(mp.needsSignOffs).toBe(true);
     expect(mp.needsHighRiskOpenings).toBe(true);
