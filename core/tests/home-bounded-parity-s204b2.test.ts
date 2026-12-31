@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   REDACTED_MATTER_CDD_STATUS,
   TenantCatalogueRepository,
@@ -24,7 +24,12 @@ import {
   isMatterOpeningInProgress,
 } from '@/domain/matterOpeningRecord';
 import { extractCriticalDates, getAllCriticalDateFields } from '@/domain/matters';
+import { findOneSquaredIdForPmsCode } from '@/domain/pms';
 import type { ChoiceValue, Matter, Team } from '@/domain/types';
+import {
+  getActiveTenantConfiguration,
+  setActiveTenantConfigForTesting,
+} from '@/platform/tenantRuntime';
 import {
   loadHomeBoundedBundle,
   loadHomePostFinanceMatterLookup,
@@ -468,6 +473,31 @@ describe('S2-04b-2: Full Home matters parity, edge cases, barriers, connections 
         statusId: 'matter_status.closed',
         conflictStatus: 'Cleared',
       });
+      // R1061: Matters proving showsWorkOfId applies the SIGNED-IN demo viewer's barriers/staff limits
+      await insertMatter('MAT-PAR-P1-BARRED', 'PAR-P1B-01', {
+        title: 'P1 Allowed Barred From P45',
+        statusId: 'matter_status.active',
+        riskRatingId: 'risk_rating.high',
+        hasEthicalWall: true,
+        restrictedUsers: ['P-000001', 'P-000003'],
+        responsiblePartnerId: 'P-000001',
+        supervisorId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        conflictStatus: 'Pending conflict review',
+        milestones: { targetCompletionAt: '2026-12-31' },
+      });
+      await insertMatter('MAT-PAR-P2-STAFF', 'PAR-P2S-01', {
+        title: 'P2 Allowed Staff Hidden From P44',
+        statusId: 'matter_status.active',
+        riskRatingId: 'risk_rating.high',
+        isStaffMatter: true,
+        restrictedUsers: ['P-000002', 'P-000003'],
+        responsiblePartnerId: 'P-000001',
+        supervisorId: 'P-000001',
+        leadFeeEarnerId: 'P-000002',
+        conflictStatus: 'Pending conflict review',
+        milestones: { targetCompletionAt: '2026-12-31' },
+      });
     });
 
     await barrierRepo.withTenantTransaction(adminCtx, async (tx) => {
@@ -475,17 +505,24 @@ describe('S2-04b-2: Full Home matters parity, edge cases, barriers, connections 
         `INSERT INTO public.information_barriers (
            tenant_id, id, name, reason, status, source_kind,
            approved_by_person_id, approved_at, created_by_person_id, updated_by_person_id, created_at
-         ) VALUES ($1, 'BR-PAR-S204B2', 'Parity Barrier', 'Test', 'active', 'manual', 'P-000003', NOW(), 'P-000003', 'P-000003', NOW())`,
+         ) VALUES
+         ($1, 'BR-PAR-S204B2', 'Parity Barrier', 'Test', 'active', 'manual', 'P-000003', NOW(), 'P-000003', 'P-000003', NOW()),
+         ($1, 'BR-PAR-P1-ONLY', 'P1 Only Barrier', 'Test', 'active', 'manual', 'P-000003', NOW(), 'P-000003', 'P-000003', NOW())`,
         [adminCtx.tenantId],
       );
       await tx.query(
         `INSERT INTO public.information_barrier_targets (tenant_id, barrier_id, target_type, target_id, added_by_person_id, added_at)
-         VALUES ($1, 'BR-PAR-S204B2', 'matter', 'MAT-PAR-BARRED', 'P-000003', NOW())`,
+         VALUES
+         ($1, 'BR-PAR-S204B2', 'matter', 'MAT-PAR-BARRED', 'P-000003', NOW()),
+         ($1, 'BR-PAR-P1-ONLY', 'matter', 'MAT-PAR-P1-BARRED', 'P-000003', NOW())`,
         [adminCtx.tenantId],
       );
       await tx.query(
         `INSERT INTO public.information_barrier_principals (tenant_id, barrier_id, person_id, effect, added_by_person_id, added_at)
-         VALUES ($1, 'BR-PAR-S204B2', 'P-000003', 'allow', 'P-000003', NOW())`,
+         VALUES
+         ($1, 'BR-PAR-S204B2', 'P-000003', 'allow', 'P-000003', NOW()),
+         ($1, 'BR-PAR-P1-ONLY', 'P-000001', 'allow', 'P-000003', NOW()),
+         ($1, 'BR-PAR-P1-ONLY', 'P-000003', 'allow', 'P-000003', NOW())`,
         [adminCtx.tenantId],
       );
     });
@@ -568,11 +605,30 @@ describe('S2-04b-2: Full Home matters parity, edge cases, barriers, connections 
       maxSeen[k] = Math.max(maxSeen[k] ?? 0, v);
     };
 
+    const REQUIRED_PARITY_METRICS = [
+      'openCount',
+      'closedCount',
+      'myActiveCount',
+      'supervisedCount',
+      'openingsCount',
+      'conflictsPendingCount',
+      'highRiskOpenCount',
+      'completions7dAllCount',
+      'toDoOverdueCount',
+      'toDoTodayCount',
+      'toDoTomorrowCount',
+      'keyDates14dCount',
+      'upcoming7dCount',
+      'workloadPeople',
+      'partnerAttentionCddTotal',
+    ] as const;
+
     const scenarios: Array<{
       actorId: string;
       roles: string[];
       mfa: boolean;
       previewRole?: string;
+      expectedEffectiveWorkPersonId?: string;
       label: string;
       hasRestricted: boolean;
     }> = [
@@ -586,8 +642,31 @@ describe('S2-04b-2: Full Home matters parity, edge cases, barriers, connections 
       { actorId: 'P-000004', roles: ['admin'], mfa: true, label: 'admin', hasRestricted: true },
       { actorId: 'P-000001', roles: ['partner'], mfa: false, previewRole: 'custom_all_s204b2', label: 'custom_all_s204b2', hasRestricted: true },
       { actorId: 'P-000002', roles: ['fee_earner'], mfa: false, previewRole: 'risk_compliance', label: 'previewRole_risk', hasRestricted: false },
+      {
+        actorId: 'P-000045',
+        roles: ['partner', 'fee_earner'],
+        mfa: false,
+        previewRole: 'custom_all_s204b2',
+        expectedEffectiveWorkPersonId: 'P-000001',
+        label: 'demo_showsWorkOf_P1_as_P45',
+        hasRestricted: true,
+      },
+      {
+        actorId: 'P-000044',
+        roles: ['fee_earner'],
+        mfa: false,
+        expectedEffectiveWorkPersonId: 'P-000002',
+        label: 'demo_showsWorkOf_P2_as_P44',
+        hasRestricted: false,
+      },
     ];
 
+    const baseCfg = getActiveTenantConfiguration();
+    setActiveTenantConfigForTesting({
+      ...baseCfg,
+      featureFlags: { ...baseCfg.featureFlags, enableDemoMode: true },
+    });
+    try {
     for (const s of scenarios) {
       const actual = await runAs(s.actorId, s.roles, s.mfa, () =>
         loadHomePageData(
@@ -596,10 +675,16 @@ describe('S2-04b-2: Full Home matters parity, edge cases, barriers, connections 
           { nowIso: FIXED_NOW_ISO },
         ),
       );
+      if (s.expectedEffectiveWorkPersonId) {
+        expect(actual.shell.currentUserId, `${s.label} currentUserId`).toBe(s.actorId);
+        expect(actual.shell.effectiveWorkPerson.id, `${s.label} effectiveWorkPerson.id`).toBe(
+          s.expectedEffectiveWorkPersonId,
+        );
+      }
       const actorCtx = testTenantCtx(s.actorId, { roles: s.roles });
       const visibleMatters = await matterRepo.listVisibleMatters<Matter>(actorCtx, {
         viewerId: s.actorId,
-        hasRestrictedMatterAccess: s.hasRestricted,
+        hasRestrictedMatterAccess: actual.shell.hasRestrictedMatterAccess,
         canViewCdd: actual.canViewCdd,
       });
 
@@ -724,37 +809,446 @@ describe('S2-04b-2: Full Home matters parity, edge cases, barriers, connections 
         expect(visibleMatters.some((m) => m.id === 'MAT-PAR-STAFF')).toBe(true);
       } else {
         expect(allReturnedMatterIds.has('MAT-PAR-BARRED'), `${s.label} must not see barred matter`).toBe(false);
-        if (!s.hasRestricted) {
+        if (s.actorId === 'P-000001') {
+          expect(visibleMatters.some((m) => m.id === 'MAT-PAR-STAFF'), `${s.label} is allowed on MAT-PAR-STAFF`).toBe(true);
+        } else if (!actual.shell.hasRestrictedMatterAccess) {
           expect(allReturnedMatterIds.has('MAT-PAR-STAFF'), `${s.label} must not see staff matter`).toBe(false);
         }
       }
+      // R1061: Positive & negative controls proving signed-in demo user's own barriers/staff limits apply
+      if (s.actorId === 'P-000001') {
+        expect(visibleMatters.some((m) => m.id === 'MAT-PAR-P1-BARRED'), 'P-000001 must see MAT-PAR-P1-BARRED').toBe(true);
+      } else if (s.actorId === 'P-000045') {
+        expect(visibleMatters.some((m) => m.id === 'MAT-PAR-P1-BARRED'), 'P-000045 must NOT see MAT-PAR-P1-BARRED').toBe(false);
+        expect(allReturnedMatterIds.has('MAT-PAR-P1-BARRED'), 'P-000045 Home must NOT contain MAT-PAR-P1-BARRED').toBe(false);
+      }
+      if (s.actorId === 'P-000002') {
+        expect(visibleMatters.some((m) => m.id === 'MAT-PAR-P2-STAFF'), 'P-000002 must see MAT-PAR-P2-STAFF').toBe(true);
+      } else if (s.actorId === 'P-000044') {
+        expect(visibleMatters.some((m) => m.id === 'MAT-PAR-P2-STAFF'), 'P-000044 must NOT see MAT-PAR-P2-STAFF').toBe(false);
+        expect(allReturnedMatterIds.has('MAT-PAR-P2-STAFF'), 'P-000044 Home must NOT contain MAT-PAR-P2-STAFF').toBe(false);
+      }
+    }
+    } finally {
+      setActiveTenantConfigForTesting(baseCfg as unknown as Record<string, unknown>);
     }
 
-    // Assert every single tracked figure was > 0 in at least one scenario!
-    for (const [key, val] of Object.entries(maxSeen)) {
-      expect(val, `Expected tracked metric ${key} > 0 in at least one scenario`).toBeGreaterThan(0);
+    // R1061: Assert EVERY name in the fixed required list was recorded and strictly > 0!
+    for (const key of REQUIRED_PARITY_METRICS) {
+      expect(maxSeen[key] ?? 0, `Expected required metric ${key} > 0 in at least one scenario`).toBeGreaterThan(0);
     }
 
-    // custom_empty_s204b2 runs ZERO matter queries
-    const emptyData = await runAs('P-000004', ['admin'], true, () =>
-      loadHomePageData('P-000004', { previewRole: 'custom_empty_s204b2' }, { nowIso: FIXED_NOW_ISO }),
-    );
-    expect(emptyData.homeBoundedData.matters).toBeNull();
-    expect(emptyData.homeBoundedData.matterPostFinance).toBeNull();
-    expect(emptyData.matters).toEqual([]);
+    // R1061: custom_empty_s204b2 runs ZERO matter repository calls (verified via spies)
+    const matterMethodSpies = [
+      vi.spyOn(TenantMatterRepository.prototype, 'getHomeMattersBundle'),
+      vi.spyOn(TenantMatterRepository.prototype, 'listHomeMatterFinanceMatches'),
+      vi.spyOn(TenantMatterRepository.prototype, 'listHomePartnerAttentionCddMatters'),
+      vi.spyOn(TenantMatterRepository.prototype, 'listMattersByIds'),
+      vi.spyOn(TenantMatterRepository.prototype, 'listVisibleMatters'),
+    ];
+    try {
+      const emptyData = await runAs('P-000004', ['admin'], true, () =>
+        loadHomePageData('P-000004', { previewRole: 'custom_empty_s204b2' }, { nowIso: FIXED_NOW_ISO }),
+      );
+      expect(emptyData.homeBoundedData.matters).toBeNull();
+      expect(emptyData.homeBoundedData.matterPostFinance).toBeNull();
+      expect(emptyData.matters).toEqual([]);
+      for (const spy of matterMethodSpies) {
+        expect(spy, `Expected 0 calls to ${spy.getMockName()}`).not.toHaveBeenCalled();
+      }
+    } finally {
+      for (const spy of matterMethodSpies) {
+        spy.mockRestore();
+      }
+    }
+  }, 90_000);
 
-    // showsWorkOfId: P-000010 viewing P-000001's work still applies P-000010's OWN barriers!
-    await hrRepo.withTenantTransaction(adminCtx, async (tx) => {
+  it('R1061: real loadHomePageData finance panels match legacy rules with >25 matters, closed supported matter, different PMS code, and zero-supervised partner', async () => {
+    const adminCtx = testTenantCtx('P-000004');
+    const matterRepo = new TenantMatterRepository();
+    const pmsRepo = new TenantPmsRepository();
+    const catRepo = new TenantCatalogueRepository();
+    const base = (
+      await matterRepo.listVisibleMatters<Matter>(adminCtx, {
+        viewerId: 'P-000004',
+        hasRestrictedMatterAccess: true,
+        limit: 1,
+      })
+    )[0]!;
+
+    const pmsCodes = [
+      ...Array.from({ length: 28 }, (_, i) => `FINP-${String(i + 1).padStart(2, '0')}`),
+      'PMS-DIFF-99',
+    ];
+    const matterIds = [
+      ...Array.from({ length: 28 }, (_, i) => `MAT-FINP-${String(i + 1).padStart(2, '0')}`),
+      'MAT-FINP-DIFF',
+    ];
+    const clearSyntheticPmsRows = async () => {
+      await pmsRepo.withTenantTransaction(adminCtx, async (tx) => {
+        await tx.query(
+          `DELETE FROM public.pms_links WHERE tenant_id = $1 AND onesquared_id = ANY($2::text[])`,
+          [adminCtx.tenantId, matterIds],
+        );
+        await tx.query(
+          `DELETE FROM public.pms_disbursements WHERE tenant_id = $1 AND matter_code = ANY($2::text[])`,
+          [adminCtx.tenantId, pmsCodes],
+        );
+        await tx.query(
+          `DELETE FROM public.pms_time_entries WHERE tenant_id = $1 AND matter_code = ANY($2::text[])`,
+          [adminCtx.tenantId, pmsCodes],
+        );
+        await tx.query(
+          `DELETE FROM public.pms_matters WHERE tenant_id = $1 AND matter_code = ANY($2::text[])`,
+          [adminCtx.tenantId, pmsCodes],
+        );
+      });
+    };
+    // resetAllDemoData keeps PMS extract tables, so clear our synthetic rows before seeding and in finally.
+    await clearSyntheticPmsRows();
+    try {
+
+    // Seed 27 open matters + 1 closed matter + 1 open matter with a different PMS code (PMS-DIFF-99)
+    await matterRepo.withTenantTransaction(adminCtx, async (tx) => {
       await tx.query(
-        `UPDATE public.people SET profile_json = jsonb_set(COALESCE(profile_json, '{}'::jsonb), '{showsWorkOfId}', '"P-000001"') WHERE tenant_id = $1 AND id = 'P-000010'`,
+        `INSERT INTO public.matters (
+           tenant_id, id, row_version, matter_number, title, client_type, client_id,
+           practice_area_id, work_type_subcategory_id, status_id, current_stage_id,
+           responsible_partner_id, responsible_fee_earner_id, supervisor_id, team_id,
+           risk_rating_id, conflict_check_status, is_staff_matter, has_ethical_wall,
+           engagement_letter_status, created_at, updated_at,
+           additional_client_ids_json, restricted_access_user_ids_json,
+           fields_json, custom_fields_json, opening_record_json, milestones_json
+         )
+         SELECT
+           tenant_id, 'MAT-FINP-' || lpad(g::text, 2, '0'), 1,
+           'FINP-' || lpad(g::text, 2, '0'), 'Finance Panel Matter ' || g,
+           client_type, client_id, practice_area_id, work_type_subcategory_id,
+           CASE WHEN g = 28 THEN 'matter_status.closed' ELSE 'matter_status.active' END,
+           current_stage_id, 'P-000001', 'P-000002', 'P-000001', team_id,
+           'risk_rating.low', 'Cleared', FALSE, FALSE,
+           'Signed & returned', NOW(), NOW(),
+           '[]'::jsonb, '[]'::jsonb,
+           '{}'::jsonb, '{}'::jsonb, '{"teamMemberIds":[]}'::jsonb, '{}'::jsonb
+         FROM public.matters, generate_series(1, 28) g
+         WHERE tenant_id = $1 AND id = $2`,
+        [adminCtx.tenantId, base.id],
+      );
+      await tx.query(
+        `INSERT INTO public.matters (
+           tenant_id, id, row_version, matter_number, title, client_type, client_id,
+           practice_area_id, work_type_subcategory_id, status_id, current_stage_id,
+           responsible_partner_id, responsible_fee_earner_id, supervisor_id, team_id,
+           risk_rating_id, conflict_check_status, is_staff_matter, has_ethical_wall,
+           engagement_letter_status, created_at, updated_at,
+           additional_client_ids_json, restricted_access_user_ids_json,
+           fields_json, custom_fields_json, opening_record_json, milestones_json
+         )
+         SELECT
+           tenant_id, 'MAT-FINP-DIFF', 1,
+           'LOCAL-DIFF-99', 'Different PMS Code Matter',
+           client_type, client_id, practice_area_id, work_type_subcategory_id,
+           'matter_status.active', current_stage_id, 'P-000001', 'P-000002', 'P-000001', team_id,
+           'risk_rating.low', 'Cleared', FALSE, FALSE,
+           'Signed & returned', NOW(), NOW(),
+           '[]'::jsonb, '[]'::jsonb,
+           '{}'::jsonb, '{}'::jsonb, '{"teamMemberIds":[]}'::jsonb, '{}'::jsonb
+         FROM public.matters
+         WHERE tenant_id = $1 AND id = $2`,
+        [adminCtx.tenantId, base.id],
+      );
+    });
+
+    await pmsRepo.withTenantTransaction(adminCtx, async (tx) => {
+      const tmpl = (
+        await tx.query<{
+          client_code: string;
+          department: string;
+          work_type: string;
+          responsible_partner_id: string;
+        }>(
+          `SELECT client_code, department, work_type, responsible_partner_id
+           FROM public.pms_matters WHERE tenant_id = $1 LIMIT 1`,
+          [adminCtx.tenantId],
+        )
+      ).rows[0]!;
+      const items = [
+        ...Array.from({ length: 28 }, (_, i) => ({
+          id: `MAT-FINP-${String(i + 1).padStart(2, '0')}`,
+          code: `FINP-${String(i + 1).padStart(2, '0')}`,
+        })),
+        { id: 'MAT-FINP-DIFF', code: 'PMS-DIFF-99' },
+      ];
+      for (const item of items) {
+        await tx.query(
+          `INSERT INTO public.pms_matters (
+             tenant_id, matter_code, client_code, matter_description, department, work_type,
+             responsible_partner_id, acting_fee_earner_id, billing_basis,
+             fee_estimate, fee_estimate_pence, matter_status, payload_json
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, 'FE-OTHER', 'Hourly',
+             5000, 500000, 'Open',
+             jsonb_build_object('matter_code', $2::text, 'status', 'Open')
+           )`,
+          [adminCtx.tenantId, item.code, tmpl.client_code, `PMS ${item.code}`, tmpl.department, tmpl.work_type, tmpl.responsible_partner_id],
+        );
+        await tx.query(
+          `INSERT INTO public.pms_time_entries (
+             tenant_id, time_id, matter_code, fee_earner_id, entry_date,
+             hours, value, value_pence, billing_status, invoice_number, payload_json
+           ) VALUES (
+             $1, $2, $3, 'FE-OTHER', '2026-12-20',
+             1, 100, 10000, 'Unbilled', NULL,
+             jsonb_build_object('time_id', $2::text, 'billed_status', 'Unbilled', 'date', '2026-12-20')
+           )`,
+          [adminCtx.tenantId, `TE-${item.code}`, item.code],
+        );
+        await tx.query(
+          `INSERT INTO public.pms_disbursements (
+             tenant_id, disbursement_id, matter_code, entry_date,
+             amount_ex_vat, amount_ex_vat_pence, billing_status, invoice_number, payload_json
+           ) VALUES (
+             $1, $2, $3, '2026-12-21',
+             50, 5000, 'Unbilled', NULL,
+             jsonb_build_object('disbursement_id', $2::text, 'billed_status', 'Unbilled', 'date', '2026-12-21')
+           )`,
+          [adminCtx.tenantId, `DB-${item.code}`, item.code],
+        );
+        await tx.query(
+          `INSERT INTO public.pms_links (
+             tenant_id, id, entity_type, onesquared_id, pms_code,
+             match_status, confidence, match_reason,
+             linked_at, linked_by_id, last_synced_at, payload_json
+           ) VALUES (
+             $1, $2, 'matter', $3, $4,
+             'Confirmed', 1.0, 'R1061 test link',
+             NOW(), 'P-000004', NOW(), '{}'::jsonb
+           )`,
+          [adminCtx.tenantId, `PMSL-${item.code}`, item.id, item.code],
+        );
+      }
+    });
+
+    // Ensure custom role includes all 3 finance panels for comparison
+    const defaultRoles = createDefaultRoleConfigs();
+    const cfg = await catRepo.getHomePagesConfig<{
+      roles: ReturnType<typeof createDefaultRoleConfigs>;
+      firmSettings: {
+        demoMode: boolean;
+        workingDayPaceHours: number;
+        wipAgeThresholdDays: number;
+        debtOverdueThresholdDays: number;
+        callbackSlaOverdueMinutes: number;
+      };
+      lastViewingRoleByUserId: Record<string, string>;
+      updatedAt: string;
+      updatedById: string;
+    }>(adminCtx);
+    await runAs('P-000004', ['admin'], true, () =>
+      saveHomePagesConfig(
+        {
+          ...cfg,
+          roles: [
+            ...defaultRoles,
+            {
+              key: 'custom_fin_s204b2',
+              label: 'Finance Panels R1061',
+              shortLabel: 'Fin R1061',
+              purpose: 'Test all three finance panels.',
+              description: 'Test all three finance panels.',
+              headlineCardIds: ['fe_active_matters', 'pt_supervised_matters', 'ls_matter_openings'],
+              primaryPanels: [
+                'my_active_matters',
+                'wip_ready_to_bill_and_aged_debt',
+                'disbursements_and_invoices_to_log',
+              ],
+              summaryPanels: [],
+            } as (typeof defaultRoles)[number],
+          ],
+        },
+        'P-000004',
+        { mfaVerified: true },
+      ),
+    );
+
+    const compareFinancePanels = async (
+      actorId: string,
+      roles: string[],
+      previewRole: string,
+      label: string,
+    ) => {
+      const actual = await runAs(actorId, roles, false, () =>
+        loadHomePageData(actorId, { previewRole }, { nowIso: FIXED_NOW_ISO }),
+      );
+      const actorCtx = testTenantCtx(actorId, { roles });
+      const visibleMatters = await matterRepo.listVisibleMatters<Matter>(actorCtx, {
+        viewerId: actorId,
+        hasRestrictedMatterAccess: actual.shell.hasRestrictedMatterAccess,
+      });
+      const allMatterFins = actual.matterFinance?.allMatterFins ?? [];
+      const pmsAllDisbursements = actual.matterFinance?.pmsAllDisbursements ?? [];
+      const pmsLinks = actual.matterFinance?.pmsLinks ?? [];
+      const effId = actual.shell.effectiveWorkPerson.id;
+      const feCode =
+        actual.myFinance?.myWeeklyTime?.feeEarnerId ??
+        actual.shell.effectiveWorkPerson.employment?.feeEarner?.timekeeperCode ??
+        null;
+      const supportedIds =
+        actual.shell.effectiveWorkPerson.supportsIds &&
+        actual.shell.effectiveWorkPerson.supportsIds.length > 0
+          ? actual.shell.effectiveWorkPerson.supportsIds
+          : actual.shell.currentUser.supportsIds ?? [];
+      const supportedSet = new Set(supportedIds);
+
+      const bFin = actual.homeBoundedData.matterPostFinance?.financeMatches ?? [];
+      // 1. my_active_matters
+      const legMyActive = visibleMatters.filter(
+        (m) =>
+          isLegacyOpen(m) &&
+          (m.leadFeeEarnerId === effId ||
+            m.responsiblePartnerId === effId ||
+            (Array.isArray(m.teamMemberIds) && m.teamMemberIds.includes(effId))),
+      );
+      const legMyActiveCodes = new Set(legMyActive.map((m) => m.matterNumber));
+      const legMyActiveIds = new Set(legMyActive.map((m) => m.id));
+      const legMyRows = allMatterFins
+        .filter((m) => {
+          if (m.status !== 'Open') return false;
+          if (feCode && m.fee_earner_id === feCode) return true;
+          if (legMyActiveCodes.has(m.matter_code)) return true;
+          const linkedId = findOneSquaredIdForPmsCode(pmsLinks, 'matter', m.matter_code);
+          return linkedId !== null && legMyActiveIds.has(linkedId);
+        })
+        .map((m) => m.matter_code)
+        .sort();
+      const newMyActiveIds = new Set(bFin.filter((f) => f.isMyActive).map((f) => f.id));
+      const newMyActiveCodes = new Set(bFin.filter((f) => f.isMyActive).map((f) => f.matterNumber));
+      const newMyRows = allMatterFins
+        .filter((m) => {
+          if (m.status !== 'Open') return false;
+          if (feCode && m.fee_earner_id === feCode) return true;
+          if (newMyActiveCodes.has(m.matter_code)) return true;
+          const linkedId = findOneSquaredIdForPmsCode(pmsLinks, 'matter', m.matter_code);
+          return linkedId !== null && newMyActiveIds.has(linkedId);
+        })
+        .map((m) => m.matter_code)
+        .sort();
+      expect(newMyRows, `${label} my_active_matters`).toEqual(legMyRows);
+
+      // 2. wip_ready_to_bill_and_aged_debt
+      const legSup = visibleMatters.filter(
+        (m) => isLegacyOpen(m) && (m.supervisingPartnerId === effId || m.responsiblePartnerId === effId),
+      );
+      const legSupCodes = new Set(legSup.map((m) => m.matterNumber));
+      const legWipRows = allMatterFins
+        .filter(
+          (mf) =>
+            (legSupCodes.size === 0 || legSupCodes.has(mf.matter_code)) &&
+            (mf.unbilled_wip > 0 || mf.outstanding_debt > 0),
+        )
+        .map((mf) => mf.matter_code)
+        .sort();
+      const hasSup = (actual.homeBoundedData.matters?.summary.supervisedCount ?? 0) > 0;
+      const newSupCodes = new Set(bFin.filter((f) => f.isSupervised).map((f) => f.matterNumber));
+      const newWipRows = allMatterFins
+        .filter(
+          (mf) =>
+            (!hasSup || newSupCodes.has(mf.matter_code)) &&
+            (mf.unbilled_wip > 0 || mf.outstanding_debt > 0),
+        )
+        .map((mf) => mf.matter_code)
+        .sort();
+      expect(newWipRows, `${label} wip_ready_to_bill_and_aged_debt`).toEqual(legWipRows);
+
+      // 3. disbursements_and_invoices_to_log (includes CLOSED matters for supported FEs!)
+      const legSupFeCodes = new Set(
+        visibleMatters
+          .filter(
+            (m) =>
+              supportedSet.size === 0 ||
+              (m.leadFeeEarnerId !== null && supportedSet.has(m.leadFeeEarnerId)) ||
+              (Array.isArray(m.teamMemberIds) && m.teamMemberIds.some((id) => supportedSet.has(id))),
+          )
+          .map((m) => m.matterNumber),
+      );
+      const legDisbIds = pmsAllDisbursements
+        .filter(
+          (d) =>
+            d.billed_status === 'Unbilled' &&
+            (supportedSet.size === 0 || legSupFeCodes.has(d.matter_code)),
+        )
+        .map((d) => d.disbursement_id)
+        .sort();
+      const newSupFeCodes = new Set(
+        bFin.filter((f) => f.isSupportedFeeEarner).map((f) => f.matterNumber),
+      );
+      const newDisbIds = pmsAllDisbursements
+        .filter(
+          (d) =>
+            d.billed_status === 'Unbilled' &&
+            (supportedSet.size === 0 || newSupFeCodes.has(d.matter_code)),
+        )
+        .map((d) => d.disbursement_id)
+        .sort();
+      expect(newDisbIds, `${label} disbursements_and_invoices_to_log`).toEqual(legDisbIds);
+
+      return { newMyRows, newWipRows, newDisbIds, supervisedCount: actual.homeBoundedData.matters?.summary.supervisedCount ?? 0 };
+    };
+
+    const feRes = await compareFinancePanels('P-000002', ['fee_earner'], 'custom_fin_s204b2', 'fe_P2');
+    expect(feRes.newMyRows.length).toBeGreaterThanOrEqual(28);
+    expect(feRes.newMyRows).toContain('PMS-DIFF-99');
+    expect(feRes.newMyRows).not.toContain('FINP-28');
+
+    // Single person (P-000001) with >25 active, supervised AND supported matters having finance rows
+    const hrRepoForSupports = new TenantHrAndRbacRepository();
+    let origP1Profile: Record<string, unknown> = {};
+    await hrRepoForSupports.withTenantTransaction(adminCtx, async (tx) => {
+      const res = await tx.query<{ profile_json: Record<string, unknown> | null }>(
+        `SELECT profile_json FROM public.people WHERE tenant_id = $1 AND id = 'P-000001'`,
+        [adminCtx.tenantId],
+      );
+      origP1Profile = res.rows[0]?.profile_json ?? {};
+      await tx.query(
+        `UPDATE public.people
+         SET profile_json = jsonb_set(COALESCE(profile_json, '{}'::jsonb), '{supportsIds}', '["P-000002"]'::jsonb)
+         WHERE tenant_id = $1 AND id = 'P-000001'`,
         [adminCtx.tenantId],
       );
     });
-    const delegated = await runAs('P-000010', ['legal_secretary'], false, () =>
-      loadHomePageData('P-000010', undefined, { nowIso: FIXED_NOW_ISO }),
-    );
-    expect(delegated.matters.some((m) => m.id === 'MAT-PAR-STAFF')).toBe(false);
-    expect(delegated.matters.some((m) => m.id === 'MAT-PAR-BARRED')).toBe(false);
+    let ptRes: Awaited<ReturnType<typeof compareFinancePanels>>;
+    try {
+      ptRes = await compareFinancePanels('P-000001', ['partner'], 'custom_fin_s204b2', 'partner_P1');
+    } finally {
+      await hrRepoForSupports.withTenantTransaction(adminCtx, async (tx) => {
+        await tx.query(
+          `UPDATE public.people SET profile_json = $2::jsonb WHERE tenant_id = $1 AND id = 'P-000001'`,
+          [adminCtx.tenantId, JSON.stringify(origP1Profile)],
+        );
+      });
+    }
+    expect(ptRes.newMyRows.length).toBeGreaterThanOrEqual(28);
+    expect(ptRes.newMyRows).toContain('PMS-DIFF-99');
+    expect(ptRes.newMyRows).not.toContain('FINP-28');
+    // wip_ready_to_bill_and_aged_debt and disbursements_and_invoices_to_log match by matterNumber (legacy parity),
+    // so LOCAL-DIFF-99 / PMS-DIFF-99 is excluded there while FINP-01..27 (and closed FINP-28 for disbursements) match.
+    expect(ptRes.newWipRows.length).toBeGreaterThanOrEqual(27);
+    expect(ptRes.newWipRows).not.toContain('FINP-28');
+    expect(ptRes.newDisbIds.length).toBeGreaterThanOrEqual(28);
+    expect(ptRes.newDisbIds).toContain('DB-FINP-28'); // closed matter STILL included!
+
+    const lsRes = await compareFinancePanels('P-000010', ['legal_secretary', 'finance'], 'custom_fin_s204b2', 'ls_P10');
+    expect(lsRes.newDisbIds.length).toBeGreaterThanOrEqual(28);
+    expect(lsRes.newDisbIds).toContain('DB-FINP-28'); // closed matter STILL included!
+
+    // Zero-supervised partner fallback check (P-000003 holds partner role and supervises 0 matters)
+    const zeroSupRes = await compareFinancePanels('P-000003', ['partner'], 'custom_fin_s204b2', 'zero_sup_P3');
+    expect(zeroSupRes.supervisedCount).toBe(0);
+    expect(zeroSupRes.newWipRows.length).toBeGreaterThanOrEqual(28);
+    } finally {
+      await clearSyntheticPmsRows();
+    }
   }, 90_000);
 
   it('preserves >25 finance matches (incl. closed supported), 60 overdue To Do dates, Approve-button linked matters, CDD redaction, DB connections & two-tenant isolation', async () => {
