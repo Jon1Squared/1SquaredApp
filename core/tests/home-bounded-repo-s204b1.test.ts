@@ -363,12 +363,13 @@ describe('S2-04b-1: Bounded Home repository helpers, aggregates & readers', () =
     expect(enqB.unassignedItems).toEqual([]);
     expect(enqB.awaitingFeItems).toEqual([]);
 
-    // Forged tenant context rejected (unknown database / non-existent tenant)
-    const forgedCtx = {
+    // Forged tenant claim rejected (R439: claims Tenant B while targeting Tenant A's database;
+    // Tenant B's role has no USAGE on Tenant A's public schema so PostgreSQL fails closed with 42P01
+    // without triggering PgBouncer's 15s server_login_retry on a non-existent database)
+    const forgedCtx = Object.freeze({
       ...ctxA,
-      tenantId: 'forged-tenant-xyz',
-      postgresDatabaseName: 'pg_tenant_forged_tenant_xyz_test',
-    };
+      tenantId: ctxB.tenantId,
+    });
     await expect(
       regRepo.listVisiblePendingHroWithCount(forgedCtx, 'P-000001', {
         statuses: ['pending_partner'],

@@ -1250,14 +1250,13 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
     expect(homeB.enquiries?.metrics.totalCount).toBe(0);
     expect(homeB.signOffs?.totalCount).toBe(0);
 
-    // Forged tenant claim rejected
+    // Forged tenant claim rejected (R439: claims Tenant B while targeting Tenant A's database)
     await expect(
       loadHomeBoundedBundle({
-        ctx: {
+        ctx: Object.freeze({
           ...ctxA,
-          tenantId: 'forged-tenant-s204b1',
-          postgresDatabaseName: 'pg_tenant_forged_tenant_s204b1_test',
-        },
+          tenantId: ctxB.tenantId,
+        }),
         currentUserId: 'P-000001',
         currentUser: { id: 'P-000001', supportsIds: [] },
         effectiveWorkPerson: { id: 'P-000001', supportsIds: [] },
