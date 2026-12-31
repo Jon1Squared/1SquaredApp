@@ -74,6 +74,10 @@ import {
   resolveTenantContextForStoreUser,
 } from './documentGenerationServices';
 import {
+  resolveUndertakingForwardDueDateStatusInTx,
+  verifyUndertakingDischargeEvidenceInTx,
+} from './undertakingServices';
+import {
   lockMatterAndAssertNotClosedInTx,
   lockMatterAndAssertNotClosedUsingTx,
   validateMatterClosurePreconditionsInTx,
@@ -467,7 +471,9 @@ import {
   drainEmailOutboxForTenant,
   drainOutboxForTenant,
   drainTeamsOutboxForTenant,
+  assertNoImmutableRegisterFieldChanges,
   evaluateRegisterDueAndReviewReminders,
+  resolveIsoTimestampToLocalYmd,
   executeUsageRetentionPurgeJob,
   FEE_CAP_BASE_MISMATCH_CODE,
   FEE_CAP_CATEGORY_UNMAPPED_CODE,
@@ -30517,10 +30523,31 @@ export async function transitionRegisterRecordService(
             expectedRowVersion: effectiveExpectedRowVersion,
             priorTransitions,
           });
+          assertNoImmutableRegisterFieldChanges({
+            registerTypeKey: lockedRecord.registerTypeKey,
+            existingFieldValues: lockedRecord.fieldValues,
+            incomingFieldUpdates: input.fieldUpdates ?? null,
+          });
+          assertNoImmutableRegisterFieldChanges({
+            registerTypeKey: lockedRecord.registerTypeKey,
+            existingFieldValues: lockedRecord.fieldValues,
+            incomingFieldUpdates: beforeHookRes.mergedFieldUpdates,
+          });
           const nextFieldInput: Record<string, unknown> = {
             ...lockedRecord.fieldValues,
             ...beforeHookRes.mergedFieldUpdates,
           };
+          if (
+            lockedRecord.registerTypeKey === 'undertaking' &&
+            input.transitionKey === 'discharge'
+          ) {
+            await verifyUndertakingDischargeEvidenceInTx(
+              tx,
+              ctx,
+              lockedRecord,
+              nextFieldInput.dischargeEvidenceRefs,
+            );
+          }
           if (lockedRecord.registerTypeKey === 'sign_off') {
             delete nextFieldInput.legacySignOffStatus;
             if (input.transitionKey === 'discuss') {
@@ -31073,6 +31100,20 @@ export async function updateRegisterRecordDetailsService(
       );
     }
 
+    if (
+      input.fieldValues &&
+      Object.prototype.hasOwnProperty.call(input.fieldValues, 'matterId')
+    ) {
+      return registerServiceFailure(
+        'VALIDATION_ERROR',
+        'Moving an undertaking to another matter is not supported via detail edits.',
+      );
+    }
+    assertNoImmutableRegisterFieldChanges({
+      registerTypeKey: existing.registerTypeKey,
+      existingFieldValues: existing.fieldValues,
+      incomingFieldUpdates: input.fieldValues ?? null,
+    });
     const validatedFields = validateRegisterFieldValues({
       registerType,
       fieldValues: { ...existing.fieldValues, ...(input.fieldValues ?? {}) },
@@ -31080,21 +31121,44 @@ export async function updateRegisterRecordDetailsService(
       enforceRequired: true,
     });
     const nowIso = new Date().toISOString();
+    const editTimeZone = tenantCfg.timeZone || 'Europe/London';
+    const editLocalDate = resolveTenantLocalDateAndHour(new Date(), editTimeZone).localDate;
     let notificationsQueued = false;
-    const updatedRecord = await registerRepo.withTenantTransaction(ctx, async () => {
-      const { updatedRecord: updated } = await registerRepo.updateRegisterRecordDetails(ctx, {
-        recordId: existing.id,
-        expectedRowVersion: input.expectedRowVersion,
-        ...(input.title !== undefined ? { title: input.title.trim() } : {}),
-        ...(input.assignedApproverId !== undefined
-          ? { assignedApproverId: input.assignedApproverId?.trim() || null }
-          : {}),
-        ...(input.dueAt !== undefined ? { dueAt: input.dueAt } : {}),
-        ...(input.reviewAt !== undefined ? { reviewAt: input.reviewAt } : {}),
-        fieldValues: validatedFields,
-        updatedById: actor.id,
-      });
-      await appendTenantAuditEntries(ctx, [
+    const updatedRecord = await registerRepo.withTenantTransaction(ctx, async (tx) => {
+      const nextDueAtEffective =
+        input.dueAt !== undefined ? input.dueAt : existing.dueAt;
+      const restoredStatus =
+        input.dueAt !== undefined
+          ? await resolveUndertakingForwardDueDateStatusInTx(
+              tx,
+              ctx,
+              existing,
+              nextDueAtEffective,
+              editTimeZone,
+              editLocalDate,
+            )
+          : null;
+      const { updatedRecord: updated } =
+        await registerRepo.updateRegisterRecordDetailsInTx(tx, ctx, {
+          recordId: existing.id,
+          expectedRowVersion: input.expectedRowVersion,
+          ...(input.title !== undefined ? { title: input.title.trim() } : {}),
+          ...(input.assignedApproverId !== undefined
+            ? { assignedApproverId: input.assignedApproverId?.trim() || null }
+            : {}),
+          ...(input.dueAt !== undefined ? { dueAt: input.dueAt } : {}),
+          ...(input.reviewAt !== undefined ? { reviewAt: input.reviewAt } : {}),
+          fieldValues: validatedFields,
+          ...(restoredStatus
+            ? {
+                nextStatus: restoredStatus,
+                transitionKey: 'due_date_extended',
+                transitionComment: 'Due date extended beyond today; status restored automatically.',
+              }
+            : {}),
+          updatedById: actor.id,
+        });
+      const auditList: FirmAuditEntryInput[] = [
         {
           recordType: 'register_record',
           recordId: existing.id,
@@ -31105,7 +31169,20 @@ export async function updateRegisterRecordDetailsService(
           byId: actor.id,
           at: nowIso,
         },
-      ]);
+      ];
+      if (restoredStatus && restoredStatus !== existing.status) {
+        auditList.push({
+          recordType: 'register_record',
+          recordId: existing.id,
+          action: 'status-change',
+          field: 'Status',
+          oldValue: existing.status,
+          newValue: `${restoredStatus} (due date extended)`,
+          byId: actor.id,
+          at: nowIso,
+        });
+      }
+      await appendTenantAuditEntries(ctx, auditList);
 
       const approverChanged =
         updated.assignedApproverId !== null &&
@@ -32686,6 +32763,9 @@ function isPurposePermittedForEvidenceUpload(
   if (purpose === 'moa_receipt') {
     return permSet.permissions.has('money_on_account:record_receipt');
   }
+  if (purpose === 'undertaking_discharge') {
+    return permSet.permissions.has('undertaking:manage');
+  }
   return false;
 }
 
@@ -32696,6 +32776,13 @@ function isStoredPurposePermittedForEvidenceDownload(
 ): boolean {
   if (storedPurpose === 'cdd') {
     return permSet.permissions.has('cdd:view');
+  }
+  if (storedPurpose === 'undertaking_discharge') {
+    return (
+      subjectType === 'register' &&
+      (permSet.permissions.has('register:view') ||
+        permSet.permissions.has('undertaking:manage'))
+    );
   }
   if (storedPurpose === 'engagement_signed') {
     return (
@@ -32805,6 +32892,7 @@ async function assertActorCanAccessEvidenceSubject(params: {
   teams: readonly Team[];
   rbacConfig: RbacConfiguration;
   requireRecordPermission: boolean;
+  expectedRegisterTypeKey?: string;
 }): Promise<RegisterServiceDenialOrError | null> {
   const {
     ctx,
@@ -32817,6 +32905,7 @@ async function assertActorCanAccessEvidenceSubject(params: {
     teams,
     rbacConfig,
     requireRecordPermission,
+    expectedRegisterTypeKey,
   } = params;
 
   if (subjectType === 'person' || subjectType === 'organisation') {
@@ -32869,6 +32958,9 @@ async function assertActorCanAccessEvidenceSubject(params: {
     if (!regRec) {
       return registerServiceFailure('NOT_FOUND', `Register record "${subjectId}" was not found.`);
     }
+    if (expectedRegisterTypeKey && regRec.registerTypeKey !== expectedRegisterTypeKey) {
+      return registerServiceFailure('NOT_FOUND', `Register record "${subjectId}" was not found.`);
+    }
     const dbOverride = await getCatalogueRepository().getModuleConfig<RegistersConfiguration>(
       ctx,
       'registers',
@@ -32915,18 +33007,39 @@ async function assertActorCanAccessEvidenceSubject(params: {
       }
     }
     if (regRec.personId || regRec.organisationId) {
-      const access = await assertActorCanAccessClientCddSubject({
-        ctx,
-        actor,
-        permSet,
-        subjectType: regRec.organisationId ? 'organisation' : 'person',
-        subjectId: regRec.organisationId ?? regRec.personId ?? '',
-        people,
-        teams,
-        rbacConfig,
-        requireRecordPermission: regRec.registerTypeKey === 'cdd' && requireRecordPermission,
-      });
-      if (!access.ok) return access.denial;
+      if (regRec.registerTypeKey === 'undertaking') {
+        const regBarrierCtx = await hydrateViewerBarrierContext(ctx, actor.id, [
+          ...(regRec.matterId ? [regRec.matterId] : []),
+          ...(regRec.personId ? [regRec.personId] : []),
+          ...(regRec.organisationId ? [regRec.organisationId] : []),
+        ]);
+        if (
+          (regRec.personId &&
+            !canPersonAccessBarrierTarget('person', regRec.personId, actor.id, regBarrierCtx)) ||
+          (regRec.organisationId &&
+            !canPersonAccessBarrierTarget(
+              'organisation',
+              regRec.organisationId,
+              actor.id,
+              regBarrierCtx,
+            ))
+        ) {
+          return registerServiceFailure('FORBIDDEN', 'You do not have access to this register record.');
+        }
+      } else {
+        const access = await assertActorCanAccessClientCddSubject({
+          ctx,
+          actor,
+          permSet,
+          subjectType: regRec.organisationId ? 'organisation' : 'person',
+          subjectId: regRec.organisationId ?? regRec.personId ?? '',
+          people,
+          teams,
+          rbacConfig,
+          requireRecordPermission: regRec.registerTypeKey === 'cdd' && requireRecordPermission,
+        });
+        if (!access.ok) return access.denial;
+      }
     }
     return null;
   }
@@ -33116,7 +33229,8 @@ export async function uploadEvidenceArtifactRecord(
     if (
       requestedPurpose !== 'cdd' &&
       requestedPurpose !== 'engagement_signed' &&
-      requestedPurpose !== 'moa_receipt'
+      requestedPurpose !== 'moa_receipt' &&
+      requestedPurpose !== 'undertaking_discharge'
     ) {
       return registerServiceFailure(
         'VALIDATION_ERROR',
@@ -33130,7 +33244,9 @@ export async function uploadEvidenceArtifactRecord(
           ? '"cdd:record"'
           : requestedPurpose === 'moa_receipt'
             ? '"money_on_account:record_receipt"'
-            : '"matter:edit"';
+            : requestedPurpose === 'undertaking_discharge'
+              ? '"undertaking:manage"'
+              : '"matter:edit"';
       return registerServiceFailure(
         'FORBIDDEN',
         `Missing required permission ${requiredPermLabel} to upload ${requestedPurpose} files.`,
@@ -33153,6 +33269,15 @@ export async function uploadEvidenceArtifactRecord(
         `Files uploaded for "${requestedPurpose}" must target a matter record.`,
       );
     }
+    if (
+      requestedPurpose === 'undertaking_discharge' &&
+      input.subjectType !== 'register'
+    ) {
+      return registerServiceFailure(
+        'VALIDATION_ERROR',
+        'Files uploaded for "undertaking_discharge" must target an undertaking register record.',
+      );
+    }
     const cleanSubjectId = input.subjectId?.trim() || '';
     if (!cleanSubjectId) {
       return registerServiceFailure('VALIDATION_ERROR', 'subjectId is required.');
@@ -33169,6 +33294,8 @@ export async function uploadEvidenceArtifactRecord(
       teams,
       rbacConfig,
       requireRecordPermission: requestedPurpose === 'cdd',
+      expectedRegisterTypeKey:
+        requestedPurpose === 'undertaking_discharge' ? 'undertaking' : undefined,
     });
     if (subjectDenial) {
       if (requestedPurpose !== 'cdd') {
@@ -33192,14 +33319,15 @@ export async function uploadEvidenceArtifactRecord(
     }
     const normalizedMime =
       (input.contentType ?? '').split(';')[0]?.trim().toLowerCase() || 'application/octet-stream';
-    const mimeAllowlist =
-      requestedPurpose === 'cdd'
-        ? ALLOWED_EVIDENCE_MIMES
-        : ALLOWED_SIGNED_ENGAGEMENT_MIMES;
+    const allowWideMimes =
+      requestedPurpose === 'cdd' || requestedPurpose === 'undertaking_discharge';
+    const mimeAllowlist = allowWideMimes
+      ? ALLOWED_EVIDENCE_MIMES
+      : ALLOWED_SIGNED_ENGAGEMENT_MIMES;
     if (!mimeAllowlist.has(normalizedMime)) {
       return registerServiceFailure(
         'UNSUPPORTED_MEDIA_TYPE',
-        requestedPurpose === 'cdd'
+        allowWideMimes
           ? "This type of file can't be attached. Use a PDF, image, Word, Excel or PowerPoint file."
           : "This type of file can't be attached. Please upload a PDF, JPEG or PNG file.",
       );
@@ -33487,7 +33615,7 @@ export async function executeRegisterRemindersForTenant(
       const hrRepo = getHrAndRbacRepository();
       const catRepo = getCatalogueRepository();
 
-      const [people, matters, teams, rbacOverride, moduleOverride, cddModuleOverride, matterStatuses, candidates] =
+      const [people, matters, teams, rbacOverride, moduleOverride, cddModuleOverride, matterStatuses, undertakingRolloutStartDate] =
         await Promise.all([
           partyRepo.listAllPeople<Person>(ctx),
           matterRepo.listAllMattersUnfiltered<Matter>(ctx),
@@ -33496,8 +33624,20 @@ export async function executeRegisterRemindersForTenant(
           catRepo.getModuleConfig<RegistersConfiguration>(ctx, 'registers'),
           catRepo.getModuleConfig<CddConfiguration>(ctx, 'cdd'),
           catRepo.listChoiceValuesForList(ctx, 'matter_status'),
-          registerRepo.listReminderCandidateRecords(ctx),
+          registerRepo.getOrInitUndertakingReminderRolloutDate(ctx, localDate),
         ]);
+
+      const effectiveTypesPre = resolveEffectiveRegisterTypes(baseRegisters, moduleOverride);
+      const excludeTerminalByType: Record<string, string[]> = {};
+      for (const effType of effectiveTypesPre) {
+        const termKeys = effType.states.filter((s) => s.isTerminal).map((s) => s.key);
+        if (termKeys.length > 0) {
+          excludeTerminalByType[effType.key] = termKeys;
+        }
+      }
+      const candidates = await registerRepo.listReminderCandidateRecords(ctx, {
+        excludeTerminalByType,
+      });
 
       const candidateOrgIds = Array.from(
         new Set(
@@ -33591,10 +33731,59 @@ export async function executeRegisterRemindersForTenant(
       let skippedRestrictedOrMissingRecipients = 0;
       let failedRecords = 0;
 
-      for (const record of candidates) {
+      for (let record of candidates) {
         try {
           const regType = typeByKey.get(record.registerTypeKey);
           if (!regType) continue;
+
+          // S2-05 (R1071, R1066): Auto-transition open/varied undertakings past due to `overdue`
+          // BEFORE evaluating reminders in the same run, regardless of linked matter status.
+          if (
+            record.registerTypeKey === 'undertaking' &&
+            (record.status === 'open' || record.status === 'varied') &&
+            record.dueAt
+          ) {
+            const dueLocalYmd = resolveIsoTimestampToLocalYmd(record.dueAt, effectiveTimeZone);
+            if (dueLocalYmd < localDate) {
+              const autoOverdueOutcome = await registerRepo.lockAndExecuteTransition(ctx, {
+                recordId: record.id,
+                transitionKey: 'mark_overdue',
+                actorId: options.triggeredById,
+                comment: 'Automatically marked overdue after due date passed.',
+                validateAndCompute: async (lockedRec) => {
+                  if (lockedRec.status !== 'open' && lockedRec.status !== 'varied') {
+                    return {
+                      nextStatus: lockedRec.status,
+                      setsDecidedAt: false,
+                      mergedFieldValues: lockedRec.fieldValues,
+                    };
+                  }
+                  return {
+                    nextStatus: 'overdue',
+                    setsDecidedAt: false,
+                    mergedFieldValues: lockedRec.fieldValues,
+                  };
+                },
+                buildAuditEntries: ({ previousRecord, updatedRecord }) =>
+                  previousRecord.status === updatedRecord.status
+                    ? []
+                    : [
+                        {
+                          recordType: 'register_record',
+                          recordId: updatedRecord.id,
+                          action: 'status-change',
+                          field: 'Status',
+                          oldValue: previousRecord.status,
+                          newValue: 'overdue (automatic)',
+                          byId: options.triggeredById,
+                          at: nowIso,
+                        },
+                      ],
+              });
+              record = autoOverdueOutcome.updatedRecord;
+            }
+          }
+
           const stages = evaluateRegisterDueAndReviewReminders({
             record,
             registerType: regType,
@@ -33609,6 +33798,23 @@ export async function executeRegisterRemindersForTenant(
           : null;
 
         for (const stage of stages) {
+          // R1089: Skip due-date reminders (without writing any marker row) for undertakings
+          // created before rollout whose due date is also before rollout. Review reminders unaffected.
+          if (
+            record.registerTypeKey === 'undertaking' &&
+            stage.triggerKind === 'due'
+          ) {
+            const createdLocalYmd = resolveIsoTimestampToLocalYmd(
+              record.createdAt,
+              effectiveTimeZone,
+            );
+            if (
+              createdLocalYmd < undertakingRolloutStartDate &&
+              stage.targetLocalYmd < undertakingRolloutStartDate
+            ) {
+              continue;
+            }
+          }
           candidatesEvaluated += 1;
           if (record.matterId && !linkedMatter) {
             skippedRestrictedOrMissingRecipients += 1;
@@ -33808,6 +34014,21 @@ export async function executeRegisterRemindersForTenant(
               if (linkedMatter.supervisingPartnerId) {
                 rawRecipientIds.add(linkedMatter.supervisingPartnerId);
               }
+              if (record.registerTypeKey === 'undertaking' && linkedMatter.leadFeeEarnerId) {
+                rawRecipientIds.add(linkedMatter.leadFeeEarnerId);
+              }
+            }
+            if (
+              record.registerTypeKey === 'undertaking' &&
+              regType.reminderSchedule.recipientMode === 'matter_team_and_owner'
+            ) {
+              const givenBy =
+                typeof record.fieldValues?.givenByPersonId === 'string'
+                  ? record.fieldValues.givenByPersonId.trim()
+                  : '';
+              if (givenBy) {
+                rawRecipientIds.add(givenBy);
+              }
             }
             for (const pid of rawRecipientIds) {
               tryPermitCandidate(pid);
@@ -33851,11 +34072,13 @@ export async function executeRegisterRemindersForTenant(
               ctx,
               permittedRecipientIds.length,
             );
-            const timingLabel = stage.isOverdue
-              ? `${Math.abs(stage.stageDaysBefore)}d overdue`
-              : stage.stageDaysBefore === 0
-                ? 'due today'
-                : `${stage.stageDaysBefore}d remaining`;
+            const actualDays = stage.daysRemaining;
+            const timingLabel =
+              actualDays < 0
+                ? `${Math.abs(actualDays)}d overdue`
+                : actualDays === 0
+                  ? 'due today'
+                  : `${actualDays}d remaining`;
             const kindLabel = stage.triggerKind === 'review' ? 'Review' : 'Compliance deadline';
 
             for (let idx = 0; idx < permittedRecipientIds.length; idx++) {

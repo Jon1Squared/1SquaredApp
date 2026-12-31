@@ -15,6 +15,7 @@
  *    atomically append audit entries inside the same transaction.
  */
 
+import { randomUUID } from 'node:crypto';
 import type {
   FirmAuditEntryInput,
   RegisterRecord,
@@ -1625,17 +1626,196 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     );
   }
 
+  public async updateRegisterRecordOwnerInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      recordId: string;
+      newOwnerId: string;
+      expectedRowVersion?: number;
+      updatedById: string;
+    },
+  ): Promise<{ previousRecord: RegisterRecord; updatedRecord: RegisterRecord }> {
+    const lockRes = await tx.query<DbRegisterRecordRow>(
+      `SELECT * FROM public.register_records
+       WHERE tenant_id = $1 AND id = $2
+       FOR UPDATE`,
+      [ctx.tenantId, params.recordId],
+    );
+    const lockedRow = lockRes.rows[0];
+    if (!lockedRow) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.NOT_FOUND,
+        `Register record "${params.recordId}" not found.`,
+      );
+    }
+    this.assertRowTenant(ctx, lockedRow.tenant_id, 'register_records.updateOwner.lock');
+    const previousRecord = mapRegisterRecordRow(lockedRow);
+    if (
+      params.expectedRowVersion !== undefined &&
+      previousRecord.rowVersion !== params.expectedRowVersion
+    ) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.CONCURRENCY_CONFLICT,
+        `Register record "${params.recordId}" modified concurrently (expected ${params.expectedRowVersion}, actual ${previousRecord.rowVersion}).`,
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const updRes = await tx.query<DbRegisterRecordRow>(
+      `UPDATE public.register_records
+          SET owner_id = $3,
+              row_version = row_version + 1,
+              updated_by_id = $4,
+              updated_at = $5::timestamptz
+        WHERE tenant_id = $1 AND id = $2
+        RETURNING *`,
+      [ctx.tenantId, params.recordId, params.newOwnerId, params.updatedById, nowIso],
+    );
+    const updatedRow = updRes.rows[0]!;
+    this.assertRowTenant(ctx, updatedRow.tenant_id, 'register_records.updateOwner.return');
+    return { previousRecord, updatedRecord: mapRegisterRecordRow(updatedRow) };
+  }
+
+  public async updateRegisterRecordDetailsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      recordId: string;
+      expectedRowVersion?: number;
+      title?: string;
+      assignedApproverId?: string | null;
+      dueAt?: string | null;
+      reviewAt?: string | null;
+      fieldValues?: Record<string, unknown>;
+      nextStatus?: string;
+      updatedById: string;
+      transitionComment?: string | null;
+      transitionKey?: string | null;
+    },
+  ): Promise<{ previousRecord: RegisterRecord; updatedRecord: RegisterRecord }> {
+    const lockRes = await tx.query<DbRegisterRecordRow>(
+      `SELECT * FROM public.register_records
+       WHERE tenant_id = $1 AND id = $2
+       FOR UPDATE`,
+      [ctx.tenantId, params.recordId],
+    );
+    const lockedRow = lockRes.rows[0];
+    if (!lockedRow) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.NOT_FOUND,
+        `Register record "${params.recordId}" not found.`,
+      );
+    }
+    this.assertRowTenant(ctx, lockedRow.tenant_id, 'register_records.updateDetailsInTx.lock');
+    const previousRecord = mapRegisterRecordRow(lockedRow);
+    if (
+      params.expectedRowVersion !== undefined &&
+      previousRecord.rowVersion !== params.expectedRowVersion
+    ) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.CONCURRENCY_CONFLICT,
+        `Register record "${params.recordId}" modified concurrently (expected ${params.expectedRowVersion}, actual ${previousRecord.rowVersion}).`,
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const mergedFields = {
+      ...previousRecord.fieldValues,
+      ...(params.fieldValues ?? {}),
+    };
+    const nextStatus = params.nextStatus ?? previousRecord.status;
+    const updRes = await tx.query<DbRegisterRecordRow>(
+      `UPDATE public.register_records
+       SET title = $3,
+           assigned_approver_id = $4,
+           due_at = $5::timestamptz,
+           review_at = $6::timestamptz,
+           field_values_json = $7::jsonb,
+           status = $8,
+           row_version = row_version + 1,
+           updated_by_id = $9,
+           updated_at = $10::timestamptz
+       WHERE tenant_id = $1 AND id = $2
+       RETURNING *`,
+      [
+        ctx.tenantId,
+        params.recordId,
+        params.title !== undefined ? params.title : previousRecord.title,
+        params.assignedApproverId !== undefined
+          ? params.assignedApproverId
+          : previousRecord.assignedApproverId,
+        params.dueAt !== undefined ? params.dueAt : previousRecord.dueAt,
+        params.reviewAt !== undefined ? params.reviewAt : previousRecord.reviewAt,
+        JSON.stringify(mergedFields),
+        nextStatus,
+        params.updatedById,
+        nowIso,
+      ],
+    );
+    const updatedRow = updRes.rows[0]!;
+    this.assertRowTenant(ctx, updatedRow.tenant_id, 'register_records.updateDetailsInTx.return');
+    if (params.nextStatus && params.nextStatus !== previousRecord.status) {
+      const trId = `RTR-${randomUUID().slice(0, 12).toUpperCase()}`;
+      await tx.query(
+        `INSERT INTO public.register_transitions (
+           tenant_id, id, register_record_id, register_type_key,
+           transition_key, from_status, to_status, actor_id,
+           comment, payload_json, correlation_id, transitioned_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}'::jsonb, $10, $11::timestamptz)`,
+        [
+          ctx.tenantId,
+          trId,
+          params.recordId,
+          previousRecord.registerTypeKey,
+          params.transitionKey ?? 'due_date_extended',
+          previousRecord.status,
+          params.nextStatus,
+          params.updatedById,
+          params.transitionComment ?? null,
+          ctx.correlationId,
+          nowIso,
+        ],
+      );
+    }
+    return { previousRecord, updatedRecord: mapRegisterRecordRow(updatedRow) };
+  }
+
   public async listReminderCandidateRecords(
     ctx: TenantContext,
+    options?: { excludeTerminalByType?: Record<string, readonly string[]> },
   ): Promise<RegisterRecord[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbRegisterRecordRow>(
-        `SELECT * FROM public.register_records
-         WHERE tenant_id = $1
-           AND (due_at IS NOT NULL OR review_at IS NOT NULL)
-         ORDER BY COALESCE(due_at, review_at) ASC, id ASC`,
-        [ctx.tenantId],
-      );
+      const excludeTypes: string[] = [];
+      const excludeStatuses: string[] = [];
+      if (options?.excludeTerminalByType) {
+        for (const [rtype, statuses] of Object.entries(options.excludeTerminalByType)) {
+          for (const st of statuses) {
+            excludeTypes.push(rtype);
+            excludeStatuses.push(st);
+          }
+        }
+      }
+      const res =
+        excludeTypes.length > 0
+          ? await tx.query<DbRegisterRecordRow>(
+              `SELECT * FROM public.register_records r
+               WHERE r.tenant_id = $1
+                 AND (r.due_at IS NOT NULL OR r.review_at IS NOT NULL)
+                 AND NOT EXISTS (
+                   SELECT 1
+                     FROM unnest($2::text[], $3::text[]) AS term(rtype, rstatus)
+                    WHERE term.rtype = r.register_type_key
+                      AND term.rstatus = r.status
+                 )
+               ORDER BY COALESCE(r.due_at, r.review_at) ASC, r.id ASC`,
+              [ctx.tenantId, excludeTypes, excludeStatuses],
+            )
+          : await tx.query<DbRegisterRecordRow>(
+              `SELECT * FROM public.register_records
+               WHERE tenant_id = $1
+                 AND (due_at IS NOT NULL OR review_at IS NOT NULL)
+               ORDER BY COALESCE(due_at, review_at) ASC, id ASC`,
+              [ctx.tenantId],
+            );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'register_records.reminderCandidates');
         return mapRegisterRecordRow(row);

@@ -1636,6 +1636,7 @@ export interface EvaluatedRegisterReminderCandidate {
   title: string;
   triggerKind: 'due' | 'review';
   stageDaysBefore: number;
+  daysRemaining: number;
   targetLocalYmd: string;
   idempotencyKey: string;
   isOverdue: boolean;
@@ -1697,7 +1698,26 @@ export function evaluateRegisterDueAndReviewReminders(params: {
   if (record.dueAt) {
     const dueLocalYmd = resolveIsoTimestampToLocalYmd(record.dueAt, timeZone);
     const daysRemaining = diffCalendarDaysYmd(dueLocalYmd, localDateYmd);
-    if (dueOffsets.includes(daysRemaining)) {
+    if (registerType.key === 'undertaking') {
+      // Undertaking-only catch-up (R1065, R1069): stage lists may be unsorted.
+      // Most urgent crossed stage is the smallest offset >= daysRemaining.
+      const crossed = dueOffsets.filter((offset) => daysRemaining <= offset);
+      if (crossed.length > 0) {
+        const stage = Math.min(...crossed);
+        candidates.push({
+          registerRecordId: record.id,
+          registerTypeKey: record.registerTypeKey,
+          reference: record.reference,
+          title: record.title,
+          triggerKind: 'due',
+          stageDaysBefore: stage,
+          daysRemaining,
+          targetLocalYmd: dueLocalYmd,
+          idempotencyKey: `${record.id}:due:${stage}:${dueLocalYmd}`,
+          isOverdue: daysRemaining < 0,
+        });
+      }
+    } else if (dueOffsets.includes(daysRemaining)) {
       candidates.push({
         registerRecordId: record.id,
         registerTypeKey: record.registerTypeKey,
@@ -1705,6 +1725,7 @@ export function evaluateRegisterDueAndReviewReminders(params: {
         title: record.title,
         triggerKind: 'due',
         stageDaysBefore: daysRemaining,
+        daysRemaining,
         targetLocalYmd: dueLocalYmd,
         idempotencyKey: `${record.id}:due:${daysRemaining}:${dueLocalYmd}`,
         isOverdue: daysRemaining < 0,
@@ -1723,6 +1744,7 @@ export function evaluateRegisterDueAndReviewReminders(params: {
         title: record.title,
         triggerKind: 'review',
         stageDaysBefore: daysRemaining,
+        daysRemaining,
         targetLocalYmd: reviewLocalYmd,
         idempotencyKey: `${record.id}:review:${daysRemaining}:${reviewLocalYmd}`,
         isOverdue: daysRemaining < 0,

@@ -830,6 +830,11 @@ export const ACTION_PERMISSIONS = {
     key: { anyOf: ['register:edit', 'undertaking:manage'] },
     enforcedBy: 'action',
   },
+  transferUndertakingOwnerAction: {
+    kind: 'permission',
+    key: 'undertaking:manage',
+    enforcedBy: 'action',
+  },
   saveRegistersConfigAction: {
     kind: 'permission',
     key: 'register:configure',
@@ -1048,7 +1053,14 @@ export const ROUTE_PERMISSIONS = {
   },
   'POST /api/evidence/upload': {
     kind: 'permission',
-    key: { anyOf: ['cdd:record', 'matter:edit', 'money_on_account:record_receipt'] },
+    key: {
+      anyOf: [
+        'cdd:record',
+        'matter:edit',
+        'money_on_account:record_receipt',
+        'undertaking:manage',
+      ],
+    },
     enforcedBy: 'service',
   },
   'GET /api/evidence/download': {
@@ -1060,6 +1072,8 @@ export const ROUTE_PERMISSIONS = {
         'document:view',
         'money_on_account:view',
         'money_on_account:record_receipt',
+        'register:view',
+        'undertaking:manage',
       ],
     },
     enforcedBy: 'service',
