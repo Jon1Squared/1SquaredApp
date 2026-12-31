@@ -71,6 +71,57 @@
               }
             }
           }
+        },
+        {
+          "not": {
+            "required": ["undertaking"],
+            "properties": {
+              "undertaking": {
+                "required": ["enabled"],
+                "properties": {
+                  "enabled": { "const": false }
+                }
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": ["undertaking"],
+            "properties": {
+              "undertaking": {
+                "required": ["reminderSchedule"],
+                "properties": {
+                  "reminderSchedule": {
+                    "required": ["enabled"],
+                    "properties": {
+                      "enabled": { "const": false }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": ["undertaking"],
+            "properties": {
+              "undertaking": {
+                "required": ["reminderSchedule"],
+                "properties": {
+                  "reminderSchedule": {
+                    "required": ["recipientMode"],
+                    "properties": {
+                      "recipientMode": {
+                        "not": { "const": "matter_team_and_owner" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       ],
       "default": {},

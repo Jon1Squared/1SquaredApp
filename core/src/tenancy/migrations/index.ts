@@ -5049,6 +5049,122 @@ DROP TABLE IF EXISTS public.tenant_reminder_rollout;
 `.trim(),
 };
 
+// R1103: Note that the one-time additive `home_pages` update in 0034 is deliberately not undone
+// by `downSql` because existing panel configs remain valid under earlier builds and rolling back
+// must not overwrite subsequent user customisations.
+export const UNDERTAKING_EVIDENCE_AND_ROLLOUT_MIGRATION_0034: TenantMigrationDefinition = {
+  version: '0034',
+  name: '0034_undertaking_evidence_and_rollout_expand',
+  description:
+    'Widens evidence_artifacts.purpose CHECK to include undertaking_discharge, creates separate undertaking_reminder_rollout table (leaving tenant_reminder_rollout untouched), and performs a one-time additive home_pages update adding undertakings_and_file_reviews to fee_earner, partner, and supervisor roles when absent.',
+  dependsOn: ['0012', '0017', '0028', '0033'],
+  tablesChanged: [
+    'evidence_artifacts',
+    'undertaking_reminder_rollout',
+    'tenant_module_configs',
+  ],
+  upSql: `
+DO $$
+DECLARE
+  v_constraint_name TEXT;
+BEGIN
+  FOR v_constraint_name IN
+    SELECT c.conname
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = 'public'
+       AND t.relname = 'evidence_artifacts'
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) ILIKE '%purpose%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.evidence_artifacts DROP CONSTRAINT %I', v_constraint_name);
+  END LOOP;
+END $$;
+
+ALTER TABLE public.evidence_artifacts
+  ADD CONSTRAINT chk_evidence_artifacts_purpose
+  CHECK (purpose IN ('cdd', 'engagement_signed', 'moa_receipt', 'general', 'undertaking_discharge'));
+
+CREATE TABLE IF NOT EXISTS public.undertaking_reminder_rollout (
+  tenant_id TEXT PRIMARY KEY,
+  rollout_start_date DATE NOT NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+UPDATE public.tenant_module_configs cfg
+   SET config_json = jsonb_set(
+         CASE
+           WHEN jsonb_typeof(cfg.config_json->'roles') = 'array' THEN
+             jsonb_set(
+               cfg.config_json,
+               '{roles}',
+               (
+                 SELECT COALESCE(
+                   jsonb_agg(
+                     CASE
+                       WHEN (elem->>'key') IN ('fee_earner', 'partner', 'supervisor')
+                        AND NOT (
+                          (CASE WHEN jsonb_typeof(elem->'primaryPanels') = 'array' THEN elem->'primaryPanels' ELSE '[]'::jsonb END) ? 'undertakings_and_file_reviews'
+                          OR (CASE WHEN jsonb_typeof(elem->'summaryPanels') = 'array' THEN elem->'summaryPanels' ELSE '[]'::jsonb END) ? 'undertakings_and_file_reviews'
+                        )
+                       THEN jsonb_set(
+                         elem,
+                         '{summaryPanels}',
+                         (CASE WHEN jsonb_typeof(elem->'summaryPanels') = 'array' THEN elem->'summaryPanels' ELSE '[]'::jsonb END)
+                           || '["undertakings_and_file_reviews"]'::jsonb,
+                         TRUE
+                       )
+                       ELSE elem
+                     END
+                     ORDER BY ord
+                   ),
+                   '[]'::jsonb
+                 )
+                 FROM jsonb_array_elements(cfg.config_json->'roles') WITH ORDINALITY AS arr(elem, ord)
+               ),
+               TRUE
+             )
+           ELSE cfg.config_json
+         END,
+         '{defaultPanelRollouts}',
+         COALESCE(
+           CASE WHEN jsonb_typeof(cfg.config_json->'defaultPanelRollouts') = 'object' THEN cfg.config_json->'defaultPanelRollouts' ELSE NULL END,
+           '{}'::jsonb
+         ) || jsonb_build_object('s2_05_undertakings_panel', to_jsonb(NOW())),
+         TRUE
+       )
+ WHERE cfg.config_key = 'home_pages'
+   AND NOT (
+     COALESCE(
+       CASE WHEN jsonb_typeof(cfg.config_json->'defaultPanelRollouts') = 'object' THEN cfg.config_json->'defaultPanelRollouts' ELSE NULL END,
+       '{}'::jsonb
+     ) ? 's2_05_undertakings_panel'
+   );
+`.trim(),
+  downSql: `
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+      FROM public.evidence_artifacts
+     WHERE purpose = 'undertaking_discharge'
+  ) THEN
+    RAISE EXCEPTION 'MIGRATION_0034_ROLLBACK_BLOCKED: Cannot roll back migration 0034 while undertaking_discharge rows exist in public.evidence_artifacts.';
+  END IF;
+END $$;
+
+DROP TABLE IF EXISTS public.undertaking_reminder_rollout;
+
+ALTER TABLE public.evidence_artifacts
+  DROP CONSTRAINT IF EXISTS chk_evidence_artifacts_purpose;
+
+ALTER TABLE public.evidence_artifacts
+  ADD CONSTRAINT evidence_artifacts_purpose_check
+  CHECK (purpose IN ('cdd', 'engagement_signed', 'moa_receipt', 'general'));
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -5083,6 +5199,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   INFORMATION_BARRIERS_MIGRATION_0031,
   EMAIL_OUTBOX_CHASE_STOPPED_MIGRATION_0032,
   TASK_REMINDERS_AND_ROLLOUT_MIGRATION_0033,
+  UNDERTAKING_EVIDENCE_AND_ROLLOUT_MIGRATION_0034,
 ];
 
 export function validateMigrationCatalogueOrder(

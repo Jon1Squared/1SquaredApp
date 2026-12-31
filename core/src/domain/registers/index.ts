@@ -43,6 +43,8 @@ export const REGISTER_DOMAIN_ERROR_CODES = {
   CONCURRENCY_CONFLICT: 'REGISTER_CONCURRENCY_CONFLICT',
   NOT_FOUND: 'REGISTER_NOT_FOUND',
   TYPE_DISABLED: 'REGISTER_TYPE_DISABLED',
+  IMMUTABLE_FIELD: 'REGISTER_IMMUTABLE_FIELD',
+  UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED: 'UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED',
 } as const;
 
 export type RegisterDomainErrorCode =
@@ -287,8 +289,16 @@ export const CORE_REGISTER_TYPES: Readonly<
       },
       {
         key: 'dischargeEvidence',
-        label: 'Discharge confirmation',
+        label: 'Discharge confirmation note',
         type: 'textarea',
+        description: 'Optional supporting note explaining how the undertaking was discharged.',
+      },
+      {
+        key: 'dischargeEvidenceRefs',
+        label: 'Discharge evidence files',
+        type: 'evidence',
+        required: false,
+        description: 'Uploaded confirmation documents required to discharge an undertaking.',
       },
       {
         key: 'variationSummary',
@@ -879,9 +889,39 @@ function applyRegisterTypeOverride(
     nextFields.push(cloneFieldDefinition(extraField));
   }
   const rsOverride = typeOverride.reminderSchedule;
+  let effectiveEnabled = typeOverride.enabled ?? baseType.enabled;
+  let effectiveReminderEnabled = rsOverride?.enabled ?? baseType.reminderSchedule.enabled;
+  let effectiveRecipientMode = rsOverride?.recipientMode ?? baseType.reminderSchedule.recipientMode;
+
+  if (baseType.key === 'undertaking') {
+    const clampedFields: string[] = [];
+    if (effectiveEnabled === false) {
+      effectiveEnabled = true;
+      clampedFields.push('enabled');
+    }
+    if (effectiveReminderEnabled === false) {
+      effectiveReminderEnabled = true;
+      clampedFields.push('reminderSchedule.enabled');
+    }
+    if (effectiveRecipientMode !== 'matter_team_and_owner') {
+      effectiveRecipientMode = 'matter_team_and_owner';
+      clampedFields.push('reminderSchedule.recipientMode');
+    }
+    if (clampedFields.length > 0) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'registers.undertaking_override_clamped',
+          registerTypeKey: 'undertaking',
+          clampedFields,
+        }),
+      );
+    }
+  }
+
   return {
     ...baseType,
-    enabled: typeOverride.enabled ?? baseType.enabled,
+    enabled: effectiveEnabled,
     label: typeOverride.label ?? baseType.label,
     pluralLabel: typeOverride.pluralLabel ?? baseType.pluralLabel,
     description: typeOverride.description ?? baseType.description,
@@ -892,17 +932,92 @@ function applyRegisterTypeOverride(
         ? { systemCreatedOnly: baseType.systemCreatedOnly }
         : {}),
     reminderSchedule: {
-      enabled: rsOverride?.enabled ?? baseType.reminderSchedule.enabled,
+      enabled: effectiveReminderEnabled,
       dueDaysBefore: rsOverride?.dueDaysBefore
         ? [...rsOverride.dueDaysBefore]
         : [...baseType.reminderSchedule.dueDaysBefore],
       reviewDaysBefore: rsOverride?.reviewDaysBefore
         ? [...rsOverride.reviewDaysBefore]
         : [...baseType.reminderSchedule.reviewDaysBefore],
-      recipientMode: rsOverride?.recipientMode ?? baseType.reminderSchedule.recipientMode,
+      recipientMode: effectiveRecipientMode,
     },
     fields: nextFields,
   };
+}
+
+const IMMUTABLE_REGISTER_FIELDS_BY_TYPE: Readonly<Record<string, readonly string[]>> = {
+  undertaking: ['givenByPersonId'],
+};
+
+export function assertNoImmutableRegisterFieldChanges(params: {
+  registerTypeKey: string;
+  existingFieldValues: Record<string, unknown> | null | undefined;
+  incomingFieldUpdates: Record<string, unknown> | null | undefined;
+}): void {
+  const immutableKeys = IMMUTABLE_REGISTER_FIELDS_BY_TYPE[params.registerTypeKey];
+  if (!immutableKeys || !params.incomingFieldUpdates) return;
+  const existing = params.existingFieldValues ?? {};
+  for (const key of immutableKeys) {
+    if (!Object.prototype.hasOwnProperty.call(params.incomingFieldUpdates, key)) continue;
+    const prevVal = existing[key];
+    const nextVal = params.incomingFieldUpdates[key];
+    if (prevVal === nextVal) continue;
+    if (
+      (prevVal === undefined || prevVal === null || prevVal === '') &&
+      (nextVal === undefined || nextVal === null || nextVal === '')
+    ) {
+      continue;
+    }
+    throw createRegisterDomainError(
+      REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD,
+      `Field "${key}" on register "${params.registerTypeKey}" cannot be changed after creation.`,
+    );
+  }
+}
+
+function normalizeEvidenceRefForComparison(raw: unknown): Record<string, unknown> | unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    blobKey: typeof obj.blobKey === 'string' ? obj.blobKey.trim() : obj.blobKey ?? null,
+    sha256: typeof obj.sha256 === 'string' ? obj.sha256.trim().toLowerCase() : obj.sha256 ?? null,
+    contentType: typeof obj.contentType === 'string' ? obj.contentType.trim() : obj.contentType ?? null,
+    sizeBytes: obj.sizeBytes ?? null,
+    scanStatus: typeof obj.scanStatus === 'string' ? obj.scanStatus.trim() : obj.scanStatus ?? null,
+  };
+}
+
+/**
+ * Prevents modifying `dischargeEvidenceRefs` on an undertaking outside the
+ * `discharge` transition (R1095). Allows an edit payload that echoes back the
+ * exact existing value unchanged.
+ */
+export function assertUndertakingDischargeEvidenceUnchanged(params: {
+  registerTypeKey: string;
+  existingFieldValues: Record<string, unknown> | null | undefined;
+  incomingFieldUpdates: Record<string, unknown> | null | undefined;
+}): void {
+  if (params.registerTypeKey !== 'undertaking' || !params.incomingFieldUpdates) return;
+  if (!Object.prototype.hasOwnProperty.call(params.incomingFieldUpdates, 'dischargeEvidenceRefs')) {
+    return;
+  }
+  const prevVal = params.existingFieldValues?.dischargeEvidenceRefs;
+  const nextVal = params.incomingFieldUpdates.dischargeEvidenceRefs;
+  const prevArr = Array.isArray(prevVal) ? prevVal.map(normalizeEvidenceRefForComparison) : [];
+  const nextArr = Array.isArray(nextVal) ? nextVal.map(normalizeEvidenceRefForComparison) : null;
+  if (
+    nextArr !== null &&
+    (prevVal === undefined || prevVal === null || Array.isArray(prevVal)) &&
+    JSON.stringify(prevArr) === JSON.stringify(nextArr)
+  ) {
+    return;
+  }
+  throw createRegisterDomainError(
+    REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD,
+    'Discharge evidence files can only be attached through the Discharge undertaking workflow.',
+  );
 }
 
 export function mergeRegistersConfigurations(
@@ -1307,6 +1422,17 @@ export function validateRegisterCreateInput(params: {
     applyDefaults: true,
     enforceRequired: true,
   });
+  if (
+    registerType.key === 'undertaking' &&
+    Object.prototype.hasOwnProperty.call(fieldValues, 'dischargeEvidenceRefs') &&
+    fieldValues.dischargeEvidenceRefs !== undefined &&
+    fieldValues.dischargeEvidenceRefs !== null
+  ) {
+    throw createRegisterDomainError(
+      REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD,
+      'Discharge evidence files can only be attached through the Discharge undertaking workflow.',
+    );
+  }
   return {
     title: cleanTitle,
     matterId: cleanMatterId,
@@ -1566,6 +1692,7 @@ export interface EvaluatedRegisterReminderCandidate {
   title: string;
   triggerKind: 'due' | 'review';
   stageDaysBefore: number;
+  daysRemaining: number;
   targetLocalYmd: string;
   idempotencyKey: string;
   isOverdue: boolean;
@@ -1627,7 +1754,26 @@ export function evaluateRegisterDueAndReviewReminders(params: {
   if (record.dueAt) {
     const dueLocalYmd = resolveIsoTimestampToLocalYmd(record.dueAt, timeZone);
     const daysRemaining = diffCalendarDaysYmd(dueLocalYmd, localDateYmd);
-    if (dueOffsets.includes(daysRemaining)) {
+    if (registerType.key === 'undertaking') {
+      // Undertaking-only catch-up (R1065, R1069): stage lists may be unsorted.
+      // Most urgent crossed stage is the smallest offset >= daysRemaining.
+      const crossed = dueOffsets.filter((offset) => daysRemaining <= offset);
+      if (crossed.length > 0) {
+        const stage = Math.min(...crossed);
+        candidates.push({
+          registerRecordId: record.id,
+          registerTypeKey: record.registerTypeKey,
+          reference: record.reference,
+          title: record.title,
+          triggerKind: 'due',
+          stageDaysBefore: stage,
+          daysRemaining,
+          targetLocalYmd: dueLocalYmd,
+          idempotencyKey: `${record.id}:due:${stage}:${dueLocalYmd}`,
+          isOverdue: daysRemaining < 0,
+        });
+      }
+    } else if (dueOffsets.includes(daysRemaining)) {
       candidates.push({
         registerRecordId: record.id,
         registerTypeKey: record.registerTypeKey,
@@ -1635,6 +1781,7 @@ export function evaluateRegisterDueAndReviewReminders(params: {
         title: record.title,
         triggerKind: 'due',
         stageDaysBefore: daysRemaining,
+        daysRemaining,
         targetLocalYmd: dueLocalYmd,
         idempotencyKey: `${record.id}:due:${daysRemaining}:${dueLocalYmd}`,
         isOverdue: daysRemaining < 0,
@@ -1653,6 +1800,7 @@ export function evaluateRegisterDueAndReviewReminders(params: {
         title: record.title,
         triggerKind: 'review',
         stageDaysBefore: daysRemaining,
+        daysRemaining,
         targetLocalYmd: reviewLocalYmd,
         idempotencyKey: `${record.id}:review:${daysRemaining}:${reviewLocalYmd}`,
         isOverdue: daysRemaining < 0,

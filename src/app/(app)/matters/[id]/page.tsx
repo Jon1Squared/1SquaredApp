@@ -13,7 +13,7 @@ export default async function MatterProfilePage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams?: Promise<{ tab?: string }>;
+  searchParams?: Promise<{ tab?: string; lifecycleWarning?: string }>;
 }) {
   const { id } = await params;
   const search = searchParams ? await searchParams : {};
@@ -105,6 +105,12 @@ export default async function MatterProfilePage({
         openingGateState={data.openingGateState}
         canViewClientCdd={data.canViewClientCdd}
         canVerifyByKeyDateId={data.canVerifyByKeyDateId}
+        matterOpenBlockersBanner={data.matterOpenBlockersBanner}
+        initialLifecycleWarning={
+          search.lifecycleWarning === '1'
+            ? 'The matter was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.'
+            : null
+        }
         canTakeByTaskId={data.canTakeByTaskId}
         canViewFinance={shell.finance.canViewMatter}
         canLiftRestriction={shell.currentUserPermissions.includes(

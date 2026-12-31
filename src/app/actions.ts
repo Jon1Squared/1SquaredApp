@@ -1,6 +1,7 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
+import { transferUndertakingOwnerService } from '@/server/undertakingServices';
 import {
   MATTER_CONCURRENCY_CONFLICT_CODE,
   MATTER_CONCURRENCY_CONFLICT_MESSAGE,
@@ -1868,7 +1869,7 @@ export async function saveWorkTypesConfigAction(
 
 export async function updateMatterLifecycleStatusAction(
   matterId: string,
-  action: 'close' | 'reopen',
+  action: 'close' | 'reopen' | 'abort',
   opts: {
     closedAt?: string | null;
     reason?: string;
@@ -2036,6 +2037,19 @@ export async function updateRegisterRecordAction(input: {
 }) {
   return guardedAction('updateRegisterRecordAction', async ({ personId: byId }) => {
     const res = await updateRegisterRecordDetailsService(input, byId);
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function transferUndertakingOwnerAction(input: {
+  recordId: string;
+  newOwnerId: string;
+  expectedRowVersion?: number;
+  reason?: string;
+}) {
+  return guardedAction('transferUndertakingOwnerAction', async ({ personId: byId }) => {
+    const res = await transferUndertakingOwnerService(input, byId);
     revalidateAll();
     return res;
   });

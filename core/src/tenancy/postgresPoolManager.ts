@@ -170,6 +170,8 @@ export const PASSTHROUGH_DOMAIN_ERROR_CODES: ReadonlySet<string> = new Set<strin
 
   // Matters, opening gate, parties, rates, registers
   'MATTER_ALREADY_CLOSED',
+  'MATTER_CLOSED_MUTATION_FORBIDDEN',
+  'MATTER_CLOSURE_BLOCKED',
   'MATTER_CONCURRENCY_CONFLICT',
   'MATTER_EXTRACTION_UNAVAILABLE',
   'MATTER_NOT_CLOSED',

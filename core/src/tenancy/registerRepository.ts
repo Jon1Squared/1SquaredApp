@@ -15,6 +15,7 @@
  *    atomically append audit entries inside the same transaction.
  */
 
+import { randomUUID } from 'node:crypto';
 import type {
   FirmAuditEntryInput,
   RegisterRecord,
@@ -27,6 +28,7 @@ import type {
 import {
   REGISTER_DOMAIN_ERROR_CODES,
   createRegisterDomainError,
+  resolveIsoTimestampToLocalYmd,
 } from '../domain/registers/index';
 import { TenantAuditRepository } from './auditRepository';
 import {
@@ -135,6 +137,8 @@ export interface ListVisibleRegisterRecordsOptions {
   registerTypeKeys?: readonly string[];
   excludeRegisterTypeKeys?: readonly string[];
   status?: string;
+  openUndertakingsOnMattersOnly?: boolean;
+  terminalUndertakingStatuses?: readonly string[];
   search?: string;
   dueOrInProgressFilter?: {
     inProgressStatus: string;
@@ -795,6 +799,16 @@ export class TenantRegisterRepository extends TenantScopedRepository {
       params.push(options.status);
       clauses.push(`r.status = $${params.length}`);
     }
+    if (options?.openUndertakingsOnMattersOnly) {
+      const terminalStatuses =
+        options.terminalUndertakingStatuses && options.terminalUndertakingStatuses.length > 0
+          ? [...options.terminalUndertakingStatuses]
+          : ['discharged', 'cancelled'];
+      clauses.push(`r.register_type_key = 'undertaking'`);
+      clauses.push(`r.matter_id IS NOT NULL`);
+      params.push(terminalStatuses);
+      clauses.push(`NOT (r.status = ANY($${params.length}::text[]))`);
+    }
     if (options?.dueOrInProgressFilter) {
       const f = options.dueOrInProgressFilter;
       params.push(f.inProgressStatus, f.recordedStatus, f.dueBeforeIso);
@@ -1253,6 +1267,128 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * System-scoped in-transaction count of open undertakings on a matter for closure checks (R957).
+   * Returns visible open undertaking items plus `hasHiddenOpen: boolean` without leaking hidden details.
+   */
+  public async countOpenUndertakingsForMatterInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterId: string,
+    viewerId: string,
+    options?: {
+      hasRestrictedMatterAccess?: boolean;
+      canViewCdd?: boolean;
+      canBypassEmployeeCddVisibility?: boolean;
+    },
+  ): Promise<{
+    totalOpen: number;
+    visibleOpenItems: Array<{
+      id: string;
+      reference: string;
+      title: string;
+      status: string;
+      dueAt: string | null;
+    }>;
+    hasHiddenOpen: boolean;
+  }> {
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    const canViewCdd = Boolean(options?.canViewCdd);
+    const canBypassCdd =
+      Boolean(options?.canBypassEmployeeCddVisibility) || hasRestrictedMatterAccess;
+
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      reference: string;
+      title: string;
+      status: string;
+      due_at: string | Date | null;
+      is_visible: boolean;
+    }>(
+      `${buildVisibilityCtePrefix({
+         scope: 'register',
+         tenantParamIndex: 1,
+         viewerParamIndex: 2,
+         hasRestrictedAccessExpr: 6,
+       })}SELECT r.tenant_id,
+              r.id,
+              r.reference,
+              r.title,
+              r.status,
+              r.due_at,
+              (
+                ${buildCteRegisterRecordVisibleSql('r')}
+                AND ${buildRegisterEmployeeClientVisibleSqlPredicate({
+                  viewerParamIndex: 2,
+                  canViewCddParamIndex: 4,
+                  canBypassEmployeeCddParamIndex: 5,
+                })}
+              ) AS is_visible
+         FROM public.register_records r
+        WHERE r.tenant_id = $1
+          AND r.matter_id = $3
+          AND r.register_type_key = 'undertaking'
+          AND r.status NOT IN ('discharged', 'cancelled')
+        ORDER BY r.due_at ASC NULLS LAST, r.id ASC`,
+      [
+        ctx.tenantId,
+        viewerId,
+        matterId,
+        canViewCdd,
+        canBypassCdd,
+        hasRestrictedMatterAccess,
+      ],
+    );
+    const visibleOpenItems: Array<{
+      id: string;
+      reference: string;
+      title: string;
+      status: string;
+      dueAt: string | null;
+    }> = [];
+    let hasHiddenOpen = false;
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'register_records.closureUndertakingsCount');
+      if (row.is_visible) {
+        visibleOpenItems.push({
+          id: row.id,
+          reference: row.reference,
+          title: row.title,
+          status: row.status,
+          dueAt:
+            row.due_at instanceof Date
+              ? row.due_at.toISOString()
+              : row.due_at
+                ? String(row.due_at)
+                : null,
+        });
+      } else {
+        hasHiddenOpen = true;
+      }
+    }
+    return {
+      totalOpen: res.rows.length,
+      visibleOpenItems,
+      hasHiddenOpen,
+    };
+  }
+
+  public async countOpenUndertakingsForMatter(
+    ctx: TenantContext,
+    matterId: string,
+    viewerId: string,
+    options?: {
+      hasRestrictedMatterAccess?: boolean;
+      canViewCdd?: boolean;
+      canBypassEmployeeCddVisibility?: boolean;
+    },
+  ) {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.countOpenUndertakingsForMatterInTx(tx, ctx, matterId, viewerId, options),
+    );
+  }
+
   public async listRegisterRecordsForClientInTx(
     tx: TenantSqlClient,
     ctx: TenantContext,
@@ -1503,17 +1639,312 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     );
   }
 
+  /**
+   * Re-checks an undertaking's type, status (`open` | `varied`), and local due date under
+   * `FOR UPDATE` lock (R1096). Writes nothing if the locked row no longer qualifies.
+   */
+  public async tryAutoMarkUndertakingOverdue(
+    ctx: TenantContext,
+    params: {
+      recordId: string;
+      localDateYmd: string;
+      timeZone: string;
+      actorId: string;
+      comment: string;
+      nowIso: string;
+    },
+  ): Promise<{ transitioned: boolean; record: RegisterRecord }> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      const lockRes = await tx.query<DbRegisterRecordRow>(
+        `SELECT * FROM public.register_records
+          WHERE tenant_id = $1 AND id = $2
+          FOR UPDATE`,
+        [ctx.tenantId, params.recordId],
+      );
+      const lockedRow = lockRes.rows[0];
+      if (!lockedRow) {
+        throw createRegisterDomainError(
+          REGISTER_DOMAIN_ERROR_CODES.NOT_FOUND,
+          `Register record "${params.recordId}" not found.`,
+        );
+      }
+      this.assertRowTenant(ctx, lockedRow.tenant_id, 'register_records.autoOverdue.lock');
+      const previousRecord = mapRegisterRecordRow(lockedRow);
+      const dueLocalYmd = previousRecord.dueAt
+        ? resolveIsoTimestampToLocalYmd(previousRecord.dueAt, params.timeZone)
+        : null;
+      if (
+        previousRecord.registerTypeKey !== 'undertaking' ||
+        (previousRecord.status !== 'open' && previousRecord.status !== 'varied') ||
+        !dueLocalYmd ||
+        !(dueLocalYmd < params.localDateYmd)
+      ) {
+        return { transitioned: false, record: previousRecord };
+      }
+
+      const updRes = await tx.query<DbRegisterRecordRow>(
+        `UPDATE public.register_records
+            SET status = 'overdue',
+                row_version = row_version + 1,
+                updated_by_id = $3,
+                updated_at = $4::timestamptz
+          WHERE tenant_id = $1 AND id = $2
+          RETURNING *`,
+        [ctx.tenantId, params.recordId, params.actorId, params.nowIso],
+      );
+      const updatedRow = updRes.rows[0]!;
+      this.assertRowTenant(ctx, updatedRow.tenant_id, 'register_records.autoOverdue.update');
+      const updatedRecord = mapRegisterRecordRow(updatedRow);
+
+      const transitionId = await this.allocateTransitionIdInTx(tx, ctx);
+      const trRes = await tx.query<DbRegisterTransitionRow>(
+        `INSERT INTO public.register_transitions (
+           tenant_id, id, register_record_id, register_type_key,
+           transition_key, from_status, to_status, actor_id,
+           comment, payload_json, correlation_id, transitioned_at
+         )
+         VALUES (
+           $1, $2, $3, $4,
+           'mark_overdue', $5, 'overdue', $6,
+           $7, '{}'::jsonb, $8, $9::timestamptz
+         )
+         RETURNING *`,
+        [
+          ctx.tenantId,
+          transitionId,
+          updatedRecord.id,
+          updatedRecord.registerTypeKey,
+          previousRecord.status,
+          params.actorId,
+          params.comment,
+          ctx.correlationId,
+          params.nowIso,
+        ],
+      );
+      this.assertRowTenant(ctx, trRes.rows[0]!.tenant_id, 'register_transitions.autoOverdue.insert');
+
+      await this.auditRepo.appendAuditEntries(ctx, [
+        {
+          recordType: 'register_record',
+          recordId: updatedRecord.id,
+          action: 'status-change',
+          field: 'Status',
+          oldValue: previousRecord.status,
+          newValue: 'overdue (automatic)',
+          byId: params.actorId,
+          at: params.nowIso,
+        },
+      ]);
+
+      return { transitioned: true, record: updatedRecord };
+    });
+  }
+
+  public async updateRegisterRecordOwnerInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      recordId: string;
+      newOwnerId: string;
+      expectedRowVersion?: number;
+      updatedById: string;
+    },
+  ): Promise<{ previousRecord: RegisterRecord; updatedRecord: RegisterRecord }> {
+    const lockRes = await tx.query<DbRegisterRecordRow>(
+      `SELECT * FROM public.register_records
+       WHERE tenant_id = $1 AND id = $2
+       FOR UPDATE`,
+      [ctx.tenantId, params.recordId],
+    );
+    const lockedRow = lockRes.rows[0];
+    if (!lockedRow) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.NOT_FOUND,
+        `Register record "${params.recordId}" not found.`,
+      );
+    }
+    this.assertRowTenant(ctx, lockedRow.tenant_id, 'register_records.updateOwner.lock');
+    const previousRecord = mapRegisterRecordRow(lockedRow);
+    if (
+      params.expectedRowVersion !== undefined &&
+      previousRecord.rowVersion !== params.expectedRowVersion
+    ) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.CONCURRENCY_CONFLICT,
+        `Register record "${params.recordId}" modified concurrently (expected ${params.expectedRowVersion}, actual ${previousRecord.rowVersion}).`,
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const updRes = await tx.query<DbRegisterRecordRow>(
+      `UPDATE public.register_records
+          SET owner_id = $3,
+              row_version = row_version + 1,
+              updated_by_id = $4,
+              updated_at = $5::timestamptz
+        WHERE tenant_id = $1 AND id = $2
+        RETURNING *`,
+      [ctx.tenantId, params.recordId, params.newOwnerId, params.updatedById, nowIso],
+    );
+    const updatedRow = updRes.rows[0]!;
+    this.assertRowTenant(ctx, updatedRow.tenant_id, 'register_records.updateOwner.return');
+    return { previousRecord, updatedRecord: mapRegisterRecordRow(updatedRow) };
+  }
+
+  public async updateRegisterRecordDetailsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      recordId: string;
+      expectedRowVersion?: number;
+      title?: string;
+      assignedApproverId?: string | null;
+      dueAt?: string | null;
+      reviewAt?: string | null;
+      fieldValues?: Record<string, unknown>;
+      nextStatus?: string;
+      updatedById: string;
+      transitionComment?: string | null;
+      transitionKey?: string | null;
+      validateLockedRecordInTx?: (lockedRecord: RegisterRecord) => Promise<void> | void;
+      computeNextStatusInTx?: (lockedRecord: RegisterRecord) => Promise<{
+        nextStatus: string;
+        transitionKey: string;
+        transitionComment: string | null;
+      } | null>;
+    },
+  ): Promise<{ previousRecord: RegisterRecord; updatedRecord: RegisterRecord }> {
+    const lockRes = await tx.query<DbRegisterRecordRow>(
+      `SELECT * FROM public.register_records
+       WHERE tenant_id = $1 AND id = $2
+       FOR UPDATE`,
+      [ctx.tenantId, params.recordId],
+    );
+    const lockedRow = lockRes.rows[0];
+    if (!lockedRow) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.NOT_FOUND,
+        `Register record "${params.recordId}" not found.`,
+      );
+    }
+    this.assertRowTenant(ctx, lockedRow.tenant_id, 'register_records.updateDetailsInTx.lock');
+    const previousRecord = mapRegisterRecordRow(lockedRow);
+    if (
+      params.expectedRowVersion !== undefined &&
+      previousRecord.rowVersion !== params.expectedRowVersion
+    ) {
+      throw createRegisterDomainError(
+        REGISTER_DOMAIN_ERROR_CODES.CONCURRENCY_CONFLICT,
+        `Register record "${params.recordId}" modified concurrently (expected ${params.expectedRowVersion}, actual ${previousRecord.rowVersion}).`,
+      );
+    }
+    if (params.validateLockedRecordInTx) {
+      await params.validateLockedRecordInTx(previousRecord);
+    }
+    const computedStatus = params.computeNextStatusInTx
+      ? await params.computeNextStatusInTx(previousRecord)
+      : null;
+    const nowIso = new Date().toISOString();
+    const mergedFields = {
+      ...previousRecord.fieldValues,
+      ...(params.fieldValues ?? {}),
+    };
+    const nextStatus = computedStatus?.nextStatus ?? params.nextStatus ?? previousRecord.status;
+    const effectiveTransitionKey = computedStatus?.transitionKey ?? params.transitionKey ?? 'due_date_extended';
+    const effectiveTransitionComment =
+      computedStatus !== null ? computedStatus.transitionComment : (params.transitionComment ?? null);
+    const updRes = await tx.query<DbRegisterRecordRow>(
+      `UPDATE public.register_records
+       SET title = $3,
+           assigned_approver_id = $4,
+           due_at = $5::timestamptz,
+           review_at = $6::timestamptz,
+           field_values_json = $7::jsonb,
+           status = $8,
+           row_version = row_version + 1,
+           updated_by_id = $9,
+           updated_at = $10::timestamptz
+       WHERE tenant_id = $1 AND id = $2
+       RETURNING *`,
+      [
+        ctx.tenantId,
+        params.recordId,
+        params.title !== undefined ? params.title : previousRecord.title,
+        params.assignedApproverId !== undefined
+          ? params.assignedApproverId
+          : previousRecord.assignedApproverId,
+        params.dueAt !== undefined ? params.dueAt : previousRecord.dueAt,
+        params.reviewAt !== undefined ? params.reviewAt : previousRecord.reviewAt,
+        JSON.stringify(mergedFields),
+        nextStatus,
+        params.updatedById,
+        nowIso,
+      ],
+    );
+    const updatedRow = updRes.rows[0]!;
+    this.assertRowTenant(ctx, updatedRow.tenant_id, 'register_records.updateDetailsInTx.return');
+    if (nextStatus !== previousRecord.status) {
+      const trId = `RTR-${randomUUID().slice(0, 12).toUpperCase()}`;
+      await tx.query(
+        `INSERT INTO public.register_transitions (
+           tenant_id, id, register_record_id, register_type_key,
+           transition_key, from_status, to_status, actor_id,
+           comment, payload_json, correlation_id, transitioned_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}'::jsonb, $10, $11::timestamptz)`,
+        [
+          ctx.tenantId,
+          trId,
+          params.recordId,
+          previousRecord.registerTypeKey,
+          effectiveTransitionKey,
+          previousRecord.status,
+          nextStatus,
+          params.updatedById,
+          effectiveTransitionComment,
+          ctx.correlationId,
+          nowIso,
+        ],
+      );
+    }
+    return { previousRecord, updatedRecord: mapRegisterRecordRow(updatedRow) };
+  }
+
   public async listReminderCandidateRecords(
     ctx: TenantContext,
+    options?: { excludeTerminalByType?: Record<string, readonly string[]> },
   ): Promise<RegisterRecord[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbRegisterRecordRow>(
-        `SELECT * FROM public.register_records
-         WHERE tenant_id = $1
-           AND (due_at IS NOT NULL OR review_at IS NOT NULL)
-         ORDER BY COALESCE(due_at, review_at) ASC, id ASC`,
-        [ctx.tenantId],
-      );
+      const excludeTypes: string[] = [];
+      const excludeStatuses: string[] = [];
+      if (options?.excludeTerminalByType) {
+        for (const [rtype, statuses] of Object.entries(options.excludeTerminalByType)) {
+          for (const st of statuses) {
+            excludeTypes.push(rtype);
+            excludeStatuses.push(st);
+          }
+        }
+      }
+      const res =
+        excludeTypes.length > 0
+          ? await tx.query<DbRegisterRecordRow>(
+              `SELECT * FROM public.register_records r
+               WHERE r.tenant_id = $1
+                 AND (r.due_at IS NOT NULL OR r.review_at IS NOT NULL)
+                 AND NOT EXISTS (
+                   SELECT 1
+                     FROM unnest($2::text[], $3::text[]) AS term(rtype, rstatus)
+                    WHERE term.rtype = r.register_type_key
+                      AND term.rstatus = r.status
+                 )
+               ORDER BY COALESCE(r.due_at, r.review_at) ASC, r.id ASC`,
+              [ctx.tenantId, excludeTypes, excludeStatuses],
+            )
+          : await tx.query<DbRegisterRecordRow>(
+              `SELECT * FROM public.register_records
+               WHERE tenant_id = $1
+                 AND (due_at IS NOT NULL OR review_at IS NOT NULL)
+               ORDER BY COALESCE(due_at, review_at) ASC, id ASC`,
+              [ctx.tenantId],
+            );
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'register_records.reminderCandidates');
         return mapRegisterRecordRow(row);
@@ -1579,7 +2010,14 @@ export class TenantRegisterRepository extends TenantScopedRepository {
          $5, $6::timestamptz, $7,
          $8::jsonb, NOW()
        )
-       ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+       ON CONFLICT (tenant_id, register_record_id, trigger_kind, stage_days_before)
+       DO UPDATE SET
+         idempotency_key = EXCLUDED.idempotency_key,
+         last_notified_at = EXCLUDED.last_notified_at,
+         last_skipped_reason = EXCLUDED.last_skipped_reason,
+         metadata_json = EXCLUDED.metadata_json,
+         updated_at = NOW()
+       WHERE public.register_reminder_states.idempotency_key <> EXCLUDED.idempotency_key
        RETURNING tenant_id`,
       [
         ctx.tenantId,
@@ -1701,6 +2139,192 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * Lists open undertakings (and tenant `file_review` records for `all_visible` scope)
+   * with an exact visibility-filtered SQL count and bounded limit (`S2-D19`, `B47` partial).
+   * Reuses any ambient tenant read transaction (zero nested connections).
+   */
+  public async listHomeOpenUndertakingsWithCount(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly scope: 'all_visible' | 'fee_earner' | 'partner';
+      readonly targetPersonIds?: readonly string[];
+      readonly terminalUndertakingStatuses?: readonly string[];
+      readonly terminalFileReviewStatuses?: readonly string[];
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly limit?: number;
+    },
+  ): Promise<{ items: RegisterRecord[]; totalCount: number }> {
+    const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 8)));
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const targetPersonIds = Array.from(
+      new Set((options.targetPersonIds ?? [viewerId]).filter(Boolean)),
+    );
+    const terminalUndertakingStatuses = Array.from(
+      new Set(
+        (options.terminalUndertakingStatuses ?? ['discharged', 'cancelled']).filter(Boolean),
+      ),
+    );
+    const terminalFileReviewStatuses = Array.from(
+      new Set(
+        (
+          options.terminalFileReviewStatuses ?? [
+            'closed',
+            'completed',
+            'resolved',
+            'cancelled',
+            'discharged',
+            'approved',
+            'rejected',
+            'withdrawn',
+          ]
+        ).filter(Boolean),
+      ),
+    );
+    if (options.scope !== 'all_visible' && targetPersonIds.length === 0) {
+      return { items: [], totalCount: 0 };
+    }
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'register',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const params: unknown[] = [
+        ctx.tenantId,
+        viewerId,
+        hasRestrictedMatterAccess,
+        terminalUndertakingStatuses,
+      ];
+      const clauses: string[] = [
+        'r.tenant_id = $1',
+        buildCteRegisterRecordVisibleSql('r'),
+      ];
+
+      if (options.scope === 'all_visible') {
+        params.push(terminalFileReviewStatuses);
+        const frParam = params.length;
+        clauses.push(
+          `(
+            (r.register_type_key = 'undertaking' AND r.status <> ALL($4::text[]))
+            OR (r.register_type_key = 'file_review' AND r.status <> ALL($${frParam}::text[]))
+          )`,
+        );
+      } else {
+        params.push(targetPersonIds);
+        const tpParam = `$${params.length}::text[]`;
+        clauses.push("r.register_type_key = 'undertaking'");
+        clauses.push('r.status <> ALL($4::text[])');
+        if (options.scope === 'partner') {
+          clauses.push(
+            `(
+              r.owner_id = ANY(${tpParam})
+              OR COALESCE(r.field_values_json->>'givenByPersonId', '') = ANY(${tpParam})
+              OR EXISTS (
+                SELECT 1
+                FROM public.matters um
+                WHERE um.tenant_id = r.tenant_id
+                  AND um.id = r.matter_id
+                  AND (
+                    COALESCE(um.supervisor_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.responsible_partner_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.opening_record_json->>'relationshipPartnerId', '') = ANY(${tpParam})
+                  )
+              )
+            )`,
+          );
+        } else {
+          clauses.push(
+            `(
+              r.owner_id = ANY(${tpParam})
+              OR COALESCE(r.field_values_json->>'givenByPersonId', '') = ANY(${tpParam})
+              OR EXISTS (
+                SELECT 1
+                FROM public.matters um
+                WHERE um.tenant_id = r.tenant_id
+                  AND um.id = r.matter_id
+                  AND (
+                    COALESCE(um.responsible_fee_earner_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.supervisor_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.responsible_partner_id, '') = ANY(${tpParam})
+                    OR COALESCE(um.opening_record_json->>'relationshipPartnerId', '') = ANY(${tpParam})
+                    OR (
+                      jsonb_typeof(um.opening_record_json->'teamMemberIds') = 'array'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM jsonb_array_elements_text(um.opening_record_json->'teamMemberIds') AS tm(val)
+                        WHERE tm.val = ANY(${tpParam})
+                      )
+                    )
+                  )
+              )
+            )`,
+          );
+        }
+      }
+
+      params.push(limit);
+      const limitParam = params.length;
+
+      const res = await tx.query<DbRegisterRecordRow & { _total_count: number }>(
+        `${ctePrefix}SELECT r.*, COUNT(*) OVER()::int AS _total_count
+         FROM public.register_records r
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY COALESCE(r.due_at, r.review_at) ASC NULLS LAST, r.created_at ASC, r.id ASC
+         LIMIT $${limitParam}`,
+        params,
+      );
+      if (res.rows.length === 0) {
+        return { items: [], totalCount: 0 };
+      }
+      const totalCount = Number(res.rows[0]?._total_count ?? 0);
+      const items = res.rows.map((row) => {
+        this.assertRowTenant(ctx, row.tenant_id, 'register_records.listHomeOpenUndertakingsWithCount');
+        return mapRegisterRecordRow(row);
+      });
+      return { items, totalCount };
+    });
+  }
+
+  /**
+   * Returns a strictly viewer-filtered count of open undertakings for Administration.
+   * Never reveals undertakings linked to barred or staff matters hidden from the viewer.
+   */
+  public async countVisibleOpenUndertakingsForAdmin(
+    ctx: TenantContext,
+    viewerId: string,
+    options?: {
+      readonly terminalStatuses?: readonly string[];
+      readonly hasRestrictedMatterAccess?: boolean;
+    },
+  ): Promise<number> {
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    const terminalStatuses = Array.from(
+      new Set((options?.terminalStatuses ?? ['discharged', 'cancelled']).filter(Boolean)),
+    );
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'register',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const res = await tx.query<{ cnt: number }>(
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt
+         FROM public.register_records r
+         WHERE r.tenant_id = $1
+           AND r.register_type_key = 'undertaking'
+           AND r.status <> ALL($4::text[])
+           AND ${buildCteRegisterRecordVisibleSql('r')}`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, terminalStatuses],
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
+    });
+  }
+
   public async countAllTenantRegisterRows(ctx: TenantContext): Promise<{
     registerRecords: number;
     registerTransitions: number;
@@ -1729,8 +2353,41 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  public async getOrInitUndertakingReminderRolloutDate(
+    ctx: TenantContext,
+    localDateIso: string,
+  ): Promise<string> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.undertaking_reminder_rollout (tenant_id, rollout_start_date, recorded_at)
+         VALUES ($1, $2::date, NOW())
+         ON CONFLICT (tenant_id) DO NOTHING`,
+        [ctx.tenantId, localDateIso],
+      );
+      const res = await tx.query<{
+        tenant_id: string;
+        rollout_start_date: string | Date;
+      }>(
+        `SELECT tenant_id, TO_CHAR(rollout_start_date, 'YYYY-MM-DD') AS rollout_start_date
+           FROM public.undertaking_reminder_rollout
+          WHERE tenant_id = $1
+          LIMIT 1`,
+        [ctx.tenantId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return localDateIso;
+      }
+      this.assertRowTenant(ctx, row.tenant_id, 'undertaking_reminder_rollout');
+      return String(row.rollout_start_date).slice(0, 10);
+    });
+  }
+
   public async clearTenantData(ctx: TenantContext): Promise<void> {
     await this.withTenantTransaction(ctx, async (tx) => {
+      await tx.query(`DELETE FROM public.undertaking_reminder_rollout WHERE tenant_id = $1`, [
+        ctx.tenantId,
+      ]);
       await tx.query(`DELETE FROM public.register_reminder_states WHERE tenant_id = $1`, [
         ctx.tenantId,
       ]);

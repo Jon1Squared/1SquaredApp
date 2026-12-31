@@ -1041,6 +1041,48 @@ export function isClosedOrArchivedMatterStatus(
   return statusId === 'matter_status.archived';
 }
 
+export function isAbortedMatterStatus(
+  statusId: string | null | undefined,
+  values: readonly Pick<ChoiceValue, 'id' | 'listKey' | 'systemKey'>[] = [],
+): boolean {
+  if (!statusId) return false;
+  const cv =
+    values.find((v) => v.listKey === 'matter_status' && v.id === statusId) ??
+    values.find((v) => v.id === statusId);
+  if (cv) {
+    return cv.systemKey
+      ? cv.systemKey === 'aborted'
+      : cv.id === 'matter_status.aborted' || cv.id === 'matter_status.aborted_lost';
+  }
+  return statusId === 'matter_status.aborted' || statusId === 'matter_status.aborted_lost';
+}
+
+export function isClosedArchivedOrAbortedMatterStatus(
+  statusId: string | null | undefined,
+  values: readonly Pick<ChoiceValue, 'id' | 'listKey' | 'systemKey'>[] = [],
+): boolean {
+  return (
+    isClosedOrArchivedMatterStatus(statusId, values) ||
+    isAbortedMatterStatus(statusId, values)
+  );
+}
+
+export function isCompletedMatterStatus(
+  statusId: string | null | undefined,
+  values: readonly Pick<ChoiceValue, 'id' | 'listKey' | 'systemKey'>[] = [],
+): boolean {
+  if (!statusId) return false;
+  const cv =
+    values.find((v) => v.listKey === 'matter_status' && v.id === statusId) ??
+    values.find((v) => v.id === statusId);
+  if (cv) {
+    return cv.systemKey
+      ? cv.systemKey === 'completed'
+      : cv.id === 'matter_status.completed';
+  }
+  return statusId === 'matter_status.completed';
+}
+
 export function isProspectiveMatterStatus(
   statusId: string | null | undefined,
   values: readonly Pick<ChoiceValue, 'id' | 'listKey' | 'systemKey'>[] = [],
@@ -1068,13 +1110,21 @@ export function isProspectiveMatterStatus(
  */
 export function resolveMatterLifecycleTargetStatusId(
   values: readonly Pick<ChoiceValue, 'id' | 'listKey' | 'systemKey' | 'active'>[],
-  targetSystemKey: 'closed' | 'active',
+  targetSystemKey: 'closed' | 'active' | 'aborted',
 ): string | null {
   const activeStatuses = values.filter(
     (v) => v.listKey === 'matter_status' && v.active !== false,
   );
   const bySystemKey = activeStatuses.find((v) => v.systemKey === targetSystemKey);
   if (bySystemKey) return bySystemKey.id;
+  if (targetSystemKey === 'aborted') {
+    const byAbortedId = activeStatuses.find(
+      (v) =>
+        !v.systemKey &&
+        (v.id === 'matter_status.aborted_lost' || v.id === 'matter_status.aborted'),
+    );
+    return byAbortedId?.id ?? null;
+  }
   const canonicalId = `matter_status.${targetSystemKey}`;
   const byCanonicalId = activeStatuses.find(
     (v) => !v.systemKey && v.id === canonicalId,

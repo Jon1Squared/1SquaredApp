@@ -227,6 +227,7 @@ interface Props {
     nextBeforeSeq: number | null;
   };
   activeBarrierCount?: number;
+  visibleOpenUndertakingsCount?: number;
   authError?: string;
   authSuccess?: boolean;
   firmName?: string;
@@ -265,6 +266,7 @@ export function AdminClient({
   permissionsByPersonId = {},
   rbacConfig,
   activeBarrierCount = 0,
+  visibleOpenUndertakingsCount,
   keyDatesConfig,
   registersConfig,
   registerTypes = [],
@@ -1423,25 +1425,47 @@ export function AdminClient({
         }}
       >
         <h1>Administration</h1>
-        <div
-          className="subcard"
-          data-testid="admin-active-barriers-summary"
-          style={{
-            padding: '8px 14px',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 10,
-            fontSize: 13,
-          }}
-        >
-          <span>
-            Active information barriers: <strong>{activeBarrierCount}</strong>
-          </span>
-          {currentUserPermissions?.includes('barrier:view') ? (
-            <Link href="/barriers" className="btn btn--secondary btn--sm">
-              Manage barriers
-            </Link>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          {visibleOpenUndertakingsCount !== undefined ? (
+            <div
+              className="subcard"
+              data-testid="admin-open-undertakings-summary"
+              style={{
+                padding: '8px 14px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 10,
+                fontSize: 13,
+              }}
+            >
+              <span>
+                Open undertakings (visible to you): <strong>{visibleOpenUndertakingsCount}</strong>
+              </span>
+              <Link href="/registers?type=undertaking" className="btn btn--secondary btn--sm">
+                View undertakings
+              </Link>
+            </div>
           ) : null}
+          <div
+            className="subcard"
+            data-testid="admin-active-barriers-summary"
+            style={{
+              padding: '8px 14px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 10,
+              fontSize: 13,
+            }}
+          >
+            <span>
+              Active information barriers: <strong>{activeBarrierCount}</strong>
+            </span>
+            {currentUserPermissions?.includes('barrier:view') ? (
+              <Link href="/barriers" className="btn btn--secondary btn--sm">
+                Manage barriers
+              </Link>
+            ) : null}
+          </div>
         </div>
       </div>
 

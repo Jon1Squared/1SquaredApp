@@ -1,0 +1,106 @@
+# S2-06b: Matter handover — unified leaver handover (`13`)
+
+| | |
+|---|---|
+| Backlog | `13` (*Matter transfer*, part 2 of 2; marks row `13` **Completed**) |
+| Decision | Accepted [ADR 0046](../../decisions/0046-matter-handover.md) and Accepted [ADR 0044 amendment](../../decisions/0044-information-barriers.md); `S2-D9` |
+| Stage plan | WP2, third slice ([stage-2-plan.md](../stage-2-plan.md)) |
+| Branch | `s2-06b-leaver-handover`, from `S2-06a` |
+| Change class | Core repository + extracted host service (`matterHandoverServices.ts`) + UI + Help |
+| Layer | `core/src/tenancy/`, `src/server/matterHandoverServices.ts`, `src/server/informationBarrierServices.ts`, `src/server/pageLoaders.ts`, `src/components/`, `src/docs/articles/` |
+| Size | **M–L** (3–4 days; increased from M to cover scheduled retry worker in `outbox-drain` per `R1091`) |
+| Depends on | `S2-06a` (reuses `0035` tables, `HANDOVER_RECORD_PARTICIPANTS`, `'cancelled_handover'`, and register `owner_id` rules) |
+| Blocking manual tasks | None (demo site update deferred until Stage 2 completes) |
+
+### 1. What exists today (after `S2-06a`)
+
+- `reassignLeaverOwnedRecords` (`src/server/services.ts:1634-2047`) still runs the old logic: moves closed/archived/aborted matters too (`matterRepository.ts:2456-2462, 2725-2767`); skips `teamMemberIds`, `relationshipPartnerId`, `recordOwnerId`, `register_records` (incl. undertakings), `key_dates`, `quotes`, and ordinary-matter SharePoint sync (`:2000-2029` syncs restricted matters only).
+- **Staff-matter self-handover bug (`services.ts:1853-1864`):** Replaces `fromLeaverId` with `toEmployeeId` inside `restrictedAccessUserIds` on unbarriered staff matters without checking whether `toEmployeeId` is the subject. `computeStaffMatterStatus` (`src/domain/employment.ts:838-868`) checks `clientId` and `additionalClientIds` only, missing `matter_parties`.
+- **HR access escalation risk (`src/domain/rbac.ts:402-416`):** `employee_employment_records.lineManagerId` and `supervisingPartnerId` grant access to the employee's HR record.
+- **`keyDates.ts` throw (`src/domain/keyDates.ts:1085-1087, 1792-1794`):** `reassignKeyDateTeamAndOwners` throws `KEY_DATE_VALIDATION_ERROR` for barrier-blocked recipients, and solo-`admin` lacks `keydate:edit` (`:273-280`).
+- **Profile preview cap:** `LEAVER_HANDOVER_LIMIT = 500` (`src/server/pageLoaders.ts:306, 1987, 1994`) bounds the Person profile preview only; the service has no 500-row cap.
+- **Unpersisted SharePoint updates:** `syncMatterLifecycleOnSaveSync` fires in the web request (`void ...`); a server restart loses pending updates for a large leaver.
+- **`createAllLeaverBarrierReviewTasksInTx`** (`src/server/informationBarrierServices.ts:5283-5476`) counts only matters, people, organisations, tasks, and enquiries.
+
+### 2. Design — smallest change that works
+
+#### A. Single transaction, confirmation & no leaver note (`R1085`, `R1086`, `S2-D9`)
+- **Single transaction (`R1085`):** Runs inside **one `withTenantTransaction`** under a per-leaver `pg_try_advisory_xact_lock`, locking eligible `matters` in ascending `id` order before child tables. No hybrid batching. Measure and record execution time on an invented large leaver fixture (e.g. 250 open matters, 1,000 child records) in the PR notes.
+- **No free-text note (`R1086`):** Leaver handovers store `handover_note = NULL` (enforced by `0035`'s `CHECK (kind = 'interactive' OR handover_note IS NULL)`), avoiding any cross-matter confidentiality problem when `matter_id IS NULL`.
+- **Confirmation task (`S2-D9`):** Ownership moves immediately and creates a `'handover_confirm'` task for `to_person_id` showing non-confidential counts of **accessible** moved items only (never barriered details or held-back staff matters). Confirming stamps `confirmed_at`/`confirmed_by_id`; leaving it unconfirmed keeps the task visible without reverting ownership.
+- **Undertaking recipient check (`R1084`, `R1093`):** If the leaver owns any open undertaking, the receiving owner (main `to_person_id`, or optional separate `undertakingsToEmployeeId`) **must** be an active employee holding `undertaking:manage` — otherwise refuse **before moving anything**. **Non-disclosure (`R1093`):** the refusal message MUST be viewer-filtered so it never reveals an undertaking on a matter the runner cannot see (if hidden undertakings require a separate recipient, return a generic message without revealing counts, titles, or matter details). An `admin` may still execute the leaver handover to that eligible recipient without gaining interactive `undertaking:manage` or `keydate:edit`.
+
+#### B. Complete responsible-person table (`R1067`, `R1083`)
+
+| Table / field (`migrations/index.ts`) | Leaver handover action | Why |
+|---|---|---|
+| `matters.responsible_fee_earner_id` / `responsible_partner_id` / `supervisor_id` | **Moves** (open/`completed` only) | `closed`/`archived`/`aborted` untouched |
+| `matters.opening_record_json.teamMemberIds` / `relationshipPartnerId` / `recordOwnerId` | **Moves** (`from` → `to`, deduped; open/`completed` only) | Avoids orphaned matter participants |
+| `matters.restricted_access_user_ids_json` | Swaps on unbarriered staff matter **unless `to` is subject/party** | ADR 0044 + staff-matter amendment |
+| `matters.department_id` / `team_id` | **Stays** | Organisational unit unchanged |
+| `tasks.assigned_person_id` / `assigned_person_ids_json` (open only) | **Moves** | Closed tasks, comments, `created_by_id` stay history |
+| `enquiries.assigned_to_id` (open only) | **Moves** | `taken_by_id` and closed enquiries stay history |
+| `quotes.prepared_by_id` (`feeEarnerId`, open only) | **Moves** | Terminal quotes and `sent_by_person_id` stay history |
+| `key_dates.responsible_person_ids` (non-terminal only) | **Moves** via dedicated leaver repo update (skips `keyDates.ts` throw) | Resolved/waived/N/A stay history |
+| `undertaking` (`approvalRules: null`) | **`owner_id` moves** (`undertaking:manage` required, `R1084`); **`givenByPersonId` stays** | Direct owner transfer; giver immutable |
+| `complaint`, `cdd` (`approvalRules: null`) | **`owner_id` moves** | Non-approval operational records |
+| `sign_off`, `high_risk_opening`, `breach` (`approvalRules !== null`) | **`owner_id` stays**; pending `assigned_approver_id` moves if eligible, else clears & flags | Preserves requester & self-approval guard (`taskWorkflowRepository.ts:566`, `registers/index.ts:1448`) |
+| Custom firm register types | **`owner_id` stays** if `approvalRules !== null`; **moves** if `approvalRules === null` | Same invariant for tenant-defined types |
+| `people` (`relationshipOwnerId`, `recordOwnerId`, `verificationReviewerId`) & `organisations` (`relationship_partner_id`, `recordOwnerId`, `reviewerId`) | **Moves** (existing behaviour) | Non-matter CRM ownership |
+| `employee_employment_records` (`lineManagerId`, `supervisingPartnerId`, `timesheetApproverId`, `holidayApproverId`, `onboardingBuddyId`) | **Stays — HR checklist** (`R1083`) | Line manager & supervising partner grant HR record access (`rbac.ts:402-416`) |
+| `people.supervisor_id`, `showsWorkOfId`, `supportsIds` | **Stays — HR checklist** (`R1083`) | Never auto-reassign line management or delegation |
+| `teams.member_ids_json` / `lead_ids_json` | **Stays — flagged** (`savePersonRecord` strips leaver; warn if 0 leads) | Avoids silent team-lead privilege grant |
+| `communication_chases` | Dynamic on next sweep (`needs_owner` re-checked) | No stored owner column |
+| `email_outbox` / `teams_activity_outbox` (`pending` internal for leaver) | **Cancelled** (`'cancelled_handover'`) | Prevents stale emails; scrubbed by retention (`R1081`) |
+| Historical actors (`created_by_id`, `decided_by_id`, `verifiedById`, docs, MOA, audit, `matter_parties`, `information_barrier_principals`) | **Stays immutable** | History / ADR 0044 Decision 13 |
+
+#### C. Staff-matter non-disclosure (`R1082`) & extended barrier tasks
+- **Staff matter where `to_person_id` is the subject:** Check `matters.client_id`, `matters.additional_client_ids_json`, AND `public.matter_parties` (`entity_type = 'person' AND entity_id = to_person_id`, plus `acting_solicitor_person_id`).
+  - Hold that matter and all its open child records back unchanged (never edit `restricted_access_user_ids_json`).
+  - Create an urgent idempotent count-only review task (`autoTrigger: 'staff_matter_leaver_reassignment'`, zero titles/client names) assigned to active non-conflicted `matter:restricted:access` / `barrier:manage` holders (falling back to count-only admin alert). Because built-in Risk & Compliance does not hold `matter:reassign_ownership` (`R1090`), the task must state — without naming the matter to anyone who cannot see it — that someone holding both `matter:reassign_ownership` and access to the matter must propose the handover. Add no permissions. Because `S2-06a` permits `from_person_id` to be a leaver (`R1090`), that held-back matter can then be handed over to a third eligible person via the interactive handover flow.
+  - **Strict non-disclosure:** No count, response field, runner-visible audit entry, `matter_handover_items` row, or confirmation task may reveal a held-back staff matter to the person running the handover or `to_person_id` — **even when they are the same person**. Only the restricted review task and a restricted `staff_matter_review` audit entry (visible solely to non-conflicted `matter:restricted:access` / `barrier:manage` reviewers) record it.
+- **`matter_handover_items` read rules:** Readable only by users who can access each linked record under live `ViewerBarrierContext` (and held-back staff matters are never written to `matter_handover_items`).
+- **Active barriers (ADR 0044 Decisions 13 & 15 extended):** Never widen `information_barrier_principals`. Move blocked open matters and their open tasks, enquiries, quotes, key dates (via dedicated leaver repository update), and non-approval register records (keeping them hidden from `to_person_id`). Extend `createAllLeaverBarrierReviewTasksInTx` to count moved key dates, register records, and quotes in the count-only `barrier_leaver_reassignment` R&C task.
+
+#### D. Persisted SharePoint jobs (`R1087`), Outlook cleanup & exact preview totals
+- **SharePoint (`R1087`, `R1091`):** Enqueue one row per moved matter (ordinary and restricted) into `public.document_lifecycle_jobs` (`status = 'queued'`, `job_type = 'recalculate_permissions'`, `max_attempts = 3`), then drain post-commit with **concurrency capped at `4`**. **Scheduled retry (`R1091`):** today no background code picks up `queued` or `failed` rows in `document_lifecycle_jobs`, and `syncMatterLifecycleOnSaveSync` requires a signed-in user session. `S2-06b` adds a retry sweep inside an existing scheduled job (prefer `outbox-drain`, avoiding any new Bicep resources) with: (1) a tenant-scoped permission/lifecycle updater that runs for a named tenant without a user session; (2) atomic row claiming (`FOR UPDATE SKIP LOCKED` or equivalent) so overlapping runs cannot process the same job twice; (3) stopping at `max_attempts`; (4) recovering rows left `running` after a server restart (stale lease timeout); and (5) surfacing final failures to administrators.
+- **Outlook:** Run `syncKeyDateCalendarsForMatterIds` (`keyDateCalendarSyncService.ts:534`) post-commit to remove leaver events and create eligible recipient events (never creating events for barrier-blocked recipients).
+- **Exact preview totals (`R1093`):** Keep `LEAVER_HANDOVER_LIMIT = 500` on the Person profile UI preview (`pageLoaders.ts:306`), adding exact SQL total counts beside each list so large leavers never look truncated — **counting only records the viewer is allowed to see** (never revealing hidden or barred matters).
+- **Extension seam:** Invoke `HANDOVER_RECORD_PARTICIPANTS` inside the leaver transaction so `S2-11` and `S2-12` join automatically later.
+
+### 3. Migration, rollback, hosting models, Help & backlog
+
+- **Migration:** **None** (reuses `0035` tables and existing `public.document_lifecycle_jobs`).
+- **Permissions / API:** Zero new permissions; no `@platform/core-api` bump. Identical in `single_tenant` and `multi_tenant`.
+- **Help:** Update `src/docs/articles/leavers-and-reassignment.ts` (closed matters untouched, extended record types, `undertakingsToEmployeeId`, HR follow-up checklist, confirmation task, exact preview totals) and `src/docs/articles/information-barriers.ts`.
+- **Backlog (`docs/roadmap/feature-list.md` row `13` → `Completed`):** Unified leaver handover (open matters only, tasks, enquiries, quotes, key dates, non-approval registers with `undertaking:manage` check & immutable `givenByPersonId`, team membership, `'cancelled_handover'` outbox scrub, persisted SharePoint jobs, Outlook cleanup, HR checklist, confirmation task, exact preview totals), ADR 0044 staff-matter non-disclosure and extended count-only R&C tasks. What's missing: `–`.
+
+### 4. Tests
+
+- **`core/tests/leaver-handover-s206b.test.ts`** (two-tenant PG16): `closed`/`archived`/`aborted` untouched & `completed` moved; moves quotes, key dates (no `keyDates.ts` throw under barrier), undertakings (`admin` runner, `undertaking:manage` recipient check + viewer-filtered error message `R1093` + `undertakingsToEmployeeId` + immutable `givenByPersonId`), tasks, enquiries, team membership; `sign_off`/`high_risk_opening`/`breach`/custom-approval `owner_id` stays (`R1067`); staff-matter hold-back across `client_id`, `additional_client_ids`, `matter_parties` **including `runner === toEmployeeId === subject`** verifying zero leakage in counts, response, `matter_handover_items`, runner audit, or confirmation task (`R1082`), **plus holding a staff matter back from a leaver and then handing it over to a third person via `S2-06a` (`R1090`)**; HR supervision/approval/support fields untouched and listed in checklist (`R1083`); `handover_note` is `NULL` (`R1086`); persisted `document_lifecycle_jobs` queued with bounded concurrency `4` (`R1087`) **and scheduled retry via `outbox-drain` without a user session, atomic claiming across overlapping runs, `max_attempts` stop, stale `running` recovery, and admin failure visibility (`R1091`)**; extended count-only R&C task; `S2-D9` confirmation task; >500 preview exact viewer-filtered totals (`R1093`); measured large-leaver TX timing (`R1085`); tampered ID & forged tenant claim.
+- **`e2e/s2-06b-leaver-handover.spec.ts`**: run leaver handover on a colleague with open undertakings, key dates, a closed matter, and a line-manager link; verify closed matter untouched, undertakings moved with giver unchanged, HR checklist shown, and confirmation task created.
+
+### 5. Out of scope
+
+- Interactive handover (`S2-06a`), `S2-11`, `S2-12`.
+- Automatic reassignment of HR line-management, approval, delegation, or team-lead fields.
+
+### 6. Commits in order
+
+1. Unified leaver transaction in `matterHandoverServices.ts` (open matters only, child records, register `owner_id` rule, `undertaking:manage` check, outbox cancellation, HR checklist).
+2. ADR 0044 staff-matter non-disclosure guard (`runner === toEmployeeId` safe) & extended count-only barrier review tasks.
+3. Persisted `document_lifecycle_jobs` draining (max 4 concurrent), Outlook calendar cleanup, `S2-D9` confirmation task, exact preview totals.
+4. UI updates, tests (incl. large-leaver timing), E2E, Help, `feature-list.md` row `13`, and release notes.
+
+### 7. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Large single TX holds locks too long | Per-leaver advisory lock, ascending `matters.id` lock order, measured timing test |
+| Server restart drops SharePoint updates | Persisted `document_lifecycle_jobs` drained post-commit (concurrency `4`) and retried by `outbox-drain` with stale `running` recovery and `max_attempts` cap (`R1091`) |
+| Held-back staff matter leaked to runner | Zero rows/counts in response, `matter_handover_items`, runner audit, or confirmation task |
+| Auto-moving line manager widens HR access | Employment/supervision fields stay untouched in an HR checklist |
+
+### 8. Owner spot check (after Stage 2 demo update)
+
+Run a leaver handover on a colleague with open undertakings, key dates, a closed matter, and a direct report: verify the closed matter stays untouched, undertakings move with giver unchanged, the direct report stays on an HR checklist, and the replacement receives a confirmation task.

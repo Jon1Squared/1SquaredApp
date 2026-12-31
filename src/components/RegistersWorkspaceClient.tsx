@@ -13,6 +13,7 @@ import type {
 } from '@platform/core-api';
 import {
   createRegisterRecordAction,
+  transferUndertakingOwnerAction,
   transitionRegisterRecordAction,
   updateRegisterRecordAction,
 } from '@/app/actions';
@@ -32,6 +33,7 @@ import { EntitySearchSelect } from './useEntityPicker';
 const REGISTERS_PARAM_DEFAULTS = {
   type: 'all',
   status: 'all',
+  openMatters: '',
   q: '',
   page: 1,
   record: '',
@@ -67,6 +69,7 @@ interface RegistersWorkspaceClientProps {
   initialRecordId?: string;
   initialTypeKey?: string;
   initialStatusFilter?: string;
+  initialOpenOnMattersOnly?: boolean;
   initialSearchQuery?: string;
   initialOpenCreateTypeKey?: string;
   pagination?: RegistersWorkspacePagination;
@@ -170,6 +173,7 @@ export function RegistersWorkspaceClient({
   initialRecordId,
   initialTypeKey,
   initialStatusFilter,
+  initialOpenOnMattersOnly = false,
   initialSearchQuery,
   initialOpenCreateTypeKey,
   pagination,
@@ -225,6 +229,9 @@ export function RegistersWorkspaceClient({
   );
   const [statusFilter, setStatusFilter] = useState<string>(
     initialStatusFilter && initialStatusFilter.trim().length > 0 ? initialStatusFilter : 'all',
+  );
+  const [openOnMattersOnly, setOpenOnMattersOnly] = useState<boolean>(
+    initialOpenOnMattersOnly,
   );
   const [searchQuery, setSearchQuery] = useState<string>(initialSearchQuery ?? '');
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(() => {
@@ -319,6 +326,11 @@ export function RegistersWorkspaceClient({
         : 'all',
     );
   }
+  const [prevOpenMattersProp, setPrevOpenMattersProp] = useState(initialOpenOnMattersOnly);
+  if (isServerPaged && prevOpenMattersProp !== initialOpenOnMattersOnly) {
+    setPrevOpenMattersProp(initialOpenOnMattersOnly);
+    setOpenOnMattersOnly(initialOpenOnMattersOnly);
+  }
 
   const normalizedInitialSearch = initialSearchQuery ?? '';
   const prevSearchPropRef = useRef(normalizedInitialSearch);
@@ -343,12 +355,19 @@ export function RegistersWorkspaceClient({
   const toQueryMap = (overrides: {
     type?: string;
     status?: string;
+    openMatters?: string;
     q?: string;
     page?: number;
     record?: string;
   }) => ({
     type: overrides.type ?? activeTypeFilter,
     status: overrides.status ?? statusFilter,
+    openMatters:
+      overrides.openMatters !== undefined
+        ? overrides.openMatters
+        : openOnMattersOnly && (overrides.type ?? activeTypeFilter) === 'undertaking'
+          ? '1'
+          : '',
     q: overrides.q !== undefined ? overrides.q : searchQueryRef.current,
     page: overrides.page ?? pagination?.page ?? 1,
     record: overrides.record ?? '',
@@ -387,7 +406,24 @@ export function RegistersWorkspaceClient({
     transition: RegisterTransitionDefinition;
   } | null>(null);
   const [transitionComment, setTransitionComment] = useState<string>('');
+  const [dischargeNote, setDischargeNote] = useState<string>('');
+  const [dischargeRefs, setDischargeRefs] = useState<
+    Array<{
+      blobKey: string;
+      sha256: string;
+      contentType: string;
+      sizeBytes: number;
+      scanStatus: 'clean';
+      fileName?: string;
+      downloadUrl?: string;
+    }>
+  >([]);
+  const [uploadingDischargeFile, setUploadingDischargeFile] = useState<boolean>(false);
   const [submittingTransition, setSubmittingTransition] = useState<boolean>(false);
+  const [transferOwnerId, setTransferOwnerId] = useState<string>('');
+  const [transferReason, setTransferReason] = useState<string>('');
+  const [transferModalOpen, setTransferModalOpen] = useState<boolean>(false);
+  const [submittingTransfer, setSubmittingTransfer] = useState<boolean>(false);
 
   // Inline edit state
   const [editingRecord, setEditingRecord] = useState<RegisterRecord | null>(null);
@@ -401,11 +437,16 @@ export function RegistersWorkspaceClient({
   const selectedCreateType = typeByKey.get(createTypeKey) ?? creatableTypes[0] ?? null;
 
   const filteredRecords = useMemo(() => {
-    if (isServerPaged) {
-      return records;
-    }
     const q = searchQuery.trim().toLowerCase();
     return records.filter((rec) => {
+      if (isServerPaged) return true;
+      if (
+        openOnMattersOnly &&
+        rec.registerTypeKey === 'undertaking' &&
+        (!rec.matterId || !['open', 'varied', 'overdue'].includes(rec.status))
+      ) {
+        return false;
+      }
       if (lockedMatterId && rec.matterId !== lockedMatterId) return false;
       if (activeTypeFilter !== 'all' && rec.registerTypeKey !== activeTypeFilter) return false;
       if (statusFilter !== 'all' && rec.status !== statusFilter) return false;
@@ -416,7 +457,7 @@ export function RegistersWorkspaceClient({
       }
       return true;
     });
-  }, [isServerPaged, records, lockedMatterId, activeTypeFilter, statusFilter, searchQuery, mattersById]);
+  }, [isServerPaged, records, lockedMatterId, activeTypeFilter, statusFilter, searchQuery, mattersById, openOnMattersOnly]);
 
   const selectedRecord = useMemo(
     () =>
@@ -489,10 +530,78 @@ export function RegistersWorkspaceClient({
     }
   }
 
+  async function handleDischargeEvidenceUpload(
+    rec: RegisterRecord,
+    file: File,
+  ) {
+    setUploadingDischargeFile(true);
+    try {
+      const formData = new FormData();
+      formData.append('subjectType', 'register');
+      formData.append('subjectId', rec.id);
+      formData.append('purpose', 'undertaking_discharge');
+      formData.append('file', file);
+      const response = await fetch('/api/evidence/upload', {
+        method: 'POST',
+        body: formData,
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        message?: string;
+        evidenceRef?: {
+          blobKey: string;
+          sha256: string;
+          contentType: string;
+          sizeBytes: number;
+          scanStatus: 'clean';
+          fileName?: string;
+          downloadUrl?: string;
+        };
+      } | null;
+      if (!response.ok || !payload?.ok || !payload.evidenceRef) {
+        showToast(payload?.message || 'Could not upload discharge evidence file.');
+        return;
+      }
+      setDischargeRefs((prev) => [...prev, payload.evidenceRef!]);
+      showToast(`Uploaded ${file.name}.`);
+    } finally {
+      setUploadingDischargeFile(false);
+    }
+  }
+
+  async function handleTransferOwner(rec: RegisterRecord) {
+    if (!transferOwnerId || submittingTransfer) return;
+    setSubmittingTransfer(true);
+    try {
+      const res = await transferUndertakingOwnerAction({
+        recordId: rec.id,
+        newOwnerId: transferOwnerId,
+        expectedRowVersion: rec.rowVersion,
+        reason: transferReason.trim() || undefined,
+      });
+      if (isActionDenied(res) || !res.ok) {
+        showToast(res.message || 'Could not transfer undertaking owner.');
+        return;
+      }
+      setRecords((prev) => prev.map((r) => (r.id === res.record.id ? res.record : r)));
+      setPinnedSelectedRecord(res.record);
+      setTransferModalOpen(false);
+      setTransferOwnerId('');
+      setTransferReason('');
+      showToast(`Owner transferred for ${res.record.reference}.`);
+      if (isServerPaged) {
+        router.refresh();
+      }
+    } finally {
+      setSubmittingTransfer(false);
+    }
+  }
+
   async function handleTransitionExecute(
     rec: RegisterRecord,
     trDef: RegisterTransitionDefinition,
     commentText: string,
+    fieldUpdates?: Record<string, unknown>,
   ) {
     if (submittingTransition) return;
     setSubmittingTransition(true);
@@ -502,6 +611,7 @@ export function RegistersWorkspaceClient({
         transitionKey: trDef.key,
         comment: commentText.trim() || null,
         expectedRowVersion: rec.rowVersion,
+        ...(fieldUpdates ? { fieldUpdates } : {}),
       });
       if (isActionDenied(res) || !res.ok) {
         showToast(res.message || res.error || 'Could not update status.');
@@ -516,6 +626,8 @@ export function RegistersWorkspaceClient({
       }));
       setTransitionModal(null);
       setTransitionComment('');
+      setDischargeNote('');
+      setDischargeRefs([]);
       showToast(`${res.record.reference} moved to ${res.record.status}.`);
       if (isServerPaged) {
         router.refresh();
@@ -728,9 +840,10 @@ export function RegistersWorkspaceClient({
           className={`tab-btn ${activeTypeFilter === 'all' ? 'tab-btn--active' : ''}`}
           onClick={() => {
             setActiveTypeFilter('all');
+            setOpenOnMattersOnly(false);
             setPinnedSelectedRecord(null);
             if (isServerPaged) {
-              navigateNow(toQueryMap({ type: 'all', page: 1, record: '' }), 'replace');
+              navigateNow(toQueryMap({ type: 'all', openMatters: '', page: 1, record: '' }), 'replace');
             }
           }}
         >
@@ -759,9 +872,21 @@ export function RegistersWorkspaceClient({
               onClick={() => {
                 setActiveTypeFilter(regType.key);
                 setStatusFilter('all');
+                if (regType.key !== 'undertaking') {
+                  setOpenOnMattersOnly(false);
+                }
                 setPinnedSelectedRecord(null);
                 if (isServerPaged) {
-                  navigateNow(toQueryMap({ type: regType.key, status: 'all', page: 1, record: '' }), 'replace');
+                  navigateNow(
+                    toQueryMap({
+                      type: regType.key,
+                      status: 'all',
+                      openMatters: regType.key === 'undertaking' && openOnMattersOnly ? '1' : '',
+                      page: 1,
+                      record: '',
+                    }),
+                    'replace',
+                  );
                 }
               }}
             >
@@ -982,6 +1107,39 @@ export function RegistersWorkspaceClient({
             </option>
           ))}
         </select>
+        {activeTypeFilter === 'undertaking' ? (
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 13,
+              cursor: 'pointer',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={openOnMattersOnly}
+              onChange={(e) => {
+                const nextChecked = e.target.checked;
+                setOpenOnMattersOnly(nextChecked);
+                setPinnedSelectedRecord(null);
+                if (isServerPaged) {
+                  navigateNow(
+                    toQueryMap({
+                      openMatters: nextChecked ? '1' : '',
+                      page: 1,
+                      record: '',
+                    }),
+                    'replace',
+                  );
+                }
+              }}
+              data-testid="filter-open-undertakings-on-matters"
+            />
+            <span>Open undertakings on matters</span>
+          </label>
+        ) : null}
       </div>
 
       {/* Main split layout: Record list + Detail panel */}
@@ -1178,16 +1336,36 @@ export function RegistersWorkspaceClient({
                         />
                       </label>
                     </div>
-                    {selectedRecordType.fields.map((f) => (
-                      <label key={f.key} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <span className="kv-label">
-                          {f.label} {f.required ? '*' : ''}
-                        </span>
-                        {renderFieldInput(f, editFieldValues[f.key], (val) =>
-                          setEditFieldValues((prev) => ({ ...prev, [f.key]: val })),
-                        )}
-                      </label>
-                    ))}
+                    {selectedRecordType.fields.map((f) => {
+                      const isLockedGivenBy =
+                        selectedRecordType.key === 'undertaking' &&
+                        f.key === 'givenByPersonId';
+                      if (isLockedGivenBy) {
+                        const rawId = String(editingRecord?.fieldValues?.[f.key] ?? '');
+                        const giver = rawId ? peopleById.get(rawId) : null;
+                        return (
+                          <div key={f.key} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <span className="kv-label">{f.label} (read-only)</span>
+                            <span className="kv-value" data-testid="undertaking-given-by-readonly">
+                              {giver ? personDisplayName(giver) : rawId || '—'}
+                            </span>
+                          </div>
+                        );
+                      }
+                      if (f.type === 'evidence') {
+                        return null;
+                      }
+                      return (
+                        <label key={f.key} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <span className="kv-label">
+                            {f.label} {f.required ? '*' : ''}
+                          </span>
+                          {renderFieldInput(f, editFieldValues[f.key], (val) =>
+                            setEditFieldValues((prev) => ({ ...prev, [f.key]: val })),
+                          )}
+                        </label>
+                      );
+                    })}
                     <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                       <button
                         type="button"
@@ -1212,11 +1390,86 @@ export function RegistersWorkspaceClient({
                       </div>
                       <div className="kv-item">
                         <span className="kv-label">Owner</span>
-                        <span className="kv-value">
-                          {selectedRecord.ownerId && peopleById.get(selectedRecord.ownerId)
-                            ? personDisplayName(peopleById.get(selectedRecord.ownerId)!)
-                            : selectedRecord.ownerId ?? '—'}
+                        <span className="kv-value" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <span>
+                            {selectedRecord.ownerId && peopleById.get(selectedRecord.ownerId)
+                              ? personDisplayName(peopleById.get(selectedRecord.ownerId)!)
+                              : selectedRecord.ownerId ?? '—'}
+                          </span>
+                          {selectedRecord.registerTypeKey === 'undertaking' &&
+                          permSet.has('undertaking:manage') ? (
+                            <button
+                              type="button"
+                              className="btn btn--secondary btn--sm"
+                              onClick={() => {
+                                setTransferModalOpen((v) => !v);
+                                setTransferOwnerId('');
+                                setTransferReason('');
+                              }}
+                            >
+                              Transfer owner
+                            </button>
+                          ) : null}
                         </span>
+                        {transferModalOpen &&
+                        selectedRecord.registerTypeKey === 'undertaking' ? (
+                          <div
+                            style={{
+                              marginTop: 8,
+                              padding: 10,
+                              borderRadius: 6,
+                              border: '1px solid var(--border-subtle)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 8,
+                            }}
+                          >
+                            <select
+                              className="form-input"
+                              aria-label="New undertaking owner"
+                              value={transferOwnerId}
+                              onChange={(e) => setTransferOwnerId(e.target.value)}
+                            >
+                              <option value="">Select active fee earner…</option>
+                              {people
+                                .filter(
+                                  (p) =>
+                                    p.isEmployee &&
+                                    !p.mergedIntoId &&
+                                    p.id !== selectedRecord.ownerId,
+                                )
+                                .map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {personDisplayName(p)}
+                                  </option>
+                                ))}
+                            </select>
+                            <input
+                              type="text"
+                              className="form-input"
+                              placeholder="Optional reason for transfer…"
+                              value={transferReason}
+                              onChange={(e) => setTransferReason(e.target.value)}
+                            />
+                            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                              <button
+                                type="button"
+                                className="btn btn--secondary btn--sm"
+                                onClick={() => setTransferModalOpen(false)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn--primary btn--sm"
+                                disabled={!transferOwnerId || submittingTransfer}
+                                onClick={() => void handleTransferOwner(selectedRecord)}
+                              >
+                                {submittingTransfer ? 'Transferring…' : 'Confirm transfer'}
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
                       </div>
                       <div className="kv-item">
                         <span className="kv-label">Linked matter</span>
@@ -1358,9 +1611,14 @@ export function RegistersWorkspaceClient({
                                   disabled={!guard.allowed || submittingTransition}
                                   title={guard.reason}
                                   onClick={() => {
-                                    if (tr.requiresComment) {
+                                    const isUndertakingDischarge =
+                                      selectedRecordType.key === 'undertaking' &&
+                                      tr.key === 'discharge';
+                                    if (tr.requiresComment || isUndertakingDischarge) {
                                       setTransitionModal({ record: selectedRecord, transition: tr });
                                       setTransitionComment('');
+                                      setDischargeNote('');
+                                      setDischargeRefs([]);
                                     } else {
                                       void handleTransitionExecute(selectedRecord, tr, '');
                                     }
@@ -1384,15 +1642,94 @@ export function RegistersWorkspaceClient({
                               gap: 8,
                             }}
                           >
-                            <span className="kv-label">
-                              Note / rationale for &ldquo;{transitionModal.transition.label}&rdquo; *
-                            </span>
-                            <textarea
-                              className="form-input"
-                              rows={2}
-                              value={transitionComment}
-                              onChange={(e) => setTransitionComment(e.target.value)}
-                              placeholder="Enter recorded rationale…"
+                            {selectedRecordType.key === 'undertaking' &&
+                            transitionModal.transition.key === 'discharge' ? (
+                              <>
+                                <span className="kv-label">
+                                  Discharge evidence file (PDF, Word, or image) *
+                                </span>
+                                <input
+                                  type="file"
+                                  accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.heic,.heif,.xls,.xlsx,.ppt,.pptx"
+                                  disabled={uploadingDischargeFile}
+                                  data-testid="undertaking-discharge-file-input"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) {
+                                      void handleDischargeEvidenceUpload(selectedRecord, f);
+                                    }
+                                    e.target.value = '';
+                                  }}
+                                />
+                                {dischargeRefs.length > 0 ? (
+                                  <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
+                                    {dischargeRefs.map((ref) => (
+                                      <li key={ref.blobKey}>
+                                        {ref.downloadUrl ? (
+                                          <a href={ref.downloadUrl} target="_blank" rel="noreferrer">
+                                            {ref.fileName || 'Discharge evidence'}
+                                          </a>
+                                        ) : (
+                                          ref.fileName || 'Discharge evidence'
+                                        )}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : null}
+                                <span className="kv-label">Supporting note (optional)</span>
+                                <textarea
+                                  className="form-input"
+                                  rows={2}
+                                  value={dischargeNote}
+                                  onChange={(e) => setDischargeNote(e.target.value)}
+                                  placeholder="Optional confirmation note…"
+                                />
+                                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn--secondary btn--sm"
+                                    onClick={() => setTransitionModal(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn--primary btn--sm"
+                                    disabled={
+                                      dischargeRefs.length === 0 ||
+                                      uploadingDischargeFile ||
+                                      submittingTransition
+                                    }
+                                    data-testid="undertaking-discharge-confirm-btn"
+                                    onClick={() =>
+                                      void handleTransitionExecute(
+                                        selectedRecord,
+                                        transitionModal.transition,
+                                        dischargeNote,
+                                        {
+                                          dischargeEvidenceRefs: dischargeRefs,
+                                          ...(dischargeNote.trim()
+                                            ? { dischargeEvidence: dischargeNote.trim() }
+                                            : {}),
+                                        },
+                                      )
+                                    }
+                                  >
+                                    {submittingTransition ? 'Discharging…' : 'Confirm discharge'}
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <span className="kv-label">
+                                  Note / rationale for &ldquo;{transitionModal.transition.label}&rdquo; *
+                                </span>
+                                <textarea
+                                  className="form-input"
+                                  rows={2}
+                                  value={transitionComment}
+                                  onChange={(e) => setTransitionComment(e.target.value)}
+                                  placeholder="Enter recorded rationale…"
                             />
                             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                               <button
@@ -1417,6 +1754,8 @@ export function RegistersWorkspaceClient({
                                 Confirm {transitionModal.transition.label}
                               </button>
                             </div>
+                              </>
+                            )}
                           </div>
                         ) : null}
                       </div>

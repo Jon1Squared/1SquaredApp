@@ -50,6 +50,7 @@ export interface RegisterStaffOption {
 export interface ListRegistersWorkspaceFilter {
   registerTypeKey?: string;
   status?: string;
+  openUndertakingsOnMattersOnly?: boolean;
   matterId?: string;
   search?: string;
   page?: number;
@@ -156,6 +157,14 @@ export async function listRegistersWorkspaceDataRecord(
     const statusFilter = filter.status?.trim() || undefined;
     const searchFilter = filter.search?.trim() || undefined;
     const selectedRecordIdFilter = filter.selectedRecordId?.trim() || undefined;
+    const openUndertakingsOnMattersOnly = Boolean(
+      filter.openUndertakingsOnMattersOnly &&
+        (!registerTypeKeyFilter || registerTypeKeyFilter === 'undertaking'),
+    );
+    const undertakingTypeDef = typeByKey.get('undertaking');
+    const terminalUndertakingStatuses = undertakingTypeDef
+      ? undertakingTypeDef.states.filter((s) => s.isTerminal).map((s) => s.key)
+      : ['discharged', 'cancelled'];
 
     const requestedTypeForbidden = Boolean(
       registerTypeKeyFilter &&
@@ -168,6 +177,12 @@ export async function listRegistersWorkspaceDataRecord(
 
     const commonFilter = {
       ...(statusFilter ? { status: statusFilter } : {}),
+      ...(openUndertakingsOnMattersOnly
+        ? {
+            openUndertakingsOnMattersOnly: true,
+            terminalUndertakingStatuses,
+          }
+        : {}),
       ...(matterIdFilter ? { matterId: matterIdFilter } : {}),
       ...(searchFilter ? { search: searchFilter } : {}),
       ...typePermissionSqlFilter,

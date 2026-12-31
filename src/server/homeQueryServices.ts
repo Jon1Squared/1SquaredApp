@@ -61,6 +61,7 @@ export const HOME_COMPACT_QUEUE_LIMIT = 6;
 export const HOME_LIST_QUEUE_LIMIT = 25;
 export const HOME_SIGN_OFF_LIMIT = 50;
 export const HOME_HRO_LIMIT = 50;
+export const HOME_UNDERTAKINGS_LIMIT = 8;
 export const HOME_MATTER_LIST_LIMIT = 25;
 export const HOME_PARTNER_ATTENTION_LIMIT = 6;
 const HOME_UNLINKED_BATCH_SIZE = 200;
@@ -151,6 +152,12 @@ export interface HomeBoundedData {
     readonly canOpenRegister: boolean;
   } | null;
   readonly pendingHro: {
+    readonly items: RegisterRecord[];
+    readonly totalCount: number;
+    readonly canOpenRegister: boolean;
+    readonly linkedMatters: Matter[];
+  } | null;
+  readonly openUndertakings: {
     readonly items: RegisterRecord[];
     readonly totalCount: number;
     readonly canOpenRegister: boolean;
@@ -335,13 +342,16 @@ export async function loadHomeBoundedBundle(
     roleDataNeeds.needsHighRiskOpenings &&
     canReadRegisters &&
     roleDataNeeds.activePanelIds.includes('sign_offs_and_approvals');
+  const needsUndertakingsNow =
+    roleDataNeeds.needsUndertakingsPanel && canReadRegisters;
 
   const needsAnything =
     roleDataNeeds.needsTasks ||
     roleDataNeeds.needsEnquiries ||
     roleDataNeeds.needsSignOffs ||
     roleDataNeeds.needsMatters ||
-    needsHroNow;
+    needsHroNow ||
+    needsUndertakingsNow;
 
   if (!needsAnything) {
     return {
@@ -351,6 +361,7 @@ export async function loadHomeBoundedBundle(
       taskLinkedEnquiries: [],
       signOffs: null,
       pendingHro: null,
+      openUndertakings: null,
       matters: null,
       matterPostFinance: null,
     };
@@ -737,6 +748,55 @@ export async function loadHomeBoundedBundle(
       }
     }
 
+    let openUndertakingsBundle: HomeBoundedData['openUndertakings'] = null;
+    if (needsUndertakingsNow) {
+      const canOpenRegister = canOpenRegisterType(
+        currentUserPermissions,
+        registerTypes,
+        'undertaking',
+      );
+      const undertakingScope: 'all_visible' | 'fee_earner' | 'partner' =
+        activeRoleKey === 'risk_compliance'
+          ? 'all_visible'
+          : activeRoleKey === 'partner' || activeRoleKey === 'managing_partner'
+            ? 'partner'
+            : 'fee_earner';
+      const undertakingType = registerTypes.find((t) => t.key === 'undertaking');
+      const fileReviewType = registerTypes.find((t) => t.key === 'file_review');
+      const terminalUndertakingStatuses = undertakingType
+        ? undertakingType.states.filter((s) => s.isTerminal).map((s) => s.key)
+        : ['discharged', 'cancelled'];
+      const terminalFileReviewStatuses = fileReviewType
+        ? fileReviewType.states.filter((s) => s.isTerminal).map((s) => s.key)
+        : undefined;
+      const page = await regRepo.listHomeOpenUndertakingsWithCount(ctx, currentUserId, {
+        scope: undertakingScope,
+        targetPersonIds: ownPersonIds,
+        terminalUndertakingStatuses,
+        terminalFileReviewStatuses,
+        hasRestrictedMatterAccess,
+        limit: HOME_UNDERTAKINGS_LIMIT,
+      });
+      const undMatterIds = Array.from(
+        new Set(page.items.map((r) => r.matterId).filter((id): id is string => Boolean(id))),
+      );
+      const linkedMatters =
+        undMatterIds.length > 0
+          ? await matterRepo.listMattersByIds<Matter>(ctx, undMatterIds, {
+              viewerId: currentUserId,
+              hasRestrictedMatterAccess,
+              canViewCdd,
+              activeStatusIds,
+            })
+          : [];
+      openUndertakingsBundle = {
+        items: page.items,
+        totalCount: page.totalCount,
+        canOpenRegister,
+        linkedMatters,
+      };
+    }
+
     let mattersBundle: HomeMattersBoundedData | null = null;
     if (roleDataNeeds.needsMatters) {
       const { openingStatusIds, closedStatusIds, highRiskRatingIds, criticalRiskRatingIds } =
@@ -854,6 +914,7 @@ export async function loadHomeBoundedBundle(
       taskLinkedEnquiries,
       signOffs: signOffsBundle,
       pendingHro: pendingHroBundle,
+      openUndertakings: openUndertakingsBundle,
       matters: mattersBundle,
       matterPostFinance: null,
     };
@@ -953,6 +1014,15 @@ export async function loadHomePostFinanceMatterLookup(
           excludeMatterNumbers.push(mf.matter_code);
         }
       }
+      // R1064: Also resolve flagged PMS codes to OneSquared matter IDs via
+      // visibility-filtered `input.pmsLinks` so mismatched `pms_code !== matter_number`
+      // matters are excluded before `COUNT(*) OVER()` and `LIMIT 6`.
+      const excludeNumberSet = new Set(excludeMatterNumbers);
+      const excludeMatterIds: string[] = [];
+      for (const link of input.pmsLinks) {
+        if (link.entityType !== 'matter' || !excludeNumberSet.has(link.pmsCode)) continue;
+        if (link.onesquaredId) excludeMatterIds.push(link.onesquaredId);
+      }
       partnerAttentionCdd = await matterRepo.listHomePartnerAttentionCddMatters<Matter>(
         ctx,
         currentUserId,
@@ -964,6 +1034,7 @@ export async function loadHomePostFinanceMatterLookup(
           highRiskRatingIds,
           closedStatusIds,
           excludeMatterNumbers,
+          excludeMatterIds,
           limit: HOME_PARTNER_ATTENTION_LIMIT,
         },
       );

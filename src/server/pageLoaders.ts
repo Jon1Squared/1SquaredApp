@@ -39,6 +39,10 @@ import {
   type WorkTypesConfiguration,
 } from '@platform/core';
 import { isActionDenied } from '@/domain/actionResult';
+import {
+  loadMatterOpenBlockersSummaryForBanner,
+  type MatterOpenBlockersBannerSummary,
+} from './matterClosureServices';
 import { attentionList, type AttentionItem } from '@/domain/attention';
 import { buildLoginRedirectPath } from '@/domain/authReturnTo';
 import {
@@ -1142,6 +1146,7 @@ export async function loadHomePageData(
   const needsRegisterMeta =
     canReadRegisters &&
     (roleDataNeeds.needsRegisters ||
+      roleDataNeeds.needsUndertakingsPanel ||
       roleDataNeeds.needsSignOffs ||
       roleDataNeeds.needsHighRiskOpenings);
   const summaryOnlyHomeFinance = !roleDataNeeds.needsFullMatterFinance;
@@ -1251,6 +1256,7 @@ export async function loadHomePageData(
     ...(matterPostFinance?.partnerAttentionCdd.items ?? []),
     ...(matterPostFinance?.registerLinkedMatters ?? []),
     ...(homeBoundedData.pendingHro?.linkedMatters ?? []),
+    ...(homeBoundedData.openUndertakings?.linkedMatters ?? []),
   ]);
 
   const tasks = dedupeById([
@@ -1271,6 +1277,7 @@ export async function loadHomePageData(
   ]);
   const signOffs = homeBoundedData.signOffs?.items ?? [];
   const hroRecords = homeBoundedData.pendingHro?.items ?? [];
+  const undertakingRecords = homeBoundedData.openUndertakings?.items ?? [];
   const cddQueueRecords = cddRecordsRaw;
 
   // Correction 12: Preserve `clientHrefForCode` links for finance panels (`overdue_invoices_worklist`
@@ -1318,6 +1325,14 @@ export async function loadHomePageData(
         r.ownerId,
         r.assignedApproverId,
         r.createdById,
+      ]),
+      ...undertakingRecords.flatMap((r) => [
+        r.ownerId,
+        r.assignedApproverId,
+        r.createdById,
+        typeof r.fieldValues?.['givenByPersonId'] === 'string'
+          ? r.fieldValues['givenByPersonId']
+          : null,
       ]),
       ...cddQueueRecords.map((r) => r.personId),
       ...financeClientPersonIds,
@@ -2844,6 +2859,7 @@ export async function loadMatterDetailPageData(
       keyDateReminderStates: KeyDateReminderState[];
       keyDateCalendarSyncs: KeyDateCalendarSync[];
       canVerifyByKeyDateId: Record<string, { allowed: boolean; reason?: string }>;
+      matterOpenBlockersBanner?: MatterOpenBlockersBannerSummary | null;
       registersConfig: RegistersConfiguration;
       registerTypes: RegisterTypeDefinition[];
       matterRegisterRecords: RegisterRecord[];
@@ -3366,6 +3382,17 @@ export async function loadMatterDetailPageData(
     keyDateReminderStates: matterKeyDates.keyDateReminderStates,
     keyDateCalendarSyncs: matterKeyDates.keyDateCalendarSyncs,
     canVerifyByKeyDateId: matterKeyDates.canVerifyByKeyDateId,
+    matterOpenBlockersBanner: await loadMatterOpenBlockersSummaryForBanner({
+      ctx,
+      matter,
+      viewerId: shell.currentUserId,
+      values: shell.values,
+      kdConfig: shell.keyDatesConfig,
+      hasRestrictedMatterAccess: shell.currentUserPermissions.includes(
+        'matter:restricted:access',
+      ),
+      canViewCdd: shell.currentUserPermissions.includes('cdd:view'),
+    }),
     registersConfig: registersMeta.registersConfig,
     registerTypes: registersMeta.registerTypes,
     matterRegisterRecords:
@@ -3480,6 +3507,7 @@ export async function loadMatterFormPageData(
   keyDateReminderStates: KeyDateReminderState[];
   keyDateCalendarSyncs: KeyDateCalendarSync[];
   canVerifyByKeyDateId: Record<string, { allowed: boolean; reason?: string }>;
+  matterOpenBlockersBanner?: MatterOpenBlockersBannerSummary | null;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess } = shell;
@@ -3697,6 +3725,19 @@ export async function loadMatterFormPageData(
     keyDateReminderStates: matterKeyDates.keyDateReminderStates,
     keyDateCalendarSyncs: matterKeyDates.keyDateCalendarSyncs,
     canVerifyByKeyDateId: matterKeyDates.canVerifyByKeyDateId,
+    matterOpenBlockersBanner: existingMatter
+      ? await loadMatterOpenBlockersSummaryForBanner({
+          ctx,
+          matter: existingMatter,
+          viewerId: shell.currentUserId,
+          values: shell.values,
+          kdConfig: shell.keyDatesConfig,
+          hasRestrictedMatterAccess: shell.currentUserPermissions.includes(
+            'matter:restricted:access',
+          ),
+          canViewCdd: shell.currentUserPermissions.includes('cdd:view'),
+        })
+      : null,
   };
   });
 }
@@ -4985,6 +5026,7 @@ export async function loadKeyDatesPageData(
 export interface LoadRegistersPageOptions extends LoaderOptions {
   registerTypeKey?: string;
   status?: string;
+  openUndertakingsOnMattersOnly?: boolean;
   search?: string;
   page?: number;
   pageSize?: number;
@@ -5000,6 +5042,7 @@ export async function loadRegistersPageData(
     {
       registerTypeKey: options?.registerTypeKey,
       status: options?.status,
+      openUndertakingsOnMattersOnly: options?.openUndertakingsOnMattersOnly,
       search: options?.search,
       page: options?.page,
       pageSize: options?.pageSize,
@@ -5095,6 +5138,7 @@ export async function loadAdminPageData(
       entraEnvStatus: ReturnType<typeof getEntraEnvStatus>;
       firmAuditPage: Awaited<ReturnType<typeof listFirmAuditEntriesPage>>;
       activeBarrierCount: number;
+      visibleOpenUndertakingsCount?: number;
     }
 > {
   return withPageShell(actorId, options, async (shell) => {
@@ -5157,6 +5201,7 @@ export async function loadAdminPageData(
     effectiveEngagementConfig,
     effectiveMoneyOnAccountConfig,
     activeBarrierCount,
+    visibleOpenUndertakingsCount,
   ] = await Promise.all([
     listFirmAuditEntriesPage(actorId, {
       limit: 250,
@@ -5176,6 +5221,12 @@ export async function loadAdminPageData(
     resolveEffectiveEngagementConfig(ctx, activeTenantCfg),
     resolveEffectiveMoneyOnAccountConfigRecord(ctx, activeTenantCfg),
     getInformationBarrierRepository().countActiveBarriers(ctx),
+    shell.currentUserPermissions.includes('register:view') ||
+    shell.currentUserPermissions.includes('undertaking:manage')
+      ? getRegisterRepository().countVisibleOpenUndertakingsForAdmin(ctx, shell.currentUserId, {
+          hasRestrictedMatterAccess: shell.hasRestrictedMatterAccess,
+        })
+      : Promise.resolve(undefined),
   ]);
 
   const pmsAdmin = isActionDenied(pmsAdminResult) ? undefined : pmsAdminResult;
@@ -5286,6 +5337,7 @@ export async function loadAdminPageData(
     entraEnvStatus: getEntraEnvStatus(),
     firmAuditPage,
     activeBarrierCount,
+    visibleOpenUndertakingsCount,
   };
   });
 }

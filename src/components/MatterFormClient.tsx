@@ -257,6 +257,7 @@ interface MatterFormClientProps {
   keyDateCalendarSyncs?: KeyDateCalendarSync[];
   userKeyDatePermissions?: KeyDatePermission[];
   canVerifyByKeyDateId?: Record<string, { allowed: boolean; reason?: string }>;
+  matterOpenBlockersBanner?: { visibleOpenCount: number; hasHiddenOpen: boolean } | null;
   teams?: Team[];
 }
 
@@ -377,6 +378,7 @@ export function MatterFormClient({
   keyDateCalendarSyncs = [],
   userKeyDatePermissions = [],
   canVerifyByKeyDateId = {},
+  matterOpenBlockersBanner = null,
   teams = [],
 }: MatterFormClientProps) {
   const router = useRouter();
@@ -5289,8 +5291,20 @@ export function MatterFormClient({
         if (res.matter.rowVersion != null) {
           setSavedMatterRowVersion(res.matter.rowVersion);
         }
-        showToast(`Saved changes to ${res.matter.matterNumber}`);
-        router.push(`/matters/${res.matter.id}`);
+        const warning =
+          'lifecycleWarning' in res && typeof res.lifecycleWarning === 'string' && res.lifecycleWarning
+            ? res.lifecycleWarning
+            : null;
+        showToast(
+          warning
+            ? `Saved changes to ${res.matter.matterNumber}. ${warning}`
+            : `Saved changes to ${res.matter.matterNumber}`,
+        );
+        router.push(
+          warning
+            ? `/matters/${res.matter.id}?lifecycleWarning=1`
+            : `/matters/${res.matter.id}`,
+        );
         router.refresh();
       }
     } catch {
@@ -5748,6 +5762,31 @@ export function MatterFormClient({
             dataTestId="matter-error-summary"
             containerRef={matterErrorSummaryRef}
           />
+
+          {matterOpenBlockersBanner &&
+          (matterOpenBlockersBanner.visibleOpenCount > 0 ||
+            matterOpenBlockersBanner.hasHiddenOpen) ? (
+            <div
+              role="status"
+              data-testid="matter-form-open-blockers-banner"
+              style={{
+                marginBottom: 16,
+                padding: '10px 14px',
+                borderRadius: 8,
+                background: '#fffbeb',
+                border: '1px solid #f59e0b',
+                color: '#92400e',
+                fontSize: 13,
+              }}
+            >
+              {matterOpenBlockersBanner.hasHiddenOpen &&
+              matterOpenBlockersBanner.visibleOpenCount === 0
+                ? 'An item you cannot view is still open on this matter. Contact Risk & Compliance or the supervising partner before closing.'
+                : matterOpenBlockersBanner.hasHiddenOpen
+                  ? `${matterOpenBlockersBanner.visibleOpenCount} open key date(s) or undertaking(s) remain on this matter. Another item you cannot view is also still open. Contact Risk & Compliance or the supervising partner.`
+                  : `${matterOpenBlockersBanner.visibleOpenCount} open key date(s) or undertaking(s) remain on this matter. Resolve, discharge, or cancel them before closing.`}
+            </div>
+          ) : null}
 
           {/* SAVED DRAFT REOPENED / CONVERSION BANNERS */}
           {initialQuote ? (

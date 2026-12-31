@@ -90,6 +90,7 @@ export default async function AdminCatchAllPage({
         entraEnvStatus={data.entraEnvStatus}
         firmAuditPage={data.firmAuditPage}
         activeBarrierCount={data.activeBarrierCount}
+        visibleOpenUndertakingsCount={data.visibleOpenUndertakingsCount}
         firmName={shell.firm.name}
         authError={authError}
         authSuccess={authSuccess === '1'}
