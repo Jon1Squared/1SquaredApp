@@ -291,9 +291,14 @@ export function HomeClient({
     );
   }, [homePagesConfig.roles, activeRoleKey]);
 
-  const nowDate = useMemo(() => new Date(), []);
-  const nowIso = useMemo(() => nowDate.toISOString(), [nowDate]);
-  const todayIso = useMemo(() => formatLondonDateIso(nowIso), [nowIso]);
+  const nowIso = useMemo(
+    () => serverNowIso ?? new Date().toISOString(),
+    [serverNowIso],
+  );
+  const todayIso = useMemo(
+    () => serverTodayIso ?? formatLondonDateIso(nowIso),
+    [serverTodayIso, nowIso],
+  );
   const tomorrowIso = useMemo(() => {
     const d = new Date(`${todayIso}T12:00:00Z`);
     d.setUTCDate(d.getUTCDate() + 1);
@@ -366,7 +371,13 @@ export function HomeClient({
   const personById = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
   const orgById = useMemo(() => new Map(organisations.map((o) => [o.id, o])), [organisations]);
   const matterById = useMemo(() => new Map(matters.map((m) => [m.id, m])), [matters]);
-  const enquiryById = useMemo(() => new Map(enquiries.map((e) => [e.id, e])), [enquiries]);
+  const enquiryById = useMemo(() => {
+    const map = new Map(enquiries.map((e) => [e.id, e]));
+    for (const e of homeBoundedData?.taskLinkedEnquiries ?? []) {
+      if (!map.has(e.id)) map.set(e.id, e);
+    }
+    return map;
+  }, [enquiries, homeBoundedData?.taskLinkedEnquiries]);
   const teamById = useMemo(() => new Map(teams.map((t) => [t.id, t])), [teams]);
 
   const matterHrefForCode = (matterCode: string): string => {
@@ -473,11 +484,65 @@ export function HomeClient({
     [partnerPracticeAreaEnquiries, nowIso, todayIso, currentMonthKey],
   );
 
+  const bTasks = homeBoundedData?.tasks ?? null;
+  const bEnqs = homeBoundedData?.enquiries ?? null;
+  const bSignOffs = homeBoundedData?.signOffs ?? null;
+  const bHro = homeBoundedData?.pendingHro ?? null;
+
+  const taskViewAllHref = myTeamIds.size > 0 ? '/tasks?tab=team' : '/tasks?tab=all';
+  const teamEnquiryViewAllHref =
+    myTeamIds.size > 0 ? '/enquiries?tab=team' : '/enquiries?tab=open';
+
+  const boundedEnquiryMetrics = useMemo(() => {
+    if (!bEnqs) return null;
+    const m = bEnqs.metrics;
+    const monthConversionPct =
+      m.monthReceivedCount > 0
+        ? Math.round((m.monthConvertedCount / m.monthReceivedCount) * 100)
+        : 0;
+    const slaMetPct =
+      m.slaEvaluatedCount > 0
+        ? Math.round((m.slaMetCount / m.slaEvaluatedCount) * 100)
+        : null;
+    return {
+      monthReceivedCount: m.monthReceivedCount,
+      monthConvertedCount: m.monthConvertedCount,
+      monthConversionPct,
+      monthOpenCount: m.monthOpenCount,
+      monthInContactCount: m.monthInContactCount,
+      monthUnassignedCount: m.monthUnassignedCount,
+      monthDeclinedCount: m.monthDeclinedCount,
+      monthReferredCount: m.monthReferredCount,
+      monthNoResponseCount: m.monthNoResponseCount,
+      callbacksDueTodayCount: m.callbacksDueTodayCount,
+      overdueCallbacksCount: m.overdueCallbacksCount,
+      overdueSlaCount: m.overdueSlaCount,
+      slaEvaluatedCount: m.slaEvaluatedCount,
+      slaMetCount: m.slaMetCount,
+      slaMetPct,
+    };
+  }, [bEnqs]);
+
+  const effectiveEnquiryMetrics = boundedEnquiryMetrics ?? enquiryMetrics;
+
+  const effectivePartnerEnquiryHasScope = bEnqs
+    ? bEnqs.hasPartnerScope
+    : partnerEnquiryScope.hasScope;
+  const effectivePartnerEnquiryMetrics = bEnqs
+    ? {
+        monthReceivedCount: bEnqs.metrics.partnerMonthReceivedCount,
+        monthConvertedCount: bEnqs.metrics.partnerMonthConvertedCount,
+        monthInContactCount: bEnqs.metrics.partnerMonthInContactCount,
+        monthUnassignedCount: bEnqs.metrics.partnerMonthUnassignedCount,
+      }
+    : partnerEnquiryMetrics;
+
   // Pending sign-offs
   const pendingSignOffs = useMemo(
-    () => signOffs.filter((s) => s.status === 'Pending'),
-    [signOffs],
+    () => (bSignOffs ? bSignOffs.items : signOffs.filter((s) => s.status === 'Pending')),
+    [bSignOffs, signOffs],
   );
+  const pendingSignOffsTotalCount = bSignOffs ? bSignOffs.totalCount : pendingSignOffs.length;
 
   // Firm financial totals from PMS
   const firmWipTotal = useMemo(
@@ -713,56 +778,79 @@ export function HomeClient({
     const openMattersCount = matters.filter(
       (m) => m.matterStatusId !== 'matter_status.closed',
     ).length;
-    const openEnqsCount = enquiries.filter((e) => isEnquiryOpen(e)).length;
-    const unassignedEnqsCount = enquiries.filter(
-      (e) => isEnquiryOpen(e) && !e.assignedToId,
-    ).length;
-    const convertedEnqsCount = enquiries.filter((e) => e.status === 'Converted').length;
+    const openEnqsCount = bEnqs
+      ? bEnqs.metrics.openCount
+      : enquiries.filter((e) => isEnquiryOpen(e)).length;
+    const unassignedEnqsCount = bEnqs
+      ? bEnqs.metrics.unassignedOpenCount
+      : enquiries.filter((e) => isEnquiryOpen(e) && !e.assignedToId).length;
+    const convertedEnqsCount = bEnqs
+      ? bEnqs.metrics.totalConvertedCount
+      : enquiries.filter((e) => e.status === 'Converted').length;
+    const totalEnqsAllTimeCount = bEnqs ? bEnqs.metrics.totalCount : enquiries.length;
     const overdueBillsCount = pmsAgedDebt.filter((inv) => (inv.days_past_due ?? 0) > 0).length;
     const unbilledDisbsList = pmsAllDisbursements.filter((d) => d.billed_status === 'Unbilled');
 
     switch (cardId) {
       // 01 Fee Earner
       case 'fe_tasks_due': {
-        const effectiveOpenTasks = selectHomeCandidateTasks({
-          tasks,
-          currentUserId: currentUser.id,
-          effectiveWorkPersonId: effectiveWorkPerson.id,
-          myTeamIds,
-        });
-        const effectiveOverdueTasks = effectiveOpenTasks.filter(
-          (t) => t.dueAt.slice(0, 10) < todayIso,
-        );
-        const effectiveDueTodayTasks = effectiveOpenTasks.filter(
-          (t) => t.dueAt.slice(0, 10) === todayIso,
-        );
-        const total = effectiveDueTodayTasks.length + effectiveOverdueTasks.length;
+        let overdueCount: number;
+        let dueTodayCount: number;
+        let openTotalCount: number;
+        if (bTasks) {
+          const s = bTasks.summary;
+          if (s.ownOpenCount > 0) {
+            overdueCount = s.ownOverdueCount;
+            dueTodayCount = s.ownDueTodayCount;
+            openTotalCount = s.ownOpenCount;
+          } else if (myTeamIds.size > 0) {
+            overdueCount = s.teamOverdueCount;
+            dueTodayCount = s.teamDueTodayCount;
+            openTotalCount = s.teamOpenCount;
+          } else {
+            overdueCount = s.allOverdueCount;
+            dueTodayCount = s.allDueTodayCount;
+            openTotalCount = s.allOpenCount;
+          }
+        } else {
+          const effectiveOpenTasks = selectHomeCandidateTasks({
+            tasks,
+            currentUserId: currentUser.id,
+            effectiveWorkPersonId: effectiveWorkPerson.id,
+            myTeamIds,
+          });
+          overdueCount = effectiveOpenTasks.filter((t) => t.dueAt.slice(0, 10) < todayIso).length;
+          dueTodayCount = effectiveOpenTasks.filter((t) => t.dueAt.slice(0, 10) === todayIso).length;
+          openTotalCount = effectiveOpenTasks.length;
+        }
+        const total = dueTodayCount + overdueCount;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
               <span>Tasks due / overdue</span>
-              {effectiveOverdueTasks.length > 0 ? (
-                <StatusPill label={`${effectiveOverdueTasks.length} overdue`} tone="alert" />
+              {overdueCount > 0 ? (
+                <StatusPill label={`${overdueCount} overdue`} tone="alert" />
               ) : null}
             </div>
             <div className="kpi-value">{total}</div>
             <div className="kpi-sub">
-              {effectiveDueTodayTasks.length} due today · {effectiveOpenTasks.length} open total
+              {dueTodayCount} due today · {openTotalCount} open total
             </div>
           </div>
         );
       }
       case 'fe_enquiries_contact': {
+        const myOpenEnqsTotal = bEnqs ? bEnqs.metrics.myOpenCount : myOpenEnquiries.length;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
               <span>Enquiries to contact</span>
-              {myOpenEnquiries.length > 0 ? (
+              {myOpenEnqsTotal > 0 ? (
                 <StatusPill label="SLA today" tone="warning" />
               ) : null}
             </div>
-            <div className="kpi-value">{myOpenEnquiries.length}</div>
-            <div className="kpi-sub">{myOpenEnquiries.length} open assigned</div>
+            <div className="kpi-value">{myOpenEnqsTotal}</div>
+            <div className="kpi-sub">{myOpenEnqsTotal} open assigned</div>
           </div>
         );
       }
@@ -871,13 +959,13 @@ export function HomeClient({
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
               <span>Sign-offs waiting</span>
-              {pendingSignOffs.length > 0 ? <StatusPill label="Action" tone="neutral" /> : null}
+              {pendingSignOffsTotalCount > 0 ? <StatusPill label="Action" tone="neutral" /> : null}
             </div>
-            <div className="kpi-value">{pendingSignOffs.length}</div>
+            <div className="kpi-value">{pendingSignOffsTotalCount}</div>
             <div className="kpi-sub">
-              {pendingSignOffs.length === 0
+              {pendingSignOffsTotalCount === 0
                 ? 'All sign-offs up to date'
-                : `${pendingSignOffs.length} pending partner review`}
+                : `${pendingSignOffsTotalCount} pending partner review`}
             </div>
           </div>
         );
@@ -888,11 +976,11 @@ export function HomeClient({
               <span>Dept enquiries ({currentMonthShort})</span>
             </div>
             <div className="kpi-value">
-              {partnerEnquiryScope.hasScope ? partnerEnquiryMetrics.monthReceivedCount : '—'}
+              {effectivePartnerEnquiryHasScope ? effectivePartnerEnquiryMetrics.monthReceivedCount : '—'}
             </div>
             <div className="kpi-sub">
-              {partnerEnquiryScope.hasScope
-                ? `${partnerEnquiryMetrics.monthConvertedCount} converted · ${partnerEnquiryMetrics.monthUnassignedCount} unassigned`
+              {effectivePartnerEnquiryHasScope
+                ? `${effectivePartnerEnquiryMetrics.monthConvertedCount} converted · ${effectivePartnerEnquiryMetrics.monthUnassignedCount} unassigned`
                 : 'No practice area set'}
             </div>
           </div>
@@ -900,14 +988,26 @@ export function HomeClient({
 
       // 03 Legal Secretary
       case 'ls_tasks_queue': {
-        const secOpenTasks = tasks.filter(
-          (t) =>
-            isTaskOpen(t) &&
-            (t.assignedPersonId === effectiveWorkPerson.id ||
-              (t.assignedPersonId && supportedFeeEarnerIds.includes(t.assignedPersonId)) ||
-              (t.assignedTeamId !== null && myTeamIds.has(t.assignedTeamId))),
-        );
-        const secOverdueCount = secOpenTasks.filter((t) => t.dueAt.slice(0, 10) < todayIso).length;
+        const secOpenCount = bTasks
+          ? bTasks.summary.lsQueueTotalCount
+          : tasks.filter(
+              (t) =>
+                isTaskOpen(t) &&
+                (t.assignedPersonId === effectiveWorkPerson.id ||
+                  (t.assignedPersonId && supportedFeeEarnerIds.includes(t.assignedPersonId)) ||
+                  (t.assignedTeamId !== null && myTeamIds.has(t.assignedTeamId))),
+            ).length;
+        const secOverdueCount = bTasks
+          ? bTasks.summary.lsQueueOverdueCount
+          : tasks.filter(
+              (t) =>
+                isTaskOpen(t) &&
+                (t.assignedPersonId === effectiveWorkPerson.id ||
+                  (t.assignedPersonId && supportedFeeEarnerIds.includes(t.assignedPersonId)) ||
+                  (t.assignedTeamId !== null && myTeamIds.has(t.assignedTeamId))) &&
+                t.dueAt.slice(0, 10) < todayIso,
+            ).length;
+        const myOwnOpenCount = bTasks ? bTasks.summary.ownOpenCount : myOpenTasks.length;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -916,8 +1016,8 @@ export function HomeClient({
                 <StatusPill label={`${secOverdueCount} overdue`} tone="alert" />
               ) : null}
             </div>
-            <div className="kpi-value">{secOpenTasks.length}</div>
-            <div className="kpi-sub">{myOpenTasks.length} assigned to me</div>
+            <div className="kpi-value">{secOpenCount}</div>
+            <div className="kpi-sub">{myOwnOpenCount} assigned to me</div>
           </div>
         );
       }
@@ -987,11 +1087,11 @@ export function HomeClient({
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
               <span>Callbacks due today</span>
-              {enquiryMetrics.overdueCallbacksCount > 0 ? (
-                <StatusPill label={`${enquiryMetrics.overdueCallbacksCount} overdue`} tone="alert" />
+              {effectiveEnquiryMetrics.overdueCallbacksCount > 0 ? (
+                <StatusPill label={`${effectiveEnquiryMetrics.overdueCallbacksCount} overdue`} tone="alert" />
               ) : null}
             </div>
-            <div className="kpi-value">{enquiryMetrics.callbacksDueTodayCount}</div>
+            <div className="kpi-value">{effectiveEnquiryMetrics.callbacksDueTodayCount}</div>
             <div className="kpi-sub">
               {openEnqsCount} open enquir{openEnqsCount === 1 ? 'y' : 'ies'} total
             </div>
@@ -1010,9 +1110,11 @@ export function HomeClient({
           </div>
         );
       case 'ec_awaiting_fe': {
-        const awaitingCount = enquiries.filter(
-          (e) => isEnquiryOpen(e) && e.assignedToId && e.status === 'Assigned',
-        ).length;
+        const awaitingCount = bEnqs
+          ? bEnqs.metrics.awaitingFeCount
+          : enquiries.filter(
+              (e) => isEnquiryOpen(e) && e.assignedToId && e.status === 'Assigned',
+            ).length;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -1031,13 +1133,15 @@ export function HomeClient({
               <span>Converted ({currentMonthShort})</span>
             </div>
             <div className="kpi-value">
-              {enquiryMetrics.monthConvertedCount} of {enquiryMetrics.monthReceivedCount}
+              {effectiveEnquiryMetrics.monthConvertedCount} of {effectiveEnquiryMetrics.monthReceivedCount}
             </div>
-            <div className="kpi-sub">{enquiryMetrics.monthOpenCount} open this month</div>
+            <div className="kpi-sub">{effectiveEnquiryMetrics.monthOpenCount} open this month</div>
           </div>
         );
       case 'ec_no_response': {
-        const noRespCount = enquiries.filter((e) => e.contactLog.length >= 3).length;
+        const noRespCount = bEnqs
+          ? bEnqs.metrics.noResponseCount
+          : enquiries.filter((e) => e.contactLog.length >= 3).length;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -1185,9 +1289,9 @@ export function HomeClient({
         );
       }
       case 'rc_overdue_tasks': {
-        const overdueComplianceCount = tasks.filter(
-          (t) => isTaskOpen(t) && t.dueAt.slice(0, 10) < todayIso,
-        ).length;
+        const overdueComplianceCount = bTasks
+          ? bTasks.summary.allOverdueCount
+          : tasks.filter((t) => isTaskOpen(t) && t.dueAt.slice(0, 10) < todayIso).length;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -1275,7 +1379,7 @@ export function HomeClient({
             </div>
             <div className="kpi-value">{openMattersCount} open</div>
             <div className="kpi-sub">
-              {convertedEnqsCount} of {enquiries.length} enquiries converted
+              {convertedEnqsCount} of {totalEnqsAllTimeCount} enquiries converted
             </div>
           </div>
         );
@@ -1290,12 +1394,21 @@ export function HomeClient({
     heading: string,
     taskItems: Task[],
     column: 'primary' | 'summary',
+    opts?: {
+      totalCount?: number;
+      overdueCount?: number;
+      viewAllHref?: string;
+    },
   ) {
     const displayTasks = taskItems.slice(0, 6);
     const overdueTasks = displayTasks.filter((t) => t.dueAt.slice(0, 10) < todayIso);
     const dueTodayTasks = displayTasks.filter((t) => t.dueAt.slice(0, 10) === todayIso);
     const upcomingTasks = displayTasks.filter((t) => t.dueAt.slice(0, 10) > todayIso);
-    const totalOverdueCount = taskItems.filter((t) => t.dueAt.slice(0, 10) < todayIso).length;
+    const totalCount = opts?.totalCount ?? taskItems.length;
+    const totalOverdueCount =
+      opts?.overdueCount ?? taskItems.filter((t) => t.dueAt.slice(0, 10) < todayIso).length;
+    const viewAllHref = opts?.viewAllHref ?? '/tasks';
+    const isTruncated = displayTasks.length < totalCount;
 
     const getTaskTypeIcon = (taskTypeId: string, size = 13) => {
       const key = (taskTypeId || '').toLowerCase();
@@ -1369,11 +1482,11 @@ export function HomeClient({
               {totalOverdueCount > 0 ? (
                 <span className="task-card__overdue-pill">{totalOverdueCount} overdue</span>
               ) : (
-                <span className="task-card__count-pill">{taskItems.length}</span>
+                <span className="task-card__count-pill">{totalCount}</span>
               )}
             </div>
             <div className="task-card__actions">
-              <Link href="/tasks" className="task-card__view-all">
+              <Link href={viewAllHref} className="task-card__view-all">
                 View all
               </Link>
               <Link
@@ -1392,28 +1505,36 @@ export function HomeClient({
               No open tasks assigned to you today.
             </div>
           ) : (
-            <ul className="task-checklist">
-              {displayTasks.map((t) => (
-                <li key={t.id} className="task-checklist__row">
-                  <button
-                    type="button"
-                    className="task-checklist__circle"
-                    aria-label={`Complete task: ${t.title}`}
-                    title="Complete task"
-                    onClick={() => handleCompleteTask(t)}
-                  />
-                  <Link href={`/tasks/${t.id}`} className="task-checklist__title">
-                    {t.title}
-                  </Link>
-                  <div className="task-checklist__icons">
-                    {isHighOrUrgent(t) ? (
-                      <Flag size={14} className="task-flag-icon" aria-label="High priority" />
-                    ) : null}
-                    {getTaskTypeIcon(t.taskTypeId, 14)}
-                  </div>
-                </li>
-              ))}
-            </ul>
+            <>
+              <ul className="task-checklist">
+                {displayTasks.map((t) => (
+                  <li key={t.id} className="task-checklist__row">
+                    <button
+                      type="button"
+                      className="task-checklist__circle"
+                      aria-label={`Complete task: ${t.title}`}
+                      title="Complete task"
+                      onClick={() => handleCompleteTask(t)}
+                    />
+                    <Link href={`/tasks/${t.id}`} className="task-checklist__title">
+                      {t.title}
+                    </Link>
+                    <div className="task-checklist__icons">
+                      {isHighOrUrgent(t) ? (
+                        <Flag size={14} className="task-flag-icon" aria-label="High priority" />
+                      ) : null}
+                      {getTaskTypeIcon(t.taskTypeId, 14)}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              {isTruncated ? (
+                <div className="muted" style={{ padding: '8px 0 2px', fontSize: 12 }}>
+                  Showing {displayTasks.length} of {totalCount} ·{' '}
+                  <Link href={viewAllHref}>View all</Link>
+                </div>
+              ) : null}
+            </>
           )}
         </section>
       );
@@ -1438,10 +1559,10 @@ export function HomeClient({
         <div className="task-card__header">
           <div className="task-card__title-group">
             <h2 className="tw-heading">{heading}</h2>
-            <span className="task-card__count-pill">{taskItems.length}</span>
+            <span className="task-card__count-pill">{totalCount}</span>
           </div>
           <div className="task-card__actions">
-            <Link href="/tasks" className="task-card__view-all">
+            <Link href={viewAllHref} className="task-card__view-all">
               View all
             </Link>
             <Link
@@ -1513,6 +1634,12 @@ export function HomeClient({
                 </ul>
               </div>
             ))}
+            {isTruncated ? (
+              <div className="muted" style={{ padding: '8px 0 2px', fontSize: 12 }}>
+                Showing {displayTasks.length} of {totalCount} ·{' '}
+                <Link href={viewAllHref}>View all</Link>
+              </div>
+            ) : null}
           </div>
         )}
       </section>
@@ -1593,8 +1720,9 @@ export function HomeClient({
     };
 
     // 1. Collect relevant open tasks due <= tomorrow
-    const candidateTasks =
-      activeRoleKey === 'legal_secretary'
+    const candidateTasks = bTasks
+      ? bTasks.toDoItems
+      : activeRoleKey === 'legal_secretary'
         ? tasks.filter(
             (t) =>
               isTaskOpen(t) &&
@@ -1670,13 +1798,17 @@ export function HomeClient({
     }
 
     // 3. Collect relevant key dates from open Enquiries due <= tomorrow
-    const openEnqsWithKeyDate = enquiries.filter((e) => isEnquiryOpen(e) && Boolean(e.keyDate));
-    const personalEnqs = openEnqsWithKeyDate.filter(
-      (e) =>
-        (e.assignedToId && relevantPersonIds.has(e.assignedToId)) ||
-        (e.assignedTeamId && myTeamIds.has(e.assignedTeamId)),
-    );
-    const scopedEnqs = personalEnqs.length > 0 ? personalEnqs : openEnqsWithKeyDate;
+    const scopedEnqs = bEnqs
+      ? bEnqs.toDoItems
+      : (() => {
+          const openEnqsWithKeyDate = enquiries.filter((e) => isEnquiryOpen(e) && Boolean(e.keyDate));
+          const personalEnqs = openEnqsWithKeyDate.filter(
+            (e) =>
+              (e.assignedToId && relevantPersonIds.has(e.assignedToId)) ||
+              (e.assignedTeamId && myTeamIds.has(e.assignedTeamId)),
+          );
+          return personalEnqs.length > 0 ? personalEnqs : openEnqsWithKeyDate;
+        })();
 
     for (const e of scopedEnqs) {
       if (!e.keyDate) continue;
@@ -1710,6 +1842,30 @@ export function HomeClient({
       unifiedItems.filter((item) => item.dueDateIso === tomorrowIso),
     );
 
+    const matterKeyDateTotal = unifiedItems.filter((i) => i.id.startsWith('kd-matter-')).length;
+    const matterKeyDateOverdue = overdueItems.filter((i) => i.id.startsWith('kd-matter-')).length;
+    const exactToDoTotal =
+      (bTasks ? bTasks.toDoCounts.total : unifiedItems.filter((i) => i.kind === 'task').length) +
+      (bEnqs ? bEnqs.toDoCounts.total : unifiedItems.filter((i) => i.id.startsWith('kd-enq-')).length) +
+      matterKeyDateTotal;
+    const exactToDoOverdue =
+      (bTasks ? bTasks.toDoCounts.overdue : overdueItems.filter((i) => i.kind === 'task').length) +
+      (bEnqs ? bEnqs.toDoCounts.overdue : overdueItems.filter((i) => i.id.startsWith('kd-enq-')).length) +
+      matterKeyDateOverdue;
+    const toDoTasksViewAllHref =
+      bTasks && (bTasks.toDoScope === 'team' || bTasks.toDoScope === 'legal_secretary')
+        ? '/tasks?tab=team'
+        : bTasks && bTasks.toDoScope === 'all'
+          ? '/tasks?tab=all'
+          : '/tasks';
+    const toDoEnqsViewAllHref =
+      bEnqs && bEnqs.toDoScope === 'all' ? '/enquiries?tab=open' : '/enquiries?tab=mine';
+    const isToDoTruncated = unifiedItems.length < exactToDoTotal;
+    const toDoEnqsTruncated = Boolean(
+      bEnqs &&
+        unifiedItems.filter((i) => i.id.startsWith('kd-enq-')).length < bEnqs.toDoCounts.total,
+    );
+
     const groups: {
       key: string;
       label: string;
@@ -1733,13 +1889,13 @@ export function HomeClient({
         <div className="task-card__header">
           <div className="task-card__title-group">
             <h2 className="tw-heading">To Do</h2>
-            <span className="task-card__count-pill">{unifiedItems.length}</span>
-            {overdueItems.length > 0 ? (
-              <span className="task-card__overdue-pill">{overdueItems.length} overdue</span>
+            <span className="task-card__count-pill">{exactToDoTotal}</span>
+            {exactToDoOverdue > 0 ? (
+              <span className="task-card__overdue-pill">{exactToDoOverdue} overdue</span>
             ) : null}
           </div>
           <div className="task-card__actions">
-            <Link href="/tasks" className="task-card__view-all">
+            <Link href={toDoTasksViewAllHref} className="task-card__view-all">
               View all
             </Link>
             <Link
@@ -1834,6 +1990,18 @@ export function HomeClient({
                 </ul>
               </div>
             ))}
+            {isToDoTruncated ? (
+              <div className="muted" style={{ padding: '8px 0 2px', fontSize: 12 }}>
+                Showing {unifiedItems.length} of {exactToDoTotal} ·{' '}
+                <Link href={toDoTasksViewAllHref}>View all tasks</Link>
+                {toDoEnqsTruncated ? (
+                  <>
+                    {' · '}
+                    <Link href={toDoEnqsViewAllHref}>View all enquiries</Link>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         )}
       </section>
@@ -1854,13 +2022,28 @@ export function HomeClient({
       // 1. my_tasks_today
       // ================================================================
       case 'my_tasks_today': {
-        return renderTaskWidgetCard(panelId, 'My tasks', myOpenTasks, column);
+        return renderTaskWidgetCard(
+          panelId,
+          'My tasks',
+          bTasks ? bTasks.myTasksToday.items : myOpenTasks,
+          column,
+          bTasks
+            ? {
+                totalCount: bTasks.myTasksToday.totalCount,
+                overdueCount: bTasks.myTasksToday.overdueCount,
+                viewAllHref: '/tasks',
+              }
+            : undefined,
+        );
       }
 
       // ================================================================
       // 2. my_enquiries_awaiting_contact
       // ================================================================
       case 'my_enquiries_awaiting_contact': {
+        const myEnqList = bEnqs ? bEnqs.myOpenEnquiries.items : myOpenEnquiries;
+        const myEnqTotal = bEnqs ? bEnqs.myOpenEnquiries.totalCount : myOpenEnquiries.length;
+        const myEnqTruncated = myEnqList.length < myEnqTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
@@ -1869,19 +2052,20 @@ export function HomeClient({
                 <span className="panel-subtitle">1Squared Enquiries · SLA countdown</span>
               </div>
               <div className="panel-actions">
-                <Link href="/enquiries" className="panel-link">
+                <Link href="/enquiries?tab=mine" className="panel-link">
                   Open Enquiries →
                 </Link>
               </div>
             </div>
             <div className="panel-body">
-              {myOpenEnquiries.length === 0 ? (
+              {myEnqTotal === 0 ? (
                 <div className="panel-body padded muted">
                   No open enquiries currently awaiting your contact.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {myOpenEnquiries.map((e) => {
+                <>
+                  <ul className="worklist">
+                    {myEnqList.map((e) => {
                     const urgLabel = resolveLabel(values, e.urgencyId) || 'Standard';
                     const paLabel = resolveLabel(values, e.practiceAreaId) || 'General';
                     return (
@@ -1939,7 +2123,14 @@ export function HomeClient({
                       </li>
                     );
                   })}
-                </ul>
+                  </ul>
+                  {myEnqTruncated ? (
+                    <div className="panel-body padded muted" style={{ fontSize: 12 }}>
+                      Showing {myEnqList.length} of {myEnqTotal} ·{' '}
+                      <Link href="/enquiries?tab=mine">View all →</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -2409,43 +2600,60 @@ export function HomeClient({
       // 6. waiting_on_client
       // ================================================================
       case 'waiting_on_client': {
-        const waitingTasks = tasks.filter(
-          (t) =>
-            t.status === 'Waiting' &&
-            (t.assignedPersonId === effectiveWorkPerson.id || t.assignedPersonId === currentUser.id),
-        );
+        const waitingTasks = bTasks
+          ? bTasks.waitingOnClient.items
+          : tasks.filter(
+              (t) =>
+                t.status === 'Waiting' &&
+                (t.assignedPersonId === effectiveWorkPerson.id || t.assignedPersonId === currentUser.id),
+            );
+        const waitingTotal = bTasks ? bTasks.waitingOnClient.totalCount : waitingTasks.length;
+        const waitingTruncated = waitingTasks.length < waitingTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Waiting on client / third party</h2>
                 <StatusPill
-                  label={`${waitingTasks.length} item${waitingTasks.length === 1 ? '' : 's'}`}
+                  label={`${waitingTotal} item${waitingTotal === 1 ? '' : 's'}`}
                   tone="neutral"
                 />
               </div>
+              <div className="panel-actions">
+                <Link href="/tasks" className="panel-link">
+                  View all →
+                </Link>
+              </div>
             </div>
             <div className="panel-body">
-              {waitingTasks.length === 0 ? (
+              {waitingTotal === 0 ? (
                 <div className="panel-body padded muted">
                   No items currently waiting on clients or third parties.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {waitingTasks.map((t) => (
-                    <li key={t.id} className="worklist-row">
-                      <div className="worklist-main">
-                        <div className="worklist-title">
-                          <Link href={`/tasks/${t.id}`}>{t.title}</Link>
+                <>
+                  <ul className="worklist">
+                    {waitingTasks.map((t) => (
+                      <li key={t.id} className="worklist-row">
+                        <div className="worklist-main">
+                          <div className="worklist-title">
+                            <Link href={`/tasks/${t.id}`}>{t.title}</Link>
+                          </div>
+                          <div className="worklist-meta">
+                            <span className="mono-code">{t.reference}</span>
+                            <span>· Due {formatDate(t.dueAt)}</span>
+                          </div>
                         </div>
-                        <div className="worklist-meta">
-                          <span className="mono-code">{t.reference}</span>
-                          <span>· Due {formatDate(t.dueAt)}</span>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                      </li>
+                    ))}
+                  </ul>
+                  {waitingTruncated ? (
+                    <div className="panel-body padded muted" style={{ fontSize: 12 }}>
+                      Showing {waitingTasks.length} of {waitingTotal} ·{' '}
+                      <Link href="/tasks">View all →</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -2456,92 +2664,126 @@ export function HomeClient({
       // 7. team_enquiries_and_unassigned_tasks
       // ================================================================
       case 'team_enquiries_and_unassigned_tasks': {
-        const unassignedEnqs = enquiries.filter(
-          (e) =>
-            isEnquiryOpen(e) &&
-            !e.assignedToId &&
-            (myTeamIds.size === 0 || (e.assignedTeamId && myTeamIds.has(e.assignedTeamId))),
-        );
-        const unassignedTasks = tasks.filter(
-          (t) =>
-            isTaskOpen(t) &&
-            !t.assignedPersonId &&
-            (myTeamIds.size === 0 || (t.assignedTeamId && myTeamIds.has(t.assignedTeamId))),
-        );
+        const unassignedEnqs = bEnqs
+          ? bEnqs.teamUnassignedEnquiries.items
+          : enquiries.filter(
+              (e) =>
+                isEnquiryOpen(e) &&
+                !e.assignedToId &&
+                (myTeamIds.size === 0 || (e.assignedTeamId && myTeamIds.has(e.assignedTeamId))),
+            );
+        const unassignedEnqsTotal = bEnqs
+          ? bEnqs.teamUnassignedEnquiries.totalCount
+          : unassignedEnqs.length;
+        const unassignedTasks = bTasks
+          ? bTasks.unassignedTeamTasks.items
+          : tasks.filter(
+              (t) =>
+                isTaskOpen(t) &&
+                !t.assignedPersonId &&
+                (myTeamIds.size === 0 || (t.assignedTeamId && myTeamIds.has(t.assignedTeamId))),
+            );
+        const unassignedTasksTotal = bTasks
+          ? bTasks.unassignedTeamTasks.totalCount
+          : unassignedTasks.length;
+        const enqsTruncated = unassignedEnqs.length < unassignedEnqsTotal;
+        const tasksTruncated = unassignedTasks.length < unassignedTasksTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Team queue — unassigned enquiries &amp; tasks</h2>
                 <StatusPill
-                  label={`${unassignedEnqs.length + unassignedTasks.length} unclaimed`}
+                  label={`${unassignedEnqsTotal + unassignedTasksTotal} unclaimed`}
                   tone="neutral"
                 />
               </div>
               <div className="panel-actions">
-                <Link href="/tasks" className="panel-link">
-                  Team queues →
+                <Link href={teamEnquiryViewAllHref} className="panel-link">
+                  Enquiries →
+                </Link>
+                <Link href={taskViewAllHref} className="panel-link">
+                  Tasks →
                 </Link>
               </div>
             </div>
             <div className="panel-body">
-              {unassignedEnqs.length === 0 && unassignedTasks.length === 0 ? (
+              {unassignedEnqsTotal === 0 && unassignedTasksTotal === 0 ? (
                 <div className="panel-body padded muted">
                   No unclaimed enquiries or tasks in your team queue.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {unassignedEnqs.map((e) => (
-                    <li key={e.id} className="worklist-row">
-                      <div className="worklist-main">
-                        <div className="worklist-title">
-                          <StatusPill label="Unassigned enquiry" tone="warning" />
-                          <Link href={`/enquiries/${e.id}`}>
-                            {enquiryDisplayName(e)} — {e.summary}
-                          </Link>
+                <>
+                  <ul className="worklist">
+                    {unassignedEnqs.map((e) => (
+                      <li key={e.id} className="worklist-row">
+                        <div className="worklist-main">
+                          <div className="worklist-title">
+                            <StatusPill label="Unassigned enquiry" tone="warning" />
+                            <Link href={`/enquiries/${e.id}`}>
+                              {enquiryDisplayName(e)} — {e.summary}
+                            </Link>
+                          </div>
+                          <div className="worklist-meta">
+                            <span className="mono-code">{e.reference}</span>
+                            <span>
+                              · {e.assignedTeamId ? teamById.get(e.assignedTeamId)?.name : 'Intake'}
+                            </span>
+                          </div>
                         </div>
-                        <div className="worklist-meta">
-                          <span className="mono-code">{e.reference}</span>
-                          <span>
-                            · {e.assignedTeamId ? teamById.get(e.assignedTeamId)?.name : 'Intake'}
-                          </span>
+                        <div className="worklist-right">
+                          <button
+                            type="button"
+                            className="btn btn--primary btn--sm"
+                            onClick={() => handleTakeEnquiry(e)}
+                          >
+                            Take enquiry
+                          </button>
                         </div>
-                      </div>
-                      <div className="worklist-right">
-                        <button
-                          type="button"
-                          className="btn btn--primary btn--sm"
-                          onClick={() => handleTakeEnquiry(e)}
-                        >
-                          Take enquiry
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                  {unassignedTasks.map((t) => (
-                    <li key={t.id} className="worklist-row">
-                      <div className="worklist-main">
-                        <div className="worklist-title">
-                          <StatusPill label="Unassigned task" tone="neutral" />
-                          <Link href={`/tasks/${t.id}`}>{t.title}</Link>
+                      </li>
+                    ))}
+                    {unassignedTasks.map((t) => (
+                      <li key={t.id} className="worklist-row">
+                        <div className="worklist-main">
+                          <div className="worklist-title">
+                            <StatusPill label="Unassigned task" tone="neutral" />
+                            <Link href={`/tasks/${t.id}`}>{t.title}</Link>
+                          </div>
+                          <div className="worklist-meta">
+                            <span className="mono-code">{t.reference}</span>
+                            <span>· Due {formatDate(t.dueAt)}</span>
+                          </div>
                         </div>
-                        <div className="worklist-meta">
-                          <span className="mono-code">{t.reference}</span>
-                          <span>· Due {formatDate(t.dueAt)}</span>
+                        <div className="worklist-right">
+                          <button
+                            type="button"
+                            className="btn btn--secondary btn--sm"
+                            onClick={() => handleTakeTask(t)}
+                          >
+                            Take task
+                          </button>
                         </div>
-                      </div>
-                      <div className="worklist-right">
-                        <button
-                          type="button"
-                          className="btn btn--secondary btn--sm"
-                          onClick={() => handleTakeTask(t)}
-                        >
-                          Take task
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                      </li>
+                    ))}
+                  </ul>
+                  {enqsTruncated || tasksTruncated ? (
+                    <div className="panel-body padded muted" style={{ fontSize: 12 }}>
+                      {enqsTruncated ? (
+                        <span>
+                          Showing {unassignedEnqs.length} of {unassignedEnqsTotal} enquiries ·{' '}
+                          <Link href={teamEnquiryViewAllHref}>View all enquiries →</Link>
+                        </span>
+                      ) : null}
+                      {enqsTruncated && tasksTruncated ? ' · ' : null}
+                      {tasksTruncated ? (
+                        <span>
+                          Showing {unassignedTasks.length} of {unassignedTasksTotal} tasks ·{' '}
+                          <Link href={taskViewAllHref}>View all tasks →</Link>
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -2552,14 +2794,28 @@ export function HomeClient({
       // 8. team_tasks_for_supported_fee_earners (03 Legal Secretary)
       // ================================================================
       case 'team_tasks_for_supported_fee_earners': {
-        const secTasks = tasks.filter(
-          (t) =>
-            isTaskOpen(t) &&
-            (t.assignedPersonId === effectiveWorkPerson.id ||
-              (t.assignedPersonId && supportedFeeEarnerIds.includes(t.assignedPersonId)) ||
-              (t.assignedTeamId !== null && myTeamIds.has(t.assignedTeamId))),
+        const secTasks = bTasks
+          ? bTasks.lsQueueTasks.items
+          : tasks.filter(
+              (t) =>
+                isTaskOpen(t) &&
+                (t.assignedPersonId === effectiveWorkPerson.id ||
+                  (t.assignedPersonId && supportedFeeEarnerIds.includes(t.assignedPersonId)) ||
+                  (t.assignedTeamId !== null && myTeamIds.has(t.assignedTeamId))),
+            );
+        return renderTaskWidgetCard(
+          panelId,
+          'Team tasks',
+          secTasks,
+          column,
+          bTasks
+            ? {
+                totalCount: bTasks.lsQueueTasks.totalCount,
+                overdueCount: bTasks.lsQueueTasks.overdueCount,
+                viewAllHref: taskViewAllHref,
+              }
+            : undefined,
         );
-        return renderTaskWidgetCard(panelId, 'Team tasks', secTasks, column);
       }
 
       // ================================================================
@@ -3128,99 +3384,114 @@ export function HomeClient({
       // 14. callback_sla_queue (04 Enquiries Coordinator)
       // ================================================================
       case 'callback_sla_queue': {
-        const openEnqs = enquiries
-          .filter((e) => isEnquiryOpen(e))
-          .sort((a, b) =>
-            (a.firstContactDueAt ?? a.receivedAt).localeCompare(b.firstContactDueAt ?? b.receivedAt),
-          );
+        const openEnqs = bEnqs
+          ? bEnqs.callbackSlaQueue.items
+          : enquiries
+              .filter((e) => isEnquiryOpen(e))
+              .sort((a, b) =>
+                (a.firstContactDueAt ?? a.receivedAt).localeCompare(
+                  b.firstContactDueAt ?? b.receivedAt,
+                ),
+              );
+        const openEnqsTotal = bEnqs ? bEnqs.callbackSlaQueue.totalCount : openEnqs.length;
+        const shownOpenEnqs = openEnqs.slice(0, 6);
+        const callbackTruncated = shownOpenEnqs.length < openEnqsTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Callback SLA queue — all open enquiries</h2>
-                <StatusPill label={`${openEnqs.length} open`} tone="neutral" />
+                <StatusPill label={`${openEnqsTotal} open`} tone="neutral" />
               </div>
               <div className="panel-actions">
-                <Link href="/enquiries" className="panel-link">
-                  Full Enquiries list →
+                <Link href="/enquiries?tab=open" className="panel-link">
+                  View all →
                 </Link>
               </div>
             </div>
             <div className="panel-body">
-              {openEnqs.length === 0 ? (
+              {openEnqsTotal === 0 ? (
                 <div className="panel-body padded muted">No open enquiries in the callback queue.</div>
               ) : (
-                <ul className="worklist">
-                  {openEnqs.slice(0, 6).map((e) => {
-                    const urgLabel = resolveLabel(values, e.urgencyId) || 'Standard';
-                    const paLabel = resolveLabel(values, e.practiceAreaId) || 'General';
-                    const assignee = e.assignedToId ? personById.get(e.assignedToId) : null;
-                    const isOverdue =
-                      Boolean(e.firstContactDueAt) &&
-                      e.contactLog.length === 0 &&
-                      isDueTimestampOverdue(e.firstContactDueAt!, nowIso, todayIso);
-                    return (
-                      <li key={e.id} className="worklist-row">
-                        <div className="worklist-main">
-                          <div className="worklist-title">
-                            <StatusPill
-                              label={
-                                isOverdue
-                                  ? `SLA overdue · ${urgLabel}`
-                                  : `${urgLabel} · Due ${e.bestTimeToCall || 'today'}`
-                              }
-                              tone={isOverdue || urgLabel === 'Emergency' ? 'alert' : 'warning'}
-                            />
-                            <Link href={`/enquiries/${e.id}`}>
-                              {enquiryDisplayName(e)} — {e.summary}
-                            </Link>
+                <>
+                  <ul className="worklist">
+                    {shownOpenEnqs.map((e) => {
+                      const urgLabel = resolveLabel(values, e.urgencyId) || 'Standard';
+                      const paLabel = resolveLabel(values, e.practiceAreaId) || 'General';
+                      const assignee = e.assignedToId ? personById.get(e.assignedToId) : null;
+                      const isOverdue =
+                        Boolean(e.firstContactDueAt) &&
+                        e.contactLog.length === 0 &&
+                        isDueTimestampOverdue(e.firstContactDueAt!, nowIso, todayIso);
+                      return (
+                        <li key={e.id} className="worklist-row">
+                          <div className="worklist-main">
+                            <div className="worklist-title">
+                              <StatusPill
+                                label={
+                                  isOverdue
+                                    ? `SLA overdue · ${urgLabel}`
+                                    : `${urgLabel} · Due ${e.bestTimeToCall || 'today'}`
+                                }
+                                tone={isOverdue || urgLabel === 'Emergency' ? 'alert' : 'warning'}
+                              />
+                              <Link href={`/enquiries/${e.id}`}>
+                                {enquiryDisplayName(e)} — {e.summary}
+                              </Link>
+                            </div>
+                            <div className="worklist-meta">
+                              <span className="mono-code">{e.reference}</span>
+                              <span>· {paLabel}</span>
+                              <span>
+                                ·{' '}
+                                {assignee
+                                  ? `Assigned to ${personDisplayName(assignee)}`
+                                  : 'Unassigned'}
+                              </span>
+                              {e.contactLog.length > 0 ? (
+                                <span>· {e.contactLog.length} contact attempt(s)</span>
+                              ) : null}
+                            </div>
                           </div>
-                          <div className="worklist-meta">
-                            <span className="mono-code">{e.reference}</span>
-                            <span>· {paLabel}</span>
-                            <span>
-                              ·{' '}
-                              {assignee
-                                ? `Assigned to ${personDisplayName(assignee)}`
-                                : 'Unassigned'}
-                            </span>
-                            {e.contactLog.length > 0 ? (
-                              <span>· {e.contactLog.length} contact attempt(s)</span>
-                            ) : null}
-                          </div>
-                        </div>
-                        <div className="worklist-right">
-                          <button
-                            type="button"
-                            className="btn btn--secondary btn--sm"
-                            onClick={() => {
-                              setLogModalEnq(e);
-                              setLogNote('');
-                            }}
-                          >
-                            Log contact
-                          </button>
-                          {!e.assignedToId ? (
+                          <div className="worklist-right">
                             <button
                               type="button"
-                              className="btn btn--primary btn--sm"
-                              onClick={() => handleTakeEnquiry(e)}
-                            >
-                              Take
-                            </button>
-                          ) : (
-                            <Link
-                              href={`/enquiries/${e.id}`}
                               className="btn btn--secondary btn--sm"
+                              onClick={() => {
+                                setLogModalEnq(e);
+                                setLogNote('');
+                              }}
                             >
-                              Open
-                            </Link>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+                              Log contact
+                            </button>
+                            {!e.assignedToId ? (
+                              <button
+                                type="button"
+                                className="btn btn--primary btn--sm"
+                                onClick={() => handleTakeEnquiry(e)}
+                              >
+                                Take
+                              </button>
+                            ) : (
+                              <Link
+                                href={`/enquiries/${e.id}`}
+                                className="btn btn--secondary btn--sm"
+                              >
+                                Open
+                              </Link>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {callbackTruncated ? (
+                    <div className="panel-body padded muted" style={{ fontSize: 12 }}>
+                      Showing {shownOpenEnqs.length} of {openEnqsTotal} ·{' '}
+                      <Link href="/enquiries?tab=open">View all →</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -3231,60 +3502,79 @@ export function HomeClient({
       // 15. unassigned_enquiries (04 Enquiries Coordinator)
       // ================================================================
       case 'unassigned_enquiries': {
-        const unassigned = enquiries.filter((e) => isEnquiryOpen(e) && !e.assignedToId);
+        const unassigned = bEnqs
+          ? bEnqs.unassignedEnquiries.items
+          : enquiries.filter((e) => isEnquiryOpen(e) && !e.assignedToId);
+        const unassignedTotal = bEnqs
+          ? bEnqs.unassignedEnquiries.totalCount
+          : unassigned.length;
+        const unassignedTruncated = unassigned.length < unassignedTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Unassigned enquiries — needs routing or owner</h2>
-                <StatusPill label={`${unassigned.length} unassigned`} tone="warning" />
+                <StatusPill label={`${unassignedTotal} unassigned`} tone="warning" />
+              </div>
+              <div className="panel-actions">
+                <Link href="/enquiries?tab=open" className="panel-link">
+                  View all →
+                </Link>
               </div>
             </div>
             <div className="panel-body">
-              {unassigned.length === 0 ? (
+              {unassignedTotal === 0 ? (
                 <div className="panel-body padded muted">
                   All open enquiries have an assigned fee earner.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {unassigned.map((e) => {
-                    const team = e.assignedTeamId ? teamById.get(e.assignedTeamId) : null;
-                    return (
-                      <li key={e.id} className="worklist-row">
-                        <div className="worklist-main">
-                          <div className="worklist-title">
-                            <StatusPill label={team?.name ?? 'Intake'} tone="neutral" />
-                            <Link href={`/enquiries/${e.id}`}>
-                              {enquiryDisplayName(e)} — {e.summary}
+                <>
+                  <ul className="worklist">
+                    {unassigned.map((e) => {
+                      const team = e.assignedTeamId ? teamById.get(e.assignedTeamId) : null;
+                      return (
+                        <li key={e.id} className="worklist-row">
+                          <div className="worklist-main">
+                            <div className="worklist-title">
+                              <StatusPill label={team?.name ?? 'Intake'} tone="neutral" />
+                              <Link href={`/enquiries/${e.id}`}>
+                                {enquiryDisplayName(e)} — {e.summary}
+                              </Link>
+                            </div>
+                            <div className="worklist-meta">
+                              <span className="mono-code">{e.reference}</span>
+                              <span>
+                                · {resolveLabel(values, e.channelId) || 'Phone'} ·{' '}
+                                {resolveLabel(values, e.urgencyId) || 'Standard'}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="worklist-right">
+                            <Link
+                              href={`/enquiries/${e.id}`}
+                              className="btn btn--secondary btn--sm"
+                            >
+                              Route / assign
                             </Link>
+                            <button
+                              type="button"
+                              className="btn btn--primary btn--sm"
+                              onClick={() => handleTakeEnquiry(e)}
+                            >
+                              Take
+                            </button>
                           </div>
-                          <div className="worklist-meta">
-                            <span className="mono-code">{e.reference}</span>
-                            <span>
-                              · {resolveLabel(values, e.channelId) || 'Phone'} ·{' '}
-                              {resolveLabel(values, e.urgencyId) || 'Standard'}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="worklist-right">
-                          <Link
-                            href={`/enquiries/${e.id}`}
-                            className="btn btn--secondary btn--sm"
-                          >
-                            Route / assign
-                          </Link>
-                          <button
-                            type="button"
-                            className="btn btn--primary btn--sm"
-                            onClick={() => handleTakeEnquiry(e)}
-                          >
-                            Take
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {unassignedTruncated ? (
+                    <div className="panel-body padded muted" style={{ fontSize: 12 }}>
+                      Showing {unassigned.length} of {unassignedTotal} ·{' '}
+                      <Link href="/enquiries?tab=open">View all →</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -3295,9 +3585,15 @@ export function HomeClient({
       // 16. awaiting_fee_earner_response (04 Enquiries Coordinator)
       // ================================================================
       case 'awaiting_fee_earner_response': {
-        const awaitingFe = enquiries.filter(
-          (e) => isEnquiryOpen(e) && e.assignedToId && e.status === 'Assigned',
-        );
+        const awaitingFe = bEnqs
+          ? bEnqs.awaitingFeEnquiries.items
+          : enquiries.filter(
+              (e) => isEnquiryOpen(e) && e.assignedToId && e.status === 'Assigned',
+            );
+        const awaitingFeTotal = bEnqs
+          ? bEnqs.awaitingFeEnquiries.totalCount
+          : awaitingFe.length;
+        const awaitingTruncated = awaitingFe.length < awaitingFeTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
@@ -3305,50 +3601,63 @@ export function HomeClient({
                 <h2 className="panel-title">Assigned — awaiting fee earner first contact</h2>
                 <span className="panel-subtitle">Chase or reassign before SLA breach</span>
               </div>
+              <div className="panel-actions">
+                <Link href="/enquiries?tab=open" className="panel-link">
+                  View all →
+                </Link>
+              </div>
             </div>
             <div className="panel-body">
-              {awaitingFe.length === 0 ? (
+              {awaitingFeTotal === 0 ? (
                 <div className="panel-body padded muted">
                   No assigned enquiries awaiting first contact.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {awaitingFe.map((e) => {
-                    const fe = e.assignedToId ? personById.get(e.assignedToId) : null;
-                    return (
-                      <li key={e.id} className="worklist-row">
-                        <div className="worklist-main">
-                          <div className="worklist-title">
-                            <Link href={`/enquiries/${e.id}`}>
-                              {enquiryDisplayName(e)} — {e.summary}
-                            </Link>
+                <>
+                  <ul className="worklist">
+                    {awaitingFe.map((e) => {
+                      const fe = e.assignedToId ? personById.get(e.assignedToId) : null;
+                      return (
+                        <li key={e.id} className="worklist-row">
+                          <div className="worklist-main">
+                            <div className="worklist-title">
+                              <Link href={`/enquiries/${e.id}`}>
+                                {enquiryDisplayName(e)} — {e.summary}
+                              </Link>
+                            </div>
+                            <div className="worklist-meta">
+                              <span className="mono-code">{e.reference}</span>
+                              <span>
+                                · Assigned to{' '}
+                                <strong>{fe ? personDisplayName(fe) : e.assignedToId}</strong>
+                              </span>
+                              {e.bestTimeToCall ? <span>· Best time: {e.bestTimeToCall}</span> : null}
+                            </div>
                           </div>
-                          <div className="worklist-meta">
-                            <span className="mono-code">{e.reference}</span>
-                            <span>
-                              · Assigned to{' '}
-                              <strong>{fe ? personDisplayName(fe) : e.assignedToId}</strong>
-                            </span>
-                            {e.bestTimeToCall ? <span>· Best time: {e.bestTimeToCall}</span> : null}
+                          <div className="worklist-right">
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--sm"
+                              onClick={() =>
+                                showToast(
+                                  `Sent callback nudge to ${fe ? personDisplayName(fe) : 'fee earner'} for ${e.reference}.`,
+                                )
+                              }
+                            >
+                              Nudge fee earner
+                            </button>
                           </div>
-                        </div>
-                        <div className="worklist-right">
-                          <button
-                            type="button"
-                            className="btn btn--ghost btn--sm"
-                            onClick={() =>
-                              showToast(
-                                `Sent callback nudge to ${fe ? personDisplayName(fe) : 'fee earner'} for ${e.reference}.`,
-                              )
-                            }
-                          >
-                            Nudge fee earner
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {awaitingTruncated ? (
+                    <div className="panel-body padded muted" style={{ fontSize: 12 }}>
+                      Showing {awaitingFe.length} of {awaitingFeTotal} ·{' '}
+                      <Link href="/enquiries?tab=open">View all →</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -3359,13 +3668,13 @@ export function HomeClient({
       // 17. todays_outcomes_and_conversion (04 Enquiries Coordinator)
       // ================================================================
       case 'todays_outcomes_and_conversion': {
-        const totalEnqs = enquiryMetrics.monthReceivedCount;
-        const convCount = enquiryMetrics.monthConvertedCount;
-        const convPct = enquiryMetrics.monthConversionPct;
-        const openCount = enquiryMetrics.monthOpenCount;
-        const declinedCount = enquiryMetrics.monthDeclinedCount;
-        const referredCount = enquiryMetrics.monthReferredCount;
-        const noRespCount = enquiryMetrics.monthNoResponseCount;
+        const totalEnqs = effectiveEnquiryMetrics.monthReceivedCount;
+        const convCount = effectiveEnquiryMetrics.monthConvertedCount;
+        const convPct = effectiveEnquiryMetrics.monthConversionPct;
+        const openCount = effectiveEnquiryMetrics.monthOpenCount;
+        const declinedCount = effectiveEnquiryMetrics.monthDeclinedCount;
+        const referredCount = effectiveEnquiryMetrics.monthReferredCount;
+        const noRespCount = effectiveEnquiryMetrics.monthNoResponseCount;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
@@ -3412,15 +3721,26 @@ export function HomeClient({
       // 18. referral_sources_this_month (04 Enquiries Coordinator)
       // ================================================================
       case 'referral_sources_this_month': {
-        const channelRowsMap = new Map<string, { label: string; count: number; converted: number }>();
-        for (const e of enquiryMetrics.monthEnquiries) {
-          const chLabel = resolveLabel(values, e.channelId) || 'Unspecified';
-          const entry = channelRowsMap.get(chLabel) ?? { label: chLabel, count: 0, converted: 0 };
-          entry.count += 1;
-          if (e.status === 'Converted') entry.converted += 1;
-          channelRowsMap.set(chLabel, entry);
-        }
-        const channelRows = Array.from(channelRowsMap.values()).sort((a, b) => b.count - a.count);
+        const channelRows = bEnqs
+          ? bEnqs.referralSourcesThisMonth
+          : (() => {
+              const channelRowsMap = new Map<
+                string,
+                { label: string; count: number; converted: number }
+              >();
+              for (const e of enquiryMetrics.monthEnquiries) {
+                const chLabel = resolveLabel(values, e.channelId) || 'Unspecified';
+                const entry = channelRowsMap.get(chLabel) ?? {
+                  label: chLabel,
+                  count: 0,
+                  converted: 0,
+                };
+                entry.count += 1;
+                if (e.status === 'Converted') entry.converted += 1;
+                channelRowsMap.set(chLabel, entry);
+              }
+              return Array.from(channelRowsMap.values()).sort((a, b) => b.count - a.count);
+            })();
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
@@ -3642,18 +3962,28 @@ export function HomeClient({
         const isPartnerOrMp =
           userRoles.includes('partner') || userRoles.includes('managing_partner');
         const isRiskRole = userRoles.includes('risk_compliance');
-        const hroItems = registerRecords.filter((rec) => {
-          if (rec.registerTypeKey !== 'high_risk_opening') return false;
-          if (rec.status === 'pending_partner') {
-            return isPartnerOrMp || (userRoles.length === 0 && canApproveReg);
-          }
-          if (rec.status === 'pending_compliance') {
-            return isRiskRole || (userRoles.length === 0 && canApproveReg);
-          }
-          return false;
-        });
-        const totalPendingApprovals = pendingSignOffs.length + hroItems.length;
+        const hroItems = bHro
+          ? bHro.items
+          : registerRecords.filter((rec) => {
+              if (rec.registerTypeKey !== 'high_risk_opening') return false;
+              if (rec.status === 'pending_partner') {
+                return isPartnerOrMp || (userRoles.length === 0 && canApproveReg);
+              }
+              if (rec.status === 'pending_compliance') {
+                return isRiskRole || (userRoles.length === 0 && canApproveReg);
+              }
+              return false;
+            });
+        const hroTotalCount = bHro ? bHro.totalCount : hroItems.length;
+        const totalPendingApprovals = pendingSignOffsTotalCount + hroTotalCount;
+        const hroTruncated = hroItems.length < hroTotalCount;
+        const signOffsTruncated = pendingSignOffs.length < pendingSignOffsTotalCount;
+        const canOpenSignOffReg = Boolean(bSignOffs?.canOpenRegister);
+        const canOpenHroReg = Boolean(bHro?.canOpenRegister);
         const matterById = new Map(matters.map((m) => [m.id, m]));
+        for (const lm of bHro?.linkedMatters ?? []) {
+          if (!matterById.has(lm.id)) matterById.set(lm.id, lm);
+        }
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
@@ -3661,6 +3991,20 @@ export function HomeClient({
                 <h2 className="panel-title">Sign-offs &amp; approvals waiting on you</h2>
                 <StatusPill label={`${totalPendingApprovals} pending`} tone="neutral" />
               </div>
+              {canOpenSignOffReg || canOpenHroReg ? (
+                <div className="panel-actions">
+                  {canOpenHroReg ? (
+                    <Link href="/registers?type=high_risk_opening" className="panel-link">
+                      Openings →
+                    </Link>
+                  ) : null}
+                  {canOpenSignOffReg ? (
+                    <Link href="/registers?type=sign_off" className="panel-link">
+                      Sign-offs →
+                    </Link>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
             <div className="panel-body">
               {totalPendingApprovals === 0 ? (
@@ -3668,7 +4012,8 @@ export function HomeClient({
                   All partner sign-offs and approvals are up to date.
                 </div>
               ) : (
-                <ul className="worklist">
+                <>
+                  <ul className="worklist">
                   {hroItems.map((rec) => {
                     const linkedMatter = rec.matterId ? matterById.get(rec.matterId) : undefined;
                     const isStage1 = rec.status === 'pending_partner';
@@ -3810,7 +4155,35 @@ export function HomeClient({
                       </div>
                     </li>
                   ))}
-                </ul>
+                  </ul>
+                  {hroTruncated || signOffsTruncated ? (
+                    <div className="panel-body padded muted" style={{ fontSize: 12 }}>
+                      {hroTruncated ? (
+                        <span>
+                          Showing {hroItems.length} of {hroTotalCount} high-risk openings
+                          {canOpenHroReg ? (
+                            <>
+                              {' · '}
+                              <Link href="/registers?type=high_risk_opening">View all →</Link>
+                            </>
+                          ) : null}
+                        </span>
+                      ) : null}
+                      {hroTruncated && signOffsTruncated ? ' · ' : null}
+                      {signOffsTruncated ? (
+                        <span>
+                          Showing {pendingSignOffs.length} of {pendingSignOffsTotalCount} sign-offs
+                          {canOpenSignOffReg ? (
+                            <>
+                              {' · '}
+                              <Link href="/registers?type=sign_off">View all →</Link>
+                            </>
+                          ) : null}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -3865,10 +4238,24 @@ export function HomeClient({
                                 m.teamMemberIds.includes(person.id)),
                           ).length
                         : 0;
-                      const feOpenTasks = person
-                        ? tasks.filter((t) => isTaskOpen(t) && t.assignedPersonId === person.id)
-                        : [];
-                      const feOverdueTasks = feOpenTasks.filter((t) => t.dueAt < todayIso).length;
+                      const feTaskCounts = person && bTasks
+                        ? (bTasks.workloadByPersonId[person.id] ?? { openCount: 0, overdueCount: 0 })
+                        : null;
+                      const feOpenTasksCount = feTaskCounts
+                        ? feTaskCounts.openCount
+                        : person
+                          ? tasks.filter((t) => isTaskOpen(t) && t.assignedPersonId === person.id).length
+                          : 0;
+                      const feOverdueTasks = feTaskCounts
+                        ? feTaskCounts.overdueCount
+                        : person
+                          ? tasks.filter(
+                              (t) =>
+                                isTaskOpen(t) &&
+                                t.assignedPersonId === person.id &&
+                                t.dueAt < todayIso,
+                            ).length
+                          : 0;
                       return (
                         <tr key={fe.fee_earner_id}>
                           <td>
@@ -3880,8 +4267,8 @@ export function HomeClient({
                           <td className="num">{feOpenMatters}</td>
                           <td className="num">
                             {feOverdueTasks > 0
-                              ? `${feOpenTasks.length} (${feOverdueTasks} overdue)`
-                              : `${feOpenTasks.length}`}
+                              ? `${feOpenTasksCount} (${feOverdueTasks} overdue)`
+                              : `${feOpenTasksCount}`}
                           </td>
                           <td className="num">{fe.chargeable_hours_this_month.toFixed(1)} h</td>
                           <td style={{ minWidth: 150 }}>
@@ -4053,7 +4440,7 @@ export function HomeClient({
               <span className="panel-subtitle">{currentMonthYearLabel}</span>
             </div>
             <div className="panel-body padded">
-              {!partnerEnquiryScope.hasScope ? (
+              {!effectivePartnerEnquiryHasScope ? (
                 <div className="muted">No practice area set</div>
               ) : (
                 <div
@@ -4066,22 +4453,22 @@ export function HomeClient({
                 >
                   <div className="legend-item">
                     <div className="lbl">Received</div>
-                    <div className="val">{partnerEnquiryMetrics.monthReceivedCount}</div>
+                    <div className="val">{effectivePartnerEnquiryMetrics.monthReceivedCount}</div>
                   </div>
                   <div className="legend-item">
                     <div className="lbl">Converted</div>
                     <div className="val" style={{ color: 'var(--green-text)' }}>
-                      {partnerEnquiryMetrics.monthConvertedCount}
+                      {effectivePartnerEnquiryMetrics.monthConvertedCount}
                     </div>
                   </div>
                   <div className="legend-item">
                     <div className="lbl">In contact</div>
-                    <div className="val">{partnerEnquiryMetrics.monthInContactCount}</div>
+                    <div className="val">{effectivePartnerEnquiryMetrics.monthInContactCount}</div>
                   </div>
                   <div className="legend-item">
                     <div className="lbl">Unassigned</div>
                     <div className="val" style={{ color: 'var(--amber-text)' }}>
-                      {partnerEnquiryMetrics.monthUnassignedCount}
+                      {effectivePartnerEnquiryMetrics.monthUnassignedCount}
                     </div>
                   </div>
                 </div>
@@ -5142,6 +5529,14 @@ export function HomeClient({
         const teamComplianceRows = teams
           .filter((tm) => tm.active)
           .map((tm) => {
+            if (bTasks) {
+              const row = bTasks.complianceByTeamId[tm.id];
+              return {
+                team: tm,
+                overdue: row?.overdueCount ?? 0,
+                dueThisWeek: row?.dueThisWeekCount ?? 0,
+              };
+            }
             const teamTasks = tasks.filter(
               (t) =>
                 isTaskOpen(t) &&
@@ -5487,12 +5882,12 @@ export function HomeClient({
       // 40. enquiries_conversion_and_pipeline (07 Managing Partner)
       // ================================================================
       case 'enquiries_conversion_and_pipeline': {
-        const totalEnqs = enquiryMetrics.monthReceivedCount;
-        const convCount = enquiryMetrics.monthConvertedCount;
-        const convPct = enquiryMetrics.monthConversionPct;
+        const totalEnqs = effectiveEnquiryMetrics.monthReceivedCount;
+        const convCount = effectiveEnquiryMetrics.monthConvertedCount;
+        const convPct = effectiveEnquiryMetrics.monthConversionPct;
         const slaMetPct =
-          enquiryMetrics.slaMetPct !== null ? `${enquiryMetrics.slaMetPct}%` : '—';
-        const overdueSlaCount = enquiryMetrics.overdueSlaCount;
+          effectiveEnquiryMetrics.slaMetPct !== null ? `${effectiveEnquiryMetrics.slaMetPct}%` : '—';
+        const overdueSlaCount = effectiveEnquiryMetrics.overdueSlaCount;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
