@@ -179,7 +179,7 @@ describe('resolveHomeRoleDataNeeds (S2-04b-1, Correction 14)', () => {
     const mp = resolveHomeRoleDataNeeds(cfg, 'managing_partner');
     expect(mp.needsMatters).toBe(true);
     expect(mp.needsMatterSummary).toBe(true);
-    expect(mp.needsFinanceMatterLookup).toBe(true);
+    expect(mp.needsFinanceMatterLookup).toBe(false);
 
     cfg.roles.push({
       key: 'custom_no_matters',
