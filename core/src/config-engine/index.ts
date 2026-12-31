@@ -3035,6 +3035,34 @@ const TenantConfigurationObjectSchema = z
                 'Core register "high_risk_opening" cannot be disabled (core-locked governance rule).',
             });
           }
+          const undertakingOverride = regs.typeOverrides?.['undertaking'];
+          if (undertakingOverride?.enabled === false) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['typeOverrides', 'undertaking', 'enabled'],
+              message:
+                'Core register "undertaking" cannot be disabled (core-locked governance rule).',
+            });
+          }
+          if (undertakingOverride?.reminderSchedule?.enabled === false) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['typeOverrides', 'undertaking', 'reminderSchedule', 'enabled'],
+              message:
+                'Reminders for core register "undertaking" cannot be disabled (core-locked governance rule).',
+            });
+          }
+          if (
+            undertakingOverride?.reminderSchedule?.recipientMode !== undefined &&
+            undertakingOverride.reminderSchedule.recipientMode !== 'matter_team_and_owner'
+          ) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['typeOverrides', 'undertaking', 'reminderSchedule', 'recipientMode'],
+              message:
+                'Core register "undertaking" must keep recipientMode set to "matter_team_and_owner" (core-locked governance rule).',
+            });
+          }
         });
     })()
       .optional()

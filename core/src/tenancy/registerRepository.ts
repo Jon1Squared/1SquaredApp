@@ -1736,8 +1736,41 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  public async getOrInitUndertakingReminderRolloutDate(
+    ctx: TenantContext,
+    localDateIso: string,
+  ): Promise<string> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.undertaking_reminder_rollout (tenant_id, rollout_start_date, recorded_at)
+         VALUES ($1, $2::date, NOW())
+         ON CONFLICT (tenant_id) DO NOTHING`,
+        [ctx.tenantId, localDateIso],
+      );
+      const res = await tx.query<{
+        tenant_id: string;
+        rollout_start_date: string | Date;
+      }>(
+        `SELECT tenant_id, TO_CHAR(rollout_start_date, 'YYYY-MM-DD') AS rollout_start_date
+           FROM public.undertaking_reminder_rollout
+          WHERE tenant_id = $1
+          LIMIT 1`,
+        [ctx.tenantId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return localDateIso;
+      }
+      this.assertRowTenant(ctx, row.tenant_id, 'undertaking_reminder_rollout');
+      return String(row.rollout_start_date).slice(0, 10);
+    });
+  }
+
   public async clearTenantData(ctx: TenantContext): Promise<void> {
     await this.withTenantTransaction(ctx, async (tx) => {
+      await tx.query(`DELETE FROM public.undertaking_reminder_rollout WHERE tenant_id = $1`, [
+        ctx.tenantId,
+      ]);
       await tx.query(`DELETE FROM public.register_reminder_states WHERE tenant_id = $1`, [
         ctx.tenantId,
       ]);

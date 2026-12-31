@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.9.0';
+export const CORE_API_VERSION = '2.10.0';
 
 import type {
   FeeArrangementCapEntry,
@@ -2499,6 +2499,7 @@ export const EVIDENCE_PURPOSES = Object.freeze([
   'engagement_signed',
   'moa_receipt',
   'general',
+  'undertaking_discharge',
 ] as const);
 
 export type EvidencePurpose = (typeof EVIDENCE_PURPOSES)[number];

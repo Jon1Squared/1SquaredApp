@@ -555,10 +555,17 @@ const EXPOSED_REGISTER_SERVICE_ERROR_CODES = new Set<string>([
   REGISTER_DOMAIN_ERROR_CODES.CONCURRENCY_CONFLICT,
   REGISTER_DOMAIN_ERROR_CODES.NOT_FOUND,
   REGISTER_DOMAIN_ERROR_CODES.TYPE_DISABLED,
+  REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD,
+  REGISTER_DOMAIN_ERROR_CODES.UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED,
+  'MATTER_CLOSED_MUTATION_FORBIDDEN',
 ]);
 
 export function mapRegisterErrorToDenial(err: unknown): RegisterServiceDenialOrError {
-  const rawErr = err as { code?: string; message?: string };
+  const rawErr = err as { name?: string; code?: string; message?: string; issues?: Array<{ message?: string }> };
+  if (rawErr?.name === 'ZodError' && Array.isArray(rawErr.issues)) {
+    const firstIssue = rawErr.issues[0]?.message || 'Configuration validation failed.';
+    return registerServiceFailure('VALIDATION_ERROR', firstIssue);
+  }
   const rawCode = rawErr?.code ?? '';
   if (
     rawCode === 'TENANT_CONFIG_MISMATCH' ||
