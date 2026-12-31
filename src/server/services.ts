@@ -472,6 +472,7 @@ import {
   drainOutboxForTenant,
   drainTeamsOutboxForTenant,
   assertNoImmutableRegisterFieldChanges,
+  assertUndertakingDischargeEvidenceUnchanged,
   evaluateRegisterDueAndReviewReminders,
   resolveIsoTimestampToLocalYmd,
   executeUsageRetentionPurgeJob,
@@ -30537,6 +30538,21 @@ export async function transitionRegisterRecordService(
             existingFieldValues: lockedRecord.fieldValues,
             incomingFieldUpdates: beforeHookRes.mergedFieldUpdates,
           });
+          if (
+            lockedRecord.registerTypeKey === 'undertaking' &&
+            input.transitionKey !== 'discharge'
+          ) {
+            assertUndertakingDischargeEvidenceUnchanged({
+              registerTypeKey: lockedRecord.registerTypeKey,
+              existingFieldValues: lockedRecord.fieldValues,
+              incomingFieldUpdates: input.fieldUpdates ?? null,
+            });
+            assertUndertakingDischargeEvidenceUnchanged({
+              registerTypeKey: lockedRecord.registerTypeKey,
+              existingFieldValues: lockedRecord.fieldValues,
+              incomingFieldUpdates: beforeHookRes.mergedFieldUpdates,
+            });
+          }
           const nextFieldInput: Record<string, unknown> = {
             ...lockedRecord.fieldValues,
             ...beforeHookRes.mergedFieldUpdates,
@@ -31118,31 +31134,28 @@ export async function updateRegisterRecordDetailsService(
       existingFieldValues: existing.fieldValues,
       incomingFieldUpdates: input.fieldValues ?? null,
     });
+    assertUndertakingDischargeEvidenceUnchanged({
+      registerTypeKey: existing.registerTypeKey,
+      existingFieldValues: existing.fieldValues,
+      incomingFieldUpdates: input.fieldValues ?? null,
+    });
     const validatedFields = validateRegisterFieldValues({
       registerType,
       fieldValues: { ...existing.fieldValues, ...(input.fieldValues ?? {}) },
       applyDefaults: false,
       enforceRequired: true,
     });
+    const fieldsToPersist: Record<string, unknown> = { ...validatedFields };
+    if (existing.registerTypeKey === 'undertaking') {
+      // Never overwrite a concurrent discharge's attached evidence refs from a stale pre-TX snapshot (R1094/R1095).
+      delete fieldsToPersist.dischargeEvidenceRefs;
+    }
     const nowIso = new Date().toISOString();
     const editTimeZone = tenantCfg.timeZone || 'Europe/London';
     const editLocalDate = resolveTenantLocalDateAndHour(new Date(), editTimeZone).localDate;
     let notificationsQueued = false;
     const updatedRecord = await registerRepo.withTenantTransaction(ctx, async (tx) => {
-      const nextDueAtEffective =
-        input.dueAt !== undefined ? input.dueAt : existing.dueAt;
-      const restoredStatus =
-        input.dueAt !== undefined
-          ? await resolveUndertakingForwardDueDateStatusInTx(
-              tx,
-              ctx,
-              existing,
-              nextDueAtEffective,
-              editTimeZone,
-              editLocalDate,
-            )
-          : null;
-      const { updatedRecord: updated } =
+      const { previousRecord: lockedPrevious, updatedRecord: updated } =
         await registerRepo.updateRegisterRecordDetailsInTx(tx, ctx, {
           recordId: existing.id,
           expectedRowVersion: input.expectedRowVersion,
@@ -31152,36 +31165,62 @@ export async function updateRegisterRecordDetailsService(
             : {}),
           ...(input.dueAt !== undefined ? { dueAt: input.dueAt } : {}),
           ...(input.reviewAt !== undefined ? { reviewAt: input.reviewAt } : {}),
-          fieldValues: validatedFields,
-          ...(restoredStatus
-            ? {
-                nextStatus: restoredStatus,
-                transitionKey: 'due_date_extended',
-                transitionComment: 'Due date extended beyond today; status restored automatically.',
-              }
-            : {}),
+          fieldValues: fieldsToPersist,
           updatedById: actor.id,
+          validateLockedRecordInTx: (lockedRecord) => {
+            assertNoImmutableRegisterFieldChanges({
+              registerTypeKey: lockedRecord.registerTypeKey,
+              existingFieldValues: lockedRecord.fieldValues,
+              incomingFieldUpdates: input.fieldValues ?? null,
+            });
+            assertUndertakingDischargeEvidenceUnchanged({
+              registerTypeKey: lockedRecord.registerTypeKey,
+              existingFieldValues: lockedRecord.fieldValues,
+              incomingFieldUpdates: input.fieldValues ?? null,
+            });
+          },
+          computeNextStatusInTx: async (lockedRecord) => {
+            if (input.dueAt === undefined || lockedRecord.status !== 'overdue') {
+              return null;
+            }
+            const nextStatus = await resolveUndertakingForwardDueDateStatusInTx(
+              tx,
+              ctx,
+              lockedRecord,
+              input.dueAt,
+              editTimeZone,
+              editLocalDate,
+            );
+            if (!nextStatus) {
+              return null;
+            }
+            return {
+              nextStatus,
+              transitionKey: 'due_date_extended',
+              transitionComment: 'Due date extended beyond today; status restored automatically.',
+            };
+          },
         });
       const auditList: FirmAuditEntryInput[] = [
         {
           recordType: 'register_record',
-          recordId: existing.id,
+          recordId: lockedPrevious.id,
           action: 'update',
           field: 'Details',
-          oldValue: existing.title,
-          newValue: (input.title ?? existing.title).trim(),
+          oldValue: lockedPrevious.title,
+          newValue: updated.title,
           byId: actor.id,
           at: nowIso,
         },
       ];
-      if (restoredStatus && restoredStatus !== existing.status) {
+      if (updated.status !== lockedPrevious.status) {
         auditList.push({
           recordType: 'register_record',
-          recordId: existing.id,
+          recordId: lockedPrevious.id,
           action: 'status-change',
           field: 'Status',
-          oldValue: existing.status,
-          newValue: `${restoredStatus} (due date extended)`,
+          oldValue: lockedPrevious.status,
+          newValue: `${updated.status} (due date extended)`,
           byId: actor.id,
           at: nowIso,
         });

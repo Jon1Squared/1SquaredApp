@@ -975,6 +975,51 @@ export function assertNoImmutableRegisterFieldChanges(params: {
   }
 }
 
+function normalizeEvidenceRefForComparison(raw: unknown): Record<string, unknown> | unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    blobKey: typeof obj.blobKey === 'string' ? obj.blobKey.trim() : obj.blobKey ?? null,
+    sha256: typeof obj.sha256 === 'string' ? obj.sha256.trim().toLowerCase() : obj.sha256 ?? null,
+    contentType: typeof obj.contentType === 'string' ? obj.contentType.trim() : obj.contentType ?? null,
+    sizeBytes: obj.sizeBytes ?? null,
+    scanStatus: typeof obj.scanStatus === 'string' ? obj.scanStatus.trim() : obj.scanStatus ?? null,
+  };
+}
+
+/**
+ * Prevents modifying `dischargeEvidenceRefs` on an undertaking outside the
+ * `discharge` transition (R1095). Allows an edit payload that echoes back the
+ * exact existing value unchanged.
+ */
+export function assertUndertakingDischargeEvidenceUnchanged(params: {
+  registerTypeKey: string;
+  existingFieldValues: Record<string, unknown> | null | undefined;
+  incomingFieldUpdates: Record<string, unknown> | null | undefined;
+}): void {
+  if (params.registerTypeKey !== 'undertaking' || !params.incomingFieldUpdates) return;
+  if (!Object.prototype.hasOwnProperty.call(params.incomingFieldUpdates, 'dischargeEvidenceRefs')) {
+    return;
+  }
+  const prevVal = params.existingFieldValues?.dischargeEvidenceRefs;
+  const nextVal = params.incomingFieldUpdates.dischargeEvidenceRefs;
+  const prevArr = Array.isArray(prevVal) ? prevVal.map(normalizeEvidenceRefForComparison) : [];
+  const nextArr = Array.isArray(nextVal) ? nextVal.map(normalizeEvidenceRefForComparison) : null;
+  if (
+    nextArr !== null &&
+    (prevVal === undefined || prevVal === null || Array.isArray(prevVal)) &&
+    JSON.stringify(prevArr) === JSON.stringify(nextArr)
+  ) {
+    return;
+  }
+  throw createRegisterDomainError(
+    REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD,
+    'Discharge evidence files can only be attached through the Discharge undertaking workflow.',
+  );
+}
+
 export function mergeRegistersConfigurations(
   baseConfig?: RegistersConfiguration | null,
   overrideConfig?: RegistersConfiguration | null,
@@ -1377,6 +1422,17 @@ export function validateRegisterCreateInput(params: {
     applyDefaults: true,
     enforceRequired: true,
   });
+  if (
+    registerType.key === 'undertaking' &&
+    Object.prototype.hasOwnProperty.call(fieldValues, 'dischargeEvidenceRefs') &&
+    fieldValues.dischargeEvidenceRefs !== undefined &&
+    fieldValues.dischargeEvidenceRefs !== null
+  ) {
+    throw createRegisterDomainError(
+      REGISTER_DOMAIN_ERROR_CODES.IMMUTABLE_FIELD,
+      'Discharge evidence files can only be attached through the Discharge undertaking workflow.',
+    );
+  }
   return {
     title: cleanTitle,
     matterId: cleanMatterId,

@@ -1691,6 +1691,12 @@ export class TenantRegisterRepository extends TenantScopedRepository {
       updatedById: string;
       transitionComment?: string | null;
       transitionKey?: string | null;
+      validateLockedRecordInTx?: (lockedRecord: RegisterRecord) => Promise<void> | void;
+      computeNextStatusInTx?: (lockedRecord: RegisterRecord) => Promise<{
+        nextStatus: string;
+        transitionKey: string;
+        transitionComment: string | null;
+      } | null>;
     },
   ): Promise<{ previousRecord: RegisterRecord; updatedRecord: RegisterRecord }> {
     const lockRes = await tx.query<DbRegisterRecordRow>(
@@ -1717,12 +1723,21 @@ export class TenantRegisterRepository extends TenantScopedRepository {
         `Register record "${params.recordId}" modified concurrently (expected ${params.expectedRowVersion}, actual ${previousRecord.rowVersion}).`,
       );
     }
+    if (params.validateLockedRecordInTx) {
+      await params.validateLockedRecordInTx(previousRecord);
+    }
+    const computedStatus = params.computeNextStatusInTx
+      ? await params.computeNextStatusInTx(previousRecord)
+      : null;
     const nowIso = new Date().toISOString();
     const mergedFields = {
       ...previousRecord.fieldValues,
       ...(params.fieldValues ?? {}),
     };
-    const nextStatus = params.nextStatus ?? previousRecord.status;
+    const nextStatus = computedStatus?.nextStatus ?? params.nextStatus ?? previousRecord.status;
+    const effectiveTransitionKey = computedStatus?.transitionKey ?? params.transitionKey ?? 'due_date_extended';
+    const effectiveTransitionComment =
+      computedStatus !== null ? computedStatus.transitionComment : (params.transitionComment ?? null);
     const updRes = await tx.query<DbRegisterRecordRow>(
       `UPDATE public.register_records
        SET title = $3,
@@ -1753,7 +1768,7 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     );
     const updatedRow = updRes.rows[0]!;
     this.assertRowTenant(ctx, updatedRow.tenant_id, 'register_records.updateDetailsInTx.return');
-    if (params.nextStatus && params.nextStatus !== previousRecord.status) {
+    if (nextStatus !== previousRecord.status) {
       const trId = `RTR-${randomUUID().slice(0, 12).toUpperCase()}`;
       await tx.query(
         `INSERT INTO public.register_transitions (
@@ -1766,11 +1781,11 @@ export class TenantRegisterRepository extends TenantScopedRepository {
           trId,
           params.recordId,
           previousRecord.registerTypeKey,
-          params.transitionKey ?? 'due_date_extended',
+          effectiveTransitionKey,
           previousRecord.status,
-          params.nextStatus,
+          nextStatus,
           params.updatedById,
-          params.transitionComment ?? null,
+          effectiveTransitionComment,
           ctx.correlationId,
           nowIso,
         ],
