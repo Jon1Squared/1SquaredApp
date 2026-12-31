@@ -1579,7 +1579,14 @@ export class TenantRegisterRepository extends TenantScopedRepository {
          $5, $6::timestamptz, $7,
          $8::jsonb, NOW()
        )
-       ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+       ON CONFLICT (tenant_id, register_record_id, trigger_kind, stage_days_before)
+       DO UPDATE SET
+         idempotency_key = EXCLUDED.idempotency_key,
+         last_notified_at = EXCLUDED.last_notified_at,
+         last_skipped_reason = EXCLUDED.last_skipped_reason,
+         metadata_json = EXCLUDED.metadata_json,
+         updated_at = NOW()
+       WHERE public.register_reminder_states.idempotency_key <> EXCLUDED.idempotency_key
        RETURNING tenant_id`,
       [
         ctx.tenantId,

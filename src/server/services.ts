@@ -33295,6 +33295,7 @@ export interface RegisterRemindersJobSummary {
   readonly remindersDispatched: number;
   readonly skippedAlreadyNotified: number;
   readonly skippedRestrictedOrMissingRecipients: number;
+  readonly failedRecords: number;
 }
 
 export async function executeRegisterRemindersForTenant(
@@ -33447,18 +33448,20 @@ export async function executeRegisterRemindersForTenant(
       let remindersDispatched = 0;
       let skippedAlreadyNotified = 0;
       let skippedRestrictedOrMissingRecipients = 0;
+      let failedRecords = 0;
 
       for (const record of candidates) {
-        const regType = typeByKey.get(record.registerTypeKey);
-        if (!regType) continue;
-        const stages = evaluateRegisterDueAndReviewReminders({
-          record,
-          registerType: regType,
-          registersConfig: registersCfg,
-          localDateYmd: localDate,
-          timeZone: effectiveTimeZone,
-        });
-        if (stages.length === 0) continue;
+        try {
+          const regType = typeByKey.get(record.registerTypeKey);
+          if (!regType) continue;
+          const stages = evaluateRegisterDueAndReviewReminders({
+            record,
+            registerType: regType,
+            registersConfig: registersCfg,
+            localDateYmd: localDate,
+            timeZone: effectiveTimeZone,
+          });
+          if (stages.length === 0) continue;
 
         const linkedMatter = record.matterId
           ? matterById.get(record.matterId) ?? null
@@ -33754,6 +33757,28 @@ export async function executeRegisterRemindersForTenant(
             remindersDispatched += 1;
           });
         }
+        } catch (err) {
+          failedRecords += 1;
+          const errorCode =
+            err && typeof err === 'object' && 'sqlState' in err && typeof (err as { sqlState?: unknown }).sqlState === 'string'
+              ? `SQLSTATE_${(err as { sqlState: string }).sqlState}`
+              : err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+                ? (err as { code: string }).code
+                : err instanceof Error
+                  ? err.name
+                  : 'UNKNOWN_ERROR';
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'register_reminders.record_failed',
+              tenantId: ctx.tenantId,
+              correlationId: ctx.correlationId,
+              registerRecordId: record.id,
+              registerTypeKey: record.registerTypeKey,
+              errorCode,
+            }),
+          );
+        }
       }
 
       const summary: RegisterRemindersJobSummary = {
@@ -33763,6 +33788,7 @@ export async function executeRegisterRemindersForTenant(
         remindersDispatched,
         skippedAlreadyNotified,
         skippedRestrictedOrMissingRecipients,
+        failedRecords,
       };
 
       console.info(
@@ -33776,6 +33802,7 @@ export async function executeRegisterRemindersForTenant(
           remindersDispatched,
           skippedAlreadyNotified,
           skippedRestrictedOrMissingRecipients,
+          failedRecords,
         }),
       );
 
@@ -33786,6 +33813,7 @@ export async function executeRegisterRemindersForTenant(
           remindersDispatched,
           skippedAlreadyNotified,
           skippedRestrictedOrMissingRecipients,
+          failedRecords,
         },
       };
     },
