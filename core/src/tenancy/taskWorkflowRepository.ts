@@ -22,6 +22,104 @@ import type {
   TenantContext,
 } from '../api/index';
 import type { TenantPostgresPoolManager } from './postgresPoolManager';
+
+// ============================================================================
+// Shared Home SQL field-precedence helpers (S2-04b-1, Corrections 4, 5 & 7)
+// ============================================================================
+
+export const HOME_TASK_DUE_TEXT_SQL =
+  "COALESCE(t.due_at, CASE WHEN jsonb_typeof(t.profile_json->'dueAt') = 'string' THEN t.profile_json->>'dueAt' ELSE NULL END, '')";
+
+export const HOME_TASK_DUE_DATE10_SQL = `left(${HOME_TASK_DUE_TEXT_SQL}, 10)`;
+
+export const HOME_TASK_STATUS_SQL =
+  "COALESCE(NULLIF(t.status, ''), CASE WHEN jsonb_typeof(t.profile_json->'status') = 'string' THEN NULLIF(t.profile_json->>'status', '') ELSE NULL END, 'To do')";
+
+export const HOME_TASK_OPEN_SQL = `(${HOME_TASK_STATUS_SQL} IN ('To do', 'In progress', 'Waiting'))`;
+
+export const HOME_TASK_TYPE_ID_SQL =
+  "COALESCE(t.task_type_id, CASE WHEN jsonb_typeof(t.profile_json->'taskTypeId') = 'string' THEN t.profile_json->>'taskTypeId' ELSE NULL END, '')";
+
+export const HOME_TASK_PRIORITY_ID_SQL =
+  "COALESCE(t.priority_id, CASE WHEN jsonb_typeof(t.profile_json->'priorityId') = 'string' THEN t.profile_json->>'priorityId' ELSE NULL END, '')";
+
+export const HOME_TASK_TITLE_SQL =
+  "COALESCE(t.title, CASE WHEN jsonb_typeof(t.profile_json->'title') = 'string' THEN t.profile_json->>'title' ELSE NULL END, '')";
+
+export const HOME_TASK_IS_HIGH_OR_URGENT_SQL =
+  `(lower(${HOME_TASK_PRIORITY_ID_SQL}) LIKE '%high%' OR lower(${HOME_TASK_PRIORITY_ID_SQL}) LIKE '%urgent%')`;
+
+/**
+ * Matches `mapRowToSignOff`: non-empty `field_values_json->>'legacySignOffStatus'`
+ * wins over the mapped `register_records.status` (S2-04b-1, Correction 7).
+ */
+export const HOME_SIGN_OFF_EFFECTIVE_STATUS_SQL = `COALESCE(
+  NULLIF(CASE WHEN jsonb_typeof(r.field_values_json->'legacySignOffStatus') = 'string' THEN r.field_values_json->>'legacySignOffStatus' ELSE NULL END, ''),
+  CASE r.status
+    WHEN 'pending_approval' THEN 'Pending'
+    WHEN 'discussing' THEN 'Discussing'
+    WHEN 'approved' THEN 'Approved'
+    WHEN 'rejected' THEN 'Rejected'
+    ELSE r.status
+  END
+)`;
+
+export const HOME_SIGN_OFF_REQUESTED_AT_SQL = `COALESCE(
+  NULLIF(CASE WHEN jsonb_typeof(r.field_values_json->'legacyPayload'->'requestedAt') = 'string' THEN r.field_values_json->'legacyPayload'->>'requestedAt' ELSE NULL END, ''),
+  to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+)`;
+
+export interface HomeTaskSummaryCounts {
+  readonly ownOpenCount: number;
+  readonly ownOverdueCount: number;
+  readonly ownDueTodayCount: number;
+  readonly ownToDoOverdueCount: number;
+  readonly ownToDoTodayCount: number;
+  readonly ownToDoTomorrowCount: number;
+  readonly teamOpenCount: number;
+  readonly teamOverdueCount: number;
+  readonly teamDueTodayCount: number;
+  readonly teamToDoOverdueCount: number;
+  readonly teamToDoTodayCount: number;
+  readonly teamToDoTomorrowCount: number;
+  readonly allOpenCount: number;
+  readonly allOverdueCount: number;
+  readonly allDueTodayCount: number;
+  readonly allToDoOverdueCount: number;
+  readonly allToDoTodayCount: number;
+  readonly allToDoTomorrowCount: number;
+  readonly lsQueueTotalCount: number;
+  readonly lsQueueOverdueCount: number;
+  readonly lsToDoOverdueCount: number;
+  readonly lsToDoTodayCount: number;
+  readonly lsToDoTomorrowCount: number;
+  readonly waitingOnClientCount: number;
+  readonly unassignedTeamTasksCount: number;
+}
+
+export interface HomeTaskWorkloadByPersonRow {
+  readonly personId: string;
+  readonly openCount: number;
+  readonly overdueCount: number;
+}
+
+export interface HomeComplianceTasksByTeamRow {
+  readonly teamId: string;
+  readonly overdueCount: number;
+  readonly dueThisWeekCount: number;
+}
+
+export interface HomeTasksBundleResult<T = TenantTaskRecord> {
+  readonly summary: HomeTaskSummaryCounts;
+  readonly toDoScope: 'own' | 'team' | 'all' | 'legal_secretary';
+  readonly toDoItems: T[];
+  readonly myTasksTodayItems: T[];
+  readonly lsQueueItems: T[];
+  readonly waitingOnClientItems: T[];
+  readonly unassignedTeamItems: T[];
+  readonly workloadRows: HomeTaskWorkloadByPersonRow[];
+  readonly complianceRows: HomeComplianceTasksByTeamRow[];
+}
 import {
   TenantScopedRepository,
   type TenantSqlClient,
@@ -42,6 +140,7 @@ import {
   buildQuoteDraftOnlySqlPredicate,
   buildSignOffVisibleSqlPredicate,
   buildTaskVisibleSqlPredicate,
+  buildVisibilityCteDefinitions,
   buildVisibilityCtePrefix,
 } from './visibilitySql';
 import { TenantRegisterRepository } from './registerRepository';
@@ -2056,6 +2155,8 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
       matterId?: string;
       includeRestricted?: boolean;
       hasRestrictedMatterAccess?: boolean;
+      limit?: number;
+      offset?: number;
     },
   ): Promise<T[]> {
     return this.withTenantReadTransaction(ctx, async (tx) => {
@@ -2082,26 +2183,30 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
         clauses.push(buildCteRegisterRecordVisibleSql('r'));
       }
       if (options?.status) {
-        const canonicalFilter = mapSignOffStatusToRegisterStatus(options.status);
-        params.push(canonicalFilter, options.status);
-        clauses.push(
-          `(r.status = $${params.length - 1} OR r.field_values_json->>'legacySignOffStatus' = $${params.length})`,
-        );
+        params.push(options.status);
+        clauses.push(`${HOME_SIGN_OFF_EFFECTIVE_STATUS_SQL} = $${params.length}`);
       }
       if (options?.matterId) {
         params.push(options.matterId);
         clauses.push(`r.matter_id = $${params.length}`);
       }
 
-      const res = await tx.query<RegisterSignOffRow>(
-        `${ctePrefix}SELECT tenant_id, id, register_type_key, reference, title, status,
+      let sql = `${ctePrefix}SELECT tenant_id, id, register_type_key, reference, title, status,
                 matter_id, owner_id, assigned_approver_id, decided_by_id, decided_at,
                 field_values_json, row_version, created_at
          FROM public.register_records r
          WHERE ${clauses.join(' AND ')}
-         ORDER BY r.created_at DESC, r.id ASC`,
-        params,
-      );
+         ORDER BY r.created_at DESC, r.id ASC`;
+      if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
+        params.push(Math.max(1, Math.min(500, Math.floor(options.limit))));
+        sql += ` LIMIT $${params.length}`;
+      }
+      if (typeof options?.offset === 'number' && Number.isFinite(options.offset)) {
+        params.push(Math.max(0, Math.floor(options.offset)));
+        sql += ` OFFSET $${params.length}`;
+      }
+
+      const res = await tx.query<RegisterSignOffRow>(sql, params);
       return res.rows.map((row) => {
         this.assertRowTenant(ctx, row.tenant_id, 'sign_offs.listVisibleSignOffs');
         return mapRowToSignOff(row) as unknown as T;
@@ -2688,6 +2793,441 @@ export class TenantTaskWorkflowRepository extends TenantScopedRepository {
       return res.rows.map(
         (row) => mapRowToTask(row, linkedMap.get(row.id)) as unknown as T,
       );
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // S2-04b-1 Bounded Home Task & Sign-Off Queries
+  // ---------------------------------------------------------------------------
+
+  public async listHomePendingSignOffsWithCount<T = TenantSignOffRecord>(
+    ctx: TenantContext,
+    viewerId: string,
+    options?: {
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly limit?: number;
+      readonly offset?: number;
+      readonly countOnly?: boolean;
+    },
+  ): Promise<{ items: T[]; totalCount: number }> {
+    const hasRestrictedMatterAccess = Boolean(options?.hasRestrictedMatterAccess);
+    const countOnly = Boolean(options?.countOnly);
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'register',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const whereSql = [
+        'r.tenant_id = $1',
+        "r.register_type_key = 'sign_off'",
+        `${HOME_SIGN_OFF_EFFECTIVE_STATUS_SQL} = 'Pending'`,
+        buildCteRegisterRecordVisibleSql('r'),
+      ].join(' AND ');
+      if (!countOnly && offset === 0) {
+        const res = await tx.query<RegisterSignOffRow & { _total_count: number }>(
+          `${ctePrefix}SELECT tenant_id, id, register_type_key, reference, title, status,
+                  matter_id, owner_id, assigned_approver_id, decided_by_id, decided_at,
+                  field_values_json, row_version, created_at,
+                  COUNT(*) OVER()::int AS _total_count
+           FROM public.register_records r
+           WHERE ${whereSql}
+           ORDER BY ${HOME_SIGN_OFF_REQUESTED_AT_SQL} COLLATE "C" ASC, r.id ASC
+           LIMIT $4`,
+          [ctx.tenantId, viewerId, hasRestrictedMatterAccess, limit],
+        );
+        if (res.rows.length === 0) {
+          return { items: [], totalCount: 0 };
+        }
+        const totalCount = Number(res.rows[0]?._total_count ?? 0);
+        const items = res.rows.map((row) => {
+          this.assertRowTenant(ctx, row.tenant_id, 'sign_offs.listHomePendingSignOffsWithCount');
+          return mapRowToSignOff(row) as unknown as T;
+        });
+        return { items, totalCount };
+      }
+      const countRes = await tx.query<{ cnt: number }>(
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt
+         FROM public.register_records r
+         WHERE ${whereSql}`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess],
+      );
+      const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
+      if (countOnly || totalCount === 0) {
+        return { items: [], totalCount };
+      }
+      const res = await tx.query<RegisterSignOffRow>(
+        `${ctePrefix}SELECT tenant_id, id, register_type_key, reference, title, status,
+                matter_id, owner_id, assigned_approver_id, decided_by_id, decided_at,
+                field_values_json, row_version, created_at
+         FROM public.register_records r
+         WHERE ${whereSql}
+         ORDER BY ${HOME_SIGN_OFF_REQUESTED_AT_SQL} COLLATE "C" ASC, r.id ASC
+         LIMIT $4 OFFSET $5`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, limit, offset],
+      );
+      const items = res.rows.map((row) => {
+        this.assertRowTenant(ctx, row.tenant_id, 'sign_offs.listHomePendingSignOffsWithCount');
+        return mapRowToSignOff(row) as unknown as T;
+      });
+      return { items, totalCount };
+    });
+  }
+
+  /**
+   * Single-CTE bounded Home task loader (`S2-04b-1`).
+   * Builds `_vis_hidden_tasks` ONCE inside the caller's read transaction, materialises
+   * lightweight open visible tasks, computes exact summary counts, optional workload and
+   * compliance groupings, and all requested bounded queue ID lists, then hydrates unique
+   * winning tasks + linked records via primary-key lookups.
+   */
+  public async getHomeTasksBundle<T = TenantTaskRecord>(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly activeRoleKey: string;
+      readonly todayIso: string;
+      readonly tomorrowIso: string;
+      readonly next7DaysIso: string;
+      readonly ownPersonIds: readonly string[];
+      readonly effectiveWorkPersonId: string;
+      readonly supportedFeeEarnerIds: readonly string[];
+      readonly myTeamIds: readonly string[];
+      readonly wantToDoList?: boolean;
+      readonly wantMyTasksToday?: boolean;
+      readonly wantLsQueue?: boolean;
+      readonly wantWaiting?: boolean;
+      readonly wantUnassignedTeam?: boolean;
+      readonly wantWorkload?: boolean;
+      readonly wantCompliance?: boolean;
+      readonly complianceTaskTypeIds?: readonly string[];
+      readonly toDoLimitPerBucket?: number;
+      readonly compactQueueLimit?: number;
+      readonly listQueueLimit?: number;
+    },
+  ): Promise<HomeTasksBundleResult<T>> {
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const ownPersonIds = Array.from(new Set(options.ownPersonIds.filter(Boolean)));
+    const lsQueuePersonIds = Array.from(
+      new Set([options.effectiveWorkPersonId, ...options.supportedFeeEarnerIds].filter(Boolean)),
+    );
+    const lsToDoPersonIds = Array.from(
+      new Set([...ownPersonIds, ...options.supportedFeeEarnerIds].filter(Boolean)),
+    );
+    const myTeamIds = Array.from(new Set(options.myTeamIds.filter(Boolean)));
+    const hasNoTeams = myTeamIds.length === 0;
+    const complianceTypeIds = Array.from(
+      new Set((options.complianceTaskTypeIds ?? []).filter(Boolean)),
+    );
+    const wantToDo = Boolean(options.wantToDoList);
+    const wantMyTasksToday = Boolean(options.wantMyTasksToday);
+    const wantLsQueue = Boolean(options.wantLsQueue);
+    const wantWaiting = Boolean(options.wantWaiting);
+    const wantUnassignedTeam = Boolean(options.wantUnassignedTeam);
+    const wantWorkload = Boolean(options.wantWorkload);
+    const wantCompliance = Boolean(options.wantCompliance) && complianceTypeIds.length > 0;
+    const toDoLimit = Math.max(1, Math.min(200, Math.floor(options.toDoLimitPerBucket ?? 50)));
+    const compactLimit = Math.max(1, Math.min(200, Math.floor(options.compactQueueLimit ?? 6)));
+    const listLimit = Math.max(1, Math.min(200, Math.floor(options.listQueueLimit ?? 25)));
+    const isLsRole = options.activeRoleKey === 'legal_secretary';
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const cteDefs = buildVisibilityCteDefinitions({
+        scope: 'task',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+
+      const isOwn = '(t.assigned_person_id = ANY($7::text[]))';
+      const isTeam = hasNoTeams
+        ? 'TRUE'
+        : '(t.assigned_team_id IS NOT NULL AND t.assigned_team_id = ANY($8::text[]))';
+      const isLsQueue =
+        '(t.assigned_person_id = ANY($9::text[]) OR (t.assigned_team_id IS NOT NULL AND t.assigned_team_id = ANY($8::text[])))';
+      const isLsToDo =
+        '(t.assigned_person_id = ANY($10::text[]) OR (t.assigned_team_id IS NOT NULL AND t.assigned_team_id = ANY($8::text[])))';
+      const isWaiting = `(t._status = 'Waiting' AND t._is_own)`;
+      const isUnassignedTeam = hasNoTeams
+        ? '(t.assigned_person_id IS NULL)'
+        : '(t.assigned_person_id IS NULL AND t.assigned_team_id IS NOT NULL AND t.assigned_team_id = ANY($8::text[]))';
+      const isOverdue = `(t._due10 COLLATE "C" < $4 COLLATE "C")`;
+      const isToday = `(t._due10 COLLATE "C" = $4 COLLATE "C")`;
+      const isTomorrow = `(t._due10 COLLATE "C" = $5 COLLATE "C")`;
+
+      const toDoScopePred = isLsRole
+        ? 't._is_ls_todo'
+        : hasNoTeams
+          ? 'CASE WHEN s."ownOpenCount" > 0 THEN t._is_own ELSE TRUE END'
+          : 'CASE WHEN s."ownOpenCount" > 0 THEN t._is_own ELSE t._is_team END';
+
+      const toDoSelectExpr = wantToDo
+        ? `ARRAY(
+             SELECT id FROM (
+               SELECT t.id,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY CASE
+                     WHEN t._due10 COLLATE "C" < $4 COLLATE "C" THEN 'overdue'
+                     WHEN t._due10 COLLATE "C" = $4 COLLATE "C" THEN 'today'
+                     ELSE 'tomorrow'
+                   END
+                   ORDER BY t._due10 COLLATE "C" ASC,
+                            t._is_high DESC,
+                            t._title COLLATE "C" ASC,
+                            t.id ASC
+                 ) AS _rn
+               FROM _open_tasks t
+               WHERE t._due10 COLLATE "C" <= $5 COLLATE "C"
+                 AND ${toDoScopePred}
+             ) _td
+             WHERE _td._rn <= $11
+             ORDER BY _td.id ASC
+           )`
+        : `ARRAY[]::text[]`;
+
+      const myOpenSelectExpr = wantMyTasksToday
+        ? `ARRAY(SELECT t.id FROM _open_tasks t WHERE t._is_own ORDER BY t._due_text COLLATE "C" ASC, t.id ASC LIMIT $12)`
+        : `ARRAY[]::text[]`;
+      const lsQueueSelectExpr = wantLsQueue
+        ? `ARRAY(SELECT t.id FROM _open_tasks t WHERE t._is_ls_queue ORDER BY t._due_text COLLATE "C" ASC, t.id ASC LIMIT $12)`
+        : `ARRAY[]::text[]`;
+      const waitingSelectExpr = wantWaiting
+        ? `ARRAY(SELECT t.id FROM _open_tasks t WHERE ${isWaiting} ORDER BY t._due_text COLLATE "C" ASC, t.id ASC LIMIT $13)`
+        : `ARRAY[]::text[]`;
+      const unassignedTeamSelectExpr = wantUnassignedTeam
+        ? `ARRAY(SELECT t.id FROM _open_tasks t WHERE t._is_unassigned_team ORDER BY t._due_text COLLATE "C" ASC, t.id ASC LIMIT $13)`
+        : `ARRAY[]::text[]`;
+      const workloadSelectExpr = wantWorkload
+        ? `COALESCE((
+             SELECT jsonb_agg(jsonb_build_object('personId', w.person_id, 'openCount', w.open_count, 'overdueCount', w.overdue_count) ORDER BY w.person_id ASC)
+             FROM (
+               SELECT
+                 t.assigned_person_id AS person_id,
+                 COUNT(*)::int AS open_count,
+                 COUNT(*) FILTER (WHERE t._due_text COLLATE "C" < $4 COLLATE "C")::int AS overdue_count
+               FROM _open_tasks t
+               WHERE t.assigned_person_id IS NOT NULL
+               GROUP BY t.assigned_person_id
+             ) w
+           ), '[]'::jsonb)`
+        : `'[]'::jsonb`;
+      const complianceSelectExpr = wantCompliance
+        ? `COALESCE((
+             SELECT jsonb_agg(jsonb_build_object('teamId', c.team_id, 'overdueCount', c.overdue_count, 'dueThisWeekCount', c.due_this_week_count) ORDER BY c.team_id ASC)
+             FROM (
+               SELECT
+                 t.assigned_team_id AS team_id,
+                 COUNT(*) FILTER (WHERE t._due_text COLLATE "C" < $4 COLLATE "C")::int AS overdue_count,
+                 COUNT(*) FILTER (WHERE t._due_text COLLATE "C" >= $4 COLLATE "C" AND t._due_text COLLATE "C" <= $6 COLLATE "C")::int AS due_this_week_count
+               FROM _open_tasks t
+               WHERE t.assigned_team_id IS NOT NULL
+                 AND t._type_id = ANY($14::text[])
+               GROUP BY t.assigned_team_id
+             ) c
+           ), '[]'::jsonb)`
+        : `'[]'::jsonb`;
+
+      const res = await tx.query<{
+        summary_json: Record<string, number>;
+        workload_json: HomeTaskWorkloadByPersonRow[];
+        compliance_json: HomeComplianceTasksByTeamRow[];
+        to_do_ids: string[];
+        my_open_ids: string[];
+        ls_queue_ids: string[];
+        waiting_ids: string[];
+        unassigned_team_ids: string[];
+      }>(
+        `WITH ${cteDefs},
+         _open_tasks AS MATERIALIZED (
+           SELECT
+             t.id,
+             t.assigned_person_id,
+             t.assigned_team_id,
+             ${HOME_TASK_STATUS_SQL} AS _status,
+             ${HOME_TASK_DUE_TEXT_SQL} AS _due_text,
+             ${HOME_TASK_DUE_DATE10_SQL} AS _due10,
+             ${wantToDo ? HOME_TASK_IS_HIGH_OR_URGENT_SQL : 'FALSE'} AS _is_high,
+             ${wantToDo ? HOME_TASK_TITLE_SQL : "''::text"} AS _title,
+             ${wantCompliance ? HOME_TASK_TYPE_ID_SQL : "''::text"} AS _type_id,
+             ${isOwn} AS _is_own,
+             ${isTeam} AS _is_team,
+             ${isLsQueue} AS _is_ls_queue,
+             ${isLsToDo} AS _is_ls_todo,
+             ${isUnassignedTeam} AS _is_unassigned_team
+           FROM tasks t
+           WHERE t.tenant_id = $1
+             AND ${HOME_TASK_OPEN_SQL}
+             AND ${buildCteTaskVisibleSql('t')}
+         ),
+         _summary AS (
+           SELECT
+             COUNT(*) FILTER (WHERE t._is_own)::int AS "ownOpenCount",
+             COUNT(*) FILTER (WHERE t._is_own AND ${isOverdue})::int AS "ownOverdueCount",
+             COUNT(*) FILTER (WHERE t._is_own AND ${isToday})::int AS "ownDueTodayCount",
+             COUNT(*) FILTER (WHERE t._is_own AND ${isOverdue})::int AS "ownToDoOverdueCount",
+             COUNT(*) FILTER (WHERE t._is_own AND ${isToday})::int AS "ownToDoTodayCount",
+             COUNT(*) FILTER (WHERE t._is_own AND ${isTomorrow})::int AS "ownToDoTomorrowCount",
+             COUNT(*) FILTER (WHERE t._is_team)::int AS "teamOpenCount",
+             COUNT(*) FILTER (WHERE t._is_team AND ${isOverdue})::int AS "teamOverdueCount",
+             COUNT(*) FILTER (WHERE t._is_team AND ${isToday})::int AS "teamDueTodayCount",
+             COUNT(*) FILTER (WHERE t._is_team AND ${isOverdue})::int AS "teamToDoOverdueCount",
+             COUNT(*) FILTER (WHERE t._is_team AND ${isToday})::int AS "teamToDoTodayCount",
+             COUNT(*) FILTER (WHERE t._is_team AND ${isTomorrow})::int AS "teamToDoTomorrowCount",
+             COUNT(*)::int AS "allOpenCount",
+             COUNT(*) FILTER (WHERE ${isOverdue})::int AS "allOverdueCount",
+             COUNT(*) FILTER (WHERE ${isToday})::int AS "allDueTodayCount",
+             COUNT(*) FILTER (WHERE ${isOverdue})::int AS "allToDoOverdueCount",
+             COUNT(*) FILTER (WHERE ${isToday})::int AS "allToDoTodayCount",
+             COUNT(*) FILTER (WHERE ${isTomorrow})::int AS "allToDoTomorrowCount",
+             COUNT(*) FILTER (WHERE t._is_ls_queue)::int AS "lsQueueTotalCount",
+             COUNT(*) FILTER (WHERE t._is_ls_queue AND ${isOverdue})::int AS "lsQueueOverdueCount",
+             COUNT(*) FILTER (WHERE t._is_ls_todo AND ${isOverdue})::int AS "lsToDoOverdueCount",
+             COUNT(*) FILTER (WHERE t._is_ls_todo AND ${isToday})::int AS "lsToDoTodayCount",
+             COUNT(*) FILTER (WHERE t._is_ls_todo AND ${isTomorrow})::int AS "lsToDoTomorrowCount",
+             COUNT(*) FILTER (WHERE ${isWaiting})::int AS "waitingOnClientCount",
+             COUNT(*) FILTER (WHERE t._is_unassigned_team)::int AS "unassignedTeamTasksCount"
+           FROM _open_tasks t
+         )
+         SELECT
+           to_jsonb(s.*) AS summary_json,
+           ${workloadSelectExpr} AS workload_json,
+           ${complianceSelectExpr} AS compliance_json,
+           ${toDoSelectExpr} AS to_do_ids,
+           ${myOpenSelectExpr} AS my_open_ids,
+           ${lsQueueSelectExpr} AS ls_queue_ids,
+           ${waitingSelectExpr} AS waiting_ids,
+           ${unassignedTeamSelectExpr} AS unassigned_team_ids
+         FROM _summary s
+         CROSS JOIN (
+           SELECT $4::text AS _today, $5::text AS _tomorrow, $6::text AS _next7,
+                  $7::text[] AS _own, $8::text[] AS _teams, $9::text[] AS _lsq,
+                  $10::text[] AS _lstd, $11::int AS _td_lim, $12::int AS _c_lim,
+                  $13::int AS _l_lim, $14::text[] AS _comp
+         ) _p`,
+        [
+          ctx.tenantId,
+          viewerId,
+          hasRestrictedMatterAccess,
+          options.todayIso,
+          options.tomorrowIso,
+          options.next7DaysIso,
+          ownPersonIds,
+          myTeamIds,
+          lsQueuePersonIds,
+          lsToDoPersonIds,
+          toDoLimit,
+          compactLimit,
+          listLimit,
+          complianceTypeIds,
+        ],
+      );
+
+      const row = res.rows[0];
+      const r = row?.summary_json ?? {};
+      const summary: HomeTaskSummaryCounts = {
+        ownOpenCount: Number(r.ownOpenCount ?? 0),
+        ownOverdueCount: Number(r.ownOverdueCount ?? 0),
+        ownDueTodayCount: Number(r.ownDueTodayCount ?? 0),
+        ownToDoOverdueCount: Number(r.ownToDoOverdueCount ?? 0),
+        ownToDoTodayCount: Number(r.ownToDoTodayCount ?? 0),
+        ownToDoTomorrowCount: Number(r.ownToDoTomorrowCount ?? 0),
+        teamOpenCount: Number(r.teamOpenCount ?? 0),
+        teamOverdueCount: Number(r.teamOverdueCount ?? 0),
+        teamDueTodayCount: Number(r.teamDueTodayCount ?? 0),
+        teamToDoOverdueCount: Number(r.teamToDoOverdueCount ?? 0),
+        teamToDoTodayCount: Number(r.teamToDoTodayCount ?? 0),
+        teamToDoTomorrowCount: Number(r.teamToDoTomorrowCount ?? 0),
+        allOpenCount: Number(r.allOpenCount ?? 0),
+        allOverdueCount: Number(r.allOverdueCount ?? 0),
+        allDueTodayCount: Number(r.allDueTodayCount ?? 0),
+        allToDoOverdueCount: Number(r.allToDoOverdueCount ?? 0),
+        allToDoTodayCount: Number(r.allToDoTodayCount ?? 0),
+        allToDoTomorrowCount: Number(r.allToDoTomorrowCount ?? 0),
+        lsQueueTotalCount: Number(r.lsQueueTotalCount ?? 0),
+        lsQueueOverdueCount: Number(r.lsQueueOverdueCount ?? 0),
+        lsToDoOverdueCount: Number(r.lsToDoOverdueCount ?? 0),
+        lsToDoTodayCount: Number(r.lsToDoTodayCount ?? 0),
+        lsToDoTomorrowCount: Number(r.lsToDoTomorrowCount ?? 0),
+        waitingOnClientCount: Number(r.waitingOnClientCount ?? 0),
+        unassignedTeamTasksCount: Number(r.unassignedTeamTasksCount ?? 0),
+      };
+
+      const toDoIds = Array.isArray(row?.to_do_ids) ? row.to_do_ids : [];
+      const myOpenIds = Array.isArray(row?.my_open_ids) ? row.my_open_ids : [];
+      const lsQueueIds = Array.isArray(row?.ls_queue_ids) ? row.ls_queue_ids : [];
+      const waitingIds = Array.isArray(row?.waiting_ids) ? row.waiting_ids : [];
+      const unassignedTeamIds = Array.isArray(row?.unassigned_team_ids) ? row.unassigned_team_ids : [];
+
+      const uniqueIds = Array.from(
+        new Set([
+          ...toDoIds,
+          ...myOpenIds,
+          ...lsQueueIds,
+          ...waitingIds,
+          ...unassignedTeamIds,
+        ]),
+      );
+
+      const byId = new Map<string, TenantTaskRecord>();
+      if (uniqueIds.length > 0) {
+        const hydRes = await tx.query<TaskRow>(
+          `SELECT * FROM tasks WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+          [ctx.tenantId, uniqueIds],
+        );
+        for (const tRow of hydRes.rows) {
+          this.assertRowTenant(ctx, tRow.tenant_id, 'tasks.getHomeTasksBundle');
+        }
+        const linkedMap = await this.loadTaskLinkedRecordsInTx(
+          tx,
+          ctx,
+          hydRes.rows.map((tRow) => tRow.id),
+        );
+        for (const tRow of hydRes.rows) {
+          byId.set(tRow.id, mapRowToTask(tRow, linkedMap.get(tRow.id)));
+        }
+      }
+
+      const pick = (ids: readonly string[]): T[] =>
+        ids
+          .map((id) => byId.get(id))
+          .filter((item): item is TenantTaskRecord => Boolean(item)) as unknown as T[];
+
+      const candidateScope: 'own' | 'team' | 'all' =
+        summary.ownOpenCount > 0 ? 'own' : myTeamIds.length > 0 ? 'team' : 'all';
+      const toDoScope: 'own' | 'team' | 'all' | 'legal_secretary' = isLsRole
+        ? 'legal_secretary'
+        : candidateScope;
+
+      const workloadRows: HomeTaskWorkloadByPersonRow[] = Array.isArray(row?.workload_json)
+        ? row.workload_json.map((w) => ({
+            personId: String(w.personId ?? ''),
+            openCount: Number(w.openCount ?? 0),
+            overdueCount: Number(w.overdueCount ?? 0),
+          }))
+        : [];
+      const complianceRows: HomeComplianceTasksByTeamRow[] = Array.isArray(row?.compliance_json)
+        ? row.compliance_json.map((c) => ({
+            teamId: String(c.teamId ?? ''),
+            overdueCount: Number(c.overdueCount ?? 0),
+            dueThisWeekCount: Number(c.dueThisWeekCount ?? 0),
+          }))
+        : [];
+
+      return {
+        summary,
+        toDoScope,
+        toDoItems: pick(toDoIds),
+        myTasksTodayItems: pick(myOpenIds),
+        lsQueueItems: pick(lsQueueIds),
+        waitingOnClientItems: pick(waitingIds),
+        unassignedTeamItems: pick(unassignedTeamIds),
+        workloadRows,
+        complianceRows,
+      };
     });
   }
 

@@ -37,6 +37,216 @@ import {
   assertValidPostgresTenantContext,
   type TenantPostgresPoolManager,
 } from './postgresPoolManager';
+
+// ============================================================================
+// Shared Home SQL field-precedence helpers (S2-04b-1, Corrections 3, 4 & 5)
+// ============================================================================
+
+export const HOME_ENQUIRY_STATUS_SQL =
+  "COALESCE(NULLIF(e.status, ''), CASE WHEN jsonb_typeof(e.profile_json->'status') = 'string' THEN NULLIF(e.profile_json->>'status', '') ELSE NULL END, 'New')";
+
+/**
+ * Matches `isEnquiryOpen`: status not in the 4 closed values — intentionally includes `'Draft'`.
+ */
+export const HOME_ENQUIRY_OPEN_SQL =
+  `(${HOME_ENQUIRY_STATUS_SQL} NOT IN ('Converted', 'Declined', 'Referred out', 'No response'))`;
+
+export const HOME_ENQUIRY_RECEIVED_AT_SQL =
+  "COALESCE(NULLIF(CASE WHEN jsonb_typeof(e.profile_json->'receivedAt') = 'string' THEN e.profile_json->>'receivedAt' ELSE NULL END, ''), to_char(e.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))";
+
+/**
+ * Matches `toNullableIsoString(row.first_contact_due_at, profile.firstContactDueAt)`:
+ * any non-null string in `profile_json` (including `""`) wins over the column.
+ */
+export const HOME_ENQUIRY_FIRST_CONTACT_DUE_AT_SQL =
+  "CASE WHEN jsonb_typeof(e.profile_json->'firstContactDueAt') = 'string' THEN e.profile_json->>'firstContactDueAt' WHEN e.first_contact_due_at IS NOT NULL THEN to_char(e.first_contact_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') ELSE NULL END";
+
+export const HOME_ENQUIRY_KEY_DATE_SQL =
+  "CASE WHEN jsonb_typeof(e.profile_json->'keyDate') = 'string' THEN NULLIF(e.profile_json->>'keyDate', '') ELSE NULL END";
+
+export const HOME_ENQUIRY_KEY_DATE_LABEL_SQL =
+  "COALESCE(NULLIF(CASE WHEN jsonb_typeof(e.profile_json->'keyDateLabel') = 'string' THEN e.profile_json->>'keyDateLabel' ELSE NULL END, ''), 'Key date')";
+
+export const HOME_ENQUIRY_NEXT_ACTION_DATE_SQL =
+  "CASE WHEN jsonb_typeof(e.profile_json->'nextActionDate') = 'string' THEN NULLIF(e.profile_json->>'nextActionDate', '') ELSE NULL END";
+
+export const HOME_ENQUIRY_CHANNEL_ID_SQL =
+  "COALESCE(e.channel_id, CASE WHEN jsonb_typeof(e.profile_json->'channelId') = 'string' THEN e.profile_json->>'channelId' ELSE NULL END, '')";
+
+export const HOME_ENQUIRY_PRACTICE_AREA_ID_SQL =
+  "COALESCE(e.practice_area_id, CASE WHEN jsonb_typeof(e.profile_json->'practiceAreaId') = 'string' THEN e.profile_json->>'practiceAreaId' ELSE NULL END, '')";
+
+export const HOME_ENQUIRY_URGENCY_ID_SQL =
+  "COALESCE(e.urgency_id, CASE WHEN jsonb_typeof(e.profile_json->'urgencyId') = 'string' THEN e.profile_json->>'urgencyId' ELSE NULL END, '')";
+
+export const HOME_ENQUIRY_CONTACT_LOG_SQL =
+  "CASE WHEN jsonb_typeof(e.contact_log_json) = 'array' THEN e.contact_log_json WHEN jsonb_typeof(e.profile_json->'contactLog') = 'array' THEN e.profile_json->'contactLog' ELSE '[]'::jsonb END";
+
+export const HOME_ENQUIRY_SORT_DUE_SQL =
+  `COALESCE(${HOME_ENQUIRY_FIRST_CONTACT_DUE_AT_SQL}, ${HOME_ENQUIRY_RECEIVED_AT_SQL})`;
+
+export const HOME_ENQUIRY_DISPLAY_NAME_SQL = `CASE
+  WHEN e.anonymised_at IS NOT NULL OR (jsonb_typeof(e.profile_json->'anonymisedAt') = 'string' AND NULLIF(e.profile_json->>'anonymisedAt', '') IS NOT NULL)
+    THEN 'Anonymised enquirer'
+  ELSE COALESCE(
+    NULLIF(
+      btrim(
+        concat_ws(
+          ' ',
+          NULLIF(btrim(COALESCE(e.first_name, CASE WHEN jsonb_typeof(e.profile_json->'firstName') = 'string' THEN e.profile_json->>'firstName' ELSE '' END, '')), ''),
+          NULLIF(btrim(COALESCE(e.last_name, CASE WHEN jsonb_typeof(e.profile_json->'lastName') = 'string' THEN e.profile_json->>'lastName' ELSE '' END, '')), '')
+        )
+      ),
+      ''
+    ),
+    'Unknown caller'
+  )
+END`;
+
+/**
+ * Matches `formatLondonDateIso` using a bound `$timeZone` parameter (never hardcoded in core SQL).
+ */
+export function buildEnquiryLocalDateIsoSql(expr: string, tzParamIndex: number): string {
+  return `CASE
+    WHEN (${expr}) IS NULL OR btrim(${expr}) = '' THEN ''
+    WHEN btrim(${expr}) ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN btrim(${expr})
+    WHEN pg_input_is_valid(btrim(${expr}), 'timestamptz') THEN to_char((btrim(${expr})::timestamptz) AT TIME ZONE $${tzParamIndex}::text, 'YYYY-MM-DD')
+    ELSE ''
+  END`;
+}
+
+/**
+ * Matches `isDueTimestampOverdue(dueIso, nowIso, todayIso)` with bound params.
+ */
+export function buildEnquiryDueOverdueSql(
+  expr: string,
+  nowIsoParamIndex: number,
+  todayIsoParamIndex: number,
+): string {
+  return `(CASE
+    WHEN (${expr}) IS NULL OR btrim(${expr}) = '' THEN FALSE
+    WHEN btrim(${expr}) ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN btrim(${expr}) COLLATE "C" < $${todayIsoParamIndex}::text COLLATE "C"
+    WHEN pg_input_is_valid(btrim(${expr}), 'timestamptz') THEN (btrim(${expr})::timestamptz < $${nowIsoParamIndex}::text::timestamptz)
+    ELSE btrim(${expr}) COLLATE "C" < $${nowIsoParamIndex}::text COLLATE "C"
+  END)`;
+}
+
+/**
+ * Fast-path local date for `receivedAt`: uses the native `TIMESTAMPTZ` column directly
+ * unless `profile_json.receivedAt` contains a non-empty string override (S2-04b-1).
+ */
+export function buildEnquiryLocalReceivedDateSql(tzParamIndex: number): string {
+  return `CASE
+    WHEN jsonb_typeof(e.profile_json->'receivedAt') = 'string' AND e.profile_json->>'receivedAt' <> ''
+      THEN ${buildEnquiryLocalDateIsoSql("e.profile_json->>'receivedAt'", tzParamIndex)}
+    WHEN e.received_at IS NOT NULL
+      THEN to_char(e.received_at AT TIME ZONE $${tzParamIndex}::text, 'YYYY-MM-DD')
+    ELSE '1970-01-01'
+  END`;
+}
+
+/**
+ * Fast-path local date for `firstContactDueAt`: uses native `TIMESTAMPTZ` directly
+ * unless `profile_json.firstContactDueAt` holds a string override (including `""`).
+ */
+export function buildEnquiryLocalFirstContactDueDateSql(tzParamIndex: number): string {
+  return `CASE
+    WHEN jsonb_typeof(e.profile_json->'firstContactDueAt') = 'string'
+      THEN ${buildEnquiryLocalDateIsoSql("e.profile_json->>'firstContactDueAt'", tzParamIndex)}
+    WHEN e.first_contact_due_at IS NOT NULL
+      THEN to_char(e.first_contact_due_at AT TIME ZONE $${tzParamIndex}::text, 'YYYY-MM-DD')
+    ELSE ''
+  END`;
+}
+
+/**
+ * Fast-path overdue check for `firstContactDueAt`: compares native `TIMESTAMPTZ` directly
+ * unless `profile_json.firstContactDueAt` holds a string override (including `""`).
+ */
+export function buildEnquiryFirstContactDueOverdueSql(
+  nowIsoParamIndex: number,
+  todayIsoParamIndex: number,
+): string {
+  return `CASE
+    WHEN jsonb_typeof(e.profile_json->'firstContactDueAt') = 'string'
+      THEN ${buildEnquiryDueOverdueSql("e.profile_json->>'firstContactDueAt'", nowIsoParamIndex, todayIsoParamIndex)}
+    WHEN e.first_contact_due_at IS NOT NULL
+      THEN (e.first_contact_due_at < $${nowIsoParamIndex}::text::timestamptz)
+    ELSE FALSE
+  END`;
+}
+
+/**
+ * Fast-path local date for `profile_json.nextActionDate` (short-circuits when key is absent).
+ */
+export function buildEnquiryLocalNextActionDateSql(tzParamIndex: number): string {
+  return `CASE
+    WHEN (e.profile_json ? 'nextActionDate')
+         AND jsonb_typeof(e.profile_json->'nextActionDate') = 'string'
+         AND btrim(e.profile_json->>'nextActionDate') <> ''
+      THEN ${buildEnquiryLocalDateIsoSql("e.profile_json->>'nextActionDate'", tzParamIndex)}
+    ELSE ''
+  END`;
+}
+
+export const HOME_ENQUIRY_HAS_FIRST_CONTACT_DUE_SQL =
+  "CASE WHEN jsonb_typeof(e.profile_json->'firstContactDueAt') = 'string' THEN (e.profile_json->>'firstContactDueAt' <> '') ELSE (e.first_contact_due_at IS NOT NULL) END";
+
+export interface HomeEnquiriesBundleResult<T = TenantEnquiryRecord> {
+  readonly metrics: HomeEnquiryMetricsResult;
+  readonly referralSources: HomeReferralSourceChannelRow[];
+  readonly toDoScope: 'personal' | 'all';
+  readonly toDoItems: T[];
+  readonly myOpenItems: T[];
+  readonly teamUnassignedItems: T[];
+  readonly callbackSlaItems: T[];
+  readonly unassignedItems: T[];
+  readonly awaitingFeItems: T[];
+  readonly taskLinkedItems: T[];
+}
+
+export interface HomeEnquiryMetricsResult {
+  readonly totalCount: number;
+  readonly totalConvertedCount: number;
+  readonly openCount: number;
+  readonly unassignedOpenCount: number;
+  readonly awaitingFeCount: number;
+  readonly noResponseCount: number;
+  readonly myOpenCount: number;
+  readonly teamUnassignedOpenCount: number;
+  readonly monthReceivedCount: number;
+  readonly monthConvertedCount: number;
+  readonly monthOpenCount: number;
+  readonly monthInContactCount: number;
+  readonly monthUnassignedCount: number;
+  readonly monthDeclinedCount: number;
+  readonly monthReferredCount: number;
+  readonly monthNoResponseCount: number;
+  readonly callbacksDueTodayCount: number;
+  readonly overdueCallbacksCount: number;
+  readonly overdueSlaCount: number;
+  readonly slaEvaluatedCount: number;
+  readonly slaMetCount: number;
+  readonly partnerMonthReceivedCount: number;
+  readonly partnerMonthConvertedCount: number;
+  readonly partnerMonthOpenCount: number;
+  readonly partnerMonthInContactCount: number;
+  readonly partnerMonthUnassignedCount: number;
+  readonly personalKeyDateTotalCount: number;
+  readonly personalKeyDateOverdueCount: number;
+  readonly personalKeyDateTodayCount: number;
+  readonly personalKeyDateTomorrowCount: number;
+  readonly allKeyDateOverdueCount: number;
+  readonly allKeyDateTodayCount: number;
+  readonly allKeyDateTomorrowCount: number;
+}
+
+export interface HomeReferralSourceChannelRow {
+  readonly channelId: string;
+  readonly count: number;
+  readonly convertedCount: number;
+  readonly firstSeenRank: number;
+}
 import {
   TenantScopedRepository,
   type TenantSqlClient,
@@ -4027,6 +4237,455 @@ export class TenantIntakeQuoteRepository extends TenantScopedRepository {
       return {
         enquiries: Number(enqRes.rows[0]?.count ?? 0),
         quotes: Number(qteRes.rows[0]?.count ?? 0),
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // S2-04b-1 Bounded Home Enquiry Queries
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Single-CTE bounded Home enquiry loader (`S2-04b-1`).
+   * Builds `_vis_hidden_enquiries` ONCE inside the caller's read transaction, computes
+   * metrics, optional monthly referral source rows, all requested bounded queue ID lists,
+   * and optional task-linked enquiry IDs, then hydrates unique winning records via one
+   * primary-key lookup and sanitises conflict snapshots once.
+   */
+  public async getHomeEnquiriesBundle<T = TenantEnquiryRecord>(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly timeZone: string;
+      readonly nowIso: string;
+      readonly todayIso: string;
+      readonly tomorrowIso: string;
+      readonly currentMonthKey: string;
+      readonly ownPersonIds: readonly string[];
+      readonly relevantPersonIds: readonly string[];
+      readonly myTeamIds: readonly string[];
+      readonly myPracticeAreaIds: readonly string[];
+      readonly includeDashboardMetrics?: boolean;
+      readonly includePersonalQueues?: boolean;
+      readonly includeSlaMetrics?: boolean;
+      readonly includePartnerMetrics?: boolean;
+      readonly includeToDoKeyDates?: boolean;
+      readonly wantReferralSources?: boolean;
+      readonly wantToDoList?: boolean;
+      readonly wantMyOpenList?: boolean;
+      readonly wantTeamUnassignedList?: boolean;
+      readonly wantCallbackSlaList?: boolean;
+      readonly wantUnassignedList?: boolean;
+      readonly wantAwaitingFeList?: boolean;
+      readonly toDoLimitPerBucket?: number;
+      readonly compactQueueLimit?: number;
+      readonly listQueueLimit?: number;
+      readonly extraTaskLinkedEnquiryIds?: readonly string[];
+    },
+  ): Promise<HomeEnquiriesBundleResult<T>> {
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    const ownPersonIds = Array.from(new Set(options.ownPersonIds.filter(Boolean)));
+    const relevantPersonIds = Array.from(new Set(options.relevantPersonIds.filter(Boolean)));
+    const myTeamIds = Array.from(new Set(options.myTeamIds.filter(Boolean)));
+    const myPracticeAreaIds = Array.from(new Set(options.myPracticeAreaIds.filter(Boolean)));
+    const extraTaskLinkedIds = Array.from(
+      new Set((options.extraTaskLinkedEnquiryIds ?? []).filter(Boolean)),
+    );
+    const hasNoTeams = myTeamIds.length === 0;
+    const includeDashboardMetrics = Boolean(options.includeDashboardMetrics);
+    const includePersonalQueues = Boolean(options.includePersonalQueues);
+    const includeSlaMetrics = Boolean(options.includeSlaMetrics);
+    const includePartnerMetrics = Boolean(options.includePartnerMetrics);
+    const includeToDoKeyDates = Boolean(options.includeToDoKeyDates);
+    const wantReferralSources = Boolean(options.wantReferralSources);
+    const wantToDoList = Boolean(options.wantToDoList) && includeToDoKeyDates;
+    const wantMyOpenList = Boolean(options.wantMyOpenList);
+    const wantTeamUnassignedList = Boolean(options.wantTeamUnassignedList);
+    const wantCallbackSlaList = Boolean(options.wantCallbackSlaList);
+    const wantUnassignedList = Boolean(options.wantUnassignedList);
+    const wantAwaitingFeList = Boolean(options.wantAwaitingFeList);
+    const toDoLimit = Math.max(1, Math.min(200, Math.floor(options.toDoLimitPerBucket ?? 50)));
+    const compactLimit = Math.max(1, Math.min(200, Math.floor(options.compactQueueLimit ?? 6)));
+    const listLimit = Math.max(1, Math.min(200, Math.floor(options.listQueueLimit ?? 25)));
+
+    const needFullOpenForQueues =
+      wantCallbackSlaList || wantUnassignedList || wantAwaitingFeList;
+    const computeMonth =
+      includeDashboardMetrics ||
+      includeSlaMetrics ||
+      includePartnerMetrics ||
+      wantReferralSources;
+    const computeCallbacks = includeDashboardMetrics || includeSlaMetrics;
+    const computeContactLog = includeDashboardMetrics || includeSlaMetrics;
+
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const cteDefs = buildVisibilityCteDefinitions({
+        scope: 'enquiry',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+
+      const status = HOME_ENQUIRY_STATUS_SQL;
+      const isOpen = HOME_ENQUIRY_OPEN_SQL;
+      const firstContactDueAt = HOME_ENQUIRY_FIRST_CONTACT_DUE_AT_SQL;
+      const keyDate = HOME_ENQUIRY_KEY_DATE_SQL;
+      const nextActionDate = HOME_ENQUIRY_NEXT_ACTION_DATE_SQL;
+      const contactLog = HOME_ENQUIRY_CONTACT_LOG_SQL;
+      const contactLen = computeContactLog ? `jsonb_array_length(${contactLog})` : '0';
+      const localReceivedDate = computeMonth ? buildEnquiryLocalReceivedDateSql(4) : "''";
+      const localFirstDueDate = computeCallbacks ? buildEnquiryLocalFirstContactDueDateSql(4) : "''";
+      const localNextActionDate = computeCallbacks ? buildEnquiryLocalNextActionDateSql(4) : "''";
+      const firstDueOverdue = computeCallbacks ? buildEnquiryFirstContactDueOverdueSql(5, 6) : 'FALSE';
+      const hasDue = computeCallbacks ? HOME_ENQUIRY_HAS_FIRST_CONTACT_DUE_SQL : 'FALSE';
+      const keyDate10 = `left(COALESCE(${keyDate}, ''), 10)`;
+      const sortDue =
+        wantMyOpenList ||
+        wantTeamUnassignedList ||
+        wantCallbackSlaList ||
+        wantUnassignedList ||
+        wantAwaitingFeList
+          ? HOME_ENQUIRY_SORT_DUE_SQL
+          : "''::text";
+      const urg = wantToDoList ? `lower(${HOME_ENQUIRY_URGENCY_ID_SQL})` : "''::text";
+      const kdTitle = wantToDoList
+        ? `(${HOME_ENQUIRY_KEY_DATE_LABEL_SQL} || ' — ' || ${HOME_ENQUIRY_DISPLAY_NAME_SQL})`
+        : "''::text";
+
+      const isMyOpen = `(${isOpen} AND e.assigned_to_id = ANY($9::text[]))`;
+      const isTeamUnassigned = hasNoTeams
+        ? `(${isOpen} AND e.assigned_to_id IS NULL)`
+        : `(${isOpen} AND e.assigned_to_id IS NULL AND e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($11::text[]))`;
+      const isMonth = computeMonth
+        ? `(${localReceivedDate} <> '' AND left(${localReceivedDate}, 7) = $8)`
+        : 'FALSE';
+      const isPartnerScope = includePartnerMetrics
+        ? `((${HOME_ENQUIRY_PRACTICE_AREA_ID_SQL} = ANY($12::text[])) OR (e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($11::text[])))`
+        : 'FALSE';
+      const isPersonalKeyDate = includeToDoKeyDates
+        ? `(${isOpen} AND ${keyDate} IS NOT NULL AND (e.assigned_to_id = ANY($10::text[]) OR (e.assigned_team_id IS NOT NULL AND e.assigned_team_id = ANY($11::text[]))))`
+        : 'FALSE';
+      const isAllKeyDate = includeToDoKeyDates
+        ? `(${isOpen} AND ${keyDate} IS NOT NULL)`
+        : 'FALSE';
+
+      const earliestContactExpr = includeSlaMetrics
+        ? `CASE WHEN ${contactLen} > 0 THEN (SELECT min(elem->>'at') FROM jsonb_array_elements(${contactLog}) AS elem WHERE jsonb_typeof(elem) = 'object' AND jsonb_typeof(elem->'at') = 'string' AND elem->>'at' <> '') ELSE NULL END`
+        : 'NULL::text';
+
+      let baseWhere: string;
+      if (computeMonth) {
+        baseWhere = `e.tenant_id = $1 AND ${buildCteEnquiryVisibleSql('e')}`;
+      } else if (needFullOpenForQueues) {
+        baseWhere = `e.tenant_id = $1 AND ${isOpen} AND ${buildCteEnquiryVisibleSql('e')}`;
+      } else if (includePersonalQueues && includeToDoKeyDates) {
+        baseWhere = `e.tenant_id = $1 AND ${isOpen} AND (e.assigned_to_id = ANY($9::text[]) OR e.assigned_to_id IS NULL OR ${keyDate} IS NOT NULL) AND ${buildCteEnquiryVisibleSql('e')}`;
+      } else if (includePersonalQueues) {
+        baseWhere = `e.tenant_id = $1 AND ${isOpen} AND (e.assigned_to_id = ANY($9::text[]) OR e.assigned_to_id IS NULL) AND ${buildCteEnquiryVisibleSql('e')}`;
+      } else if (includeToDoKeyDates) {
+        baseWhere = `e.tenant_id = $1 AND ${isOpen} AND ${keyDate} IS NOT NULL AND ${buildCteEnquiryVisibleSql('e')}`;
+      } else {
+        baseWhere = `e.tenant_id = $1 AND FALSE`;
+      }
+
+      const slaSelect = includeSlaMetrics
+        ? `COUNT(*) FILTER (WHERE b._is_open AND b._has_due AND b._earliest_contact IS NULL AND b._first_due_overdue)::int AS "overdueSlaCount",
+           COUNT(*) FILTER (WHERE b._has_due AND (b._earliest_contact IS NOT NULL OR b._first_due_overdue))::int AS "slaEvaluatedCount",
+           COUNT(*) FILTER (WHERE b._has_due AND b._earliest_contact IS NOT NULL AND b._earliest_contact COLLATE "C" <= b._first_due_text COLLATE "C")::int AS "slaMetCount",`
+        : `0::int AS "overdueSlaCount",
+           0::int AS "slaEvaluatedCount",
+           0::int AS "slaMetCount",`;
+
+      const referralCteSql = wantReferralSources
+        ? `,
+         _ref_ordered AS (
+           SELECT
+             b._channel_id AS channel_id,
+             (b._status = 'Converted') AS is_converted,
+             ROW_NUMBER() OVER (ORDER BY b._received_at_col DESC, b.id ASC)::int AS rn
+           FROM b
+           WHERE b._is_month
+         ),
+         _ref_grouped AS (
+           SELECT
+             channel_id,
+             COUNT(*)::int AS cnt,
+             COUNT(*) FILTER (WHERE is_converted)::int AS converted_cnt,
+             MIN(rn)::int AS first_seen_rank
+           FROM _ref_ordered
+           GROUP BY channel_id
+           ORDER BY cnt DESC, first_seen_rank ASC
+         )`
+        : '';
+
+      const referralSelectExpr = wantReferralSources
+        ? `COALESCE((SELECT jsonb_agg(jsonb_build_object('channelId', channel_id, 'count', cnt, 'convertedCount', converted_cnt, 'firstSeenRank', first_seen_rank) ORDER BY cnt DESC, first_seen_rank ASC) FROM _ref_grouped), '[]'::jsonb)`
+        : `'[]'::jsonb`;
+
+      const toDoSelectExpr = wantToDoList
+        ? `ARRAY(
+             SELECT id FROM (
+               SELECT b.id,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY CASE
+                     WHEN b._kd10 COLLATE "C" < $6 COLLATE "C" THEN 'overdue'
+                     WHEN b._kd10 COLLATE "C" = $6 COLLATE "C" THEN 'today'
+                     ELSE 'tomorrow'
+                   END
+                   ORDER BY b._kd10 COLLATE "C" ASC,
+                            (b._kd10 COLLATE "C" <= $6 COLLATE "C" OR b._urg LIKE '%emergency%' OR b._urg LIKE '%urgent%') DESC,
+                            b._kd_title COLLATE "C" ASC,
+                            b.id ASC
+                 ) AS _rn
+               FROM b
+               WHERE b._kd10 COLLATE "C" <= $7 COLLATE "C"
+                 AND CASE WHEN m."personalKeyDateTotalCount" > 0 THEN b._is_personal_kd ELSE b._is_all_kd END
+             ) _td
+             WHERE _td._rn <= $13
+             ORDER BY _td.id ASC
+           )`
+        : `ARRAY[]::text[]`;
+
+      const myOpenSelectExpr = wantMyOpenList
+        ? `ARRAY(SELECT b.id FROM b WHERE b._is_my_open ORDER BY b._sort_due COLLATE "C" ASC, b.id ASC LIMIT $15)`
+        : `ARRAY[]::text[]`;
+      const teamUnassignedSelectExpr = wantTeamUnassignedList
+        ? `ARRAY(SELECT b.id FROM b WHERE b._is_team_unassigned ORDER BY b._sort_due COLLATE "C" ASC, b.id ASC LIMIT $15)`
+        : `ARRAY[]::text[]`;
+      const callbackSlaSelectExpr = wantCallbackSlaList
+        ? `ARRAY(SELECT b.id FROM b WHERE b._is_open ORDER BY b._sort_due COLLATE "C" ASC, b.id ASC LIMIT $14)`
+        : `ARRAY[]::text[]`;
+      const unassignedSelectExpr = wantUnassignedList
+        ? `ARRAY(SELECT b.id FROM b WHERE b._is_open AND b._unassigned ORDER BY b._sort_due COLLATE "C" ASC, b.id ASC LIMIT $15)`
+        : `ARRAY[]::text[]`;
+      const awaitingFeSelectExpr = wantAwaitingFeList
+        ? `ARRAY(SELECT b.id FROM b WHERE b._is_open AND NOT b._unassigned AND b._status = 'Assigned' ORDER BY b._sort_due COLLATE "C" ASC, b.id ASC LIMIT $15)`
+        : `ARRAY[]::text[]`;
+      const taskLinkedSelectExpr =
+        extraTaskLinkedIds.length > 0
+          ? `ARRAY(SELECT e.id FROM enquiries e WHERE e.tenant_id = $1 AND e.id = ANY($16::text[]) AND ${buildCteEnquiryVisibleSql('e')} ORDER BY e.id ASC)`
+          : `ARRAY[]::text[]`;
+
+      const res = await tx.query<{
+        metrics_json: Record<string, number>;
+        referral_sources_json: HomeReferralSourceChannelRow[];
+        to_do_ids: string[];
+        my_open_ids: string[];
+        team_unassigned_ids: string[];
+        callback_sla_ids: string[];
+        unassigned_ids: string[];
+        awaiting_fe_ids: string[];
+        task_linked_ids: string[];
+      }>(
+        `WITH ${cteDefs},
+         b AS MATERIALIZED (
+           SELECT
+             e.id,
+             e.received_at AS _received_at_col,
+             ${wantReferralSources ? HOME_ENQUIRY_CHANNEL_ID_SQL : "''::text"} AS _channel_id,
+             ${status} AS _status,
+             ${isOpen} AS _is_open,
+             ${contactLen} AS _contact_len,
+             ${isMonth} AS _is_month,
+             ${isPartnerScope} AS _is_partner,
+             ${isMyOpen} AS _is_my_open,
+             ${isTeamUnassigned} AS _is_team_unassigned,
+             ${isPersonalKeyDate} AS _is_personal_kd,
+             ${isAllKeyDate} AS _is_all_kd,
+             ${keyDate10} AS _kd10,
+             ${urg} AS _urg,
+             ${kdTitle} AS _kd_title,
+             ${sortDue} AS _sort_due,
+             (e.assigned_to_id IS NULL) AS _unassigned,
+             (${hasDue}) AS _has_due,
+             ${includeSlaMetrics ? `COALESCE(${firstContactDueAt}, '')` : "''::text"} AS _first_due_text,
+             (${firstDueOverdue}) AS _first_due_overdue,
+             ${localFirstDueDate} AS _local_first_due,
+             ${localNextActionDate} AS _local_next_action,
+             ${computeCallbacks ? `(COALESCE(${nextActionDate}, '') <> '')` : 'FALSE'} AS _has_next_action,
+             ${earliestContactExpr} AS _earliest_contact
+           FROM enquiries e
+           WHERE ${baseWhere}
+         ),
+         _metrics AS (
+           SELECT
+             COUNT(*)::int AS "totalCount",
+             COUNT(*) FILTER (WHERE b._status = 'Converted')::int AS "totalConvertedCount",
+             COUNT(*) FILTER (WHERE b._is_open)::int AS "openCount",
+             COUNT(*) FILTER (WHERE b._is_open AND b._unassigned)::int AS "unassignedOpenCount",
+             COUNT(*) FILTER (WHERE b._is_open AND NOT b._unassigned AND b._status = 'Assigned')::int AS "awaitingFeCount",
+             COUNT(*) FILTER (WHERE b._contact_len >= 3)::int AS "noResponseCount",
+             COUNT(*) FILTER (WHERE b._is_my_open)::int AS "myOpenCount",
+             COUNT(*) FILTER (WHERE b._is_team_unassigned)::int AS "teamUnassignedOpenCount",
+             COUNT(*) FILTER (WHERE b._is_month)::int AS "monthReceivedCount",
+             COUNT(*) FILTER (WHERE b._is_month AND b._status = 'Converted')::int AS "monthConvertedCount",
+             COUNT(*) FILTER (WHERE b._is_month AND b._is_open)::int AS "monthOpenCount",
+             COUNT(*) FILTER (WHERE b._is_month AND b._status = 'In contact')::int AS "monthInContactCount",
+             COUNT(*) FILTER (WHERE b._is_month AND b._is_open AND b._unassigned)::int AS "monthUnassignedCount",
+             COUNT(*) FILTER (WHERE b._is_month AND b._status = 'Declined')::int AS "monthDeclinedCount",
+             COUNT(*) FILTER (WHERE b._is_month AND b._status = 'Referred out')::int AS "monthReferredCount",
+             COUNT(*) FILTER (WHERE b._is_month AND b._status = 'No response')::int AS "monthNoResponseCount",
+             COUNT(*) FILTER (WHERE b._is_open AND b._contact_len = 0 AND (b._local_first_due = $6 OR b._local_next_action = $6))::int AS "callbacksDueTodayCount",
+             COUNT(*) FILTER (WHERE b._is_open AND ((b._has_due AND b._first_due_overdue AND b._contact_len = 0) OR (b._has_next_action AND b._local_next_action <> '' AND b._local_next_action COLLATE "C" < $6 COLLATE "C")))::int AS "overdueCallbacksCount",
+             ${slaSelect}
+             COUNT(*) FILTER (WHERE b._is_partner AND b._is_month)::int AS "partnerMonthReceivedCount",
+             COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._status = 'Converted')::int AS "partnerMonthConvertedCount",
+             COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._is_open)::int AS "partnerMonthOpenCount",
+             COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._status = 'In contact')::int AS "partnerMonthInContactCount",
+             COUNT(*) FILTER (WHERE b._is_partner AND b._is_month AND b._is_open AND b._unassigned)::int AS "partnerMonthUnassignedCount",
+             COUNT(*) FILTER (WHERE b._is_personal_kd)::int AS "personalKeyDateTotalCount",
+             COUNT(*) FILTER (WHERE b._is_personal_kd AND b._kd10 COLLATE "C" < $6 COLLATE "C")::int AS "personalKeyDateOverdueCount",
+             COUNT(*) FILTER (WHERE b._is_personal_kd AND b._kd10 COLLATE "C" = $6 COLLATE "C")::int AS "personalKeyDateTodayCount",
+             COUNT(*) FILTER (WHERE b._is_personal_kd AND b._kd10 COLLATE "C" = $7 COLLATE "C")::int AS "personalKeyDateTomorrowCount",
+             COUNT(*) FILTER (WHERE b._is_all_kd AND b._kd10 COLLATE "C" < $6 COLLATE "C")::int AS "allKeyDateOverdueCount",
+             COUNT(*) FILTER (WHERE b._is_all_kd AND b._kd10 COLLATE "C" = $6 COLLATE "C")::int AS "allKeyDateTodayCount",
+             COUNT(*) FILTER (WHERE b._is_all_kd AND b._kd10 COLLATE "C" = $7 COLLATE "C")::int AS "allKeyDateTomorrowCount"
+           FROM b
+         )${referralCteSql}
+         SELECT
+           to_jsonb(m.*) AS metrics_json,
+           ${referralSelectExpr} AS referral_sources_json,
+           ${toDoSelectExpr} AS to_do_ids,
+           ${myOpenSelectExpr} AS my_open_ids,
+           ${teamUnassignedSelectExpr} AS team_unassigned_ids,
+           ${callbackSlaSelectExpr} AS callback_sla_ids,
+           ${unassignedSelectExpr} AS unassigned_ids,
+           ${awaitingFeSelectExpr} AS awaiting_fe_ids,
+           ${taskLinkedSelectExpr} AS task_linked_ids
+         FROM _metrics m
+         CROSS JOIN (
+           SELECT $4::text AS _tz, $5::text AS _now, $6::text AS _today, $7::text AS _tomorrow,
+                  $8::text AS _month, $9::text[] AS _own, $10::text[] AS _rel,
+                  $11::text[] AS _teams, $12::text[] AS _pas,
+                  $13::int AS _td_lim, $14::int AS _c_lim, $15::int AS _l_lim,
+                  $16::text[] AS _extra
+         ) _p`,
+        [
+          ctx.tenantId,
+          viewerId,
+          hasRestrictedMatterAccess,
+          options.timeZone,
+          options.nowIso,
+          options.todayIso,
+          options.tomorrowIso,
+          options.currentMonthKey,
+          ownPersonIds,
+          relevantPersonIds,
+          myTeamIds,
+          myPracticeAreaIds,
+          toDoLimit,
+          compactLimit,
+          listLimit,
+          extraTaskLinkedIds,
+        ],
+      );
+
+      const row = res.rows[0];
+      const r = row?.metrics_json ?? {};
+      const metrics: HomeEnquiryMetricsResult = {
+        totalCount: Number(r.totalCount ?? 0),
+        totalConvertedCount: Number(r.totalConvertedCount ?? 0),
+        openCount: Number(r.openCount ?? 0),
+        unassignedOpenCount: Number(r.unassignedOpenCount ?? 0),
+        awaitingFeCount: Number(r.awaitingFeCount ?? 0),
+        noResponseCount: Number(r.noResponseCount ?? 0),
+        myOpenCount: Number(r.myOpenCount ?? 0),
+        teamUnassignedOpenCount: Number(r.teamUnassignedOpenCount ?? 0),
+        monthReceivedCount: Number(r.monthReceivedCount ?? 0),
+        monthConvertedCount: Number(r.monthConvertedCount ?? 0),
+        monthOpenCount: Number(r.monthOpenCount ?? 0),
+        monthInContactCount: Number(r.monthInContactCount ?? 0),
+        monthUnassignedCount: Number(r.monthUnassignedCount ?? 0),
+        monthDeclinedCount: Number(r.monthDeclinedCount ?? 0),
+        monthReferredCount: Number(r.monthReferredCount ?? 0),
+        monthNoResponseCount: Number(r.monthNoResponseCount ?? 0),
+        callbacksDueTodayCount: Number(r.callbacksDueTodayCount ?? 0),
+        overdueCallbacksCount: Number(r.overdueCallbacksCount ?? 0),
+        overdueSlaCount: Number(r.overdueSlaCount ?? 0),
+        slaEvaluatedCount: Number(r.slaEvaluatedCount ?? 0),
+        slaMetCount: Number(r.slaMetCount ?? 0),
+        partnerMonthReceivedCount: Number(r.partnerMonthReceivedCount ?? 0),
+        partnerMonthConvertedCount: Number(r.partnerMonthConvertedCount ?? 0),
+        partnerMonthOpenCount: Number(r.partnerMonthOpenCount ?? 0),
+        partnerMonthInContactCount: Number(r.partnerMonthInContactCount ?? 0),
+        partnerMonthUnassignedCount: Number(r.partnerMonthUnassignedCount ?? 0),
+        personalKeyDateTotalCount: Number(r.personalKeyDateTotalCount ?? 0),
+        personalKeyDateOverdueCount: Number(r.personalKeyDateOverdueCount ?? 0),
+        personalKeyDateTodayCount: Number(r.personalKeyDateTodayCount ?? 0),
+        personalKeyDateTomorrowCount: Number(r.personalKeyDateTomorrowCount ?? 0),
+        allKeyDateOverdueCount: Number(r.allKeyDateOverdueCount ?? 0),
+        allKeyDateTodayCount: Number(r.allKeyDateTodayCount ?? 0),
+        allKeyDateTomorrowCount: Number(r.allKeyDateTomorrowCount ?? 0),
+      };
+
+      const toDoIds = Array.isArray(row?.to_do_ids) ? row.to_do_ids : [];
+      const myOpenIds = Array.isArray(row?.my_open_ids) ? row.my_open_ids : [];
+      const teamUnassignedIds = Array.isArray(row?.team_unassigned_ids) ? row.team_unassigned_ids : [];
+      const callbackSlaIds = Array.isArray(row?.callback_sla_ids) ? row.callback_sla_ids : [];
+      const unassignedIds = Array.isArray(row?.unassigned_ids) ? row.unassigned_ids : [];
+      const awaitingFeIds = Array.isArray(row?.awaiting_fe_ids) ? row.awaiting_fe_ids : [];
+      const taskLinkedIds = Array.isArray(row?.task_linked_ids) ? row.task_linked_ids : [];
+
+      const uniqueIds = Array.from(
+        new Set([
+          ...toDoIds,
+          ...myOpenIds,
+          ...teamUnassignedIds,
+          ...callbackSlaIds,
+          ...unassignedIds,
+          ...awaitingFeIds,
+          ...taskLinkedIds,
+        ]),
+      );
+
+      const byId = new Map<string, TenantEnquiryRecord>();
+      if (uniqueIds.length > 0) {
+        const hydRes = await tx.query<EnquiryRow>(
+          `SELECT * FROM enquiries WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+          [ctx.tenantId, uniqueIds],
+        );
+        const mapped = hydRes.rows.map((eRow) => {
+          this.assertRowTenant(ctx, eRow.tenant_id, 'enquiries.getHomeEnquiriesBundle');
+          return mapRowToEnquiry(eRow);
+        });
+        const sanitized = await this.sanitizeEnquiriesForViewerInTx(tx, ctx, mapped, {
+          viewerId,
+          hasRestrictedMatterAccess,
+          includeAll: false,
+        });
+        for (const e of sanitized) {
+          byId.set(e.id, e);
+        }
+      }
+
+      const pick = (ids: readonly string[]): T[] =>
+        ids
+          .map((id) => byId.get(id))
+          .filter((item): item is TenantEnquiryRecord => Boolean(item)) as unknown as T[];
+
+      const referralSources: HomeReferralSourceChannelRow[] = Array.isArray(
+        row?.referral_sources_json,
+      )
+        ? row.referral_sources_json.map((item) => ({
+            channelId: String(item.channelId ?? ''),
+            count: Number(item.count ?? 0),
+            convertedCount: Number(item.convertedCount ?? 0),
+            firstSeenRank: Number(item.firstSeenRank ?? 0),
+          }))
+        : [];
+
+      return {
+        metrics,
+        referralSources,
+        toDoScope: metrics.personalKeyDateTotalCount > 0 ? 'personal' : 'all',
+        toDoItems: pick(toDoIds),
+        myOpenItems: pick(myOpenIds),
+        teamUnassignedItems: pick(teamUnassignedIds),
+        callbackSlaItems: pick(callbackSlaIds),
+        unassignedItems: pick(unassignedIds),
+        awaitingFeItems: pick(awaitingFeIds),
+        taskLinkedItems: pick(taskLinkedIds),
       };
     });
   }

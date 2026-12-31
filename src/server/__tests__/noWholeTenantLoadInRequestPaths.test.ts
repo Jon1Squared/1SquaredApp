@@ -272,14 +272,9 @@ export const B15_TAIL_ALLOW_LIST: readonly B15TailAllowListEntry[] = [
   {
     file: 'src/server/pageLoaders.ts',
     fn: 'loadHomePageData',
-    callees: [
-      'listVisibleMatters',
-      'listVisibleEnquiries',
-      'listVisibleTasks',
-      'listVisibleSignOffs',
-    ],
+    callees: ['listVisibleMatters'],
     reason:
-      'Home workspace role KPIs and worklists aggregate across visible matters, enquiries, tasks, and sign-offs pending panel-specific SQL aggregates/LIMITs.',
+      'S2-04b-1 bounded tasks, enquiries, sign-offs, and pending HROs; only listVisibleMatters remains pending S2-04b-2.',
     backlogItem: 'B40',
   },
 ];

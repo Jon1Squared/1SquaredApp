@@ -133,6 +133,10 @@ import {
   splitPartiesByBarrierVisibility,
 } from './informationBarrierServices';
 import {
+  loadHomeBoundedBundle,
+  type HomeBoundedData,
+} from './homeQueryServices';
+import {
   activeEmployees,
   buildPmsLinksAdminDataFromSnapshot,
   dedupeById,
@@ -289,6 +293,7 @@ export async function withOptionalPageActor<R>(
 
 export interface LoaderOptions {
   readonly tenantCtx?: TenantContext | null;
+  readonly nowIso?: string;
 }
 
 export const DEFAULT_LIST_PAGE_SIZE = 100;
@@ -1086,6 +1091,9 @@ export async function loadHomePageData(
 ): Promise<{
   shell: ShellContextData;
   activeRoleKey: string;
+  serverNowIso: string;
+  serverTodayIso: string;
+  homeBoundedData: HomeBoundedData;
   signOffs: SignOffItem[];
   people: Person[];
   organisations: Organisation[];
@@ -1104,8 +1112,6 @@ export async function loadHomePageData(
   const { ctx, currentUserId, hasRestrictedMatterAccess, activeTenantCfg, currentUserPermissions } =
     shell;
   const matterRepo = getMatterRepository();
-  const intakeRepo = getIntakeQuoteRepository();
-  const taskRepo = getTaskWorkflowRepository();
 
   const requestedRole = searchParams?.previewRole || searchParams?.view;
   const activeRoleKey =
@@ -1130,47 +1136,68 @@ export async function loadHomePageData(
     );
   const roleDataNeeds = resolveHomeRoleDataNeeds(shell.homePagesConfig, activeRoleKey);
   const needsRegistersOnHome = canReadRegisters && roleDataNeeds.needsRegisters;
+  const needsRegisterMeta =
+    canReadRegisters &&
+    (roleDataNeeds.needsRegisters ||
+      roleDataNeeds.needsSignOffs ||
+      roleDataNeeds.needsHighRiskOpenings);
   const summaryOnlyHomeFinance = !roleDataNeeds.needsFullMatterFinance;
+  const activeStatusIds = resolveActiveMatterStatusIds(shell.values);
+
+  const registersMetaPromise = needsRegisterMeta
+    ? resolveRegistersSummary(ctx, activeTenantCfg)
+    : Promise.resolve({
+        registersConfig: activeTenantCfg.registers ?? DEFAULT_REGISTERS_CONFIG,
+        registerTypes: [] as RegisterTypeDefinition[],
+      });
+
+  // S2-04b-1: Run bounded task/enquiry/sign-off/HRO queries concurrently with
+  // `listVisibleMatters` while keeping all Home bounded queries inside ONE
+  // read transaction (1 DB connection, 0 nested connections) with a single server clock.
+  const homeBoundedPromise = registersMetaPromise.then((meta) =>
+    loadHomeBoundedBundle({
+      ctx,
+      currentUserId,
+      currentUser: shell.currentUser,
+      effectiveWorkPerson: shell.effectiveWorkPerson,
+      currentUserRoles: shell.currentUserRoles,
+      currentUserPermissions,
+      hasRestrictedMatterAccess,
+      canViewCdd,
+      activeStatusIds,
+      teams: shell.teams,
+      values: shell.values,
+      registerTypes: meta.registerTypes,
+      activeRoleKey,
+      roleDataNeeds,
+      nowIso: options?.nowIso,
+    }),
+  );
 
   const [
+    registersMeta,
+    homeBoundedData,
     matters,
-    enquiries,
-    tasks,
-    signOffs,
-    registersBundle,
+    registerRecords,
     cddRecordsRaw,
     matterFinanceRes,
     myFinanceRes,
     firmFinanceRes,
   ] = await Promise.all([
+    registersMetaPromise,
+    homeBoundedPromise,
     matterRepo.listVisibleMatters<Matter>(ctx, {
       viewerId: currentUserId,
       hasRestrictedMatterAccess,
       canViewCdd,
-      activeStatusIds: resolveActiveMatterStatusIds(shell.values),
-    }),
-    intakeRepo.listVisibleEnquiries<Enquiry>(ctx, currentUserId, {
-      hasRestrictedMatterAccess,
-    }),
-    taskRepo.listVisibleTasks<Task>(ctx, currentUserId, {
-      hasRestrictedMatterAccess,
-    }),
-    taskRepo.listVisibleSignOffs<SignOffItem>(ctx, currentUserId, {
-      hasRestrictedMatterAccess,
+      activeStatusIds,
     }),
     needsRegistersOnHome
-      ? Promise.all([
-          resolveRegistersSummary(ctx, activeTenantCfg),
-          getRegisterRepository().listVisibleRegisterRecords(ctx, currentUserId, {
-            hasRestrictedMatterAccess,
-            limit: 200,
-          }),
-        ]).then(([meta, registerRecords]) => ({ ...meta, registerRecords }))
-      : Promise.resolve({
-          registersConfig: activeTenantCfg.registers ?? DEFAULT_REGISTERS_CONFIG,
-          registerTypes: [] as RegisterTypeDefinition[],
-          registerRecords: [] as RegisterRecord[],
-        }),
+      ? getRegisterRepository().listVisibleRegisterRecords(ctx, currentUserId, {
+          hasRestrictedMatterAccess,
+          limit: 200,
+        })
+      : Promise.resolve([] as RegisterRecord[]),
     needsCddQueueOnHome
       ? getRegisterRepository().listVisibleRegisterRecords(ctx, currentUserId, {
           registerTypeKey: 'cdd',
@@ -1193,24 +1220,79 @@ export async function loadHomePageData(
     shell.finance.canViewFirm ? getFirmFinance(ctx) : Promise.resolve(null),
   ]);
 
+  const tasks = dedupeById([
+    ...(homeBoundedData.tasks?.toDoItems ?? []),
+    ...(homeBoundedData.tasks?.myTasksToday.items ?? []),
+    ...(homeBoundedData.tasks?.lsQueueTasks.items ?? []),
+    ...(homeBoundedData.tasks?.waitingOnClient.items ?? []),
+    ...(homeBoundedData.tasks?.unassignedTeamTasks.items ?? []),
+  ]);
+  const enquiries = dedupeById([
+    ...(homeBoundedData.enquiries?.toDoItems ?? []),
+    ...(homeBoundedData.enquiries?.myOpenEnquiries.items ?? []),
+    ...(homeBoundedData.enquiries?.teamUnassignedEnquiries.items ?? []),
+    ...(homeBoundedData.enquiries?.callbackSlaQueue.items ?? []),
+    ...(homeBoundedData.enquiries?.unassignedEnquiries.items ?? []),
+    ...(homeBoundedData.enquiries?.awaitingFeEnquiries.items ?? []),
+    ...homeBoundedData.taskLinkedEnquiries,
+  ]);
+  const signOffs = homeBoundedData.signOffs?.items ?? [];
+  const hroRecords = homeBoundedData.pendingHro?.items ?? [];
   const cddQueueRecords = cddRecordsRaw;
+
+  // Correction 12: Preserve `clientHrefForCode` links for finance panels (`overdue_invoices_worklist`
+  // and `top_clients_and_concentration`) even when fewer enquiries/tasks are loaded.
+  const financeClientPersonIds: string[] = [];
+  const financeClientOrgIds: string[] = [];
+  if (roleDataNeeds.needsFinanceClientLinks && matterFinanceRes && !isActionDenied(matterFinanceRes)) {
+    const referencedClientCodes = new Set<string>();
+    for (const inv of matterFinanceRes.pmsAgedDebt ?? []) {
+      if (inv.client_code) referencedClientCodes.add(inv.client_code);
+    }
+    if (firmFinanceRes && !isActionDenied(firmFinanceRes)) {
+      for (const c of firmFinanceRes.allClientFins ?? []) {
+        if (c.client_code) referencedClientCodes.add(c.client_code);
+      }
+    }
+    if (referencedClientCodes.size > 0) {
+      for (const link of matterFinanceRes.pmsLinks ?? []) {
+        if (!referencedClientCodes.has(link.pmsCode)) continue;
+        if (link.entityType === 'organisation') financeClientOrgIds.push(link.onesquaredId);
+        else if (link.entityType === 'person') financeClientPersonIds.push(link.onesquaredId);
+      }
+    }
+  }
+
+  const allMattersForParties =
+    homeBoundedData.pendingHro && homeBoundedData.pendingHro.linkedMatters.length > 0
+      ? dedupeById([...matters, ...homeBoundedData.pendingHro.linkedMatters])
+      : matters;
 
   const { people, organisations } = await collectReferencedParties({
     ctx,
     shell,
-    matters,
+    matters: allMattersForParties,
     enquiries,
     tasks,
     extraPersonIds: [
       ...signOffs.flatMap((s) => [s.requestedById, s.assignedPartnerId, s.approvedById]),
-      ...registersBundle.registerRecords.flatMap((r) => [
+      ...registerRecords.flatMap((r) => [
+        r.ownerId,
+        r.assignedApproverId,
+        r.createdById,
+      ]),
+      ...hroRecords.flatMap((r) => [
         r.ownerId,
         r.assignedApproverId,
         r.createdById,
       ]),
       ...cddQueueRecords.map((r) => r.personId),
+      ...financeClientPersonIds,
     ],
-    extraOrgIds: cddQueueRecords.map((r) => r.organisationId),
+    extraOrgIds: [
+      ...cddQueueRecords.map((r) => r.organisationId),
+      ...financeClientOrgIds,
+    ],
   });
 
   const visibleMatters = canViewCdd
@@ -1220,14 +1302,17 @@ export async function loadHomePageData(
   return {
     shell,
     activeRoleKey,
+    serverNowIso: homeBoundedData.nowIso,
+    serverTodayIso: homeBoundedData.todayIso,
+    homeBoundedData,
     signOffs,
     people,
     organisations,
     matters: visibleMatters,
     enquiries,
     tasks,
-    registerTypes: registersBundle.registerTypes,
-    registerRecords: registersBundle.registerRecords,
+    registerTypes: registersMeta.registerTypes,
+    registerRecords,
     cddQueueRecords,
     canViewCdd,
     matterFinance:

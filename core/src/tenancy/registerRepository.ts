@@ -1614,6 +1614,93 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * Lists pending `high_risk_opening` register records across the entire tenant (never
+   * truncated to the most recent 200 register records) ordered oldest first with an exact
+   * visibility-filtered total count (`R1054`).
+   */
+  public async listVisiblePendingHroWithCount(
+    ctx: TenantContext,
+    viewerId: string,
+    options: {
+      readonly statuses: readonly ('pending_partner' | 'pending_compliance')[];
+      readonly hasRestrictedMatterAccess?: boolean;
+      readonly limit?: number;
+      readonly offset?: number;
+    },
+  ): Promise<{ items: RegisterRecord[]; totalCount: number }> {
+    const cleanStatuses = Array.from(
+      new Set(
+        options.statuses.filter(
+          (s): s is 'pending_partner' | 'pending_compliance' =>
+            s === 'pending_partner' || s === 'pending_compliance',
+        ),
+      ),
+    );
+    if (cleanStatuses.length === 0) {
+      return { items: [], totalCount: 0 };
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    const hasRestrictedMatterAccess = Boolean(options.hasRestrictedMatterAccess);
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const ctePrefix = buildVisibilityCtePrefix({
+        scope: 'register',
+        tenantParamIndex: 1,
+        viewerParamIndex: 2,
+        hasRestrictedAccessExpr: 3,
+      });
+      const whereSql = [
+        'r.tenant_id = $1',
+        "r.register_type_key = 'high_risk_opening'",
+        'r.status = ANY($4::text[])',
+        buildCteRegisterRecordVisibleSql('r'),
+      ].join(' AND ');
+      if (offset === 0) {
+        const res = await tx.query<DbRegisterRecordRow & { _total_count: number }>(
+          `${ctePrefix}SELECT r.*, COUNT(*) OVER()::int AS _total_count
+           FROM public.register_records r
+           WHERE ${whereSql}
+           ORDER BY r.created_at ASC, r.id ASC
+           LIMIT $5`,
+          [ctx.tenantId, viewerId, hasRestrictedMatterAccess, cleanStatuses, limit],
+        );
+        if (res.rows.length === 0) {
+          return { items: [], totalCount: 0 };
+        }
+        const totalCount = Number(res.rows[0]?._total_count ?? 0);
+        const items = res.rows.map((row) => {
+          this.assertRowTenant(ctx, row.tenant_id, 'register_records.listVisiblePendingHroWithCount');
+          return mapRegisterRecordRow(row);
+        });
+        return { items, totalCount };
+      }
+      const countRes = await tx.query<{ cnt: number }>(
+        `${ctePrefix}SELECT COUNT(*)::int AS cnt
+         FROM public.register_records r
+         WHERE ${whereSql}`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, cleanStatuses],
+      );
+      const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
+      if (totalCount === 0) {
+        return { items: [], totalCount: 0 };
+      }
+      const res = await tx.query<DbRegisterRecordRow>(
+        `${ctePrefix}SELECT r.*
+         FROM public.register_records r
+         WHERE ${whereSql}
+         ORDER BY r.created_at ASC, r.id ASC
+         LIMIT $5 OFFSET $6`,
+        [ctx.tenantId, viewerId, hasRestrictedMatterAccess, cleanStatuses, limit, offset],
+      );
+      const items = res.rows.map((row) => {
+        this.assertRowTenant(ctx, row.tenant_id, 'register_records.listVisiblePendingHroWithCount');
+        return mapRegisterRecordRow(row);
+      });
+      return { items, totalCount };
+    });
+  }
+
   public async countAllTenantRegisterRows(ctx: TenantContext): Promise<{
     registerRecords: number;
     registerTransitions: number;

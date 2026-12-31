@@ -19,6 +19,9 @@ export default async function HomePage({
         currentUser={shell.currentUser}
         effectiveWorkPerson={shell.effectiveWorkPerson}
         activeRoleKey={data.activeRoleKey}
+        serverNowIso={data.serverNowIso}
+        serverTodayIso={data.serverTodayIso}
+        homeBoundedData={data.homeBoundedData}
         homePagesConfig={shell.homePagesConfig}
         signOffs={data.signOffs}
         people={data.people}

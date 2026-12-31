@@ -34,6 +34,7 @@ export const EXTRACTED_SERVICE_MODULES = [
   'documentGenerationServices.ts',
   'registerWorkspaceServices.ts',
   'keyDateQueryServices.ts',
+  'homeQueryServices.ts',
 ] as const;
 
 /**
