@@ -125,3 +125,55 @@ Later MVP stages require central registers for Undertakings (item 12), File revi
 - `core/src/tenancy/registerRepository.ts` (`TenantRegisterRepository`) and `core/src/domain/registers/` become the single core implementation for register records, state transitions, approval checks, and reminder scheduling, reading runtime admin register configuration solely from `public.tenant_module_configs['registers']` via `resolveEffectiveRegisterTypes`.
 - New permissions `'register:view'`, `'register:create'`, `'register:edit'`, `'register:approve'`, `'register:configure'`, `'undertaking:manage'` (granted **only** to the four fee-earner roles by `HomeRoleKey`: `'fee_earner'`, `'supervisor'`, `'partner'`, `'managing_partner'`, excluding `'admin'`), and `'register:run_reminders'` (`jobOnly: true`) are registered in `PERMISSION_REGISTRY`. On `sign_off`, `'signoff:approve'` continues to govern `'write_off'` and `'matter_opening'`, while undertakings have no two-person approval step (`SignOffKind = 'write_off' | 'matter_opening'`).
 - Two-tenant isolation tests in `core/tests/isolation.test.ts` (including forged tenant claims and tampered `SO-xxxxxx` / `REG-xxxxxx` IDs) and extension hook contract tests cover the engine end to end.
+
+---
+
+## Amendment (2026-12-31) — Undertaking Discharge Evidence, Automatic Overdue Status, Owner Transfer, Catch-Up Reminders and Core Locks (`S2-05`)
+
+- **Status:** Proposed
+- **Roadmap:** Stage 2 Work Package 2, slice `S2-05` (`docs/roadmap/slices/s2-05-undertakings-and-closure.md`); Stage 2 decisions `S2-D7`, `S2-D8`, `S2-D15` and `S2-D19`; backlog items `12` (*Undertakings*), `21` (*Matter closure*), `B38` (`R957`) and `B47` (undertakings panel)
+
+### Context
+
+`CORE_REGISTER_TYPES.undertaking` (`core/src/domain/registers/index.ts:192-304`) is live, with `undertaking:manage` restricted to fee-earner roles (excluding `admin`). Five gaps remain at `develop` (`a6d165b`):
+
+1. `dischargeEvidence` is an optional plain-text `textarea` field, and `EVIDENCE_PURPOSES` (`core/src/api/index.ts:2497-2504`) plus the `evidence_artifacts.purpose` `CHECK` constraint (`core/src/tenancy/migrations/index.ts:4179-4181`) do not include an undertaking purpose.
+2. `mark_overdue` is a manual transition only; undertakings never move to `overdue` automatically when their due date passes.
+3. `updateRegisterRecordDetailsService` (`src/server/services.ts:30824-30955`) allows overwriting `givenByPersonId` and provides no way to transfer `ownerId`.
+4. `register-reminders` (`core/src/domain/registers/index.ts:1596-1665`, `src/server/services.ts:33673-33696`) matches exact day offsets only (`[14, 7, 1, 0, -1, -7]`), dropping missed runs permanently, and omits the linked matter's `leadFeeEarnerId`.
+5. Saved tenant `registers` configuration (`public.tenant_module_configs['registers']`) can currently disable `undertaking`, disable its reminders, or narrow `recipientMode` to `'owner_only'` (unlike `high_risk_opening`, which is core-locked).
+
+### Decision
+
+This amendment **keeps the existing decision that no second person approves an undertaking discharge (`S2-D8`)**. Any active holder of `undertaking:manage` who can access the linked matter may discharge an undertaking directly once valid discharge evidence is attached.
+
+1. **Required uploaded discharge evidence.**
+   - Add `'undertaking_discharge'` to `EVIDENCE_PURPOSES` (`@platform/core-api` minor bump `2.9.0 -> 2.10.0`) and widen `public.evidence_artifacts`'s `purpose` `CHECK` constraint in reversible migration `0034`.
+   - Keep `dischargeEvidence` (`textarea`) as an optional supporting note and add an `'evidence'` field (`dischargeEvidenceRefs`) to `CORE_REGISTER_TYPES.undertaking`.
+   - On the `discharge` transition, the server requires at least one clean uploaded artifact in `public.evidence_artifacts` for that exact tenant, `subject_type = 'register'`, `subject_id = record.id`, `purpose = 'undertaking_discharge'`, `scan_status = 'clean'`, and matching `blobKey`/`sha256` (`UNDERTAKING_DISCHARGE_EVIDENCE_REQUIRED`).
+   - Undertakings discharged before `S2-05` remain valid and read-only as discharged history (no retroactive evidence required).
+
+2. **Automatic `overdue` status transition.**
+   - Inside `register-reminders` (running as `'system:register-reminders'` in the tenant's configured `timeZone`), any `undertaking` in `'open'` or `'varied'` whose `due_at` local calendar date is strictly earlier than `localDate` transitions automatically to `'overdue'`.
+   - Undertakings with no `due_at` remain in their current status. Re-runs are idempotent.
+   - Each automatic transition appends a `register_transitions` row and an `audit_entries` row attributed to actor `'system:register-reminders'`.
+   - If an authorised user edits an `overdue` undertaking's `due_at` forward to today or a future date, it returns to `'open'` with a transition and audit entry attributed to that user.
+
+3. **Owner transfer and immutable `givenByPersonId`.**
+   - `fieldValues.givenByPersonId` is locked immutable after creation inside `updateRegisterRecordDetailsService` and repository validation (`REGISTER_IMMUTABLE_FIELD`).
+   - A dedicated `transferUndertakingOwner` operation transfers `owner_id` (requires `undertaking:manage`, or verified `S2-06` handover authority). When linked to a matter, the new owner must be an active employee holding `undertaking:manage` who passes `canPersonAccessMatter` (with live `ViewerBarrierContext`); when `matterId IS NULL`, active employee + `undertaking:manage` suffices.
+
+4. **Catch-up reminders, recipients and rollout safety.**
+   - Replace exact offset equality with a highest-crossed-stage catch-up check (`<=`): on each daily run, send at most **one** reminder per undertaking for the most urgent unsent stage reached so far, preventing bursts after missed days.
+   - Include `linkedMatter.leadFeeEarnerId` and the active, permitted `givenByPersonId` alongside `ownerId`, `assignedApproverId`, `responsiblePartnerId`, and `supervisingPartnerId` under `matter_team_and_owner` (each checked against active status, permissions, and live `ViewerBarrierContext`).
+   - Track a per-tenant rollout start date (extending `public.tenant_reminder_rollout` in migration `0034` to key by `(tenant_id, job_key)`) so existing overdue undertakings do not trigger a day-one email flood on deployment.
+
+5. **Core-locked undertaking invariants.**
+   - Lock `CORE_REGISTER_TYPES.undertaking` in `applyRegisterTypeOverride`, `core/src/config-engine/index.ts`, and `core/schemas/registers.config.schema.json` (mirroring `high_risk_opening`) so tenant-saved `registers` overrides cannot set `enabled: false`, disable undertaking reminders, or drop `matter_team_and_owner` recipients.
+   - Matter closure checks query `public.register_records` directly and are never gated on `registerType.enabled`.
+
+### Consequences
+
+- Migration `0034` is strictly additive and reversible (`downSql` checks no `'undertaking_discharge'` rows exist or maps/preserves them per rollback notes in `S2-05`).
+- `POST /api/evidence/upload` adds `'undertaking:manage'` to `anyOf`; `GET /api/evidence/download` adds `'register:view'` and `'undertaking:manage'` to `anyOf`, preserving `R817` stored-purpose download isolation.
+- Undertakings without a linked matter remain valid (`requireMatterLink: false`), continue to require discharge evidence and trigger overdue/catch-up reminders, and are excluded only from matter-closure checks.

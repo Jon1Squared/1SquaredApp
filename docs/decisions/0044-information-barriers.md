@@ -365,3 +365,39 @@ Verify zero `Seq Scan` nodes on `information_barrier_targets` or `information_ba
 - **Rejected Alternative A (Extending JSONB arrays on `matters`, `people`, `organisations`, `documents`):** Cannot share approver/reason metadata cleanly across multi-target barriers, cannot track lift history or explicit deny precedence without duplicating logic across four schemas, and risks cache-column drift (`R885`).
 - **Rejected Alternative B (Optional `activeBarriers` parameter on `canAccessMatter`):** Fails silently whenever a new or existing call site omits hydration (`R884` Blocking). Required `ViewerBarrierContext` turns missing enforcement into a compile error.
 - **Rejected Alternative C (Dropping `matters.has_ethical_wall` immediately in `0031`):** Violates Rule 8 expand/contract safety; retaining `has_ethical_wall` as a purely derived write-only column keeps `0030` rollback safe while preventing runtime dual truth (`R885`).
+
+---
+
+## Amendment (2026-12-31) — Staff-Matter Handover Guard and Extended Leaver Barrier Coverage (`S2-06`)
+
+- **Status:** Proposed
+- **Roadmap:** Stage 2 Work Package 2, slice `S2-06` (`docs/roadmap/slices/s2-06-matter-handover.md`), companion to [ADR 0046](./0046-matter-handover.md); backlog item `13` (*Matter transfer*)
+
+### Context
+
+Section 3.3 (Decisions 13 & 15) currently covers `matters`, `people`, `organisations`, `tasks`, and `enquiries` during `reassignLeaverOwnedRecords` (`src/server/services.ts:1634-2047`). Two gaps exist at `develop` (`a6d165b`):
+
+1. **Staff-matter self-handover risk:** On an unbarriered staff matter (`isStaffMatter = TRUE` or non-empty `restrictedAccessUserIds`), `reassignLeaverOwnedRecords` (`src/server/services.ts:1853-1864`) unconditionally removes `fromLeaverId` from and adds `toEmployeeId` to `restricted_access_user_ids_json`. It does **not** check whether `toEmployeeId` is the person the staff matter is about. In addition, `computeStaffMatterStatus` (`src/domain/employment.ts:838-868`) checks only `clientId` and `additionalClientIds`, not `matter_parties`.
+2. **Newly moved record types in `S2-06`:** `S2-06` extends leaver reassignment to open `key_dates`, open `register_records` (including undertakings), and open `quotes`. `createAllLeaverBarrierReviewTasksInTx` (`src/server/informationBarrierServices.ts:5283-5476`) currently accepts and counts only matters, people, organisations, tasks, and enquiries, and `keyDates.ts:1085-1087, 1792-1794` rejects assigning a responsible person who cannot access the matter.
+
+### Decision
+
+1. **A staff matter must never pass to the person it is about.**
+   - Before transferring any matter or modifying `restricted_access_user_ids_json` (in either interactive or leaver handover), check whether `toPersonId` matches any of:
+     - `matters.client_id`,
+     - any element of `matters.additional_client_ids_json`, or
+     - any row in `public.matter_parties` for that matter where `(entity_type = 'person' AND entity_id = toPersonId)` or `acting_solicitor_person_id = toPersonId`.
+   - **Interactive handover:** Refuse with the uniform non-leaking error `HANDOVER_RECIPIENT_INELIGIBLE` (no hint whether the refusal was a staff-matter conflict, party match, or barrier).
+   - **Leaver handover:** Never add `toEmployeeId` to `restricted_access_user_ids_json`, and never move that staff matter (or its open tasks, enquiries, quotes, key dates, or register records) to `toEmployeeId`. Hold the matter back with its existing owner unchanged and raise an urgent, idempotent, count-only review task (`autoTrigger: 'staff_matter_leaver_reassignment'`, strictly non-confidential wording naming no client, employee, or matter title) assigned to active, non-conflicted holders of `matter:restricted:access` or `barrier:manage`. If no eligible holder exists, notify active admins with a count-only alert (same pattern as `notifyUnassignedLeaverBarrierReviews`). Thus the staff matter is never silently left without oversight, and `toEmployeeId` gains neither access nor knowledge of it.
+   - This supersedes the previous sentence in §3.3 item 2 (*"retains its exact existing behaviour"*) solely for the case where `toEmployeeId` is the subject/party of the staff matter. Non-conflicted staff-matter replacements continue to replace `fromLeaverId` with `toEmployeeId` in `restricted_access_user_ids_json` as before.
+
+2. **Extend Decisions 13 & 15 to key dates, register records and quotes.**
+   - During a leaver handover touching a matter or client covered by an active information barrier that excludes or denies `toEmployeeId`:
+     - `information_barrier_principals` is **never** widened.
+     - Eligible open `key_dates`, open `register_records` (moving `owner_id` and `assigned_approver_id` where eligible, never `givenByPersonId`), and open `quotes` (`prepared_by_id`) move inside the handover transaction so nothing is orphaned, while remaining hidden from `toEmployeeId` across SQL, UI, reminders, and calendar sync.
+     - The leaver handover uses a dedicated repository update rather than `reassignKeyDateTeamAndOwners` (which throws `KEY_DATE_VALIDATION_ERROR` for blocked recipients), and runs `syncKeyDateCalendarsForMatterIds` (`src/server/keyDateCalendarSyncService.ts:534`) post-commit so the leaver's Outlook events are removed and none are created for the blocked recipient.
+     - `createAllLeaverBarrierReviewTasksInTx` includes moved key-date, register-record, and quote counts in its count-only Risk & Compliance review task (`barrier_leaver_reassignment`) without revealing record titles, client names, or matter numbers.
+
+### Consequences
+
+- Two-tenant isolation tests in `S2-06` must cover: (a) leaver handover of a staff matter where `toEmployeeId` is `client_id`, in `additional_client_ids_json`, or in `matter_parties` (verifying no transfer, no allow-list edit, and count-only review task created); (b) interactive handover refusal with uniform `HANDOVER_RECIPIENT_INELIGIBLE`; and (c) leaver handover of a barriered matter moving key dates, undertakings, and quotes without widening the barrier or leaking names/titles.
