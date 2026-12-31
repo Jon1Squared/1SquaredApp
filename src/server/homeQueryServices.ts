@@ -742,19 +742,25 @@ export async function loadHomeBoundedBundle(
       const { openingStatusIds, closedStatusIds, highRiskRatingIds, criticalRiskRatingIds } =
         resolveHomeMatterStatusAndRiskIds(values);
       const extraMatterIds = Array.from(
-        new Set(
-          loadedTasksForLinks.flatMap((t) =>
+        new Set([
+          ...loadedTasksForLinks.flatMap((t) =>
             (t.linkedRecords ?? [])
               .filter((r) => r.recordType === 'matter' && r.recordId)
               .map((r) => r.recordId),
           ),
-        ),
+          ...(signOffsBundle?.items ?? [])
+            .map((s) => s.matterId)
+            .filter((id): id is string => Boolean(id && id.trim().length > 0)),
+        ]),
       );
       const extraMatterNumbers = Array.from(
         new Set(
           (signOffsBundle?.items ?? [])
             .map((s) => s.matterNumber)
-            .filter((n): n is string => Boolean(n && n.trim().length > 0)),
+            .filter(
+              (n): n is string =>
+                Boolean(n && n.trim().length > 0 && n.trim().toUpperCase() !== 'DRAFT'),
+            ),
         ),
       );
       const rawMatters = await matterRepo.getHomeMattersBundle<Matter>(ctx, currentUserId, {

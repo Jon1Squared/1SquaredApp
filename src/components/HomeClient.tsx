@@ -403,14 +403,18 @@ export function HomeClient({
   }, [bPostFin?.financeMatches]);
   const matterIdByNumber = useMemo(() => {
     const map = new Map<string, string>();
+    const add = (num: string | null | undefined, id: string) => {
+      if (!num || num.trim().toUpperCase() === 'DRAFT') return;
+      if (!map.has(num)) map.set(num, id);
+    };
     for (const m of matterById.values()) {
-      if (m.matterNumber && !map.has(m.matterNumber)) map.set(m.matterNumber, m.id);
+      add(m.matterNumber, m.id);
     }
     for (const ref of bMatters?.linkedMatterRefs ?? []) {
-      if (ref.matterNumber && !map.has(ref.matterNumber)) map.set(ref.matterNumber, ref.id);
+      add(ref.matterNumber, ref.id);
     }
     for (const fm of bPostFin?.financeMatches ?? []) {
-      if (fm.matterNumber && !map.has(fm.matterNumber)) map.set(fm.matterNumber, fm.id);
+      add(fm.matterNumber, fm.id);
     }
     return map;
   }, [matterById, bMatters?.linkedMatterRefs, bPostFin?.financeMatches]);
@@ -436,6 +440,18 @@ export function HomeClient({
     const directId = matterIdByNumber.get(matterCode);
     if (directId) return `/matters/${directId}`;
     return '/matters';
+  };
+
+  const signOffMatterHref = (so: SignOffItem): string => {
+    if (
+      so.matterId &&
+      (matterById.has(so.matterId) ||
+        linkedMatterRefById.has(so.matterId) ||
+        financeMatchById.has(so.matterId))
+    ) {
+      return `/matters/${so.matterId}`;
+    }
+    return matterHrefForCode(so.matterNumber);
   };
 
   const clientHrefForCode = (clientCode: string): string => {
@@ -2174,7 +2190,10 @@ export function HomeClient({
                 </span>
               </div>
               <div className="panel-actions">
-                <Link href={myActiveMattersViewAllHref} className="panel-link">
+                <Link
+                  href={isMyActiveFallbackCut ? myActiveMattersViewAllHref : '/matters'}
+                  className="panel-link"
+                >
                   {isMyActiveFallbackCut ? 'View all' : 'All matters →'}
                 </Link>
               </div>
@@ -3780,7 +3799,9 @@ export function HomeClient({
       // ================================================================
       case 'matters_needing_partner_attention': {
         const attentionRows: Array<{
+          rowKey: string;
           code: string;
+          href: string;
           title: string;
           pillLabel: string;
           pillTone: 'alert' | 'warning';
@@ -3790,6 +3811,15 @@ export function HomeClient({
           clientCode: string;
         }> = [];
         const seenCodes = new Set<string>();
+        const seenMatterIds = new Set<string>();
+        const recordFinanceSeen = (matterCode: string) => {
+          seenCodes.add(matterCode);
+          const linkedId =
+            findOneSquaredIdForPmsCode(pmsLinks, 'matter', matterCode) ??
+            matterIdByNumber.get(matterCode) ??
+            null;
+          if (linkedId) seenMatterIds.add(linkedId);
+        };
         for (const mf of allMatterFins) {
           const overdueDays = mf.max_invoice_days_past_due ?? 0;
           const estPct = mf.estimate_used_pct ? Math.round(mf.estimate_used_pct * 100) : 0;
@@ -3799,7 +3829,9 @@ export function HomeClient({
             );
             const overdueAmount = matchingInv ? matchingInv.outstanding : mf.outstanding_debt;
             attentionRows.push({
+              rowKey: `fin:${mf.matter_code}`,
               code: mf.matter_code,
+              href: matterHrefForCode(mf.matter_code),
               title: `${mf.matter_description} (${mf.client_name})`,
               pillLabel: `${overdueDays}d overdue (${formatGbp(overdueAmount)})`,
               pillTone: overdueDays >= 90 ? 'alert' : 'warning',
@@ -3808,10 +3840,12 @@ export function HomeClient({
               invoiceNumber: matchingInv?.invoice_number ?? null,
               clientCode: mf.client_code,
             });
-            seenCodes.add(mf.matter_code);
+            recordFinanceSeen(mf.matter_code);
           } else if (estPct >= 85) {
             attentionRows.push({
+              rowKey: `fin:${mf.matter_code}`,
               code: mf.matter_code,
+              href: matterHrefForCode(mf.matter_code),
               title: `${mf.matter_description} (${mf.client_name})`,
               pillLabel: `At ${estPct}% of estimate`,
               pillTone: estPct >= 100 ? 'alert' : 'warning',
@@ -3820,7 +3854,7 @@ export function HomeClient({
               invoiceNumber: null,
               clientCode: mf.client_code,
             });
-            seenCodes.add(mf.matter_code);
+            recordFinanceSeen(mf.matter_code);
           }
         }
         const finAttentionCount = attentionRows.length;
@@ -3831,7 +3865,10 @@ export function HomeClient({
           ? (bPostFin?.partnerAttentionCdd.totalCount ?? 0)
           : 0;
         for (const m of cddAttentionItems) {
-          if (seenCodes.has(m.matterNumber)) continue;
+          if (seenMatterIds.has(m.id)) continue;
+          if (m.matterNumber.trim().toUpperCase() !== 'DRAFT' && seenCodes.has(m.matterNumber)) {
+            continue;
+          }
           const amlLabel = m.amlStatus;
           if (amlLabel === 'Not available to you') continue;
           const clientObj = orgById.get(m.clientId) ?? personById.get(m.clientId);
@@ -3842,7 +3879,9 @@ export function HomeClient({
             : m.clientId;
           const lead = m.leadFeeEarnerId ? personById.get(m.leadFeeEarnerId) : null;
           attentionRows.push({
+            rowKey: `matter:${m.id}`,
             code: m.matterNumber,
+            href: `/matters/${m.id}`,
             title: `${m.title} (${clientName})`,
             pillLabel:
               amlLabel === 'Overridden'
@@ -3856,7 +3895,7 @@ export function HomeClient({
             invoiceNumber: null,
             clientCode: m.clientId,
           });
-          seenCodes.add(m.matterNumber);
+          seenMatterIds.add(m.id);
         }
         const totalAttentionCount = finAttentionCount + cddAttentionTotal;
         const displayedAttentionRows = attentionRows.slice(0, 6);
@@ -3884,11 +3923,11 @@ export function HomeClient({
                 <>
                   <ul className="worklist">
                     {displayedAttentionRows.map((item) => (
-                    <li key={item.code} className="worklist-row">
+                    <li key={item.rowKey} className="worklist-row">
                       <div className="worklist-main">
                         <div className="worklist-title">
                           <StatusPill label={item.pillLabel} tone={item.pillTone} />
-                          <Link href={matterHrefForCode(item.code)}>{item.title}</Link>
+                          <Link href={item.href}>{item.title}</Link>
                         </div>
                         <div className="worklist-meta">
                           <span className="mono-code">{item.code}</span>
@@ -3937,7 +3976,7 @@ export function HomeClient({
                           </button>
                         ) : null}
                         <Link
-                          href={matterHrefForCode(item.code)}
+                          href={item.href}
                           className="btn btn--primary btn--sm"
                         >
                           Review matter
@@ -3949,7 +3988,7 @@ export function HomeClient({
                   {isAttentionCut ? (
                     <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
                       Showing {displayedAttentionRows.length} of {totalAttentionCount} ·{' '}
-                      <Link href={HOME_MATTERS_FOCUS_HREFS.highRisk}>View all</Link>
+                      <Link href={HOME_MATTERS_FOCUS_HREFS.highRisk}>View high-risk matters</Link>
                     </div>
                   ) : null}
                 </>
@@ -4127,7 +4166,7 @@ export function HomeClient({
                     <li key={so.id} className="worklist-row">
                       <div className="worklist-main">
                         <div className="worklist-title">
-                          <Link href={matterHrefForCode(so.matterNumber)}>{so.title}</Link>
+                          <Link href={signOffMatterHref(so)}>{so.title}</Link>
                         </div>
                         <div className="worklist-meta">{so.subtitle}</div>
                       </div>
