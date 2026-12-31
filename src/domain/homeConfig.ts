@@ -933,20 +933,36 @@ export function getLeftRailVisibility(
   };
 }
 
+export type HeadlineCardId = RoleHomeConfig['headlineCardIds'][number];
+
 export interface HomeRoleDataNeeds {
   readonly needsFullMatterFinance: boolean;
+  readonly needsFinanceClientLinks: boolean;
+  /** True when any of the 3 B47 register panels (still reading the 200-row slice) is shown. */
   readonly needsRegisters: boolean;
+  readonly needsTasks: boolean;
+  readonly needsEnquiries: boolean;
+  readonly needsSignOffs: boolean;
+  readonly needsHighRiskOpenings: boolean;
+  readonly needsEnquiryGlobalMetrics: boolean;
+  readonly needsEnquirySlaMetrics: boolean;
+  readonly needsEnquiryPartnerMetrics: boolean;
+  readonly needsEnquiryToDoKeyDates: boolean;
+  readonly needsReferralSources: boolean;
+  readonly needsTaskWorkload: boolean;
+  readonly needsComplianceTasks: boolean;
+  readonly activeCardIds: readonly HeadlineCardId[];
+  readonly activePanelIds: readonly PanelId[];
 }
 
-const HOME_FULL_FINANCE_CARD_IDS: ReadonlySet<RoleHomeConfig['headlineCardIds'][number]> =
-  new Set([
-    'pt_overdue_debt',
-    'ls_unbilled_disb',
-    'fin_total_debt',
-    'fin_overdue_debt',
-    'fin_unbilled_disb',
-    'mp_total_debt',
-  ]);
+const HOME_FULL_FINANCE_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
+  'pt_overdue_debt',
+  'ls_unbilled_disb',
+  'fin_total_debt',
+  'fin_overdue_debt',
+  'fin_unbilled_disb',
+  'mp_total_debt',
+]);
 
 const HOME_FULL_FINANCE_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'disbursements_and_invoices_to_log',
@@ -959,17 +975,83 @@ const HOME_FULL_FINANCE_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'firm_financial_pulse',
 ]);
 
+const HOME_FINANCE_CLIENT_LINK_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'overdue_invoices_worklist',
+  'top_clients_and_concentration',
+]);
+
+/**
+ * The 3 Home register panels still served by the legacy 200-record slice (`B47`).
+ * `sign_offs_and_approvals` now reads pending HRO openings directly (`R1054`).
+ */
 const HOME_REGISTER_PANEL_IDS: ReadonlySet<PanelId> = new Set([
-  'sign_offs_and_approvals',
   'high_risk_matters_and_pep_register',
   'undertakings_and_file_reviews',
   'complaints_incidents_and_breaches',
 ]);
 
+const HOME_HRO_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'sign_offs_and_approvals',
+  'high_risk_matters_and_pep_register',
+]);
+
+const HOME_TASK_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
+  'fe_tasks_due',
+  'ls_tasks_queue',
+  'rc_overdue_tasks',
+]);
+
+const HOME_TASK_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'to_do',
+  'my_tasks_today',
+  'waiting_on_client',
+  'team_enquiries_and_unassigned_tasks',
+  'team_tasks_for_supported_fee_earners',
+  'team_workload_and_utilisation',
+  'overdue_compliance_tasks_by_team',
+]);
+
+const HOME_ENQUIRY_GLOBAL_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
+  'fe_enquiries_contact',
+  'ec_callbacks_due',
+  'ec_unassigned',
+  'ec_awaiting_fe',
+  'ec_converted_month',
+  'ec_no_response',
+  'mp_open_matters',
+]);
+
+const HOME_ENQUIRY_GLOBAL_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'my_enquiries_awaiting_contact',
+  'team_enquiries_and_unassigned_tasks',
+  'callback_sla_queue',
+  'unassigned_enquiries',
+  'awaiting_fee_earner_response',
+  'todays_outcomes_and_conversion',
+  'referral_sources_this_month',
+  'enquiries_conversion_and_pipeline',
+]);
+
+const HOME_ENQUIRY_PARTNER_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
+  'pt_enquiries_month',
+]);
+
+const HOME_ENQUIRY_PARTNER_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'enquiries_and_conversion_by_practice_area',
+]);
+
+const HOME_SIGN_OFF_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
+  'pt_sign_offs',
+]);
+
+const HOME_SIGN_OFF_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'sign_offs_and_approvals',
+]);
+
 /**
  * Derive Home loader data requirements strictly from the resolved Home role's
- * configured headline cards and panels (mirroring `HomeClient` selection).
- * Supports built-in, custom client, and `legal_secretary` role layouts alike.
+ * configured headline cards (first 5) and panels (mirroring `HomeClient` selection).
+ * Supports built-in, custom client, and `?previewRole=` role layouts alike.
  */
 export function resolveHomeRoleDataNeeds(
   homePagesConfig: HomePagesConfig,
@@ -982,16 +1064,65 @@ export function resolveHomeRoleDataNeeds(
   if (!roleConfig) {
     return {
       needsFullMatterFinance: false,
+      needsFinanceClientLinks: false,
       needsRegisters: false,
+      needsTasks: false,
+      needsEnquiries: false,
+      needsSignOffs: false,
+      needsHighRiskOpenings: false,
+      needsEnquiryGlobalMetrics: false,
+      needsEnquirySlaMetrics: false,
+      needsEnquiryPartnerMetrics: false,
+      needsEnquiryToDoKeyDates: false,
+      needsReferralSources: false,
+      needsTaskWorkload: false,
+      needsComplianceTasks: false,
+      activeCardIds: [],
+      activePanelIds: [],
     };
   }
-  const activeCards = roleConfig.headlineCardIds.slice(0, 5);
-  const activePanels = [...roleConfig.primaryPanels, ...roleConfig.summaryPanels];
+  const activeCardIds = roleConfig.headlineCardIds.slice(0, 5);
+  const activePanelIds = [...roleConfig.primaryPanels, ...roleConfig.summaryPanels];
+
+  const needsEnquiryGlobalMetrics =
+    activeCardIds.some((cid) => HOME_ENQUIRY_GLOBAL_CARD_IDS.has(cid)) ||
+    activePanelIds.some((pid) => HOME_ENQUIRY_GLOBAL_PANEL_IDS.has(pid));
+  const needsEnquirySlaMetrics = activePanelIds.includes('enquiries_conversion_and_pipeline');
+  const needsEnquiryPartnerMetrics =
+    activeCardIds.some((cid) => HOME_ENQUIRY_PARTNER_CARD_IDS.has(cid)) ||
+    activePanelIds.some((pid) => HOME_ENQUIRY_PARTNER_PANEL_IDS.has(pid));
+  const needsEnquiryToDoKeyDates = activePanelIds.includes('to_do');
+  const needsReferralSources = activePanelIds.includes('referral_sources_this_month');
 
   return {
     needsFullMatterFinance:
-      activeCards.some((cid) => HOME_FULL_FINANCE_CARD_IDS.has(cid)) ||
-      activePanels.some((pid) => HOME_FULL_FINANCE_PANEL_IDS.has(pid)),
-    needsRegisters: activePanels.some((pid) => HOME_REGISTER_PANEL_IDS.has(pid)),
+      activeCardIds.some((cid) => HOME_FULL_FINANCE_CARD_IDS.has(cid)) ||
+      activePanelIds.some((pid) => HOME_FULL_FINANCE_PANEL_IDS.has(pid)),
+    needsFinanceClientLinks: activePanelIds.some((pid) =>
+      HOME_FINANCE_CLIENT_LINK_PANEL_IDS.has(pid),
+    ),
+    needsRegisters: activePanelIds.some((pid) => HOME_REGISTER_PANEL_IDS.has(pid)),
+    needsTasks:
+      activeCardIds.some((cid) => HOME_TASK_CARD_IDS.has(cid)) ||
+      activePanelIds.some((pid) => HOME_TASK_PANEL_IDS.has(pid)),
+    needsEnquiries:
+      needsEnquiryGlobalMetrics ||
+      needsEnquirySlaMetrics ||
+      needsEnquiryPartnerMetrics ||
+      needsEnquiryToDoKeyDates ||
+      needsReferralSources,
+    needsSignOffs:
+      activeCardIds.some((cid) => HOME_SIGN_OFF_CARD_IDS.has(cid)) ||
+      activePanelIds.some((pid) => HOME_SIGN_OFF_PANEL_IDS.has(pid)),
+    needsHighRiskOpenings: activePanelIds.some((pid) => HOME_HRO_PANEL_IDS.has(pid)),
+    needsEnquiryGlobalMetrics,
+    needsEnquirySlaMetrics,
+    needsEnquiryPartnerMetrics,
+    needsEnquiryToDoKeyDates,
+    needsReferralSources,
+    needsTaskWorkload: activePanelIds.includes('team_workload_and_utilisation'),
+    needsComplianceTasks: activePanelIds.includes('overdue_compliance_tasks_by_team'),
+    activeCardIds,
+    activePanelIds,
   };
 }

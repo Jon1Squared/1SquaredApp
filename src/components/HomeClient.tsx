@@ -113,6 +113,9 @@ export type HomeSnapshotBaseProps = Pick<
 
 export interface HomeClientProps extends HomeSnapshotBaseProps {
   activeRoleKey: string;
+  serverNowIso?: string;
+  serverTodayIso?: string;
+  homeBoundedData?: import('@/server/homeQueryServices').HomeBoundedData;
   finance?: AppFinanceCapabilities;
   pmsLinks?: PmsLink[];
   pmsAsAtDate?: string;
@@ -192,6 +195,9 @@ export function HomeClient({
   currentUser,
   effectiveWorkPerson,
   activeRoleKey,
+  serverNowIso,
+  serverTodayIso,
+  homeBoundedData,
   homePagesConfig,
   signOffs,
   people,
