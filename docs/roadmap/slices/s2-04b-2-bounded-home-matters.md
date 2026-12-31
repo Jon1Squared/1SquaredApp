@@ -106,3 +106,59 @@
 ### 10. Owner spot check (after WP1 deploy)
 
 Switch Home across **Fee earner**, **Partner**, **Legal secretary**, **Enquiries coordinator**, **Finance**, **Risk & Compliance** and **Managing partner**: confirm all KPI numbers and panel counts match before deployment, capped lists show **View all** links, and Home feels noticeably quicker.
+
+## As-built notes
+
+Implemented on branch `s2-04b-2-bounded-home-matters` (from `develop` at `bd2a289`) with no database migrations and no new indexes.
+
+### Mandatory corrections applied
+
+1. **Shared conflict status constant:** Extracted `NON_REFERRED_LEGACY_CONFLICT_STATUSES` in `core/src/domain/conflictStatus.ts` and reused it in `src/domain/matterOpeningRecord.ts` and SQL predicates in `core/src/tenancy/matterRepository.ts`.
+2. **Dynamic critical-date field discovery:** Exported `getAllCriticalDateFields()` in `src/domain/matters.ts` and replaced fixed key probes with `jsonb_each` joined to `_crit_fields` inside `buildMatterCriticalDatesLateralSql`.
+3. **Zero `matter_status.*` literals in `core/src` (`R819`):** Added `buildMatterClosedSql` and `resolveClosedStatusIdsInTx` querying `public.choice_values` (`systemKey = 'closed'`), passing bound `closedStatusIds` into `getHomeMattersBundle`, `listHomeMatterFinanceMatches`, `listHomePartnerAttentionCddMatters`, and `listVisibleMattersPageWithCount`.
+4. **Single-CTE Read 1 (`getHomeMattersBundle`):** Shares one `_vis_denied_targets` / `_vis_hidden_matters` computation across all matter KPIs, workload counts, and bounded lists, gates per-row JSONB predicates on role data-needs booleans, and fetches full records for the bounded IDs in one PK query.
+5. **Materialised Read 2 lookups:** `listHomeMatterFinanceMatches` (including closed matters and `cardinality($5::text[]) >= 0` guard for empty `supportedFeIds`) and `listHomePartnerAttentionCddMatters` run via `_candidates AS MATERIALIZED` followed by point-lookup `NOT buildMatterHiddenFromViewerSql`.
+6. **Register-linked matter hydration:** `loadHomePostFinanceMatterLookup` accepts `registerTypes` and hydrates `registerLinkedMatters` for active/pending records across the three Home register panels so Approve actions keep linked matter details without loading the whole matters table.
+7. **Sequential connection discipline:** Read 1 runs on 1 connection; Read 2 (when needed by finance/partner/register panels) runs on ≤1 sequential connection; `enquiries_coordinator` and empty custom roles execute 0 matter queries; 0 nested connections.
+8. **`homeConfig.ts` data needs:** Added `wip_ready_to_bill_and_aged_debt` to `needsMatterSummary`; removed `sign_offs_and_approvals` from `HOME_FINANCE_MATTER_LOOKUP_PANEL_IDS`.
+9. **Removed `listVisibleMatters` from `loadHomePageData`:** Zero calls remain; `B15_TAIL_ALLOW_LIST = []` and `MAX_B15_TAIL_ALLOW_LIST_COUNT = 0`, closing `B40`.
+10. **Server-only `HomeClient.tsx`:** Removed browser `matters.filter(...)`, `extractCriticalDates`, `isMatterOpeningInProgress`, `isMatterConflictCheckAwaitingDecision`, and `isHighOrCriticalRiskRating` fallbacks; merged `matterById` across `matters`, `bHro.linkedMatters`, and `bPostFin.registerLinkedMatters`; rendered `"Showing X of Y"` and **View all** links.
+11. **`/matters?focus=` filter:** Added `focus=openings|conflicts|high-risk|dates` to `listVisibleMattersPageWithCount`, `src/app/(app)/matters/page.tsx`, `src/server/pageLoaders.ts`, and `src/components/MattersListClient.tsx` (removable **Focus** chip persisting across search, sort, and paging).
+12. **CDD redaction verified:** `withPageShell` recursively redacts all `Matter` records in `homeBoundedData.matters`, `homeBoundedData.matterPostFinance`, and `homeBoundedData.pendingHro.linkedMatters`.
+13. **`team_workload_and_utilisation` verified safe:** `collectReferencedParties` always includes `shell.filteredStaffPeople`.
+14. **Backlog `B48` logged:** `verifyFinanceActorAndPermission` (`src/server/financeServices.ts:249`) loads every PMS-linked matter on each call (3× firm-finance, 2× matter-finance, 0× otherwise per `loadHomePageData`).
+15. **Tests & E2E:** Added `core/tests/home-bounded-matters-repo-s204b2.test.ts`, `core/tests/matters-focus-filter-s204b2.test.ts`, `core/tests/home-bounded-parity-s204b2.test.ts`, and `e2e/s2-04b2-bounded-home-matters.spec.ts` (using `TenantMatterRepository` rather than raw `pg` `Pool`).
+16. **Updated existing tests for bounded Home:** `matter-cdd-redaction-r812.test.ts`, `opening-gate-numbering-s105.test.ts`, `isolation-matters-and-conflicts.test.ts`, and `page-loaders-s102b.test.ts` (all kept strict; using `previewRole` or team membership where tests previously relied on unbounded firm-wide matter loads).
+17. **Documentation:** Updated `home-and-profile-screens` and `matters-enquiries-tasks-and-navigation` Help articles, `feature-list.md` (`B40` → Completed, added `B48`), `CLAUDE.md`/`AGENTS.md` (`B1–B48`), and `release-notes.md`.
+
+### Existing oddities preserved for parity
+
+1. `ls_completions_7d` counts all visible open matters whereas `upcoming_completions_and_filings` filters to supported fee earners when present.
+2. `pt_supervised_matters` closed count counts all visible closed matters.
+3. Home totals count visible merged matters whereas `/matters` omits merged matters.
+
+### Benchmark summary (5,000 matters, 5,000 enquiries, 10,000 tasks, 10,000 register records, 50 active barriers)
+
+All values are medians of 3 runs after warmup (`VACUUM ANALYZE` on `after-final`).
+
+| Role | `S2-04b-1 before` (`f84d661`) | `before-bd2a289` | `after-final` | Matters | Payload vs `f84d661` | Payload vs `bd2a289` |
+|---|---|---|---|---|---|---|
+| `fee_earner` | 377.68 ms / 1217.02 db / 230 q / 20163.6 KB | 218.83 ms / 459.24 db / 221 q / 10329.2 KB | 321.00 ms / 611.87 db / 223 q / 1376.5 KB | 4714 → 25 | -93.2% | -86.7% |
+| `partner` | 423.11 ms / 1338.36 db / 321 q / 21904.1 KB | 231.44 ms / 511.09 db / 311 q / 11397.6 KB | 315.05 ms / 555.66 db / 313 q / 1702.1 KB | 5016 → 2 | -92.2% | -85.1% |
+| `legal_secretary` | 289.64 ms / 631.59 db / 100 q / 20137.9 KB | 178.63 ms / 261.23 db / 91 q / 10381.2 KB | 202.74 ms / 237.93 db / 92 q / 1296.1 KB | 4714 → 1 | -93.6% | -87.5% |
+| `enquiries_coordinator` | 359.48 ms / 798.28 db / 100 q / 20197.4 KB | 171.12 ms / 251.02 db / 89 q / 10302.0 KB | 198.84 ms / 231.12 db / 84 q / 1103.8 KB | 4714 → 0 | -94.5% | -89.3% |
+| `finance` | 399.66 ms / 1255.25 db / 289 q / 20536.9 KB | 184.60 ms / 424.69 db / 280 q / 10634.1 KB | 230.96 ms / 449.11 db / 280 q / 1448.9 KB | 4714 → 0 | -92.9% | -86.4% |
+| `risk_compliance` | 345.33 ms / 1179.13 db / 277 q / 20405.2 KB | 175.21 ms / 425.36 db / 268 q / 10447.2 KB | 237.79 ms / 500.41 db / 271 q / 1603.3 KB | 4714 → 62 | -92.1% | -84.7% |
+| `managing_partner` | 337.13 ms / 1123.54 db / 320 q / 20550.1 KB | 193.43 ms / 412.38 db / 306 q / 10320.5 KB | 261.01 ms / 419.36 db / 301 q / 1224.3 KB | 4714 → 1 | -94.0% | -88.1% |
+| `admin` | 326.32 ms / 1176.00 db / 299 q / 20583.5 KB | 198.09 ms / 433.24 db / 285 q / 10325.8 KB | 243.05 ms / 474.59 db / 280 q / 1229.5 KB | 4714 → 1 | -94.0% | -88.1% |
+
+Compared to `S2-04b-1 before` (`f84d661`), every role is faster (total -15.0% to -44.7%, DB -49.7% to -71.0%), executes fewer SQL queries (-6 to -19), and sends 92.1%–94.5% fewer bytes. Compared to `before-bd2a289`, payloads are 84.7%–89.3% smaller while total time is +24–102 ms higher because visibility CTEs and critical-date/JSONB scans run in SQL rather than one bulk read filtered in JS. An earlier capture (`after`) on identical queries experienced an ~2× Windows host variance spike (`legal_secretary` 415.37 ms vs 202.74 ms).
+
+`/matters?focus=` (`P-000003`, `risk_compliance`, `pageSize: 50`, `after-final` medians):
+
+| Focus | Total ms | DB ms | Queries | Payload KB | Matters |
+|---|---|---|---|---|---|
+| `openings` | 195.13 | 317.66 | 153 | 923.5 | 1 / 1 |
+| `conflicts` | 166.54 | 283.82 | 83 | 910.1 | 0 / 0 |
+| `high-risk` | 180.14 | 308.17 | 139 | 927.0 | 2 / 2 |
+| `dates` | 184.80 | 305.52 | 139 | 994.1 | 11 / 11 |
