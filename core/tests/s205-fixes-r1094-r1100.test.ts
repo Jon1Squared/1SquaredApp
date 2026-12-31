@@ -1,14 +1,32 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CORE_TENANT_MIGRATIONS,
   REGISTER_DOMAIN_ERROR_CODES,
+  TenantMigrationRunner,
   TenantRegisterRepository,
+  TenantTaskWorkflowRepository,
+  loadAndValidateTenantConfig,
   resolveTenantFromVerifiedToken,
+  type TenantConfiguration,
   type TenantContext,
+  type TenantRegistry,
 } from '../src/index';
+import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
+import {
+  getActiveTenantRawBaseConfig,
+  getJobRunRepository,
+  getKeyDateRepository,
+  getOutboxRepository,
+  getRegisterRepository,
+  getTaskWorkflowRepository,
+} from '@/platform/tenantRuntime';
+import { createSeedStore } from '@/seed/seedStoreBuilder';
+import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
 import {
   createRegisterRecordService,
   executeRegisterRemindersForTenant,
   resetAllDemoData,
+  runScheduledRegisterRemindersJobSweep,
   transitionRegisterRecordService,
   updateRegisterRecordDetailsService,
   uploadEvidenceArtifactRecord,
@@ -414,5 +432,277 @@ describe('S2-05 fixes (R1094-R1100)', () => {
       { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
     );
     expect(editUnchanged.ok, editUnchanged.ok ? '' : editUnchanged.message).toBe(true);
+  });
+
+  it('R1096: auto-overdue rechecks dueAt and status under lock and writes nothing if extended or discharged after candidate load', async () => {
+    const regRepo = new TenantRegisterRepository();
+    const taskRepo = new TenantTaskWorkflowRepository();
+
+    const makeOpenPastDue = async (label: string) => {
+      const created = await asActor(
+        partnerId,
+        () =>
+          createRegisterRecordService({
+            registerTypeKey: 'undertaking',
+            title: `R1096 ${label}`,
+            dueAt: '2026-12-01T12:00:00.000Z',
+            fieldValues: {
+              recipientName: 'R1096 Counterparty',
+              undertakingTerms: 'Hold funds to order.',
+              givenByPersonId: partnerId,
+            },
+          }),
+        { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+      );
+      if (!created.ok) throw new Error(`Create failed: ${created.message}`);
+      return created.record;
+    };
+
+    const extendedRec = await makeOpenPastDue('extended-mid-flight');
+    const dischargedRec = await makeOpenPastDue('discharged-mid-flight');
+    const upload = await asActor(
+      partnerId,
+      () =>
+        uploadEvidenceArtifactRecord(
+          {
+            subjectType: 'register',
+            subjectId: dischargedRec.id,
+            purpose: 'undertaking_discharge',
+            fileName: 'r1096-release.pdf',
+            contentType: 'application/pdf',
+            bytes: VALID_PDF_BYTES,
+          },
+          partnerId,
+        ),
+      { tenantId: tenantA, roles: ['partner', 'fee_earner'] },
+    );
+    if (!upload.ok) throw new Error(`Upload failed: ${upload.message}`);
+
+    const origListCandidates = TenantRegisterRepository.prototype.listReminderCandidateRecords;
+    const origWithTx = TenantRegisterRepository.prototype.withTenantTransaction;
+    let mutated = false;
+    let extendedVersionBefore = -1;
+    let extendedTransitionsBefore = -1;
+    let dischargedVersionBefore = -1;
+    let dischargedTransitionsBefore = -1;
+
+    const spy = vi
+      .spyOn(TenantRegisterRepository.prototype, 'listReminderCandidateRecords')
+      .mockImplementation(async function (this: TenantRegisterRepository, ctx, opts) {
+        const rows = await origListCandidates.call(this, ctx, opts);
+        if (!mutated) {
+          mutated = true;
+          // Run both concurrent mutations in their own committed TX directly (avoids extension-hook-in-TX guard on the outer job's ALS)
+          await origWithTx.call(regRepo, ctxAPartner, async (tx) => {
+            const extOut = await regRepo.updateRegisterRecordDetailsInTx(tx, ctxAPartner, {
+              recordId: extendedRec.id,
+              dueAt: '2027-01-15T12:00:00.000Z',
+              updatedById: partnerId,
+            });
+            extendedVersionBefore = extOut.updatedRecord.rowVersion;
+
+            const disOut = await regRepo.lockAndExecuteTransitionInTx(tx, ctxAPartner, {
+              recordId: dischargedRec.id,
+              transitionKey: 'discharge',
+              actorId: partnerId,
+              comment: 'Concurrent discharge after candidate load',
+              validateAndCompute: async (locked) => ({
+                nextStatus: 'discharged',
+                setsDecidedAt: true,
+                mergedFieldValues: {
+                  ...locked.fieldValues,
+                  dischargeEvidenceRefs: [upload.evidenceRef],
+                },
+              }),
+            });
+            dischargedVersionBefore = disOut.updatedRecord.rowVersion;
+          });
+          extendedTransitionsBefore = (await regRepo.listTransitionsForRecord(ctxAPartner, extendedRec.id)).length;
+          dischargedTransitionsBefore = (await regRepo.listTransitionsForRecord(ctxAPartner, dischargedRec.id)).length;
+        }
+        return rows;
+      });
+
+    try {
+      const outcome = await executeRegisterRemindersForTenant(ctxAReg, {
+        triggerSource: 'manual',
+        triggeredById: jobActor,
+        defaultRunHourLocal: 8,
+      });
+      expect(outcome.outcome).toBe('executed');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(mutated).toBe(true);
+
+    const afterExt = await regRepo.getRegisterRecordById(ctxAPartner, extendedRec.id, {
+      viewerId: partnerId,
+      hasRestrictedMatterAccess: true,
+    });
+    const afterExtTransitions = await regRepo.listTransitionsForRecord(ctxAPartner, extendedRec.id);
+    expect(afterExt?.status).toBe('open');
+    expect(afterExt?.rowVersion).toBe(extendedVersionBefore);
+    expect(afterExtTransitions.length).toBe(extendedTransitionsBefore);
+
+    const afterDis = await regRepo.getRegisterRecordById(ctxAPartner, dischargedRec.id, {
+      viewerId: partnerId,
+      hasRestrictedMatterAccess: true,
+    });
+    const afterDisTransitions = await regRepo.listTransitionsForRecord(ctxAPartner, dischargedRec.id);
+    expect(afterDis?.status).toBe('discharged');
+    expect(afterDis?.rowVersion).toBe(dischargedVersionBefore);
+    expect(afterDisTransitions.length).toBe(dischargedTransitionsBefore);
+
+    const notifs = await taskRepo.listNotificationsForUser(ctxAPartner, partnerId);
+    expect(notifs.some((n) => n.kind === 'register_reminder' && n.recordId === extendedRec.id)).toBe(false);
+    expect(notifs.some((n) => n.kind === 'register_reminder' && n.recordId === dischargedRec.id)).toBe(false);
+  });
+
+  it('R1100: failed reminder record keeps processing later records and other tenants, exits 1, and sends no duplicates on rerun', async () => {
+    const tAlpha = 'r1100-alpha';
+    const tBravo = 'r1100-bravo';
+    const ctxAlpha = makeCtx(tAlpha, partnerId, ['admin', 'partner', 'risk_compliance']);
+    const ctxBravo = makeCtx(tBravo, partnerId, ['admin', 'partner', 'risk_compliance']);
+
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tAlpha, environment: 'test' },
+        { tenantId: tBravo, environment: 'test' },
+      ],
+    });
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
+    await runner.applyUp(ctxBravo, CORE_TENANT_MIGRATIONS);
+
+    const rawBase = structuredClone(getActiveTenantRawBaseConfig()) as Record<string, unknown>;
+    const makeCfg = (tenantId: string): TenantConfiguration =>
+      loadAndValidateTenantConfig(rawBase, { tenantId, environment: 'test' }, 'test', 'multi_tenant');
+    const alphaCfg = makeCfg(tAlpha);
+    const bravoCfg = makeCfg(tBravo);
+
+    const seed = async (ctx: TenantContext, cfg: TenantConfiguration) => {
+      const store = createSeedStore(new Date(), { includeSyntheticEntraOids: false });
+      await importFirmStoreModulesToPostgres({ ctx, tenantConfig: cfg, store, clearFirst: true });
+      await getJobRunRepository().clearTenantJobRuns(ctx);
+      await getTaskWorkflowRepository().clearTenantData(ctx);
+      await getOutboxRepository().clearTenantData(ctx);
+      await getKeyDateRepository().clearTenantData(ctx);
+      await getRegisterRepository().clearTenantData(ctx);
+      return store.matters.find((m) => !m.isStaffMatter && !m.hasEthicalWall && (m.restrictedAccessUserIds?.length ?? 0) === 0)!;
+    };
+
+    const alphaMatter = await seed(ctxAlpha, alphaCfg);
+    const bravoMatter = await seed(ctxBravo, bravoCfg);
+
+    const regRepo = getRegisterRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    const dueIso = '2026-12-11T12:00:00.000Z'; // 1 day remaining from 2026-12-10
+
+    await regRepo.createRegisterRecord(ctxAlpha, {
+      id: 'REG-R1100-A-FAIL',
+      registerTypeKey: 'undertaking',
+      reference: 'UND-R1100-A1',
+      title: 'R1100 Alpha Failing',
+      status: 'open',
+      matterId: alphaMatter.id,
+      ownerId: partnerId,
+      dueAt: dueIso,
+      reminderScheduleDays: [7, 1],
+      fieldValues: { recipientName: 'Alpha Fail Ltd', undertakingTerms: 'Hold deed', givenByPersonId: partnerId },
+      createdById: partnerId,
+    });
+    await regRepo.createRegisterRecord(ctxAlpha, {
+      id: 'REG-R1100-A-OK',
+      registerTypeKey: 'undertaking',
+      reference: 'UND-R1100-A2',
+      title: 'R1100 Alpha Succeeding',
+      status: 'open',
+      matterId: alphaMatter.id,
+      ownerId: partnerId,
+      dueAt: dueIso,
+      reminderScheduleDays: [7, 1],
+      fieldValues: { recipientName: 'Alpha Ok Ltd', undertakingTerms: 'Hold deed', givenByPersonId: partnerId },
+      createdById: partnerId,
+    });
+    await regRepo.createRegisterRecord(ctxBravo, {
+      id: 'REG-R1100-B-OK',
+      registerTypeKey: 'undertaking',
+      reference: 'UND-R1100-B1',
+      title: 'R1100 Bravo Succeeding',
+      status: 'open',
+      matterId: bravoMatter.id,
+      ownerId: partnerId,
+      dueAt: dueIso,
+      reminderScheduleDays: [7, 1],
+      fieldValues: { recipientName: 'Bravo Ok Ltd', undertakingTerms: 'Hold deed', givenByPersonId: partnerId },
+      createdById: partnerId,
+    });
+
+    const host = process.env.PLATFORM_POSTGRES_HOST?.trim() || '127.0.0.1';
+    const makeEntry = (tenantId: string) => {
+      const slug = tenantId.replace(/-/g, '_');
+      return {
+        tenantId,
+        slug,
+        environment: 'test' as const,
+        postgresHost: host,
+        postgresDatabaseName: `pg_tenant_${slug}_test`,
+        postgresRoleName: `role_tenant_${slug}_test`,
+        keyVaultUri: `https://kv-${slug.replace(/_/g, '')}-test.vault.azure.net/`,
+        packageDir: 'client-not-a-law-firm',
+        timeZone: 'Europe/London',
+        enabled: true,
+      };
+    };
+    const registry: TenantRegistry = {
+      schemaVersion: '1.0.0',
+      environment: 'test',
+      hostingMode: 'multi_tenant',
+      tenants: [makeEntry(tAlpha), makeEntry(tBravo)],
+    };
+
+    const origAcquire = TenantRegisterRepository.prototype.tryAcquireReminderDispatchInTx;
+    let failCount = 0;
+    const spy = vi
+      .spyOn(TenantRegisterRepository.prototype, 'tryAcquireReminderDispatchInTx')
+      .mockImplementation(async function (this: TenantRegisterRepository, tx, ctx, params) {
+        if (ctx.tenantId === tAlpha && params.registerRecordId === 'REG-R1100-A-FAIL') {
+          failCount += 1;
+          throw new Error('Simulated per-record reminder failure');
+        }
+        return origAcquire.call(this, tx, ctx, params);
+      });
+
+    let sweep1;
+    try {
+      sweep1 = await runScheduledRegisterRemindersJobSweep({
+        registry,
+        defaultRunHourLocal: 0,
+        tenantConfigOverrideByTenantId: { [tAlpha]: alphaCfg, [tBravo]: bravoCfg },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(failCount).toBeGreaterThanOrEqual(1);
+    expect(sweep1.exitCode).toBe(1);
+    expect(sweep1.failedTenants.some((f) => f.tenantId === tAlpha)).toBe(true);
+    expect(sweep1.succeededTenants).toContain(tBravo);
+
+    const alphaNotifs1 = await taskRepo.listNotificationsForUser(ctxAlpha, partnerId);
+    const bravoNotifs1 = await taskRepo.listNotificationsForUser(ctxBravo, partnerId);
+    expect(alphaNotifs1.filter((n) => n.kind === 'register_reminder' && n.recordId === 'REG-R1100-A-OK')).toHaveLength(1);
+    expect(bravoNotifs1.filter((n) => n.kind === 'register_reminder' && n.recordId === 'REG-R1100-B-OK')).toHaveLength(1);
+
+    // Repeat run sends no duplicate reminders
+    await runScheduledRegisterRemindersJobSweep({
+      registry,
+      defaultRunHourLocal: 0,
+      tenantConfigOverrideByTenantId: { [tAlpha]: alphaCfg, [tBravo]: bravoCfg },
+    });
+    const alphaNotifs2 = await taskRepo.listNotificationsForUser(ctxAlpha, partnerId);
+    const bravoNotifs2 = await taskRepo.listNotificationsForUser(ctxBravo, partnerId);
+    expect(alphaNotifs2.filter((n) => n.kind === 'register_reminder' && n.recordId === 'REG-R1100-A-OK')).toHaveLength(1);
+    expect(bravoNotifs2.filter((n) => n.kind === 'register_reminder' && n.recordId === 'REG-R1100-B-OK')).toHaveLength(1);
   });
 });

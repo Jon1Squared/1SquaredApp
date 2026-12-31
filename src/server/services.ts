@@ -33788,43 +33788,20 @@ export async function executeRegisterRemindersForTenant(
           ) {
             const dueLocalYmd = resolveIsoTimestampToLocalYmd(record.dueAt, effectiveTimeZone);
             if (dueLocalYmd < localDate) {
-              const autoOverdueOutcome = await registerRepo.lockAndExecuteTransition(ctx, {
+              const autoOverdueOutcome = await registerRepo.tryAutoMarkUndertakingOverdue(ctx, {
                 recordId: record.id,
-                transitionKey: 'mark_overdue',
+                localDateYmd: localDate,
+                timeZone: effectiveTimeZone,
                 actorId: options.triggeredById,
                 comment: 'Automatically marked overdue after due date passed.',
-                validateAndCompute: async (lockedRec) => {
-                  if (lockedRec.status !== 'open' && lockedRec.status !== 'varied') {
-                    return {
-                      nextStatus: lockedRec.status,
-                      setsDecidedAt: false,
-                      mergedFieldValues: lockedRec.fieldValues,
-                    };
-                  }
-                  return {
-                    nextStatus: 'overdue',
-                    setsDecidedAt: false,
-                    mergedFieldValues: lockedRec.fieldValues,
-                  };
-                },
-                buildAuditEntries: ({ previousRecord, updatedRecord }) =>
-                  previousRecord.status === updatedRecord.status
-                    ? []
-                    : [
-                        {
-                          recordType: 'register_record',
-                          recordId: updatedRecord.id,
-                          action: 'status-change',
-                          field: 'Status',
-                          oldValue: previousRecord.status,
-                          newValue: 'overdue (automatic)',
-                          byId: options.triggeredById,
-                          at: nowIso,
-                        },
-                      ],
+                nowIso,
               });
-              record = autoOverdueOutcome.updatedRecord;
+              record = autoOverdueOutcome.record;
             }
+          }
+
+          if (regType.states.find((s) => s.key === record.status)?.isTerminal) {
+            continue;
           }
 
           const stages = evaluateRegisterDueAndReviewReminders({
@@ -34294,7 +34271,14 @@ export async function runScheduledRegisterRemindersJobSweep(options?: {
         },
       );
       if (outcome.outcome === 'executed') {
-        succeededTenants.push(entry.tenantId);
+        if (outcome.result.summary.failedRecords > 0) {
+          failedTenants.push({
+            tenantId: entry.tenantId,
+            errorCode: 'REGISTER_REMINDER_RECORD_FAILED',
+          });
+        } else {
+          succeededTenants.push(entry.tenantId);
+        }
       } else {
         skippedTenants.push({
           tenantId: entry.tenantId,

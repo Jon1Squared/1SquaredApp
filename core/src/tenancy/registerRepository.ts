@@ -28,6 +28,7 @@ import type {
 import {
   REGISTER_DOMAIN_ERROR_CODES,
   createRegisterDomainError,
+  resolveIsoTimestampToLocalYmd,
 } from '../domain/registers/index';
 import { TenantAuditRepository } from './auditRepository';
 import {
@@ -1624,6 +1625,107 @@ export class TenantRegisterRepository extends TenantScopedRepository {
     return this.withTenantTransaction(ctx, (tx) =>
       this.lockAndExecuteTransitionInTx(tx, ctx, params),
     );
+  }
+
+  /**
+   * Re-checks an undertaking's type, status (`open` | `varied`), and local due date under
+   * `FOR UPDATE` lock (R1096). Writes nothing if the locked row no longer qualifies.
+   */
+  public async tryAutoMarkUndertakingOverdue(
+    ctx: TenantContext,
+    params: {
+      recordId: string;
+      localDateYmd: string;
+      timeZone: string;
+      actorId: string;
+      comment: string;
+      nowIso: string;
+    },
+  ): Promise<{ transitioned: boolean; record: RegisterRecord }> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      const lockRes = await tx.query<DbRegisterRecordRow>(
+        `SELECT * FROM public.register_records
+          WHERE tenant_id = $1 AND id = $2
+          FOR UPDATE`,
+        [ctx.tenantId, params.recordId],
+      );
+      const lockedRow = lockRes.rows[0];
+      if (!lockedRow) {
+        throw createRegisterDomainError(
+          REGISTER_DOMAIN_ERROR_CODES.NOT_FOUND,
+          `Register record "${params.recordId}" not found.`,
+        );
+      }
+      this.assertRowTenant(ctx, lockedRow.tenant_id, 'register_records.autoOverdue.lock');
+      const previousRecord = mapRegisterRecordRow(lockedRow);
+      const dueLocalYmd = previousRecord.dueAt
+        ? resolveIsoTimestampToLocalYmd(previousRecord.dueAt, params.timeZone)
+        : null;
+      if (
+        previousRecord.registerTypeKey !== 'undertaking' ||
+        (previousRecord.status !== 'open' && previousRecord.status !== 'varied') ||
+        !dueLocalYmd ||
+        !(dueLocalYmd < params.localDateYmd)
+      ) {
+        return { transitioned: false, record: previousRecord };
+      }
+
+      const updRes = await tx.query<DbRegisterRecordRow>(
+        `UPDATE public.register_records
+            SET status = 'overdue',
+                row_version = row_version + 1,
+                updated_by_id = $3,
+                updated_at = $4::timestamptz
+          WHERE tenant_id = $1 AND id = $2
+          RETURNING *`,
+        [ctx.tenantId, params.recordId, params.actorId, params.nowIso],
+      );
+      const updatedRow = updRes.rows[0]!;
+      this.assertRowTenant(ctx, updatedRow.tenant_id, 'register_records.autoOverdue.update');
+      const updatedRecord = mapRegisterRecordRow(updatedRow);
+
+      const transitionId = await this.allocateTransitionIdInTx(tx, ctx);
+      const trRes = await tx.query<DbRegisterTransitionRow>(
+        `INSERT INTO public.register_transitions (
+           tenant_id, id, register_record_id, register_type_key,
+           transition_key, from_status, to_status, actor_id,
+           comment, payload_json, correlation_id, transitioned_at
+         )
+         VALUES (
+           $1, $2, $3, $4,
+           'mark_overdue', $5, 'overdue', $6,
+           $7, '{}'::jsonb, $8, $9::timestamptz
+         )
+         RETURNING *`,
+        [
+          ctx.tenantId,
+          transitionId,
+          updatedRecord.id,
+          updatedRecord.registerTypeKey,
+          previousRecord.status,
+          params.actorId,
+          params.comment,
+          ctx.correlationId,
+          params.nowIso,
+        ],
+      );
+      this.assertRowTenant(ctx, trRes.rows[0]!.tenant_id, 'register_transitions.autoOverdue.insert');
+
+      await this.auditRepo.appendAuditEntries(ctx, [
+        {
+          recordType: 'register_record',
+          recordId: updatedRecord.id,
+          action: 'status-change',
+          field: 'Status',
+          oldValue: previousRecord.status,
+          newValue: 'overdue (automatic)',
+          byId: params.actorId,
+          at: params.nowIso,
+        },
+      ]);
+
+      return { transitioned: true, record: updatedRecord };
+    });
   }
 
   public async updateRegisterRecordOwnerInTx(
