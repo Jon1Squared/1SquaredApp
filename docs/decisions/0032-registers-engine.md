@@ -130,7 +130,7 @@ Later MVP stages require central registers for Undertakings (item 12), File revi
 
 ## Amendment (2026-12-31) — Undertaking Discharge Evidence, Automatic Overdue Status, Owner Transfer, Catch-Up Reminders and Core Locks (`S2-05`)
 
-- **Status:** Proposed
+- **Status:** Accepted (31 December 2026)
 - **Roadmap:** Stage 2 Work Package 2, slice `S2-05` (`docs/roadmap/slices/s2-05-undertakings-and-closure.md`); Stage 2 decisions `S2-D7`, `S2-D8`, `S2-D15` and `S2-D19`; backlog items `12` (*Undertakings*), `21` (*Matter closure*), `B38` (`R957`) and `B47` (undertakings panel)
 
 ### Context
@@ -154,26 +154,28 @@ This amendment **keeps the existing decision that no second person approves an u
    - Undertakings discharged before `S2-05` remain valid and read-only as discharged history (no retroactive evidence required).
 
 2. **Automatic `overdue` status transition.**
-   - Inside `register-reminders` (running as `'system:register-reminders'` in the tenant's configured `timeZone`), any `undertaking` in `'open'` or `'varied'` whose `due_at` local calendar date is strictly earlier than `localDate` transitions automatically to `'overdue'`.
+   - Inside `register-reminders` (running as `'system:register-reminders'` in the tenant's configured `timeZone`), any `undertaking` in `'open'` or `'varied'` whose `due_at` local calendar date is strictly earlier than `localDate` transitions automatically to `'overdue'`, **regardless of the linked matter's status** (an undertaking still binds the firm after a matter closes).
    - Undertakings with no `due_at` remain in their current status. Re-runs are idempotent.
-   - Each automatic transition appends a `register_transitions` row and an `audit_entries` row attributed to actor `'system:register-reminders'`.
-   - If an authorised user edits an `overdue` undertaking's `due_at` forward to today or a future date, it returns to `'open'` with a transition and audit entry attributed to that user.
+   - Each automatic transition appends a `register_transitions` row (recording `from_status` so prior `'varied'` state is preserved) and an `audit_entries` row attributed to actor `'system:register-reminders'`.
+   - If an authorised user edits an `overdue` undertaking's `due_at` forward to today or a future date, it returns to **`'varied'`** when its previous status before entering `'overdue'` was `'varied'`, or **`'open'`** otherwise, with a transition and audit entry attributed to that user.
+   - Existing undertakings on closed, archived, or aborted matters may still be discharged, cancelled, or transferred; only creating, linking, or reopening an undertaking on such a matter is blocked.
 
 3. **Owner transfer and immutable `givenByPersonId`.**
    - `fieldValues.givenByPersonId` is locked immutable after creation inside `updateRegisterRecordDetailsService` and repository validation (`REGISTER_IMMUTABLE_FIELD`).
-   - A dedicated `transferUndertakingOwner` operation transfers `owner_id` (requires `undertaking:manage`, or verified `S2-06` handover authority). When linked to a matter, the new owner must be an active employee holding `undertaking:manage` who passes `canPersonAccessMatter` (with live `ViewerBarrierContext`); when `matterId IS NULL`, active employee + `undertaking:manage` suffices.
+   - A dedicated `transferUndertakingOwner` operation transfers `owner_id` (requires `undertaking:manage`, or verified `S2-06a` / `S2-06b` handover authority). On **every** transfer — interactive undertaking transfer, interactive matter handover (`S2-06a`), and leaver handover (`S2-06b`, where a separate `undertakingsToEmployeeId` may be supplied if the main replacement lacks `undertaking:manage`) — the incoming owner **must** be an active employee holding `undertaking:manage`, and when linked to a matter must pass `canPersonAccessMatter` (with live `ViewerBarrierContext`) unless moved under ADR 0044 leaver rules. An `admin` may run a leaver handover to an eligible recipient without holding interactive `undertaking:manage`. When `matterId IS NULL`, active employee + `undertaking:manage` suffices.
 
 4. **Catch-up reminders, recipients and rollout safety.**
-   - Replace exact offset equality with a highest-crossed-stage catch-up check (`<=`): on each daily run, send at most **one** reminder per undertaking for the most urgent unsent stage reached so far, preventing bursts after missed days.
-   - Include `linkedMatter.leadFeeEarnerId` and the active, permitted `givenByPersonId` alongside `ownerId`, `assignedApproverId`, `responsiblePartnerId`, and `supervisingPartnerId` under `matter_team_and_owner` (each checked against active status, permissions, and live `ViewerBarrierContext`).
-   - Track a per-tenant rollout start date (extending `public.tenant_reminder_rollout` in migration `0034` to key by `(tenant_id, job_key)`) so existing overdue undertakings do not trigger a day-one email flood on deployment.
+   - **Undertakings only:** Catch-up evaluation applies strictly when `registerType.key === 'undertaking'`; all other register types keep exact offset matching (`dueOffsets.includes(daysRemaining)`). For undertakings, identify the most urgent crossed stage (`daysRemaining <= offset`) across the active schedule (per-record `reminderScheduleDays` if set, otherwise firm-saved `dueDaysBefore`, otherwise core default). If that most urgent stage has already been dispatched for the current `dueLocalYmd`, send **nothing** (never fall back to an older unsent stage). Notifications and emails report the **real** number of days remaining or overdue.
+   - Include `linkedMatter.leadFeeEarnerId` and the active, permitted `givenByPersonId` alongside `ownerId`, `assignedApproverId`, `responsiblePartnerId`, and `supervisingPartnerId` under `matter_team_and_owner` (each checked against active status, permissions, and live `ViewerBarrierContext`). Reminders continue regardless of the linked matter's status.
+   - **Separate rollout table (zero break to running `task-reminders`):** Leave `public.tenant_reminder_rollout` and its `PRIMARY KEY (tenant_id)` completely untouched (`taskWorkflowRepository.ts:2700` uses `ON CONFLICT (tenant_id)`). Migration `0034` adds a separate table `public.undertaking_reminder_rollout (tenant_id TEXT PRIMARY KEY, rollout_start_date DATE NOT NULL, recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`. On the first run, undertakings whose `due_at` local date is already `< rollout_start_date` have their reminder **skipped only** (sentinel recorded in `public.register_reminder_states` keyed on `dueLocalYmd`); they still transition to `overdue`, appear on Home, and block closure. Editing `due_at` later re-arms reminders cleanly.
 
-5. **Core-locked undertaking invariants.**
-   - Lock `CORE_REGISTER_TYPES.undertaking` in `applyRegisterTypeOverride`, `core/src/config-engine/index.ts`, and `core/schemas/registers.config.schema.json` (mirroring `high_risk_opening`) so tenant-saved `registers` overrides cannot set `enabled: false`, disable undertaking reminders, or drop `matter_team_and_owner` recipients.
+5. **Core-locked undertaking invariants (backward-compatible read clamping).**
+   - Lock `CORE_REGISTER_TYPES.undertaking` in `applyRegisterTypeOverride`, `core/src/config-engine/index.ts`, and `core/schemas/registers.config.schema.json` (mirroring `high_risk_opening`) so administrators cannot save overrides that set `enabled: false`, disable undertaking reminders, or drop `matter_team_and_owner` recipients.
+   - **Rule 7 read compatibility:** On **read**, `applyRegisterTypeOverride` must **never throw** for a weakened `undertaking` override saved before `S2-05`; it ignores the weakened field, applies the core value, and emits a zero-PII structured warning (`registers.undertaking_override_clamped`). Weakened values are refused **only when saving** new settings.
    - Matter closure checks query `public.register_records` directly and are never gated on `registerType.enabled`.
 
 ### Consequences
 
-- Migration `0034` is strictly additive and reversible (`downSql` checks no `'undertaking_discharge'` rows exist or maps/preserves them per rollback notes in `S2-05`).
+- Migration `0034` is strictly additive and reversible: it widens `public.evidence_artifacts`'s `purpose` `CHECK` and creates `public.undertaking_reminder_rollout` without altering `public.tenant_reminder_rollout`. Its `downSql` **fails closed** (`RAISE EXCEPTION`) if any `'undertaking_discharge'` row exists in `public.evidence_artifacts`, preventing silent evidence loss or weakening download purpose checks.
 - `POST /api/evidence/upload` adds `'undertaking:manage'` to `anyOf`; `GET /api/evidence/download` adds `'register:view'` and `'undertaking:manage'` to `anyOf`, preserving `R817` stored-purpose download isolation.
 - Undertakings without a linked matter remain valid (`requireMatterLink: false`), continue to require discharge evidence and trigger overdue/catch-up reminders, and are excluded only from matter-closure checks.

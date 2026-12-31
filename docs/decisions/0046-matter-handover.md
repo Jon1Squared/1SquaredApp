@@ -1,111 +1,110 @@
-# ADR 0046: Matter Handover Workflow, Ownership Controls and Extended Leaver Transfer (`S2-06`)
+# ADR 0046: Matter Handover Workflow, Ownership Controls and Extended Leaver Transfer (`S2-06a`, `S2-06b`)
 
 - **Date:** 2026-12-31
-- **Status:** Proposed
-- **Roadmap:** Stage 2 Work Package 2, slice `S2-06` (`docs/roadmap/slices/s2-06-matter-handover.md`); Stage 2 decisions `S2-D9`, `S2-D10` and `S2-D14`; backlog item `13` (*Matter transfer*)
-- **Builds on:** [ADR 0014](./0014-staff-matter-access-by-permission.md) (staff matters), [ADR 0025](./0025-permission-enforcement-pattern.md) (permission enforcement), [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0032](./0032-registers-engine.md) (registers engine and undertaking owner transfer), [ADR 0044](./0044-information-barriers.md) (information barriers, Decisions 13 & 15 and Proposed staff-matter handover amendment)
+- **Status:** Accepted (31 December 2026)
+- **Roadmap:** Stage 2 Work Package 2, slices `S2-06a` ([docs/roadmap/slices/s2-06a-interactive-handover.md](../roadmap/slices/s2-06a-interactive-handover.md)) and `S2-06b` ([docs/roadmap/slices/s2-06b-leaver-handover.md](../roadmap/slices/s2-06b-leaver-handover.md)); Stage 2 decisions `S2-D9`, `S2-D10` and `S2-D14`; backlog item `13` (*Matter transfer*)
+- **Builds on:** [ADR 0014](./0014-staff-matter-access-by-permission.md) (staff matters), [ADR 0025](./0025-permission-enforcement-pattern.md) (permission enforcement), [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0032](./0032-registers-engine.md) (registers engine and undertaking owner transfer), [ADR 0044](./0044-information-barriers.md) (information barriers, Decisions 13 & 15 and staff-matter handover amendment)
 
 ---
 
 ## 1. Context
 
-Today at `develop` (`a6d165b`), matter ownership changes happen in two disconnected ways:
+At `develop` (`a6d165b`), matter ownership changes happen in two disconnected ways:
 
-1. **Direct edits on the matter form (`saveMatterRecord`, `src/server/services.ts:6759-6779`):** The `matter:reassign_ownership` check covers only `owningDepartmentId` and `owningTeamId`, omits `config: { rbac: matterRbacConfig }` (so tenant RBAC overrides are ignored), and runs under `if (existing)` (affecting saved drafts and prospective matters too). Fee earner, responsible partner, supervising partner, and team member changes require only `matter:edit`.
-2. **Bulk leaver reassignment (`reassignLeaverOwnedRecords`, `src/server/services.ts:1634-2047`):** Moves `responsiblePartnerId`, `supervisingPartnerId`, and `leadFeeEarnerId` on **all** matters (including closed, archived, and aborted matters), moves open tasks and open enquiries, and updates SharePoint permissions for restricted matters only. It skips `opening_record_json.teamMemberIds`, `opening_record_json.relationshipPartnerId`, `opening_record_json.recordOwnerId`, `register_records` (including undertakings), `key_dates`, `quotes`, and SharePoint permission sync on ordinary matters. It also replaces `fromLeaverId` with `toEmployeeId` inside `restrictedAccessUserIds` on unbarriered staff matters without checking whether `toEmployeeId` is the person the staff matter is about.
+1. **Direct edits on the matter form (`saveMatterRecord`, `src/server/services.ts:6759-6779`):** Checks `matter:reassign_ownership` only for `owningDepartmentId` and `owningTeamId`, omits `config: { rbac: matterRbacConfig }`, and runs under `if (existing)` (blocking drafts and prospective matters too). Fee earner, responsible partner, and supervising partner changes require only `matter:edit`.
+2. **Bulk leaver reassignment (`reassignLeaverOwnedRecords`, `src/server/services.ts:1634-2047`):** Moves `responsiblePartnerId`, `supervisingPartnerId`, and `leadFeeEarnerId` on **all** matters (including closed, archived, and aborted), moves open tasks and open enquiries, and syncs SharePoint permissions for restricted matters only. It skips `teamMemberIds`, `relationshipPartnerId`, `recordOwnerId`, `register_records` (including undertakings), `key_dates`, `quotes`, and ordinary-matter SharePoint sync, and adds `toEmployeeId` to `restrictedAccessUserIds` on unbarriered staff matters without checking whether `toEmployeeId` is the person the matter is about.
 
-Stage 2 decisions `S2-D9`, `S2-D10`, and `S2-D14` require a formal, audited handover workflow covering opened matters, acceptance by the incoming person, immediate transfer with confirmation for leavers, strict non-leaking barrier and staff-matter checks, and a simple extension point so later slices (`S2-11` third-party instructions and `S2-12` appointments) can join the handover.
+Stage 2 decisions `S2-D9`, `S2-D10`, and `S2-D14`, plus the product owner's 31 December 2026 decisions, require splitting delivery into **`S2-06a`** (permissions and interactive handover) and **`S2-06b`** (unified leaver handover), with strict non-leaking barrier, staff-matter, and approval-history guarantees.
 
 ---
 
 ## 2. Decision
 
-### 2.1 Roles covered and scope (`S2-D10`, `S2-D14`)
+### 2.1 Roles covered and ownership rules (`S2-D10`, `S2-D14`)
 
-- A matter handover covers the three core ownership roles: **`leadFeeEarnerId`**, **`responsiblePartnerId`**, and **`supervisingPartnerId`**. One handover may transfer one, two, or all three roles held by `fromPersonId`, plus an optional swap of `fromPersonId` to `toPersonId` in `opening_record_json.teamMemberIds`.
-- **`S2-D10` and `S2-D14`:** On **opened** matters (where `matterHasOpened(existing)` is true), changing `leadFeeEarnerId`, `responsiblePartnerId`, `supervisingPartnerId`, `teamMemberIds`, `owningDepartmentId`, or `owningTeamId` requires `matter:reassign_ownership`, evaluated with `config: { rbac: matterRbacConfig }`. **Draft** and **Prospective** matters remain editable by anyone holding `matter:edit` so intake and opening teams can set matters up normally.
-- **Edit form vs handover (recommended for owner decision):** All post-opening fee earner and partner changes route through the handover workflow (rather than direct edits on the matter edit form). Department and team changes remain permitted to `matter:reassign_ownership` holders when they do not change the fee earner or partner. Changing `practiceAreaId` on an opened matter must not silently clear `responsiblePartnerId` or `leadFeeEarnerId` (`src/components/MatterFormClient.tsx:7188-7210`).
-- **Closed-like matters are left untouched:** Matters whose `matter_status` `systemKey` is `'closed'`, `'archived'`, or `'aborted'` (`aborted_lost`) are excluded from both interactive and leaver handovers. `'completed'` matters remain eligible (`S2-D15`).
+- A matter handover covers **`leadFeeEarnerId`**, **`responsiblePartnerId`**, and **`supervisingPartnerId`**. One handover may transfer one, two, or all three roles held by `from_person_id`, plus an optional swap of `from_person_id` to `to_person_id` in `opening_record_json.teamMemberIds`.
+- **`teamMemberIds` stays on `matter:edit`:** Changing `opening_record_json.teamMemberIds` does **not** require `matter:reassign_ownership`, so fee earners can still add colleagues to their own matters.
+- **Opened matters change via handover only (with empty-role exception):** On **opened** matters (`matterHasOpened(existing)`), replacing a populated `leadFeeEarnerId`, `responsiblePartnerId`, or `supervisingPartnerId` is permitted **only** through a handover. One exception applies: a holder of `matter:reassign_ownership` (evaluated with `config: { rbac: matterRbacConfig }`) may fill an **empty (`null`)** role directly on the edit form, passing the same party, barrier, staff-matter, and role-eligibility checks plus an audit entry. Department and team changes continue to require `matter:reassign_ownership`.
+- **Draft and Prospective matters (`S2-D14`):** Remain freely editable by anyone holding `matter:edit`.
+- **Closed-like matters untouched:** Matters with `matter_status` `systemKey` `'closed'`, `'archived'`, or `'aborted'` (`aborted_lost`) are excluded from interactive and leaver handovers. `'completed'` matters remain eligible (`S2-D15`).
 
-### 2.2 Data model (`0035_matter_handovers_expand`)
-
-Two new per-tenant tables managed by a dedicated repository (`TenantMatterHandoverRepository`) and host service (`src/server/matterHandoverServices.ts`), plus an additive status on both outbox tables:
+### 2.2 Data model (`0035_matter_handovers_expand`, introduced in `S2-06a` and reused by `S2-06b`)
 
 1. **`public.matter_handovers`** (ID `HO-000001` via `tenant_record_sequences` counter `'HO'`):
    - `tenant_id TEXT NOT NULL`, `id TEXT NOT NULL` (`PRIMARY KEY (tenant_id, id)`).
    - `kind TEXT NOT NULL CHECK (kind IN ('interactive', 'leaver'))`.
-   - `matter_id TEXT NULL` (FK `(tenant_id, matter_id) REFERENCES public.matters (tenant_id, id) ON DELETE RESTRICT`; nullable only when a `'leaver'` handover batch covers multiple matters).
+   - `matter_id TEXT NULL` (FK to `public.matters` `ON DELETE RESTRICT`; required for `'interactive'`, nullable for `'leaver'` batch headers).
    - `from_person_id TEXT NOT NULL`, `to_person_id TEXT NOT NULL` (FKs to `public.people` `ON DELETE RESTRICT`).
-   - `roles_to_transfer_json JSONB NOT NULL` (array subset of `['leadFeeEarner', 'responsiblePartner', 'supervisingPartner']`).
+   - `undertakings_to_person_id TEXT NULL` (optional separate recipient holding `undertaking:manage` during `'leaver'` handovers).
+   - `roles_to_transfer_json JSONB NOT NULL` (subset of `['leadFeeEarner', 'responsiblePartner', 'supervisingPartner']`).
    - `move_team_membership BOOLEAN NOT NULL DEFAULT FALSE`.
-   - `handover_note TEXT NULL`.
+   - `handover_note TEXT NULL CHECK (kind = 'interactive' OR handover_note IS NULL)` (**no free-text note on leaver handovers**, `R1086`).
    - `status TEXT NOT NULL CHECK (status IN ('proposed', 'accepted', 'declined', 'withdrawn', 'completed', 'cancelled'))`.
    - `proposed_by_id TEXT NOT NULL`, `proposed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
    - `decided_by_id TEXT NULL`, `decided_at TIMESTAMPTZ NULL`, `decision_note TEXT NULL`.
-   - `confirmation_task_id TEXT NULL`, `confirmed_at TIMESTAMPTZ NULL`, `confirmed_by_id TEXT NULL`.
-   - `expected_matter_row_version INTEGER NULL`.
+   - `acceptance_task_id TEXT NULL`, `confirmation_task_id TEXT NULL`, `confirmed_at TIMESTAMPTZ NULL`, `confirmed_by_id TEXT NULL`.
    - `row_version INTEGER NOT NULL DEFAULT 1`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
-   - Partial unique index preventing two overlapping `'proposed'` interactive handovers for the same `(tenant_id, matter_id)` when roles overlap.
+   - **One open proposal per matter (`R1080`):** `CREATE UNIQUE INDEX uq_matter_handovers_one_open_per_matter ON public.matter_handovers (tenant_id, matter_id) WHERE status = 'proposed' AND matter_id IS NOT NULL;`
 2. **`public.matter_handover_items`** (immutable zero-PII ledger per handover):
-   - `tenant_id`, `id`, `handover_id` (FK `ON DELETE CASCADE`), `record_type` (`'matter' | 'task' | 'enquiry' | 'quote' | 'key_date' | 'register_record' | 'person' | 'organisation' | 'outbox_email' | 'outbox_teams'`), `record_id`, `field_key`, `outcome` (`'moved' | 'skipped_closed' | 'skipped_staff_subject' | 'deferred_barrier' | 'cancelled_outbox' | 'flagged_manual'`), `occurred_at`.
-3. **Outbox status widening:**
-   - Add `'cancelled_handover'` to the `status CHECK` constraint on `public.email_outbox` and `public.teams_activity_outbox` so pending internal reminders and digests queued for the old owner are cancelled cleanly in the same transaction.
+   - `tenant_id`, `id`, `handover_id` (FK `ON DELETE CASCADE`), `record_type` (`'matter' | 'task' | 'enquiry' | 'quote' | 'key_date' | 'register_record' | 'person' | 'organisation' | 'outbox_email' | 'outbox_teams'`), `record_id`, `field_key`, `outcome` (`'moved' | 'skipped_closed' | 'deferred_barrier' | 'cancelled_outbox' | 'flagged_manual'`), `occurred_at`.
+   - **Read rules (`R1082`):** A row in `matter_handover_items` is readable only by users who can access the linked record under live `ViewerBarrierContext` (and never contains held-back staff matters — those are recorded solely in the restricted `staff_matter_leaver_reassignment` review task and restricted `staff_matter_review` audit entry visible to non-conflicted `matter:restricted:access` / `barrier:manage` reviewers).
+3. **Outbox status `'cancelled_handover'` (`R1081`):**
+   - Added to the `status CHECK` constraint and **both** partial retention indexes on `public.email_outbox` and `public.teams_activity_outbox`, to `scrubExpiredOutboxContent` and Teams scrubbing (`core/src/tenancy/outboxRepository.ts:1452`), to `@platform/core-api` outbox status types, and to the Administration Email Outbox screen and status filter. Reusing `'dropped_barrier'` or `'dropped_allowlist'` would mislead compliance reviewers auditing barrier breaches vs routine handovers.
 
-### 2.3 Interactive handover lifecycle and non-leaking refusals
+### 2.3 Interactive handover lifecycle (`S2-06a`)
 
-- **States:** `proposed` → `accepted` (transfers ownership atomically), `declined` (by recipient), `withdrawn` (by proposer or another `matter:reassign_ownership` holder), or `cancelled` (system cancellation when the matter closes, changes ownership/version so the proposal is stale, or either person leaves before acceptance).
-- **No-response:** Open proposals stay `'proposed'` with no automatic transfer; the proposer may withdraw or propose to a different colleague.
-- **Permission checks (zero new permissions):**
-  - Propose / withdraw: requires `matter:reassign_ownership` plus `canPersonAccessMatter` (with live `ViewerBarrierContext`) on the target matter.
-  - Accept / decline: permitted only to the named `to_person_id` (must be an active employee, not a leaver, and pass eligibility re-checks on accept).
-- **Non-leaking eligibility check (propose AND re-checked under `FOR UPDATE` on accept):**
-  - Refuses `to_person_id` if they are: (a) not an active employee, (b) the primary/additional client or any `matter_parties` person / acting solicitor on the matter, or (c) excluded or denied by any active information barrier or non-barriered staff-matter allow-list (`canPersonAccessMatter` returning `false`).
-  - Returns one uniform error code **`HANDOVER_RECIPIENT_INELIGIBLE`** and one plain-English message: *"This person cannot take over this matter. Choose another colleague or contact Risk & Compliance."*
-  - Constant-step checks run before returning; zero barrier details, zero counts, zero recipient notifications, and zero-PII audit entries are emitted.
+- **States:** `proposed` → `accepted` (transfers ownership atomically), `declined`, `withdrawn`, or `cancelled`.
+- **Staleness rule (`R1075`):** Unrelated matter edits do **not** cancel an open proposal (no `expected_matter_row_version` check). On accept, the server verifies only that: (a) the matter is not `closed`, `archived`, or `aborted`, (b) each selected role still belongs to `from_person_id`, (c) both people are active employees, and (d) `to_person_id` is still eligible. If any check fails, the proposal transitions to `'cancelled'`.
+- **Recipient notification (`R1078`):** Proposing creates a linked `'handover_accept'` task plus an in-app notification and email using existing notification helpers (subject to normal task reminders), containing **no** confidential matter details. If a barrier is added before acceptance, the task, `handover_note`, and matter title hide immediately from `to_person_id`, and attempting to accept (or running the barrier update) cancels the proposal with a generic non-leaking notice.
+- **Permissions (zero new permissions):** Propose/withdraw requires `matter:reassign_ownership` + `canPersonAccessMatter` (live `ViewerBarrierContext`); accept/decline is permitted only to the named active `to_person_id`.
+- **Non-leaking eligibility & role-fit checks (`R1079`):** On propose, accept, and empty-role fill, check in constant order: (a) active employee, (b) eligible for the target role using the same server-side rules as `MatterFormClient`'s partner/fee-earner lists (`filterEmployeesForMatterDepartment`), (c) holds `undertaking:manage` if open undertakings will move (`R1084`), (d) not a primary/additional client or `matter_parties` person / acting solicitor, and (e) passes `canPersonAccessMatter` (live `ViewerBarrierContext`). Refusals return one uniform code **`HANDOVER_RECIPIENT_INELIGIBLE`** (*"This person cannot take over this matter. Choose another colleague or contact Risk & Compliance."*), with zero barrier details, counts, or recipient alerts.
 
-### 2.4 Leaver handover (`S2-D9`), confirmation and handover authority
+### 2.4 Leaver handover (`S2-06b`, `S2-D9`), registers (`R1067`) and HR fields (`R1083`)
 
-- Requires both `employee:edit_core` and `matter:reassign_ownership` (reusing existing `reassignLeaverOwnedRecords` gate).
-- Moves eligible open matters and linked open records **immediately** inside one transaction (locking `matters` in ascending `id` order, then child tables) and creates a confirmation task (`autoTrigger: 'handover_confirm'`) for `to_person_id` showing non-confidential counts of moved accessible items only (excluding barriered or held-back staff matters).
-- Confirming acknowledges receipt (`confirmed_at`, `confirmed_by_id`) and does not gate ownership. Leaving it unconfirmed keeps the task visible in the recipient's task list without reverting ownership.
-- **Undertakings and key dates under handover authority:** Because `admin` is excluded from `undertaking:manage` (`core/src/domain/rbac/registry.ts:953-963`) and solo-`admin` lacks `keydate:edit` (`src/domain/keyDates.ts:273-280`), the dedicated handover service moves open undertakings' `owner_id` (keeping `givenByPersonId` immutable per [ADR 0032](./0032-registers-engine.md)) and open key dates' `responsible_person_ids` through repository methods authorised by the handover check (`employee:edit_core` + `matter:reassign_ownership` for leavers, or verified `accepted` interactive handover), **without** granting `admin` interactive undertaking or key-date editing rights.
-- **Barriered and staff matters:** Follow [ADR 0044](./0044-information-barriers.md) (including the Proposed staff-matter handover amendment): barriers are never widened, staff matters are never handed to the person they are about, and count-only review tasks are created in the same transaction.
+- Requires `employee:edit_core` and `matter:reassign_ownership`.
+- **Single transaction (`R1085`):** Runs in **one `withTenantTransaction`** under a per-leaver `pg_try_advisory_xact_lock`, locking eligible `matters` in ascending `id` order before child records. Large-leaver timing is measured and recorded in `S2-06b`.
+- **Register `owner_id` rule (`R1067`):** `register_records.owner_id` **stays** on `sign_off`, `high_risk_opening`, `breach`, and **any** firm-defined register type where `approvalRules !== null` (preserving request attribution and self-approval guards, `core/src/domain/registers/index.ts:1448`). It moves only on non-approval types (`approvalRules === null`, such as `undertaking`, `complaint`, `cdd`, or custom non-approval types). Pending `assigned_approver_id` moves when eligible (and differs from requester/previous approver), else clears and flags.
+- **Undertaking recipient check (`R1084`):** If the leaver owns open undertakings, the receiving owner (main replacement or explicit `undertakingsToEmployeeId`) must hold `undertaking:manage` — otherwise the handover refuses before moving anything. `admin` can still run the handover to that eligible recipient without gaining interactive `undertaking:manage` or `keydate:edit`.
+- **HR supervision fields never auto-move (`R1083`):** `employee_employment_records` (`lineManagerId`, `supervisingPartnerId`, `timesheetApproverId`, `holidayApproverId`, `onboardingBuddyId`), `people.supervisor_id`, `showsWorkOfId`, and `supportsIds` never move automatically because line manager and supervising partner confer HR record access (`src/domain/rbac.ts:402-416`). They are shown as an HR follow-up checklist.
+- **Confirmation task (`S2-D9`):** Ownership moves immediately and creates a `'handover_confirm'` task showing counts of accessible moved items only. Unconfirmed tasks stay open without reverting ownership.
+- **Persisted SharePoint jobs (`R1087`):** Leaver SharePoint permission updates enqueue `public.document_lifecycle_jobs` (`status = 'queued'`, `job_type = 'recalculate_permissions'`, `max_attempts = 3`) inside/alongside the handover and drain with bounded concurrency (`4`) so server restarts never lose pending updates.
+- **Barriers & staff matters:** Follow [ADR 0044](./0044-information-barriers.md) amendment (including `R1082` non-disclosure when `runner === toEmployeeId`).
 
 ### 2.5 Simple extension seam for `S2-11` and `S2-12`
 
-`src/server/matterHandoverServices.ts` exposes a static typed array `HANDOVER_RECORD_PARTICIPANTS` where each future slice registers one small handler (`recordType`, `previewInTx`, `transferInTx`, `barrierCheckKey`). No dynamic plugin registry or generic workflow engine is built.
+`src/server/matterHandoverServices.ts` exposes a static typed array `HANDOVER_RECORD_PARTICIPANTS` (`recordType`, `previewInTx`, `transferInTx`, `barrierCheckKey`). No dynamic framework is built.
 
-### 2.6 Handover note visibility and audit trail
+### 2.6 Audit and `handover_note` visibility
 
-- `handover_note` is stored on `public.matter_handovers` and returned **only** to users who pass `canPersonAccessMatter` (with live `ViewerBarrierContext`) on `matter_id`.
-- `public.audit_entries` records only `handoverId`, `matterId` (or batch ID), `kind`, `fromPersonId`, `toPersonId`, `rolesTransferred`, `outcome`, and aggregate item counts — **never** `handover_note`, client names, matter titles, or barrier names.
+- `handover_note` exists only on `'interactive'` handovers and is readable solely by viewers passing `canPersonAccessMatter` (live `ViewerBarrierContext`) on `matter_id`.
+- `audit_entries` logs IDs, roles, outcome, and aggregate accessible counts only — never `handover_note`, held-back staff matters, client names, matter titles, or barrier names.
 
 ---
 
 ## 3. Both Hosting Models (Rule 6)
 
-The same build runs in single-tenant and multi-tenant modes. Both tables, the `'HO'` sequence, advisory locks (`pg_try_advisory_xact_lock`), and outbox updates run inside the authenticated tenant's own PostgreSQL database under `SET LOCAL ROLE`. No new environment variables, Bicep resources, or tenancy-mode branches are required.
+Identical in single-tenant and multi-tenant modes. Tables, `'HO'` sequence, advisory locks, `document_lifecycle_jobs`, and outbox updates run inside the authenticated tenant's database under `SET LOCAL ROLE`, with zero new environment variables or Bicep resources.
 
 ---
 
 ## 4. Migration and Rollback (Rule 8)
 
-- Migration `0035_matter_handovers_expand` is purely additive and reversible.
-- `downSql` maps `email_outbox` and `teams_activity_outbox` rows with `status = 'cancelled_handover'` to `'dropped_allowlist'` before restoring the prior `CHECK` constraint (preserving delivery history, matching `0031`), drops `public.matter_handover_items` and `public.matter_handovers`, and removes `counter_key = 'HO'` from `public.tenant_record_sequences`.
-- Existing open matters, tasks, enquiries, quotes, key dates, and register records are unaffected on deployment. Rolling back drops pending/historical handover workflow rows and notes but leaves already-transferred record ownership in place.
+- Migration `0035_matter_handovers_expand` is purely additive and reversible (`S2-06b` adds no migration).
+- `downSql` maps `email_outbox` and `teams_activity_outbox` rows with `status = 'cancelled_handover'` to `'dropped_allowlist'` before restoring prior `CHECK` constraints and partial retention indexes (preserving history), drops `matter_handover_items` and `matter_handovers`, and deletes counter `'HO'` from `tenant_record_sequences`.
+- Existing records are unaffected on deployment; rolling back drops handover workflow rows while keeping already-transferred ownership.
 
 ---
 
 ## 5. Alternatives Considered
 
-- **Keep direct editing on opened matters and add a note box only:** Rejected because it does not satisfy `S2-D9` (acceptance for interactive handovers), leaves no lifecycle history, and misses cross-record updates.
-- **Grant `admin` `undertaking:manage` and `keydate:edit` to run leaver handovers:** Rejected because it violates least privilege and ADR 0032's deliberate exclusion of `admin` from managing undertakings.
-- **Build a generic cross-module workflow/registry framework for `S2-11` and `S2-12`:** Rejected as over-engineering; a typed static array of participant handlers is minimal and easy to test.
+- **Allow direct editing of populated roles on opened matters:** Rejected by owner decision (31 December 2026) — handover-only enforces acceptance and leaves a complete ledger.
+- **Grant `admin` `undertaking:manage` / `keydate:edit` for leavers:** Rejected; handover authority moves records to an eligible recipient without widening `admin`.
+- **Reuse `'dropped_barrier'` or `'dropped_allowlist'` for cancelled handover emails:** Rejected (`R1081`); distinct `'cancelled_handover'` avoids misleading compliance reviews.
 
 ---
 
 ## 6. Consequences
 
-- No new permissions are added to `PERMISSION_REGISTRY`.
-- `@platform/core-api` bumps additively from `2.10.0` to `2.11.0` for handover types and audit action names.
-- All interactive and leaver handovers obey one unified permission, barrier, staff-matter, SharePoint, calendar, and outbox rule set inside `src/server/matterHandoverServices.ts`, keeping `src/server/services.ts` within its line ceiling.
+- Zero new permissions in `PERMISSION_REGISTRY`.
+- `@platform/core-api` bumps additively `2.10.0 → 2.11.0` in `S2-06a` (no bump in `S2-06b`).
+- One extracted service (`src/server/matterHandoverServices.ts`) governs both interactive and leaver handovers while leaving `src/server/services.ts` within its line ceiling.
