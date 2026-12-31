@@ -4984,6 +4984,9 @@ export class TenantMatterRepository extends TenantScopedRepository {
       );
       const matterById = new Map<string, TMatter>();
       if (uniqueMatterIds.length > 0) {
+        // Security invariant: `uniqueMatterIds` comes strictly from the visibility-filtered
+        // `_vis_matters` CTE in this same read transaction. Never pass external or unfiltered
+        // IDs to this primary-key fetch.
         const rowsRes = await tx.query<DbMatterRow>(
           `SELECT m.*
            FROM public.matters m
@@ -5086,6 +5089,9 @@ export class TenantMatterRepository extends TenantScopedRepository {
         is_supervised: boolean;
         is_supported_fe: boolean;
       }>(
+        // Visibility is checked per row (`NOT ${hiddenSql}`) after `_candidates AS MATERIALIZED`
+        // because the candidate set is already bounded to the IDs/numbers referenced by loaded
+        // finance rows, avoiding materialising tenant-wide hidden-matter sets.
         `WITH _candidates AS MATERIALIZED (
            SELECT m.*
            FROM public.matters m
@@ -5180,6 +5186,9 @@ export class TenantMatterRepository extends TenantScopedRepository {
         options.closedStatusIds,
       );
       const res = await tx.query<DbMatterRow & { total_cnt: number }>(
+        // Visibility is checked per row (`NOT ${hiddenSql}`) after `_candidates AS MATERIALIZED`
+        // because the supervised open high-risk candidate set is already small, avoiding
+        // materialising tenant-wide hidden-matter sets.
         `WITH _candidates AS MATERIALIZED (
            SELECT m.*
            FROM public.matters m

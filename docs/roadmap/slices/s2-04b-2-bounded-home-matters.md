@@ -139,20 +139,35 @@ Implemented on branch `s2-04b-2-bounded-home-matters` (from `develop` at `bd2a28
 
 ### Benchmark summary (5,000 matters, 5,000 enquiries, 10,000 tasks, 10,000 register records, 50 active barriers)
 
-All values are medians of 3 runs after warmup (`VACUUM ANALYZE` on `after-final`).
+Interleaved A/B timing comparison (`bd2a289` vs `0a653c9`, run alternately twice each). Each figure is the median of three warm runs. Total load time is about the same, database time is lower for every role, and Home sends about 85% less data to the browser.
 
-| Role | `S2-04b-1 before` (`f84d661`) | `before-bd2a289` | `after-final` | Matters | Payload vs `f84d661` | Payload vs `bd2a289` |
-|---|---|---|---|---|---|---|
-| `fee_earner` | 377.68 ms / 1217.02 db / 230 q / 20163.6 KB | 218.83 ms / 459.24 db / 221 q / 10329.2 KB | 321.00 ms / 611.87 db / 223 q / 1376.5 KB | 4714 → 25 | -93.2% | -86.7% |
-| `partner` | 423.11 ms / 1338.36 db / 321 q / 21904.1 KB | 231.44 ms / 511.09 db / 311 q / 11397.6 KB | 315.05 ms / 555.66 db / 313 q / 1702.1 KB | 5016 → 2 | -92.2% | -85.1% |
-| `legal_secretary` | 289.64 ms / 631.59 db / 100 q / 20137.9 KB | 178.63 ms / 261.23 db / 91 q / 10381.2 KB | 202.74 ms / 237.93 db / 92 q / 1296.1 KB | 4714 → 1 | -93.6% | -87.5% |
-| `enquiries_coordinator` | 359.48 ms / 798.28 db / 100 q / 20197.4 KB | 171.12 ms / 251.02 db / 89 q / 10302.0 KB | 198.84 ms / 231.12 db / 84 q / 1103.8 KB | 4714 → 0 | -94.5% | -89.3% |
-| `finance` | 399.66 ms / 1255.25 db / 289 q / 20536.9 KB | 184.60 ms / 424.69 db / 280 q / 10634.1 KB | 230.96 ms / 449.11 db / 280 q / 1448.9 KB | 4714 → 0 | -92.9% | -86.4% |
-| `risk_compliance` | 345.33 ms / 1179.13 db / 277 q / 20405.2 KB | 175.21 ms / 425.36 db / 268 q / 10447.2 KB | 237.79 ms / 500.41 db / 271 q / 1603.3 KB | 4714 → 62 | -92.1% | -84.7% |
-| `managing_partner` | 337.13 ms / 1123.54 db / 320 q / 20550.1 KB | 193.43 ms / 412.38 db / 306 q / 10320.5 KB | 261.01 ms / 419.36 db / 301 q / 1224.3 KB | 4714 → 1 | -94.0% | -88.1% |
-| `admin` | 326.32 ms / 1176.00 db / 299 q / 20583.5 KB | 198.09 ms / 433.24 db / 285 q / 10325.8 KB | 243.05 ms / 474.59 db / 280 q / 1229.5 KB | 4714 → 1 | -94.0% | -88.1% |
+| Role | Before, `bd2a289`: total / database ms | After, `0a653c9`: total / database ms |
+|---|---|---|
+| `fee_earner` | 284, 296 / 529, 524 | 284, 313 / 467, 484 |
+| `partner` | 278, 279 / 495, 514 | 271, 271 / 428, 436 |
+| `legal_secretary` | 195, 209 / 280, 301 | 200, 204 / 218, 225 |
+| `enquiries_coordinator` | 176, 178 / 261, 286 | 189, 196 / 207, 220 |
+| `finance` | 204, 219 / 417, 440 | 199, 212 / 342, 368 |
+| `risk_compliance` | 195, 202 / 413, 410 | 207, 219 / 361, 377 |
+| `managing_partner` | 221, 207 / 385, 369 | 219, 224 / 323, 322 |
+| `admin` | 209, 214 / 422, 428 | 214, 218 / 360, 359 |
 
-Compared to `S2-04b-1 before` (`f84d661`), every role is faster (total -15.0% to -44.7%, DB -49.7% to -71.0%), executes fewer SQL queries (-6 to -19), and sends 92.1%–94.5% fewer bytes. Compared to `before-bd2a289`, payloads are 84.7%–89.3% smaller while total time is +24–102 ms higher because visibility CTEs and critical-date/JSONB scans run in SQL rather than one bulk read filtered in JS. An earlier capture (`after`) on identical queries experienced an ~2× Windows host variance spike (`legal_secretary` 415.37 ms vs 202.74 ms).
+Note: As with `S2-04a` and `S2-04b-1`, the benchmark script was run by hand on the large invented dataset and was intentionally not committed to the repository, because it is a one-off local timing harness rather than a deterministic CI test.
+
+Payload and SQL query counts (captured alongside the earlier `after-final` benchmark run on the same dataset; medians of three warm runs):
+
+| Role | Matters | Payload vs `f84d661` | Payload vs `bd2a289` |
+|---|---|---|---|
+| `fee_earner` | 4714 → 25 | -93.2% | -86.7% |
+| `partner` | 5016 → 2 | -92.2% | -85.1% |
+| `legal_secretary` | 4714 → 1 | -93.6% | -87.5% |
+| `enquiries_coordinator` | 4714 → 0 | -94.5% | -89.3% |
+| `finance` | 4714 → 0 | -92.9% | -86.4% |
+| `risk_compliance` | 4714 → 62 | -92.1% | -84.7% |
+| `managing_partner` | 4714 → 1 | -94.0% | -88.1% |
+| `admin` | 4714 → 1 | -94.0% | -88.1% |
+
+Compared to `S2-04b-1 before` (`f84d661`), every role sends 92.1%–94.5% fewer bytes and executes fewer SQL queries (-6 to -19). Compared to `before-bd2a289`, payloads are 84.7%–89.3% smaller (about 85% less data sent to the browser).
 
 `/matters?focus=` (`P-000003`, `risk_compliance`, `pageSize: 50`, `after-final` medians):
 
