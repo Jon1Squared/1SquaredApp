@@ -2499,9 +2499,34 @@ describe('Central Configuration-Driven RBAC (ADR-0010 .. ADR-0016)', () => {
       const prevAuthSecret = process.env.AUTH_SECRET;
       try {
         await resetAllDemoData('P-000001', testDataResetContext());
+        const partyRepo = getPartyRepository();
+        const testSeedCtx = testTenantCtx('P-000001');
+        const [liveAdminPerson, liveTargetPerson] = await Promise.all([
+          partyRepo.getPersonById<Person>(testSeedCtx, 'P-000004'),
+          partyRepo.getPersonById<Person>(testSeedCtx, 'P-000002'),
+        ]);
+        expect(liveAdminPerson).not.toBeNull();
+        expect(liveTargetPerson).not.toBeNull();
+
         process.env.PLATFORM_ENVIRONMENT = 'live';
         process.env.AUTH_SECRET = 'test-auth-secret-32-bytes-minimum-length';
         setActiveTenantConfigForTesting(liveRawConfig, { environment: 'live' });
+        const liveSeedCtx = resolveTenantFromVerifiedToken({
+          verifiedToken: {
+            __verifiedByOidcMiddleware: true,
+            sub: 'P-000004',
+            tenantId: 'not-a-law-firm',
+            name: 'Admin',
+            email: 'huw.pritchard@notalawfirm.example',
+            roles: ['admin'],
+            mfaVerified: true,
+          },
+          hostingMode: 'multi_tenant',
+          environment: 'live',
+          correlationId: 'corr-r527-live-seed',
+        });
+        await partyRepo.putPerson(liveSeedCtx, liveAdminPerson!);
+        await partyRepo.putPerson(liveSeedCtx, liveTargetPerson!);
         const activeRbac = getDefaultTenantRbacConfig();
 
         // 1. Runtime RBAC config save refuses requireMfaForAdminPermissions: false in live

@@ -433,6 +433,28 @@ export function resolveFieldOptions(
 /**
  * Extract all populated Critical Dates on a matter (from Core fields, active Field Groups, and Subcategory fields).
  */
+/**
+ * Returns every `criticalDate: true` field across `MATTER_FIELD_MODEL.fieldGroups`
+ * and `MATTER_FIELD_MODEL.subcategoryFields`, deduplicated by `fieldId` so SQL
+ * critical-date extraction (`TenantMatterRepository`) mirrors `extractCriticalDates`
+ * (`S2-04b-2`, Correction 6).
+ */
+export function getAllCriticalDateFields(): ReadonlyArray<{
+  readonly fieldId: string;
+  readonly label: string;
+}> {
+  const seen = new Map<string, string>();
+  for (const f of [
+    ...MATTER_FIELD_MODEL.fieldGroups.flatMap((g) => g.fields),
+    ...MATTER_FIELD_MODEL.subcategoryFields,
+  ]) {
+    if (f.criticalDate && !seen.has(f.id)) {
+      seen.set(f.id, f.name);
+    }
+  }
+  return Array.from(seen.entries(), ([fieldId, label]) => ({ fieldId, label }));
+}
+
 export function extractCriticalDates(
   matter: Matter,
   subcategoryLabel?: string,

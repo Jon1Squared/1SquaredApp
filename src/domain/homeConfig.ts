@@ -952,6 +952,21 @@ export interface HomeRoleDataNeeds {
   readonly needsReferralSources: boolean;
   readonly needsTaskWorkload: boolean;
   readonly needsComplianceTasks: boolean;
+  /** `S2-04b-2` bounded Home matter data needs. */
+  readonly needsMatters: boolean;
+  readonly needsMatterSummary: boolean;
+  readonly needsMyActiveMatters: boolean;
+  readonly needsMatterOpenings: boolean;
+  readonly needsMatterConflicts: boolean;
+  readonly needsMatterHighRisk: boolean;
+  readonly needsMatterToDoDates: boolean;
+  readonly needsMatterKeyDates14d: boolean;
+  readonly needsMatterUpcoming7d: boolean;
+  readonly needsMatterCompletions7dAllCount: boolean;
+  readonly needsMatterWorkload: boolean;
+  readonly needsPartnerAttention: boolean;
+  readonly needsFinanceMatterLookup: boolean;
+  readonly needsRegisterLinkedMatters: boolean;
   readonly activeCardIds: readonly HeadlineCardId[];
   readonly activePanelIds: readonly PanelId[];
 }
@@ -1054,6 +1069,32 @@ const HOME_SIGN_OFF_PANEL_IDS: ReadonlySet<PanelId> = new Set([
   'sign_offs_and_approvals',
 ]);
 
+const HOME_MATTER_SUMMARY_CARD_IDS: ReadonlySet<HeadlineCardId> = new Set([
+  'fe_active_matters',
+  'pt_supervised_matters',
+  'ls_matter_openings',
+  'ls_completions_7d',
+  'rc_conflicts_pending',
+  'rc_high_risk_matters',
+  'mp_open_matters',
+]);
+
+const HOME_FINANCE_MATTER_LOOKUP_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'my_active_matters',
+  'disbursements_and_invoices_to_log',
+  'matters_needing_partner_attention',
+  'wip_ready_to_bill_and_aged_debt',
+  'overdue_invoices_worklist',
+  'wip_ready_to_bill',
+  'disbursements_awaiting_billing',
+]);
+
+const HOME_REGISTER_LINKED_MATTER_PANEL_IDS: ReadonlySet<PanelId> = new Set([
+  'high_risk_matters_and_pep_register',
+  'undertakings_and_file_reviews',
+  'complaints_incidents_and_breaches',
+]);
+
 /**
  * Derive Home loader data requirements strictly from the resolved Home role's
  * configured headline cards (first 5) and panels (mirroring `HomeClient` selection).
@@ -1084,6 +1125,20 @@ export function resolveHomeRoleDataNeeds(
       needsReferralSources: false,
       needsTaskWorkload: false,
       needsComplianceTasks: false,
+      needsMatters: false,
+      needsMatterSummary: false,
+      needsMyActiveMatters: false,
+      needsMatterOpenings: false,
+      needsMatterConflicts: false,
+      needsMatterHighRisk: false,
+      needsMatterToDoDates: false,
+      needsMatterKeyDates14d: false,
+      needsMatterUpcoming7d: false,
+      needsMatterCompletions7dAllCount: false,
+      needsMatterWorkload: false,
+      needsPartnerAttention: false,
+      needsFinanceMatterLookup: false,
+      needsRegisterLinkedMatters: false,
       activeCardIds: [],
       activePanelIds: [],
     };
@@ -1104,6 +1159,47 @@ export function resolveHomeRoleDataNeeds(
   const needsEnquiryToDoKeyDates = activePanelIds.includes('to_do');
   const needsReferralSources = activePanelIds.includes('referral_sources_this_month');
 
+  const needsTasks =
+    activeCardIds.some((cid) => HOME_TASK_CARD_IDS.has(cid)) ||
+    activePanelIds.some((pid) => HOME_TASK_PANEL_IDS.has(pid));
+  const needsSignOffs =
+    activeCardIds.some((cid) => HOME_SIGN_OFF_CARD_IDS.has(cid)) ||
+    activePanelIds.some((pid) => HOME_SIGN_OFF_PANEL_IDS.has(pid));
+
+  const needsMyActiveMatters = activePanelIds.includes('my_active_matters');
+  const needsMatterOpenings = activePanelIds.includes('matter_openings_in_progress');
+  const needsMatterConflicts = activePanelIds.includes('conflict_checks_awaiting_decision');
+  const needsMatterHighRisk = activePanelIds.includes('high_risk_matters_and_pep_register');
+  const needsMatterToDoDates = activePanelIds.includes('to_do');
+  const needsMatterKeyDates14d = activePanelIds.includes('key_dates_and_deadlines');
+  const needsMatterUpcoming7d = activePanelIds.includes('upcoming_completions_and_filings');
+  const needsMatterCompletions7dAllCount = activeCardIds.includes('ls_completions_7d');
+  const needsMatterWorkload = activePanelIds.includes('team_workload_and_utilisation');
+  const needsPartnerAttention = activePanelIds.includes('matters_needing_partner_attention');
+  const needsFinanceMatterLookup = activePanelIds.some((pid) =>
+    HOME_FINANCE_MATTER_LOOKUP_PANEL_IDS.has(pid),
+  );
+  const needsRegisterLinkedMatters = activePanelIds.some((pid) =>
+    HOME_REGISTER_LINKED_MATTER_PANEL_IDS.has(pid),
+  );
+  const needsMatterSummary =
+    activeCardIds.some((cid) => HOME_MATTER_SUMMARY_CARD_IDS.has(cid)) ||
+    needsMyActiveMatters ||
+    needsMatterOpenings ||
+    needsMatterConflicts ||
+    needsMatterHighRisk ||
+    needsMatterToDoDates ||
+    needsMatterKeyDates14d ||
+    needsMatterUpcoming7d ||
+    needsPartnerAttention ||
+    activePanelIds.includes('wip_ready_to_bill_and_aged_debt');
+  const needsMatters =
+    needsMatterSummary ||
+    needsMatterCompletions7dAllCount ||
+    needsMatterWorkload ||
+    needsTasks ||
+    needsSignOffs;
+
   return {
     needsFullMatterFinance:
       activeCardIds.some((cid) => HOME_FULL_FINANCE_CARD_IDS.has(cid)) ||
@@ -1112,9 +1208,7 @@ export function resolveHomeRoleDataNeeds(
       HOME_FINANCE_CLIENT_LINK_PANEL_IDS.has(pid),
     ),
     needsRegisters: activePanelIds.some((pid) => HOME_REGISTER_PANEL_IDS.has(pid)),
-    needsTasks:
-      activeCardIds.some((cid) => HOME_TASK_CARD_IDS.has(cid)) ||
-      activePanelIds.some((pid) => HOME_TASK_PANEL_IDS.has(pid)),
+    needsTasks,
     needsEnquiries:
       needsEnquiryDashboardMetrics ||
       needsEnquiryPersonalQueues ||
@@ -1122,9 +1216,7 @@ export function resolveHomeRoleDataNeeds(
       needsEnquiryPartnerMetrics ||
       needsEnquiryToDoKeyDates ||
       needsReferralSources,
-    needsSignOffs:
-      activeCardIds.some((cid) => HOME_SIGN_OFF_CARD_IDS.has(cid)) ||
-      activePanelIds.some((pid) => HOME_SIGN_OFF_PANEL_IDS.has(pid)),
+    needsSignOffs,
     needsHighRiskOpenings: activePanelIds.some((pid) => HOME_HRO_PANEL_IDS.has(pid)),
     needsEnquiryDashboardMetrics,
     needsEnquiryPersonalQueues,
@@ -1134,6 +1226,20 @@ export function resolveHomeRoleDataNeeds(
     needsReferralSources,
     needsTaskWorkload: activePanelIds.includes('team_workload_and_utilisation'),
     needsComplianceTasks: activePanelIds.includes('overdue_compliance_tasks_by_team'),
+    needsMatters,
+    needsMatterSummary,
+    needsMyActiveMatters,
+    needsMatterOpenings,
+    needsMatterConflicts,
+    needsMatterHighRisk,
+    needsMatterToDoDates,
+    needsMatterKeyDates14d,
+    needsMatterUpcoming7d,
+    needsMatterCompletions7dAllCount,
+    needsMatterWorkload,
+    needsPartnerAttention,
+    needsFinanceMatterLookup,
+    needsRegisterLinkedMatters,
     activeCardIds,
     activePanelIds,
   };
@@ -1159,4 +1265,15 @@ export function resolveHomeToDoTasksViewAllHref(
  */
 export function resolveHomeToDoEnquiriesViewAllHref(): string {
   return '/enquiries?tab=open';
+}
+
+export const HOME_MATTERS_FOCUS_HREFS = {
+  openings: '/matters?focus=openings',
+  conflicts: '/matters?focus=conflicts',
+  highRisk: '/matters?focus=high-risk',
+  dates: '/matters?focus=dates',
+} as const;
+
+export function resolveMyActiveMattersViewAllHref(isViewingOther: boolean): string {
+  return isViewingOther ? '/matters' : '/matters?tab=mine';
 }

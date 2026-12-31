@@ -37,21 +37,19 @@ import {
 } from '@/domain/enquiries';
 import {
   HOME_LS_QUEUE_VIEW_ALL_HREF,
+  HOME_MATTERS_FOCUS_HREFS,
   resolveHomeToDoEnquiriesViewAllHref,
   resolveHomeToDoTasksViewAllHref,
+  resolveMyActiveMattersViewAllHref,
 } from '@/domain/homeConfig';
 import { selectHomeCandidateTasks } from '@/domain/homeTasks';
 import { resolveLabel } from '@/domain/lists';
 import { formatConversionConflictWarningsNotice } from '@/domain/matterConflicts';
 import {
   computeMatterOpeningChecklistProgress,
-  isHighOrCriticalRiskRating,
-  isMatterConflictCheckAwaitingDecision,
-  isMatterOpeningInProgress,
   isPmsImportedWithoutLocalConflictCheck,
   PMS_IMPORTED_CONFLICT_STATUS_LABEL,
 } from '@/domain/matterOpeningRecord';
-import { extractCriticalDates } from '@/domain/matters';
 import { personDisplayName } from '@/domain/names';
 import { formatOpeningGateActionError } from '@/domain/openingGate';
 import {
@@ -314,11 +312,6 @@ export function HomeClient({
     d.setUTCDate(d.getUTCDate() + 7);
     return d.toISOString().slice(0, 10);
   }, [todayIso]);
-  const next14DaysIso = useMemo(() => {
-    const d = new Date(`${todayIso}T12:00:00Z`);
-    d.setUTCDate(d.getUTCDate() + 14);
-    return d.toISOString().slice(0, 10);
-  }, [todayIso]);
   const formattedAsAt = useMemo(
     () => (isValidPmsAsAtDate(pmsAsAtDate) ? formatPmsAsAtLabel(pmsAsAtDate) : '—'),
     [pmsAsAtDate],
@@ -373,9 +366,58 @@ export function HomeClient({
     [enquiries, nowIso, todayIso, currentMonthKey],
   );
 
+  const bTasks = homeBoundedData?.tasks ?? null;
+  const bEnqs = homeBoundedData?.enquiries ?? null;
+  const bSignOffs = homeBoundedData?.signOffs ?? null;
+  const bHro = homeBoundedData?.pendingHro ?? null;
+  const bMatters = homeBoundedData?.matters ?? null;
+  const bPostFin = homeBoundedData?.matterPostFinance ?? null;
+  const isViewingOther = effectiveWorkPerson.id !== currentUser.id;
+  const myActiveMattersViewAllHref = resolveMyActiveMattersViewAllHref(isViewingOther);
+
   const personById = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
   const orgById = useMemo(() => new Map(organisations.map((o) => [o.id, o])), [organisations]);
-  const matterById = useMemo(() => new Map(matters.map((m) => [m.id, m])), [matters]);
+  const matterById = useMemo(() => {
+    const map = new Map(matters.map((m) => [m.id, m]));
+    for (const m of bHro?.linkedMatters ?? []) {
+      if (!map.has(m.id)) map.set(m.id, m);
+    }
+    for (const m of bPostFin?.registerLinkedMatters ?? []) {
+      if (!map.has(m.id)) map.set(m.id, m);
+    }
+    return map;
+  }, [matters, bHro?.linkedMatters, bPostFin?.registerLinkedMatters]);
+  const linkedMatterRefById = useMemo(() => {
+    const map = new Map<string, { id: string; matterNumber: string; title: string }>();
+    for (const ref of bMatters?.linkedMatterRefs ?? []) {
+      map.set(ref.id, ref);
+    }
+    return map;
+  }, [bMatters?.linkedMatterRefs]);
+  const financeMatchById = useMemo(() => {
+    const map = new Map<string, { id: string; matterNumber: string; isMyActive: boolean; isSupervised: boolean; isSupportedFeeEarner: boolean }>();
+    for (const fm of bPostFin?.financeMatches ?? []) {
+      map.set(fm.id, fm);
+    }
+    return map;
+  }, [bPostFin?.financeMatches]);
+  const matterIdByNumber = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (num: string | null | undefined, id: string) => {
+      if (!num || num.trim().toUpperCase() === 'DRAFT') return;
+      if (!map.has(num)) map.set(num, id);
+    };
+    for (const m of matterById.values()) {
+      add(m.matterNumber, m.id);
+    }
+    for (const ref of bMatters?.linkedMatterRefs ?? []) {
+      add(ref.matterNumber, ref.id);
+    }
+    for (const fm of bPostFin?.financeMatches ?? []) {
+      add(fm.matterNumber, fm.id);
+    }
+    return map;
+  }, [matterById, bMatters?.linkedMatterRefs, bPostFin?.financeMatches]);
   const enquiryById = useMemo(() => {
     const map = new Map(enquiries.map((e) => [e.id, e]));
     for (const e of homeBoundedData?.taskLinkedEnquiries ?? []) {
@@ -387,10 +429,29 @@ export function HomeClient({
 
   const matterHrefForCode = (matterCode: string): string => {
     const linkedId = findOneSquaredIdForPmsCode(pmsLinks, 'matter', matterCode);
-    if (linkedId && matterById.has(linkedId)) return `/matters/${linkedId}`;
-    const direct = matters.find((m) => m.matterNumber === matterCode);
-    if (direct) return `/matters/${direct.id}`;
+    if (
+      linkedId &&
+      (matterById.has(linkedId) ||
+        linkedMatterRefById.has(linkedId) ||
+        financeMatchById.has(linkedId))
+    ) {
+      return `/matters/${linkedId}`;
+    }
+    const directId = matterIdByNumber.get(matterCode);
+    if (directId) return `/matters/${directId}`;
     return '/matters';
+  };
+
+  const signOffMatterHref = (so: SignOffItem): string => {
+    if (
+      so.matterId &&
+      (matterById.has(so.matterId) ||
+        linkedMatterRefById.has(so.matterId) ||
+        financeMatchById.has(so.matterId))
+    ) {
+      return `/matters/${so.matterId}`;
+    }
+    return matterHrefForCode(so.matterNumber);
   };
 
   const clientHrefForCode = (clientCode: string): string => {
@@ -449,26 +510,8 @@ export function HomeClient({
       .sort((a, b) => (a.firstContactDueAt ?? a.receivedAt).localeCompare(b.firstContactDueAt ?? b.receivedAt));
   }, [enquiries, effectiveWorkPerson.id, currentUser.id]);
 
-  // Active matters for the effective work person
-  const myActiveMatters = useMemo(() => {
-    return matters.filter(
-      (m) =>
-        m.matterStatusId !== 'matter_status.closed' &&
-        (m.leadFeeEarnerId === effectiveWorkPerson.id ||
-          m.responsiblePartnerId === effectiveWorkPerson.id ||
-          m.teamMemberIds.includes(effectiveWorkPerson.id)),
-    );
-  }, [matters, effectiveWorkPerson.id]);
-
-  // Supervised matters for Partner
-  const supervisedMatters = useMemo(() => {
-    const partnerId = effectiveWorkPerson.id;
-    return matters.filter(
-      (m) =>
-        m.matterStatusId !== 'matter_status.closed' &&
-        (m.supervisingPartnerId === partnerId || m.responsiblePartnerId === partnerId),
-    );
-  }, [matters, effectiveWorkPerson.id]);
+  // Active matters for the effective work person (server-bounded, S2-04b-2)
+  const myActiveMatters = bMatters?.myActiveMatters.items ?? [];
 
   // Practice-area / department enquiries for Partner (R343, R361)
   const myPracticeAreaIds = useMemo(
@@ -488,11 +531,6 @@ export function HomeClient({
       }),
     [partnerPracticeAreaEnquiries, nowIso, todayIso, currentMonthKey],
   );
-
-  const bTasks = homeBoundedData?.tasks ?? null;
-  const bEnqs = homeBoundedData?.enquiries ?? null;
-  const bSignOffs = homeBoundedData?.signOffs ?? null;
-  const bHro = homeBoundedData?.pendingHro ?? null;
 
   const taskViewAllHref = myTeamIds.size > 0 ? '/tasks?tab=team' : '/tasks?tab=all';
   const teamEnquiryViewAllHref =
@@ -780,9 +818,7 @@ export function HomeClient({
 
   // ------------------------------------------------------------------ Headline KPI Cards
   function renderHeadlineCard(cardId: string) {
-    const openMattersCount = matters.filter(
-      (m) => m.matterStatusId !== 'matter_status.closed',
-    ).length;
+    const openMattersCount = bMatters?.summary.openCount ?? 0;
     const openEnqsCount = bEnqs
       ? bEnqs.metrics.openCount
       : enquiries.filter((e) => isEnquiryOpen(e)).length;
@@ -860,7 +896,7 @@ export function HomeClient({
         );
       }
       case 'fe_active_matters': {
-        const count = myActiveMatters.length;
+        const count = bMatters?.summary.myActiveCount ?? 0;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -924,9 +960,9 @@ export function HomeClient({
             <div className="kpi-label">
               <span>Supervised matters</span>
             </div>
-            <div className="kpi-value">{supervisedMatters.length} open</div>
+            <div className="kpi-value">{bMatters?.summary.supervisedCount ?? 0} open</div>
             <div className="kpi-sub">
-              {matters.filter((m) => m.matterStatusId === 'matter_status.closed').length} closed
+              {bMatters?.summary.closedCount ?? 0} closed
             </div>
           </div>
         );
@@ -1043,21 +1079,13 @@ export function HomeClient({
               <span>Matter openings in progress</span>
             </div>
             <div className="kpi-value">
-              {matters.filter((m) => isMatterOpeningInProgress(m, values)).length}
+              {bMatters?.summary.openingsCount ?? 0}
             </div>
             <div className="kpi-sub">AML, engagement letter &amp; retainer checks</div>
           </div>
         );
       case 'ls_completions_7d': {
-        const completionsCount = matters
-          .filter((m) => m.matterStatusId !== 'matter_status.closed')
-          .reduce((acc, m) => {
-            const subcatLabel = resolveLabel(values, m.workTypeSubcategoryId);
-            const critDates = extractCriticalDates(m, subcatLabel).filter(
-              (cd) => cd.date.slice(0, 10) >= todayIso && cd.date.slice(0, 10) <= next7DaysIso,
-            );
-            return acc + critDates.length;
-          }, 0);
+        const completionsCount = bMatters?.summary.completions7dAllCount ?? 0;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -1255,9 +1283,7 @@ export function HomeClient({
           </div>
         );
       case 'rc_conflicts_pending': {
-        const referredCount = matters.filter((m) =>
-          isMatterConflictCheckAwaitingDecision(m),
-        ).length;
+        const referredCount = bMatters?.summary.conflictsPendingCount ?? 0;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -1276,11 +1302,7 @@ export function HomeClient({
         );
       }
       case 'rc_high_risk_matters': {
-        const highRiskCount = matters.filter(
-          (m) =>
-            m.matterStatusId !== 'matter_status.closed' &&
-            isHighOrCriticalRiskRating(m.riskRatingId, values),
-        ).length;
+        const highRiskCount = bMatters?.summary.highRiskOpenCount ?? 0;
         return (
           <div key={cardId} className="kpi-card">
             <div className="kpi-label">
@@ -1439,7 +1461,7 @@ export function HomeClient({
     const getTaskRecordRef = (t: Task): { label: string; href: string | null } => {
       const linkedMatter = t.linkedRecords.find((r) => r.recordType === 'matter');
       if (linkedMatter) {
-        const mRec = matterById.get(linkedMatter.recordId);
+        const mRec = matterById.get(linkedMatter.recordId) ?? linkedMatterRefById.get(linkedMatter.recordId);
         return {
           label: mRec ? mRec.matterNumber : linkedMatter.recordId,
           href: `/matters/${mRec ? mRec.id : linkedMatter.recordId}`,
@@ -1691,7 +1713,7 @@ export function HomeClient({
     const getTaskRecordRef = (t: Task): { label: string; href: string | null } => {
       const linkedMatter = t.linkedRecords.find((r) => r.recordType === 'matter');
       if (linkedMatter) {
-        const mRec = matterById.get(linkedMatter.recordId);
+        const mRec = matterById.get(linkedMatter.recordId) ?? linkedMatterRefById.get(linkedMatter.recordId);
         return {
           label: mRec ? mRec.matterNumber : linkedMatter.recordId,
           href: `/matters/${mRec ? mRec.id : linkedMatter.recordId}`,
@@ -1764,44 +1786,28 @@ export function HomeClient({
       });
     }
 
-    // 2. Collect relevant key dates from Matters (critical dates & target completions) due <= tomorrow
+    // 2. Collect relevant key dates from Matters (server-bounded per bucket, S2-04b-2)
+    for (const cd of bMatters?.toDoDateItems ?? []) {
+      const dueDateIso = cd.dateIso;
+      if (dueDateIso > tomorrowIso) continue;
+      unifiedItems.push({
+        id: `kd-matter-${cd.matterId}-${cd.fieldId}`,
+        kind: 'key_date',
+        title: `${cd.label} — ${cd.title}`,
+        dueDateIso,
+        isHighOrUrgent: dueDateIso <= todayIso,
+        typeLabel: 'Key date',
+        recordLabel: cd.matterNumber,
+        recordHref: `/matters/${cd.matterId}`,
+        href: `/matters/${cd.matterId}`,
+      });
+    }
+
     const relevantPersonIds = new Set<string>([
       effectiveWorkPerson.id,
       currentUser.id,
       ...(activeRoleKey === 'legal_secretary' ? supportedFeeEarnerIds : []),
     ]);
-
-    const openMatters = matters.filter((m) => m.matterStatusId !== 'matter_status.closed');
-    const personalMatters = openMatters.filter(
-      (m) =>
-        (m.leadFeeEarnerId && relevantPersonIds.has(m.leadFeeEarnerId)) ||
-        (m.responsiblePartnerId && relevantPersonIds.has(m.responsiblePartnerId)) ||
-        (m.supervisingPartnerId && relevantPersonIds.has(m.supervisingPartnerId)) ||
-        (m.relationshipPartnerId && relevantPersonIds.has(m.relationshipPartnerId)) ||
-        m.teamMemberIds.some((id) => relevantPersonIds.has(id)),
-    );
-    const scopedMatters = personalMatters.length > 0 ? personalMatters : openMatters;
-
-    for (const m of scopedMatters) {
-      const subcatLabel = resolveLabel(values, m.workTypeSubcategoryId);
-      const critDates = extractCriticalDates(m, subcatLabel);
-      for (const cd of critDates) {
-        const dueDateIso = cd.date.slice(0, 10);
-        if (dueDateIso > tomorrowIso) continue;
-        unifiedItems.push({
-          id: `kd-matter-${m.id}-${cd.fieldId}`,
-          kind: 'key_date',
-          title: `${cd.label} — ${m.title}`,
-          dueDateIso,
-          isHighOrUrgent: dueDateIso <= todayIso,
-          typeLabel: 'Key date',
-          recordLabel: m.matterNumber,
-          recordHref: `/matters/${m.id}`,
-          href: `/matters/${m.id}`,
-        });
-      }
-    }
-
     // 3. Collect relevant key dates from open Enquiries due <= tomorrow
     const scopedEnqs = bEnqs
       ? bEnqs.toDoItems
@@ -1847,8 +1853,8 @@ export function HomeClient({
       unifiedItems.filter((item) => item.dueDateIso === tomorrowIso),
     );
 
-    const matterKeyDateTotal = unifiedItems.filter((i) => i.id.startsWith('kd-matter-')).length;
-    const matterKeyDateOverdue = overdueItems.filter((i) => i.id.startsWith('kd-matter-')).length;
+    const matterKeyDateTotal = bMatters?.toDoCounts.total ?? 0;
+    const matterKeyDateOverdue = bMatters?.toDoCounts.overdue ?? 0;
     const exactToDoTotal =
       (bTasks ? bTasks.toDoCounts.total : unifiedItems.filter((i) => i.kind === 'task').length) +
       (bEnqs ? bEnqs.toDoCounts.total : unifiedItems.filter((i) => i.id.startsWith('kd-enq-')).length) +
@@ -1863,6 +1869,10 @@ export function HomeClient({
     const toDoEnqsTruncated = Boolean(
       bEnqs &&
         unifiedItems.filter((i) => i.id.startsWith('kd-enq-')).length < bEnqs.toDoCounts.total,
+    );
+    const toDoMattersTruncated = Boolean(
+      bMatters &&
+        unifiedItems.filter((i) => i.id.startsWith('kd-matter-')).length < bMatters.toDoCounts.total,
     );
 
     const groups: {
@@ -1997,6 +2007,12 @@ export function HomeClient({
                   <>
                     {' · '}
                     <Link href={toDoEnqsViewAllHref}>View all enquiries</Link>
+                  </>
+                ) : null}
+                {toDoMattersTruncated ? (
+                  <>
+                    {' · '}
+                    <Link href={HOME_MATTERS_FOCUS_HREFS.dates}>View all matters</Link>
                   </>
                 ) : null}
               </div>
@@ -2145,15 +2161,25 @@ export function HomeClient({
           myWeeklyTime?.feeEarnerId ??
           effectiveWorkPerson.employment?.feeEarner?.timekeeperCode ??
           null;
-        const myActiveMatterCodes = new Set(myActiveMatters.map((m) => m.matterNumber));
-        const myActiveMatterIds = new Set(myActiveMatters.map((m) => m.id));
+        const myActiveMatchIds = new Set(
+          (bPostFin?.financeMatches ?? [])
+            .filter((fm) => fm.isMyActive)
+            .map((fm) => fm.id),
+        );
+        const myActiveMatchCodes = new Set(
+          (bPostFin?.financeMatches ?? [])
+            .filter((fm) => fm.isMyActive)
+            .map((fm) => fm.matterNumber),
+        );
         const rows = allMatterFins.filter((m) => {
           if (m.status !== 'Open') return false;
           if (feCode && m.fee_earner_id === feCode) return true;
-          if (myActiveMatterCodes.has(m.matter_code)) return true;
+          if (myActiveMatchCodes.has(m.matter_code)) return true;
           const linkedId = findOneSquaredIdForPmsCode(pmsLinks, 'matter', m.matter_code);
-          return linkedId !== null && myActiveMatterIds.has(linkedId);
+          return linkedId !== null && myActiveMatchIds.has(linkedId);
         });
+        const myActiveTotal = bMatters?.myActiveMatters.totalCount ?? 0;
+        const isMyActiveFallbackCut = rows.length === 0 && myActiveMatters.length < myActiveTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
@@ -2164,8 +2190,11 @@ export function HomeClient({
                 </span>
               </div>
               <div className="panel-actions">
-                <Link href="/matters" className="panel-link">
-                  All matters →
+                <Link
+                  href={isMyActiveFallbackCut ? myActiveMattersViewAllHref : '/matters'}
+                  className="panel-link"
+                >
+                  {isMyActiveFallbackCut ? 'View all' : 'All matters →'}
                 </Link>
               </div>
             </div>
@@ -2304,6 +2333,12 @@ export function HomeClient({
                   )}
                 </tbody>
               </table>
+              {isMyActiveFallbackCut ? (
+                <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+                  Showing {myActiveMatters.length} of {myActiveTotal} ·{' '}
+                  <Link href={myActiveMattersViewAllHref}>View all</Link>
+                </div>
+              ) : null}
             </div>
           </section>
         );
@@ -2533,38 +2568,18 @@ export function HomeClient({
       // 5. key_dates_and_deadlines
       // ================================================================
       case 'key_dates_and_deadlines': {
-        const upcomingKeyDates: {
-          id: string;
-          dateIso: string;
-          label: string;
-          matterId: string;
-          matterNumber: string;
-          matterTitle: string;
-        }[] = [];
-        for (const m of myActiveMatters) {
-          const subcatLabel = resolveLabel(values, m.workTypeSubcategoryId);
-          const critDates = extractCriticalDates(m, subcatLabel);
-          for (const cd of critDates) {
-            const dateIso = cd.date.slice(0, 10);
-            if (dateIso >= todayIso && dateIso <= next14DaysIso) {
-              upcomingKeyDates.push({
-                id: `${m.id}-${cd.fieldId}`,
-                dateIso,
-                label: cd.label,
-                matterId: m.id,
-                matterNumber: m.matterNumber,
-                matterTitle: m.title,
-              });
-            }
-          }
-        }
-        upcomingKeyDates.sort((a, b) => a.dateIso.localeCompare(b.dateIso));
+        const upcomingKeyDates = bMatters?.keyDates14d.items ?? [];
+        const kdTotal = bMatters?.keyDates14d.totalCount ?? 0;
+        const isKdCut = upcomingKeyDates.length < kdTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Key dates &amp; deadlines (next 14 days)</h2>
               </div>
+              <Link href={HOME_MATTERS_FOCUS_HREFS.dates} className="panel-link">
+                View all →
+              </Link>
             </div>
             <div className="panel-body">
               {upcomingKeyDates.length === 0 ? (
@@ -2572,23 +2587,31 @@ export function HomeClient({
                   No key dates or deadlines in the next 14 days.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {upcomingKeyDates.map((kd) => (
-                    <li key={kd.id} className="worklist-row">
-                      <div className="worklist-main">
-                        <div className="worklist-title">
-                          <StatusPill label={formatDate(kd.dateIso)} tone="warning" />
-                          <Link href={`/matters/${kd.matterId}`}>
-                            {kd.label} — {kd.matterTitle}
-                          </Link>
+                <>
+                  <ul className="worklist">
+                    {upcomingKeyDates.map((kd) => (
+                      <li key={`${kd.matterId}-${kd.fieldId}`} className="worklist-row">
+                        <div className="worklist-main">
+                          <div className="worklist-title">
+                            <StatusPill label={formatDate(kd.dateIso)} tone="warning" />
+                            <Link href={`/matters/${kd.matterId}`}>
+                              {kd.label} — {kd.title}
+                            </Link>
+                          </div>
+                          <div className="worklist-meta">
+                            <span className="mono-code">{kd.matterNumber}</span>
+                          </div>
                         </div>
-                        <div className="worklist-meta">
-                          <span className="mono-code">{kd.matterNumber}</span>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                      </li>
+                    ))}
+                  </ul>
+                  {isKdCut ? (
+                    <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+                      Showing {upcomingKeyDates.length} of {kdTotal} ·{' '}
+                      <Link href={HOME_MATTERS_FOCUS_HREFS.dates}>View all</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -2844,16 +2867,25 @@ export function HomeClient({
       // 10. matter_openings_in_progress
       // ================================================================
       case 'matter_openings_in_progress': {
-        const openingMatters = matters.filter((m) => isMatterOpeningInProgress(m, values));
+        const openingMatters = bMatters?.matterOpenings.items ?? [];
+        const openingsTotal = bMatters?.matterOpenings.totalCount ?? 0;
+        const isOpeningsCut = openingMatters.length < openingsTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Matter openings — onboarding checklist</h2>
+                <StatusPill
+                  label={`${openingsTotal}`}
+                  tone={openingsTotal > 0 ? 'warning' : 'neutral'}
+                />
                 <span className="panel-subtitle">
                   Conflict check · Client due diligence · Engagement letter · Retainer
                 </span>
               </div>
+              <Link href={HOME_MATTERS_FOCUS_HREFS.openings} className="panel-link">
+                View all →
+              </Link>
             </div>
             <div className="panel-body">
               {openingMatters.length === 0 ? (
@@ -2945,6 +2977,12 @@ export function HomeClient({
                   })}
                 </ul>
               )}
+              {isOpeningsCut ? (
+                <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+                  Showing {openingMatters.length} of {openingsTotal} ·{' '}
+                  <Link href={HOME_MATTERS_FOCUS_HREFS.openings}>View all</Link>
+                </div>
+              ) : null}
             </div>
           </section>
         );
@@ -2954,39 +2992,9 @@ export function HomeClient({
       // 11. upcoming_completions_and_filings (03 Legal Secretary)
       // ================================================================
       case 'upcoming_completions_and_filings': {
-        const upcomingFilings: {
-          id: string;
-          dateIso: string;
-          label: string;
-          matterId: string;
-          matterNumber: string;
-          matterTitle: string;
-        }[] = [];
-        const supportedSet = new Set(supportedFeeEarnerIds);
-        const targetMatters = matters.filter(
-          (m) =>
-            m.matterStatusId !== 'matter_status.closed' &&
-            (supportedSet.size === 0 ||
-              (m.leadFeeEarnerId !== null && supportedSet.has(m.leadFeeEarnerId)) ||
-              m.teamMemberIds.some((id) => supportedSet.has(id))),
-        );
-        for (const m of targetMatters) {
-          const subcatLabel = resolveLabel(values, m.workTypeSubcategoryId);
-          for (const cd of extractCriticalDates(m, subcatLabel)) {
-            const dateIso = cd.date.slice(0, 10);
-            if (dateIso >= todayIso && dateIso <= next7DaysIso) {
-              upcomingFilings.push({
-                id: `${m.id}-${cd.fieldId}`,
-                dateIso,
-                label: cd.label,
-                matterId: m.id,
-                matterNumber: m.matterNumber,
-                matterTitle: m.title,
-              });
-            }
-          }
-        }
-        upcomingFilings.sort((a, b) => a.dateIso.localeCompare(b.dateIso));
+        const upcomingFilings = bMatters?.upcomingCompletions7d.items ?? [];
+        const upcomingTotal = bMatters?.upcomingCompletions7d.totalCount ?? 0;
+        const isUpcomingCut = upcomingFilings.length < upcomingTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
@@ -2994,6 +3002,9 @@ export function HomeClient({
                 <h2 className="panel-title">Upcoming completions, filings &amp; key dates</h2>
                 <span className="panel-subtitle">Supported fee earners</span>
               </div>
+              <Link href={HOME_MATTERS_FOCUS_HREFS.dates} className="panel-link">
+                View all →
+              </Link>
             </div>
             <div className="panel-body">
               {upcomingFilings.length === 0 ? (
@@ -3001,23 +3012,31 @@ export function HomeClient({
                   No upcoming completions or filings in the next 7 days.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {upcomingFilings.map((item) => (
-                    <li key={item.id} className="worklist-row">
-                      <div className="worklist-main">
-                        <div className="worklist-title">
-                          <StatusPill label={formatDate(item.dateIso)} tone="warning" />
-                          <Link href={`/matters/${item.matterId}`}>
-                            {item.label} — {item.matterTitle}
-                          </Link>
+                <>
+                  <ul className="worklist">
+                    {upcomingFilings.map((item) => (
+                      <li key={`${item.matterId}-${item.fieldId}`} className="worklist-row">
+                        <div className="worklist-main">
+                          <div className="worklist-title">
+                            <StatusPill label={formatDate(item.dateIso)} tone="warning" />
+                            <Link href={`/matters/${item.matterId}`}>
+                              {item.label} — {item.title}
+                            </Link>
+                          </div>
+                          <div className="worklist-meta">
+                            <span className="mono-code">{item.matterNumber}</span>
+                          </div>
                         </div>
-                        <div className="worklist-meta">
-                          <span className="mono-code">{item.matterNumber}</span>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                      </li>
+                    ))}
+                  </ul>
+                  {isUpcomingCut ? (
+                    <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+                      Showing {upcomingFilings.length} of {upcomingTotal} ·{' '}
+                      <Link href={HOME_MATTERS_FOCUS_HREFS.dates}>View all</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -3030,14 +3049,9 @@ export function HomeClient({
       case 'disbursements_and_invoices_to_log': {
         const supportedSet = new Set(supportedFeeEarnerIds);
         const supportedMatterCodes = new Set(
-          matters
-            .filter(
-              (m) =>
-                supportedSet.size === 0 ||
-                (m.leadFeeEarnerId !== null && supportedSet.has(m.leadFeeEarnerId)) ||
-                m.teamMemberIds.some((id) => supportedSet.has(id)),
-            )
-            .map((m) => m.matterNumber),
+          (bPostFin?.financeMatches ?? [])
+            .filter((fm) => fm.isSupportedFeeEarner)
+            .map((fm) => fm.matterNumber),
         );
         const teamDisbs = pmsAllDisbursements.filter(
           (d) =>
@@ -3785,7 +3799,9 @@ export function HomeClient({
       // ================================================================
       case 'matters_needing_partner_attention': {
         const attentionRows: Array<{
+          rowKey: string;
           code: string;
+          href: string;
           title: string;
           pillLabel: string;
           pillTone: 'alert' | 'warning';
@@ -3795,6 +3811,15 @@ export function HomeClient({
           clientCode: string;
         }> = [];
         const seenCodes = new Set<string>();
+        const seenMatterIds = new Set<string>();
+        const recordFinanceSeen = (matterCode: string) => {
+          seenCodes.add(matterCode);
+          const linkedId =
+            findOneSquaredIdForPmsCode(pmsLinks, 'matter', matterCode) ??
+            matterIdByNumber.get(matterCode) ??
+            null;
+          if (linkedId) seenMatterIds.add(linkedId);
+        };
         for (const mf of allMatterFins) {
           const overdueDays = mf.max_invoice_days_past_due ?? 0;
           const estPct = mf.estimate_used_pct ? Math.round(mf.estimate_used_pct * 100) : 0;
@@ -3804,7 +3829,9 @@ export function HomeClient({
             );
             const overdueAmount = matchingInv ? matchingInv.outstanding : mf.outstanding_debt;
             attentionRows.push({
+              rowKey: `fin:${mf.matter_code}`,
               code: mf.matter_code,
+              href: matterHrefForCode(mf.matter_code),
               title: `${mf.matter_description} (${mf.client_name})`,
               pillLabel: `${overdueDays}d overdue (${formatGbp(overdueAmount)})`,
               pillTone: overdueDays >= 90 ? 'alert' : 'warning',
@@ -3813,10 +3840,12 @@ export function HomeClient({
               invoiceNumber: matchingInv?.invoice_number ?? null,
               clientCode: mf.client_code,
             });
-            seenCodes.add(mf.matter_code);
+            recordFinanceSeen(mf.matter_code);
           } else if (estPct >= 85) {
             attentionRows.push({
+              rowKey: `fin:${mf.matter_code}`,
               code: mf.matter_code,
+              href: matterHrefForCode(mf.matter_code),
               title: `${mf.matter_description} (${mf.client_name})`,
               pillLabel: `At ${estPct}% of estimate`,
               pillTone: estPct >= 100 ? 'alert' : 'warning',
@@ -3825,52 +3854,60 @@ export function HomeClient({
               invoiceNumber: null,
               clientCode: mf.client_code,
             });
-            seenCodes.add(mf.matter_code);
+            recordFinanceSeen(mf.matter_code);
           }
         }
-        for (const m of supervisedMatters) {
-          if (seenCodes.has(m.matterNumber)) continue;
+        const finAttentionCount = attentionRows.length;
+        const cddAttentionItems = canViewCdd
+          ? (bPostFin?.partnerAttentionCdd.items ?? [])
+          : [];
+        const cddAttentionTotal = canViewCdd
+          ? (bPostFin?.partnerAttentionCdd.totalCount ?? 0)
+          : 0;
+        for (const m of cddAttentionItems) {
+          if (seenMatterIds.has(m.id)) continue;
+          if (m.matterNumber.trim().toUpperCase() !== 'DRAFT' && seenCodes.has(m.matterNumber)) {
+            continue;
+          }
           const amlLabel = m.amlStatus;
-          if (
-            canViewCdd &&
-            amlLabel !== 'Not available to you' &&
-            isHighOrCriticalRiskRating(m.riskRatingId, values) &&
-            amlLabel !== 'Verified' &&
-            amlLabel !== 'Not required'
-          ) {
-            const clientObj = orgById.get(m.clientId) ?? personById.get(m.clientId);
-            const clientName = clientObj
-              ? 'legalName' in clientObj
-                ? clientObj.legalName
-                : personDisplayName(clientObj)
-              : m.clientId;
-            const lead = m.leadFeeEarnerId ? personById.get(m.leadFeeEarnerId) : null;
-            attentionRows.push({
-              code: m.matterNumber,
-              title: `${m.title} (${clientName})`,
-              pillLabel:
-                amlLabel === 'Overridden'
-                  ? 'High risk · CDD overridden'
-                  : amlLabel === 'CMI incomplete'
-                    ? 'High risk · CDD incomplete'
-                    : 'High risk · CDD pending',
-              pillTone: 'alert',
-              meta: `Lead: ${lead ? personDisplayName(lead) : 'Unassigned'}`,
-              wip: 0,
-              invoiceNumber: null,
-              clientCode: m.clientId,
-            });
-            seenCodes.add(m.matterNumber);
-          }
+          if (amlLabel === 'Not available to you') continue;
+          const clientObj = orgById.get(m.clientId) ?? personById.get(m.clientId);
+          const clientName = clientObj
+            ? 'legalName' in clientObj
+              ? clientObj.legalName
+              : personDisplayName(clientObj)
+            : m.clientId;
+          const lead = m.leadFeeEarnerId ? personById.get(m.leadFeeEarnerId) : null;
+          attentionRows.push({
+            rowKey: `matter:${m.id}`,
+            code: m.matterNumber,
+            href: `/matters/${m.id}`,
+            title: `${m.title} (${clientName})`,
+            pillLabel:
+              amlLabel === 'Overridden'
+                ? 'High risk · CDD overridden'
+                : amlLabel === 'CMI incomplete'
+                  ? 'High risk · CDD incomplete'
+                  : 'High risk · CDD pending',
+            pillTone: 'alert',
+            meta: `Lead: ${lead ? personDisplayName(lead) : 'Unassigned'}`,
+            wip: 0,
+            invoiceNumber: null,
+            clientCode: m.clientId,
+          });
+          seenMatterIds.add(m.id);
         }
+        const totalAttentionCount = finAttentionCount + cddAttentionTotal;
+        const displayedAttentionRows = attentionRows.slice(0, 6);
+        const isAttentionCut = displayedAttentionRows.length < totalAttentionCount;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Matters needing partner attention</h2>
                 <StatusPill
-                  label={`${attentionRows.length} ${attentionRows.length === 1 ? 'matter' : 'matters'}`}
-                  tone={attentionRows.length > 0 ? 'warning' : 'neutral'}
+                  label={`${totalAttentionCount} ${totalAttentionCount === 1 ? 'matter' : 'matters'}`}
+                  tone={totalAttentionCount > 0 ? 'warning' : 'neutral'}
                 />
               </div>
               <span className="panel-subtitle">
@@ -3878,18 +3915,19 @@ export function HomeClient({
               </span>
             </div>
             <div className="panel-body">
-              {attentionRows.length === 0 ? (
+              {totalAttentionCount === 0 ? (
                 <div className="panel-body padded muted">
                   No matters currently flagged for partner attention.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {attentionRows.slice(0, 6).map((item) => (
-                    <li key={item.code} className="worklist-row">
+                <>
+                  <ul className="worklist">
+                    {displayedAttentionRows.map((item) => (
+                    <li key={item.rowKey} className="worklist-row">
                       <div className="worklist-main">
                         <div className="worklist-title">
                           <StatusPill label={item.pillLabel} tone={item.pillTone} />
-                          <Link href={matterHrefForCode(item.code)}>{item.title}</Link>
+                          <Link href={item.href}>{item.title}</Link>
                         </div>
                         <div className="worklist-meta">
                           <span className="mono-code">{item.code}</span>
@@ -3938,7 +3976,7 @@ export function HomeClient({
                           </button>
                         ) : null}
                         <Link
-                          href={matterHrefForCode(item.code)}
+                          href={item.href}
                           className="btn btn--primary btn--sm"
                         >
                           Review matter
@@ -3946,7 +3984,14 @@ export function HomeClient({
                       </div>
                     </li>
                   ))}
-                </ul>
+                  </ul>
+                  {isAttentionCut ? (
+                    <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+                      Showing {displayedAttentionRows.length} of {totalAttentionCount} ·{' '}
+                      <Link href={HOME_MATTERS_FOCUS_HREFS.highRisk}>View high-risk matters</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -4121,7 +4166,7 @@ export function HomeClient({
                     <li key={so.id} className="worklist-row">
                       <div className="worklist-main">
                         <div className="worklist-title">
-                          <Link href={matterHrefForCode(so.matterNumber)}>{so.title}</Link>
+                          <Link href={signOffMatterHref(so)}>{so.title}</Link>
                         </div>
                         <div className="worklist-meta">{so.subtitle}</div>
                       </div>
@@ -4230,12 +4275,7 @@ export function HomeClient({
                         (p) => personDisplayName(p).toLowerCase() === fe.name.toLowerCase(),
                       );
                       const feOpenMatters = person
-                        ? matters.filter(
-                            (m) =>
-                              m.matterStatusId !== 'matter_status.closed' &&
-                              (m.leadFeeEarnerId === person.id ||
-                                m.teamMemberIds.includes(person.id)),
-                          ).length
+                        ? (bMatters?.workloadOpenMattersByPersonId[person.id] ?? 0)
                         : 0;
                       const feTaskCounts = person && bTasks
                         ? (bTasks.workloadByPersonId[person.id] ?? { openCount: 0, overdueCount: 0 })
@@ -4307,10 +4347,15 @@ export function HomeClient({
       // 22. wip_ready_to_bill_and_aged_debt (02 Partner)
       // ================================================================
       case 'wip_ready_to_bill_and_aged_debt': {
-        const supervisedCodes = new Set(supervisedMatters.map((m) => m.matterNumber));
+        const hasSupervisedPortfolio = (bMatters?.summary.supervisedCount ?? 0) > 0;
+        const supervisedCodes = new Set(
+          (bPostFin?.financeMatches ?? [])
+            .filter((fm) => fm.isSupervised)
+            .map((fm) => fm.matterNumber),
+        );
         const portfolioFinRows = allMatterFins.filter(
           (mf) =>
-            (supervisedCodes.size === 0 || supervisedCodes.has(mf.matter_code)) &&
+            (!hasSupervisedPortfolio || supervisedCodes.has(mf.matter_code)) &&
             (mf.unbilled_wip > 0 || mf.outstanding_debt > 0),
         );
         return (
@@ -5161,52 +5206,63 @@ export function HomeClient({
       // 32. conflict_checks_awaiting_decision (06 Risk & Compliance)
       // ================================================================
       case 'conflict_checks_awaiting_decision': {
-        const referredMatters = matters.filter((m) =>
-          isMatterConflictCheckAwaitingDecision(m),
-        );
+        const referredMatters = bMatters?.conflictChecks.items ?? [];
+        const referredTotal = bMatters?.conflictChecks.totalCount ?? 0;
+        const isConflictsCut = referredMatters.length < referredTotal;
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Conflict checks — awaiting MLRO / COLP decision</h2>
                 <StatusPill
-                  label={`${referredMatters.length} awaiting decision`}
-                  tone={referredMatters.length > 0 ? 'warning' : 'positive'}
+                  label={`${referredTotal} awaiting decision`}
+                  tone={referredTotal > 0 ? 'warning' : 'positive'}
                 />
               </div>
+              <Link href={HOME_MATTERS_FOCUS_HREFS.conflicts} className="panel-link">
+                View all →
+              </Link>
             </div>
             <div className="panel-body">
-              {referredMatters.length === 0 ? (
+              {referredTotal === 0 ? (
                 <div className="panel-body padded muted">
                   No conflict checks currently awaiting MLRO or COLP decision.
                 </div>
               ) : (
-                <ul className="worklist">
-                  {referredMatters.map((m) => (
-                    <li key={m.id} className="worklist-row">
-                      <div className="worklist-main">
-                        <div className="worklist-title">
-                          <StatusPill label="Referred" tone="warning" />
-                          <Link href={`/matters/${m.id}`}>
-                            {m.matterNumber} — {m.title}
+                <>
+                  <ul className="worklist">
+                    {referredMatters.map((m) => (
+                      <li key={m.id} className="worklist-row">
+                        <div className="worklist-main">
+                          <div className="worklist-title">
+                            <StatusPill label="Referred" tone="warning" />
+                            <Link href={`/matters/${m.id}`}>
+                              {m.matterNumber} — {m.title}
+                            </Link>
+                          </div>
+                          <div className="worklist-meta">
+                            <span>
+                              {m.conflictCheckRecord?.reviewerMessage ||
+                                m.conflictDecision?.summary ||
+                                'Awaiting compliance review'}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="worklist-right">
+                          <Link href={`/matters/${m.id}`} className="btn btn--secondary btn--sm">
+                            Open matter
                           </Link>
                         </div>
-                        <div className="worklist-meta">
-                          <span>
-                            {m.conflictCheckRecord?.reviewerMessage ||
-                              m.conflictDecision?.summary ||
-                              'Awaiting compliance review'}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="worklist-right">
-                        <Link href={`/matters/${m.id}`} className="btn btn--secondary btn--sm">
-                          Open matter
-                        </Link>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                      </li>
+                    ))}
+                  </ul>
+                  {isConflictsCut ? (
+                    <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+                      Showing {referredMatters.length} of {referredTotal} ·{' '}
+                      <Link href={HOME_MATTERS_FOCUS_HREFS.conflicts}>View all</Link>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
@@ -5219,25 +5275,22 @@ export function HomeClient({
       case 'high_risk_matters_and_pep_register': {
         const canApproveReg = userPermissions.includes('register:approve');
         const isRiskRole = userRoles.includes('risk_compliance');
-        const highRiskMatters = matters.filter(
-          (m) =>
-            m.matterStatusId !== 'matter_status.closed' &&
-            isHighOrCriticalRiskRating(m.riskRatingId, values),
-        );
+        const highRiskMatters = bMatters?.highRiskMatters.items ?? [];
+        const highRiskTotal = bMatters?.highRiskMatters.totalCount ?? 0;
+        const isHighRiskCut = highRiskMatters.length < highRiskTotal;
         const hroRecords = registerRecords.filter(
           (rec) =>
             rec.registerTypeKey === 'high_risk_opening' &&
             (rec.status === 'pending_partner' || rec.status === 'pending_compliance'),
         );
-        const matterById = new Map(matters.map((m) => [m.id, m]));
         return (
           <section key={panelId} className="home-panel" data-panel-id={panelId}>
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">High-risk matters, PEPs &amp; sanctions watch</h2>
                 <StatusPill
-                  label={`${highRiskMatters.length} high-risk matter${highRiskMatters.length === 1 ? '' : 's'}`}
-                  tone={highRiskMatters.length > 0 ? 'warning' : 'neutral'}
+                  label={`${highRiskTotal} high-risk matter${highRiskTotal === 1 ? '' : 's'}`}
+                  tone={highRiskTotal > 0 ? 'warning' : 'neutral'}
                 />
                 {hroRecords.length > 0 ? (
                   <StatusPill
@@ -5246,10 +5299,15 @@ export function HomeClient({
                   />
                 ) : null}
               </div>
-              <span className="panel-subtitle">PEP &amp; sanctions watch: Not yet available</span>
+              <div className="panel-actions">
+                <Link href={HOME_MATTERS_FOCUS_HREFS.highRisk} className="panel-link">
+                  View all →
+                </Link>
+                <span className="panel-subtitle">PEP &amp; sanctions watch: Not yet available</span>
+              </div>
             </div>
             <div className="panel-body" style={{ overflowX: 'auto' }}>
-              {highRiskMatters.length === 0 && hroRecords.length === 0 ? (
+              {highRiskTotal === 0 && hroRecords.length === 0 ? (
                 <div className="panel-body padded muted">
                   No high-risk open matters recorded. PEP and sanctions screening is not yet available.
                 </div>
@@ -5370,6 +5428,12 @@ export function HomeClient({
                   })}
                 </ul>
               )}
+              {isHighRiskCut ? (
+                <div className="muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+                  Showing {highRiskMatters.length} of {highRiskTotal} ·{' '}
+                  <Link href={HOME_MATTERS_FOCUS_HREFS.highRisk}>View all</Link>
+                </div>
+              ) : null}
             </div>
           </section>
         );
@@ -5380,7 +5444,6 @@ export function HomeClient({
       // ================================================================
       case 'undertakings_and_file_reviews': {
         const typeByKey = new Map(registerTypes.map((t) => [t.key, t]));
-        const matterById = new Map(matters.map((m) => [m.id, m]));
         const openItems = registerRecords.filter((rec) => {
           if (rec.registerTypeKey !== 'undertaking' && rec.registerTypeKey !== 'file_review') {
             return false;
@@ -5450,7 +5513,6 @@ export function HomeClient({
       // ================================================================
       case 'complaints_incidents_and_breaches': {
         const typeByKey = new Map(registerTypes.map((t) => [t.key, t]));
-        const matterById = new Map(matters.map((m) => [m.id, m]));
         const openItems = registerRecords.filter((rec) => {
           if (
             rec.registerTypeKey !== 'complaint' &&

@@ -883,7 +883,8 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
       setActiveTenantConfigForTesting(env.rawConfigBravo, {});
       setTestEntraSessionOverride(bravoPartner.verifiedSession);
       await runWithActiveActorSession(bravoPartner, async () => {
-        const homeB = await loadHomePageData('P-000001');
+        const homeB = await loadHomePageData('P-000001', { previewRole: 'fee_earner' });
+        expect(homeB.homeBoundedData.matters?.summary.openCount).toBeGreaterThan(0);
         expect(homeB.matters.some((m) => m.id === env.bravoMatter.id)).toBe(true);
         expect(homeB.matters.some((m) => m.id === env.alphaPubMatter.id)).toBe(false);
         const mattersB = await loadMattersListPageData('P-000001');
@@ -4768,6 +4769,7 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
             id: staffMatterId,
             matterNumber: 'ALPH-S109',
             title: staffTitle,
+            riskRatingId: 'risk_rating.high',
             isStaffMatter: true,
             hasEthicalWall: false,
             responsiblePartnerId: 'P-000001',
@@ -4820,7 +4822,9 @@ describe('S1-02b B15: Per-route SQL page loaders, two-tenant isolation, privacy,
           setTestEntraSessionOverride(session.verifiedSession);
           return runWithActiveActorSession(session, async () => {
             const [home, list, detailBarrier, detailStaff, recentIds] = await Promise.all([
-              loadHomePageData(actorId),
+              loadHomePageData(actorId, {
+                previewRole: roles.includes('risk_compliance') ? 'risk_compliance' : 'fee_earner',
+              }),
               loadMattersListPageData(actorId, { tab: 'all', page: 1, pageSize: 100 }),
               loadMatterDetailPageData(actorId, barrierMatterId),
               loadMatterDetailPageData(actorId, staffMatterId),

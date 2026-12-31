@@ -5,6 +5,7 @@ import {
   loadMattersListPageData,
   parseListPageParam,
   parseListPageSizeParam,
+  parseMattersFocusParam,
   withOptionalPageActor,
   type MattersListTabFilter,
 } from '@/server/pageLoaders';
@@ -38,6 +39,7 @@ export default async function MattersPage({
   const pageSize = parseListPageSizeParam(firstParam(resolved, 'pageSize'));
   const rawDir = firstParam(resolved, 'dir');
   const sortDir = rawDir === 'desc' ? 'desc' : rawDir === 'asc' ? 'asc' : undefined;
+  const focus = parseMattersFocusParam(firstParam(resolved, 'focus'));
 
   return withOptionalPageActor(async (actor) => {
     const data = await loadMattersListPageData(actor.personId, {
@@ -49,6 +51,7 @@ export default async function MattersPage({
       statusFilter: firstParam(resolved, 'status'),
       feeEarnerFilter: firstParam(resolved, 'feeEarner'),
       billingBasisFilter: firstParam(resolved, 'billingBasis'),
+      focus,
       sortBy: firstParam(resolved, 'sort'),
       sortDir,
     });

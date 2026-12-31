@@ -3571,7 +3571,36 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
           });
         }
 
-        const homeData = await loadHomePageData('P-000009');
+        // S2-04b-2: Put Finance (P-000009) temporarily on verifiedMatterId's team so my_active_matters returns it on Home.
+        const prevTeam = await matterRepo.withTenantTransaction(ctx, async (tx) => {
+          const prev = await tx.query<{ opening_record_json: Record<string, unknown> | null }>(
+            'SELECT opening_record_json FROM public.matters WHERE tenant_id = $1 AND id = $2',
+            [ctx.tenantId, verifiedMatterId],
+          );
+          const origTeam = Array.isArray(prev.rows[0]?.opening_record_json?.teamMemberIds)
+            ? (prev.rows[0]!.opening_record_json!.teamMemberIds as string[])
+            : [];
+          await tx.query(
+            `UPDATE public.matters
+             SET opening_record_json = jsonb_set(COALESCE(opening_record_json, '{}'::jsonb), '{teamMemberIds}', $3::jsonb)
+             WHERE tenant_id = $1 AND id = $2`,
+            [ctx.tenantId, verifiedMatterId, JSON.stringify(Array.from(new Set([...origTeam, 'P-000009'])))],
+          );
+          return origTeam;
+        });
+        let homeData: Awaited<ReturnType<typeof loadHomePageData>>;
+        try {
+          homeData = await loadHomePageData('P-000009', { previewRole: 'fee_earner' });
+        } finally {
+          await matterRepo.withTenantTransaction(ctx, async (tx) => {
+            await tx.query(
+              `UPDATE public.matters
+               SET opening_record_json = jsonb_set(COALESCE(opening_record_json, '{}'::jsonb), '{teamMemberIds}', $3::jsonb)
+               WHERE tenant_id = $1 AND id = $2`,
+              [ctx.tenantId, verifiedMatterId, JSON.stringify(prevTeam)],
+            );
+          });
+        }
         expect(homeData.canViewCdd).toBe(false);
         const homeVerifiedMatter = homeData.matters.find((m) => m.id === verifiedMatterId);
         expect(homeVerifiedMatter?.amlStatus).toBe('Not available to you');

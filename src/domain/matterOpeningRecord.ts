@@ -1,5 +1,11 @@
 import type { WorkTypeRiskQuestionConfig } from '@platform/core-api';
 import {
+  APPROVED_LEGACY_CONFLICT_STATUS_SET,
+  CLEAR_LEGACY_CONFLICT_STATUS_SET,
+  DECLINED_LEGACY_CONFLICT_STATUS_SET,
+  IN_PROGRESS_LEGACY_CONFLICT_STATUS_SET,
+} from '@platform/core';
+import {
   buildCddStatusDisplayText,
   isCddDueExpired,
   type ClientCddCompactSummary,
@@ -1210,36 +1216,22 @@ export function isPmsImportedWithoutLocalConflictCheck(
   );
 }
 
-const CLEAR_LEGACY_CONFLICT_STATUSES = new Set(['Clear', 'Cleared']);
-
 export function conflictStatusPillFromLegacy(
   value: string | null | undefined,
 ): ConflictCheckStatusPill {
   const trimmed = (value ?? '').trim();
   if (!trimmed) return 'In progress';
-  if (CLEAR_LEGACY_CONFLICT_STATUSES.has(trimmed)) return 'Cleared';
+  if (CLEAR_LEGACY_CONFLICT_STATUS_SET.has(trimmed)) return 'Cleared';
   if (trimmed === 'Not started') {
     return 'Not started';
   }
-  if (
-    trimmed === 'Draft' ||
-    trimmed === 'In progress' ||
-    trimmed === 'Not checked'
-  ) {
+  if (IN_PROGRESS_LEGACY_CONFLICT_STATUS_SET.has(trimmed)) {
     return 'In progress';
   }
-  if (
-    trimmed === 'Declined — Conflict of interest' ||
-    trimmed === 'Declined - Conflict of interest' ||
-    trimmed === 'Conflict – declined' ||
-    trimmed === 'Conflict - declined'
-  ) {
+  if (DECLINED_LEGACY_CONFLICT_STATUS_SET.has(trimmed)) {
     return 'Declined';
   }
-  if (
-    trimmed === 'Approved with conditions' ||
-    trimmed === 'Approved by Risk & Compliance'
-  ) {
+  if (APPROVED_LEGACY_CONFLICT_STATUS_SET.has(trimmed)) {
     return 'Approved';
   }
   return 'Referred';

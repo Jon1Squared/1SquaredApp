@@ -41,6 +41,10 @@ import type {
   Team,
 } from '@/domain/types';
 import {
+  getActiveTenantConfiguration,
+  setActiveTenantConfigForTesting,
+} from '@/platform/tenantRuntime';
+import {
   loadEnquiriesListPageData,
   loadHomePageData,
   loadTasksListPageData,
@@ -599,7 +603,14 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
     );
     expect(saveCfgRes.ok).toBe(true);
 
-    const scenarios: Array<{ actorId: string; roles: string[]; mfa: boolean; previewRole?: string; label: string }> = [
+    const scenarios: Array<{
+      actorId: string;
+      roles: string[];
+      mfa: boolean;
+      previewRole?: string;
+      expectedEffectiveWorkPersonId?: string;
+      label: string;
+    }> = [
       { actorId: 'P-000002', roles: ['fee_earner'], mfa: false, label: 'fee_earner' },
       { actorId: 'P-000001', roles: ['partner'], mfa: false, label: 'partner' },
       { actorId: 'P-000010', roles: ['legal_secretary'], mfa: false, label: 'legal_secretary' },
@@ -609,6 +620,22 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
       { actorId: 'P-000038', roles: ['managing_partner'], mfa: false, label: 'managing_partner' },
       { actorId: 'P-000004', roles: ['admin'], mfa: true, label: 'admin' },
       { actorId: 'P-000001', roles: ['partner'], mfa: false, previewRole: 'custom_all_s204b1', label: 'custom_all_s204b1' },
+      // R1062: Seeded demo accounts exercising showsWorkOfId (requires enableDemoMode: true)
+      {
+        actorId: 'P-000045',
+        roles: ['partner'],
+        mfa: false,
+        previewRole: 'custom_all_s204b1',
+        expectedEffectiveWorkPersonId: 'P-000001',
+        label: 'demo_showsWorkOf_P1_as_P45',
+      },
+      {
+        actorId: 'P-000046',
+        roles: ['legal_secretary'],
+        mfa: false,
+        expectedEffectiveWorkPersonId: 'P-000041',
+        label: 'demo_showsWorkOf_P41_as_P46',
+      },
     ];
 
     const maxSeen: Record<string, number> = {};
@@ -616,6 +643,12 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
       maxSeen[key] = Math.max(maxSeen[key] ?? 0, val);
     };
 
+    const baseCfg = getActiveTenantConfiguration();
+    setActiveTenantConfigForTesting({
+      ...baseCfg,
+      featureFlags: { ...baseCfg.featureFlags, enableDemoMode: true },
+    });
+    try {
     for (const s of scenarios) {
       const data = await runAs(s.actorId, s.roles, s.mfa, () =>
         loadHomePageData(
@@ -624,6 +657,12 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
           { nowIso: FIXED_NOW_ISO },
         ),
       );
+      if (s.expectedEffectiveWorkPersonId) {
+        expect(data.shell.currentUserId, `${s.label}.currentUserId`).toBe(s.actorId);
+        expect(data.shell.effectiveWorkPerson.id, `${s.label}.effectiveWorkPerson.id`).toBe(
+          s.expectedEffectiveWorkPersonId,
+        );
+      }
       const actorCtx: TenantContext = {
         ...adminCtx,
         actorId: s.actorId,
@@ -813,12 +852,23 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
         }
       }
 
-      // Blocked viewer must NEVER see barred task, barred enquiry, or barred task-linked enquiry label
-      if (s.actorId === 'P-000002' || s.actorId === 'P-000010') {
-        expect(data.tasks.some((t) => t.id === 'T-PAR-BARRED')).toBe(false);
-        expect(data.tasks.some((t) => t.id === 'T-PAR-ENQ-LINK')).toBe(false);
-        expect(data.enquiries.some((e) => e.id === 'E-PAR-BARRED')).toBe(false);
+      // Positive control for P-000001; blocked viewers (incl. demo P-000045 viewing P-000001's work)
+      // must NEVER see barred task, barred enquiry, or barred task-linked enquiry label
+      if (s.actorId === 'P-000001') {
+        expect(allTasks.some((t) => t.id === 'T-PAR-BARRED'), `${s.label} must see T-PAR-BARRED`).toBe(true);
+        expect(allTasks.some((t) => t.id === 'T-PAR-ENQ-LINK'), `${s.label} must see T-PAR-ENQ-LINK`).toBe(true);
+        expect(allEnquiries.some((e) => e.id === 'E-PAR-BARRED'), `${s.label} must see E-PAR-BARRED`).toBe(true);
+      } else if (s.actorId === 'P-000002' || s.actorId === 'P-000010' || s.actorId === 'P-000045') {
+        expect(allTasks.some((t) => t.id === 'T-PAR-BARRED'), `${s.label} allTasks barred`).toBe(false);
+        expect(allTasks.some((t) => t.id === 'T-PAR-ENQ-LINK'), `${s.label} allTasks enq-link`).toBe(false);
+        expect(allEnquiries.some((e) => e.id === 'E-PAR-BARRED'), `${s.label} allEnquiries barred`).toBe(false);
+        expect(data.tasks.some((t) => t.id === 'T-PAR-BARRED'), `${s.label} data.tasks barred`).toBe(false);
+        expect(data.tasks.some((t) => t.id === 'T-PAR-ENQ-LINK'), `${s.label} data.tasks enq-link`).toBe(false);
+        expect(data.enquiries.some((e) => e.id === 'E-PAR-BARRED'), `${s.label} data.enquiries barred`).toBe(false);
       }
+    }
+    } finally {
+      setActiveTenantConfigForTesting(baseCfg as unknown as Record<string, unknown>);
     }
 
     // R1055: Confirm every required count was strictly > 0 in at least one scenario (never passing on empty data)
@@ -838,56 +888,6 @@ describe('S2-04b-1: Parity, edge cases, barriers, R1054, DB connections & two-te
     expect(emptyData.tasks).toEqual([]);
     expect(emptyData.enquiries).toEqual([]);
     expect(emptyData.signOffs).toEqual([]);
-
-    // showsWorkOfId: P-000010 viewing P-000001's work still applies P-000010's OWN barriers
-    // and keeps exact parity between ls_tasks_queue (effectiveWorkPerson) and to_do (both)!
-    await hrRepo.withTenantTransaction(adminCtx, async (tx) => {
-      await tx.query(
-        `UPDATE public.people SET profile_json = jsonb_set(COALESCE(profile_json, '{}'::jsonb), '{showsWorkOfId}', '"P-000001"') WHERE tenant_id = $1 AND id = 'P-000010'`,
-        [adminCtx.tenantId],
-      );
-    });
-    const delegatedData = await runAs('P-000010', ['legal_secretary'], false, () =>
-      loadHomePageData('P-000010', undefined, { nowIso: FIXED_NOW_ISO }),
-    );
-    expect(delegatedData.tasks.some((t) => t.id === 'T-PAR-BARRED')).toBe(false);
-    expect(delegatedData.enquiries.some((e) => e.id === 'E-PAR-BARRED')).toBe(false);
-    const delegatedCtx: TenantContext = {
-      ...adminCtx,
-      actorId: 'P-000010',
-      mfaVerified: false,
-    };
-    const [delTasks, delEnquiries, delSignOffs] = await Promise.all([
-      taskRepo.listVisibleTasks<Task>(delegatedCtx, 'P-000010', {
-        hasRestrictedMatterAccess: delegatedData.shell.hasRestrictedMatterAccess,
-      }),
-      intakeRepo.listVisibleEnquiries<Enquiry>(delegatedCtx, 'P-000010', {
-        hasRestrictedMatterAccess: delegatedData.shell.hasRestrictedMatterAccess,
-      }),
-      taskRepo.listVisibleSignOffs<SignOffItem>(delegatedCtx, 'P-000010', {
-        hasRestrictedMatterAccess: delegatedData.shell.hasRestrictedMatterAccess,
-      }),
-    ]);
-    const delLegacy = computeLegacyHome({
-      tasks: delTasks,
-      enquiries: delEnquiries,
-      signOffs: delSignOffs,
-      currentUser: delegatedData.shell.currentUser,
-      effectiveWorkPerson: delegatedData.shell.effectiveWorkPerson,
-      activeRoleKey: delegatedData.activeRoleKey,
-      teams: delegatedData.shell.teams,
-      values: delegatedData.shell.values,
-      nowIso: FIXED_NOW_ISO,
-      todayIso: FIXED_TODAY_ISO,
-    });
-    expect(delegatedData.homeBoundedData.tasks?.summary.lsQueueTotalCount).toBe(delLegacy.lsQueueTotalCount);
-    expect(delegatedData.homeBoundedData.tasks?.summary.lsQueueOverdueCount).toBe(delLegacy.lsQueueOverdueCount);
-    expect(delegatedData.homeBoundedData.tasks?.toDoCounts.overdue).toBe(delLegacy.toDoTaskOverdueCount);
-    expect(delegatedData.homeBoundedData.tasks?.toDoCounts.today).toBe(delLegacy.toDoTaskTodayCount);
-    expect(delegatedData.homeBoundedData.tasks?.toDoCounts.tomorrow).toBe(delLegacy.toDoTaskTomorrowCount);
-    expect(delegatedData.homeBoundedData.enquiries?.toDoCounts.overdue).toBe(delLegacy.enquiryToDoOverdueCount);
-    expect(delegatedData.homeBoundedData.enquiries?.toDoCounts.today).toBe(delLegacy.enquiryToDoTodayCount);
-    expect(delegatedData.homeBoundedData.enquiries?.toDoCounts.tomorrow).toBe(delLegacy.enquiryToDoTomorrowCount);
   }, 60_000);
 
   it('Corrections 2, 10, 11 & 13: task choice edge cases, 60 overdue To Do tasks, save preserves fields, register-less sign-off fallback & R1054', async () => {

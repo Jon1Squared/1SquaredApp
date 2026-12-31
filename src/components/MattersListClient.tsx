@@ -21,6 +21,7 @@ import type { ChoiceValue, Matter, Organisation, Person, Task } from '@/domain/t
 import type { PmsMatterFinancials } from '@/pms/types';
 import type {
   ListPaginationMeta,
+  MattersListFocusFilter,
   MattersListSortColumn,
   MattersListTabFilter,
 } from '@/server/pageLoaders';
@@ -57,12 +58,20 @@ interface MattersListClientProps {
     statusFilter: string;
     feeEarnerFilter: string;
     billingBasisFilter: string;
+    focus?: MattersListFocusFilter | null;
     sortBy?: MattersListSortColumn | null;
     sortDir?: SortDirection | null;
   };
 }
 
 type MattersTab = MattersListTabFilter;
+
+const FOCUS_LABELS: Record<MattersListFocusFilter, string> = {
+  openings: 'Matter openings in progress',
+  conflicts: 'Conflict checks awaiting decision',
+  'high-risk': 'High-risk matters',
+  dates: 'Upcoming key dates',
+};
 
 const MATTERS_PARAM_DEFAULTS = {
   tab: 'all',
@@ -71,6 +80,7 @@ const MATTERS_PARAM_DEFAULTS = {
   status: 'all',
   feeEarner: 'all',
   billingBasis: 'all',
+  focus: '',
   sort: '',
   dir: '',
   page: 1,
@@ -128,6 +138,9 @@ export function MattersListClient({
   const [billingBasisFilter, setBillingBasisFilter] = useState(
     initialFilters?.billingBasisFilter ?? 'all',
   );
+  const [focus, setFocus] = useState<MattersListFocusFilter | null>(
+    initialFilters?.focus ?? null,
+  );
   const [showPmsColumns, setShowPmsColumns] = useState(true);
   const [sort, setSort] = useState<DataListSortState | null>(
     initialFilters?.sortBy
@@ -157,6 +170,7 @@ export function MattersListClient({
       setStatusFilter(initialFilters.statusFilter);
       setFeeEarnerFilter(initialFilters.feeEarnerFilter);
       setBillingBasisFilter(initialFilters.billingBasisFilter);
+      setFocus(initialFilters.focus ?? null);
       setSort(
         initialFilters.sortBy
           ? {
@@ -178,10 +192,12 @@ export function MattersListClient({
     statusFilter: string;
     feeEarnerFilter: string;
     billingBasisFilter: string;
+    focus: MattersListFocusFilter | null;
     sort: DataListSortState | null;
     page: number;
   }>) => {
     const nextSort = overrides && 'sort' in overrides ? overrides.sort : sort;
+    const nextFocus = overrides && 'focus' in overrides ? overrides.focus : focus;
     const serverSort =
       nextSort && nextSort.columnId !== 'financials' ? nextSort : null;
     return {
@@ -191,6 +207,7 @@ export function MattersListClient({
       status: overrides?.statusFilter ?? statusFilter,
       feeEarner: overrides?.feeEarnerFilter ?? feeEarnerFilter,
       billingBasis: overrides?.billingBasisFilter ?? billingBasisFilter,
+      focus: nextFocus ?? '',
       sort: serverSort?.columnId ?? '',
       dir: serverSort?.direction ?? '',
       page: overrides?.page ?? 1,
@@ -222,11 +239,16 @@ export function MattersListClient({
     if (key === 'billingBasisFilter') setBillingBasisFilter(val);
     if (pagination) navigateNow(toQueryMap({ [key]: val, page: 1 }), 'replace');
   };
+  const handleClearFocus = () => {
+    setFocus(null);
+    if (pagination) navigateNow(toQueryMap({ focus: null, page: 1 }), 'replace');
+  };
   const handleClearAll = () => {
     setPracticeAreaId('all');
     setStatusFilter('all');
     setFeeEarnerFilter('all');
     setBillingBasisFilter('all');
+    setFocus(null);
     setQuery('');
     if (pagination) {
       navigateNow(
@@ -235,6 +257,7 @@ export function MattersListClient({
           statusFilter: 'all',
           feeEarnerFilter: 'all',
           billingBasisFilter: 'all',
+          focus: null,
           query: '',
           page: 1,
         }),
@@ -801,6 +824,16 @@ export function MattersListClient({
               </>
             }
             activeChips={[
+              ...(focus
+                ? [
+                    {
+                      key: 'focus',
+                      label: 'Focus',
+                      valueLabel: FOCUS_LABELS[focus],
+                      onRemove: handleClearFocus,
+                    } satisfies ActiveFilterChipItem,
+                  ]
+                : []),
               ...(practiceAreaId !== 'all'
                 ? [
                     {

@@ -57,6 +57,7 @@ import {
   isWorkingAtFirm,
 } from '@/domain/employment';
 import type { EnquiriesQueueTab } from '@/domain/enquiries';
+import { getAllCriticalDateFields } from '@/domain/matters';
 import {
   createDefaultRoleConfigs,
   resolveActiveViewingRole,
@@ -133,7 +134,10 @@ import {
   splitPartiesByBarrierVisibility,
 } from './informationBarrierServices';
 import {
+  computeHomeClocks,
   loadHomeBoundedBundle,
+  loadHomePostFinanceMatterLookup,
+  resolveHomeMatterStatusAndRiskIds,
   type HomeBoundedData,
 } from './homeQueryServices';
 import {
@@ -1111,7 +1115,6 @@ export async function loadHomePageData(
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess, activeTenantCfg, currentUserPermissions } =
     shell;
-  const matterRepo = getMatterRepository();
 
   const requestedRole = searchParams?.previewRole || searchParams?.view;
   const activeRoleKey =
@@ -1176,8 +1179,7 @@ export async function loadHomePageData(
 
   const [
     registersMeta,
-    homeBoundedData,
-    matters,
+    homeBoundedBase,
     registerRecords,
     cddRecordsRaw,
     matterFinanceRes,
@@ -1186,12 +1188,6 @@ export async function loadHomePageData(
   ] = await Promise.all([
     registersMetaPromise,
     homeBoundedPromise,
-    matterRepo.listVisibleMatters<Matter>(ctx, {
-      viewerId: currentUserId,
-      hasRestrictedMatterAccess,
-      canViewCdd,
-      activeStatusIds,
-    }),
     needsRegistersOnHome
       ? getRegisterRepository().listVisibleRegisterRecords(ctx, currentUserId, {
           hasRestrictedMatterAccess,
@@ -1218,6 +1214,43 @@ export async function loadHomePageData(
       : Promise.resolve(null),
     shell.finance.canViewMatter ? getMyFinanceFigures(ctx) : Promise.resolve(null),
     shell.finance.canViewFirm ? getFirmFinance(ctx) : Promise.resolve(null),
+  ]);
+
+  // S2-04b-2 (Correction 10 & 11): Sequential post-finance lookup (at most 1 DB connection,
+  // never nested, skipped completely when no active panel needs finance matches, partner
+  // attention CDD rows, or register-linked matters).
+  const okMatterFinance =
+    matterFinanceRes && !isActionDenied(matterFinanceRes) ? matterFinanceRes : undefined;
+  const matterPostFinance = await loadHomePostFinanceMatterLookup({
+    ctx,
+    currentUserId,
+    currentUser: shell.currentUser,
+    effectiveWorkPerson: shell.effectiveWorkPerson,
+    hasRestrictedMatterAccess,
+    canViewCdd,
+    activeStatusIds,
+    values: shell.values,
+    roleDataNeeds,
+    allMatterFins: okMatterFinance?.allMatterFins ?? [],
+    pmsAllDisbursements: okMatterFinance?.pmsAllDisbursements ?? [],
+    pmsAgedDebt: okMatterFinance?.pmsAgedDebt ?? [],
+    pmsLinks: okMatterFinance?.pmsLinks ?? [],
+    registerTypes: registersMeta.registerTypes,
+    registerRecords,
+  });
+  const homeBoundedData: HomeBoundedData = {
+    ...homeBoundedBase,
+    matterPostFinance,
+  };
+
+  const matters = dedupeById([
+    ...(homeBoundedData.matters?.myActiveMatters.items ?? []),
+    ...(homeBoundedData.matters?.matterOpenings.items ?? []),
+    ...(homeBoundedData.matters?.conflictChecks.items ?? []),
+    ...(homeBoundedData.matters?.highRiskMatters.items ?? []),
+    ...(matterPostFinance?.partnerAttentionCdd.items ?? []),
+    ...(matterPostFinance?.registerLinkedMatters ?? []),
+    ...(homeBoundedData.pendingHro?.linkedMatters ?? []),
   ]);
 
   const tasks = dedupeById([
@@ -2517,12 +2550,36 @@ export type MattersListTabFilter =
   | 'Contentious'
   | 'Advisory';
 
+export type MattersListFocusFilter =
+  | 'openings'
+  | 'conflicts'
+  | 'high-risk'
+  | 'dates';
+
+const VALID_MATTERS_FOCUS_FILTERS = new Set<MattersListFocusFilter>([
+  'openings',
+  'conflicts',
+  'high-risk',
+  'dates',
+]);
+
+export function parseMattersFocusParam(
+  raw?: string | null,
+): MattersListFocusFilter | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  return VALID_MATTERS_FOCUS_FILTERS.has(trimmed as MattersListFocusFilter)
+    ? (trimmed as MattersListFocusFilter)
+    : null;
+}
+
 export interface MattersListLoaderOptions extends ListQueryOptions {
   readonly tab?: MattersListTabFilter;
   readonly practiceAreaId?: string;
   readonly statusFilter?: string;
   readonly feeEarnerFilter?: string;
   readonly billingBasisFilter?: string;
+  readonly focus?: MattersListFocusFilter | null;
 }
 
 export type MattersListSortColumn = 'matter' | 'status' | 'openedAt';
@@ -2556,6 +2613,7 @@ export async function loadMattersListPageData(
     readonly statusFilter: string;
     readonly feeEarnerFilter: string;
     readonly billingBasisFilter: string;
+    readonly focus: MattersListFocusFilter | null;
     readonly sortBy: MattersListSortColumn | null;
     readonly sortDir: SortDirection | null;
   };
@@ -2569,6 +2627,7 @@ export async function loadMattersListPageData(
   const statusFilter = options?.statusFilter?.trim() || 'all';
   const feeEarnerFilter = options?.feeEarnerFilter?.trim() || 'all';
   const billingBasisFilter = options?.billingBasisFilter?.trim() || 'all';
+  const focus = parseMattersFocusParam(options?.focus);
   const parsedSort = parseAllowListedSort<MattersListSortColumn>(
     options?.sortBy,
     options?.sortDir,
@@ -2614,6 +2673,9 @@ export async function loadMattersListPageData(
         .map((v) => v.id)
     : [];
 
+  const focusIds = focus ? resolveHomeMatterStatusAndRiskIds(shell.values) : null;
+  const focusClocks = focus === 'dates' ? computeHomeClocks() : null;
+
   const pageRes = await matterRepo.listVisibleMattersPageWithCount<Matter>(
     shell.ctx,
     {
@@ -2643,6 +2705,12 @@ export async function loadMattersListPageData(
         feeEarnerFilter !== 'all' ? feeEarnerFilter : undefined,
       billingBasisId:
         billingBasisFilter !== 'all' ? billingBasisFilter : undefined,
+      focus: focus ?? undefined,
+      focusOpeningStatusIds: focusIds?.openingStatusIds,
+      focusHighRiskRatingIds: focusIds?.highRiskRatingIds,
+      focusClosedStatusIds: focusIds?.closedStatusIds,
+      focusNext14DaysIso: focusClocks?.next14DaysIso,
+      focusCriticalDateFields: focus === 'dates' ? getAllCriticalDateFields() : undefined,
     },
   );
   const matters = pageRes.items;
@@ -2688,6 +2756,7 @@ export async function loadMattersListPageData(
       statusFilter,
       feeEarnerFilter,
       billingBasisFilter,
+      focus,
       sortBy: parsedSort?.columnId ?? null,
       sortDir: parsedSort?.direction ?? null,
     },
