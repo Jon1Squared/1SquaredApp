@@ -32,8 +32,9 @@ export const matterHandoverArticle: DocArticle = {
 3. Select an active **Replacement colleague**, and optionally a **Separate undertakings recipient** if someone else should receive open undertakings.
 4. Select **Review and confirm**, then **Confirm and run handover**.
 5. Closed, archived, and aborted matters keep their historical ownership fields, while open tasks, key dates, and undertakings on them still move.
-6. The replacement receives a protected confirmation task showing live counts of records they can see, and selects **Confirm handover** to acknowledge receipt.
-7. HR updates reporting lines, approval roles, and team memberships using the **Remaining HR checklist** (visible only to colleagues permitted to read employment details).
+6. The replacement receives one open protected confirmation task per leaver and replacement pair, showing live counts of records they can see across any unconfirmed runs together, and selects **Confirm handover** to acknowledge receipt.
+7. HR updates reporting lines, approval roles, and team memberships using the **Remaining HR checklist** (returned and shown only to colleagues permitted to read employment details).
+8. Any records previously flagged for manual follow-up appear separately from transferable open record counts in the preview.
 
 ## Confidentiality and restricted records
 

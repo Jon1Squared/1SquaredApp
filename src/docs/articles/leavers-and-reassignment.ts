@@ -27,7 +27,7 @@ Only one handover for the same leaver can run at a time. If another handover is 
 - **Open and completed matters:** Responsible partner, supervising partner, lead fee earner, team membership, relationship partner, and record owner roles move to the replacement colleague.
 - **Open tasks, enquiries, quotes, and key dates:** Open items assigned to the leaver move to the replacement, even if they sit on someone else's matter, have no matter, or sit on a closed matter.
 - **Client and contact ownership:** Ownership and reviewer roles on non-merged people and organisations move to the replacement.
-- **Registers:** Non-approval registers (such as complaints and due diligence) move only when the replacement holds permission for that register type; otherwise they are left unchanged and flagged for manual reassignment, and Risk & Compliance receives a count-only review task. Approval registers keep their owner so approval history remains intact.
+- **Registers:** Non-approval registers (such as complaints and due diligence) move only when the replacement holds permission for that register type; otherwise they are left unchanged and flagged for manual reassignment, and Risk & Compliance receives a count-only review task (visible only to its assigned reviewers). Approval registers keep their owner so approval history remains intact, so only a pending approver assignment counts as transferable in the preview. Any records previously flagged for manual follow-up appear separately from transferable open counts.
 - **Pending internal messages:** Pending internal emails (including digests) and Teams messages addressed to the leaver are cancelled so they are never sent after departure. Client-facing messages and messages already being sent are left alone.
 
 ## What stays unchanged
@@ -43,7 +43,7 @@ Only one handover for the same leaver can run at a time. If another handover is 
 
 ## After the handover
 
-- **Confirmation task:** The replacement colleague receives a protected confirmation task showing live counts of the records they can see. They can open it and select **Confirm handover** to record receipt. If that replacement later leaves, the confirmation task is closed rather than moved.
+- **Confirmation task:** The replacement colleague receives one open protected confirmation task for each leaver and replacement pair, showing live counts of the records they can see across every unconfirmed handover between those two people. Repeated runs reuse that open task. Opening it and selecting **Confirm handover** records receipt for all of them. If that replacement later leaves, the confirmation task is closed rather than moved.
 - **Separate undertakings recipient:** When open undertakings move to a separate colleague, that colleague receives a non-confidential notification with no matter or client details.
 - **SharePoint folder updates:** Provisioned matter folders are queued for background permission updates (up to four at a time). If SharePoint is temporarily unavailable, updates retry automatically in the background without undoing the handover. Administrators can inspect updates that run out of attempts under **Administration → Document stores → Access review** and select **Try again** once resolved.
 `,
