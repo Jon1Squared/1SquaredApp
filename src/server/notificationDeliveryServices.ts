@@ -1049,12 +1049,17 @@ export async function notifyUnassignedLeaverBarrierReviews(params: {
   readonly nowIso: string;
   readonly emailSender?: EmailSender;
   readonly teamsNotifier?: TeamsNotifier;
+  readonly excludePersonIds?: ReadonlySet<string>;
 }): Promise<void> {
   if (params.unassignedCount <= 0) return;
 
   const taskRepo = getTaskWorkflowRepository();
   const activeEmployees = params.people.filter(
-    (p) => p.isEmployee && !p.mergedIntoId && isWorkingAtFirm(p),
+    (p) =>
+      p.isEmployee &&
+      !p.mergedIntoId &&
+      isWorkingAtFirm(p) &&
+      !params.excludePersonIds?.has(p.id),
   );
   const permsByPersonId = new Map<string, ReadonlySet<string>>();
   const getPerms = (p: Person): ReadonlySet<string> => {

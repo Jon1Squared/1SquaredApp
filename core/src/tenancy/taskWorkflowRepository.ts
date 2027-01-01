@@ -202,9 +202,11 @@ export interface TenantTaskRecord {
     | 'communication_chase_escalation'
     | 'barrier_leaver_reassignment'
     | 'staff_matter_leaver_reassignment'
+    | 'flagged_register_leaver_reassignment'
     | 'handover_accept'
     | 'handover_confirm'
     | null;
+  excludedPersonIds?: string[];
   linkedKeyDateId?: string | null;
   idempotencyKey?: string | null;
   systemKey?: string | null;

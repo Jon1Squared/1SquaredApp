@@ -1,9 +1,14 @@
-import type {
-  DocumentLinkRecord,
-  GeneratedDocumentRecord,
-  RbacConfiguration,
-  ViewerBarrierContext,
+import {
+  ASSIGNEE_ONLY_REVIEW_TASK_TRIGGERS,
+  type DocumentLinkRecord,
+  type GeneratedDocumentRecord,
+  type RbacConfiguration,
+  type ViewerBarrierContext,
 } from '@platform/core';
+
+const ASSIGNEE_ONLY_REVIEW_TRIGGER_SET = new Set<string>(
+  ASSIGNEE_ONLY_REVIEW_TASK_TRIGGERS,
+);
 import {
   canPersonAccessBarrierTarget,
   canPersonAccessMatter,
@@ -292,6 +297,12 @@ export function buildRecordVisibility(
 
   const canViewTask = (t: Task): boolean => {
     if (!userId) return false;
+    if (t.autoTrigger && ASSIGNEE_ONLY_REVIEW_TRIGGER_SET.has(t.autoTrigger)) {
+      const assigned =
+        t.assignedPersonId === userId ||
+        Boolean(t.assignedPersonIds?.includes(userId));
+      if (!assigned) return false;
+    }
     if (t.linkedKeyDateId && hiddenKeyDateIds.has(t.linkedKeyDateId)) {
       return false;
     }

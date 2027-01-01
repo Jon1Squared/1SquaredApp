@@ -17,6 +17,7 @@ import 'server-only';
 
 import { randomUUID } from 'node:crypto';
 import {
+  ASSIGNEE_ONLY_REVIEW_TASK_TRIGGERS,
   resolveTenantLocalDateAndHour,
   type FirmAuditEntryInput,
   type InformationBarrierRecord,
@@ -83,6 +84,7 @@ import {
   loadStaffPeople,
   resolveDefaultServiceTenantContext,
 } from './serviceSupport';
+import { resolveEligibleReviewTaskAssignees } from './reviewTaskAccess';
 import { computeMatterRestrictionMetadataForStore } from './storePostgresImport';
 
 export const LEAVER_HIDDEN_RECORDS_NOTICE =
@@ -912,6 +914,10 @@ export async function reassignLeaverOwnedRecords(
         heldBackMatterIds,
         undertakingsHeldBackMatterIds,
         registerTypeMap: choiceCtx.registerTypeMap,
+        allPeople: people,
+        teams,
+        rbacConfig: effectiveRbac,
+        tenantConfig: effectiveTenantConfig,
       });
       flaggedManualRegisterCount += partRes.flaggedManualRegisterCount ?? 0;
       for (const item of partRes.items) {
@@ -1207,6 +1213,11 @@ export async function reassignLeaverOwnedRecords(
       ...undertakingsHeldBackMatterIds,
     ]);
     let staffMatterUnassignedCount = 0;
+    let staffMatterAlertExcludeIds: string[] = [
+      fromLeaverId,
+      toEmployeeId,
+      effectiveUndertakingsRecipientId,
+    ];
     if (combinedHeldBackMatterIds.size > 0) {
       const heldBackCount = combinedHeldBackMatterIds.size;
       const allConflictedPartyIds = new Set<string>([
@@ -1224,19 +1235,15 @@ export async function reassignLeaverOwnedRecords(
           allConflictedPartyIds.add(pid);
         }
       }
-      const eligibleStaffReviewers = people
-        .filter((p) => {
-          if (!isActiveEmployeeForHandover(p)) return false;
-          if (allConflictedPartyIds.has(p.id)) return false;
-          const pPerms = resolvePersonPermissionSet(p, {
-            allPeople: people,
-            teams,
-            mfaVerified: true,
-            config: { ...tenantCfg, rbac: effectiveRbac },
-          }).permissions;
-          return pPerms.has('matter:restricted:access') || pPerms.has('barrier:manage');
-        })
-        .map((p) => p.id);
+      staffMatterAlertExcludeIds = Array.from(allConflictedPartyIds);
+      const eligibleStaffReviewers = resolveEligibleReviewTaskAssignees({
+        trigger: 'staff_matter_leaver_reassignment',
+        excludedPersonIds: allConflictedPartyIds,
+        allPeople: people,
+        teams,
+        rbacConfig: effectiveRbac,
+        tenantConfig: tenantCfg,
+      });
 
       const staffReviewKey = `staff-matter-leaver-reassignment:${fromLeaverId}:${toEmployeeId}:${effectiveUndertakingsRecipientId}:${heldBackCount}`;
       const existingStaffTasks = await taskRepo.listTasksByIdsOrIdempotencyKeysInTx<Task>(tx, reassignCtx, {
@@ -1259,6 +1266,7 @@ export async function reassignLeaverOwnedRecords(
           status: 'To do',
           linkedRecords: [],
           autoTrigger: 'staff_matter_leaver_reassignment',
+          excludedPersonIds: staffMatterAlertExcludeIds,
           idempotencyKey: staffReviewKey,
           createdById: byId,
           createdAt: nowIso,
@@ -1284,7 +1292,13 @@ export async function reassignLeaverOwnedRecords(
       });
     }
 
-    // R1137: Count-only Risk & Compliance review task when non-approval/approval registers were flagged_manual.
+    // R1137 / R1142: Count-only Risk & Compliance review task with its own trigger when registers were flagged_manual.
+    let flaggedRegisterUnassignedCount = 0;
+    const flaggedExcludeIds = [
+      fromLeaverId,
+      toEmployeeId,
+      effectiveUndertakingsRecipientId,
+    ];
     if (flaggedManualRegisterCount > 0) {
       const flagKey = `flagged-register-leaver-reassignment:${fromLeaverId}:${toEmployeeId}:${flaggedManualRegisterCount}`;
       const existingFlagTasks = await taskRepo.listTasksByIdsOrIdempotencyKeysInTx<Task>(tx, reassignCtx, {
@@ -1292,18 +1306,14 @@ export async function reassignLeaverOwnedRecords(
         openOnly: true,
       });
       if (!existingFlagTasks.some((t) => t.status !== 'Done' && t.status !== 'Cancelled')) {
-        const eligibleRcIds = people
-          .filter((p) => {
-            if (!isActiveEmployeeForHandover(p)) return false;
-            const pPerms = resolvePersonPermissionSet(p, {
-              allPeople: people,
-              teams,
-              mfaVerified: true,
-              config: { ...tenantCfg, rbac: effectiveRbac },
-            }).permissions;
-            return pPerms.has('barrier:manage') || pPerms.has('risk:view');
-          })
-          .map((p) => p.id);
+        const eligibleRcIds = resolveEligibleReviewTaskAssignees({
+          trigger: 'flagged_register_leaver_reassignment',
+          excludedPersonIds: new Set(flaggedExcludeIds),
+          allPeople: people,
+          teams,
+          rbacConfig: effectiveRbac,
+          tenantConfig: tenantCfg,
+        });
         const flagTaskId = await taskRepo.allocateNextTaskId(reassignCtx);
         await taskRepo.putTask(reassignCtx, {
           id: flagTaskId,
@@ -1318,7 +1328,8 @@ export async function reassignLeaverOwnedRecords(
           assignedPersonIds: eligibleRcIds,
           status: 'To do',
           linkedRecords: [],
-          autoTrigger: 'barrier_leaver_reassignment',
+          autoTrigger: 'flagged_register_leaver_reassignment',
+          excludedPersonIds: flaggedExcludeIds,
           idempotencyKey: flagKey,
           createdById: byId,
           createdAt: nowIso,
@@ -1328,6 +1339,9 @@ export async function reassignLeaverOwnedRecords(
           completedAt: null,
           comments: [],
         });
+        if (eligibleRcIds.length === 0) {
+          flaggedRegisterUnassignedCount = 1;
+        }
       }
     }
 
@@ -1416,6 +1430,9 @@ export async function reassignLeaverOwnedRecords(
       unassignedBarrierReviewCount: reviewOutcome.unassignedReviewCount,
       unassignedAffectedRecordCount: reviewOutcome.unassignedAffectedRecordCount,
       staffMatterUnassignedCount,
+      staffMatterAlertExcludeIds,
+      flaggedRegisterUnassignedCount,
+      flaggedExcludeIds,
       hrChecklist,
       lockedMatterById,
     };
@@ -1465,9 +1482,7 @@ export async function reassignLeaverOwnedRecords(
     }
   }
 
-  const totalUnassignedCount =
-    txResult.unassignedBarrierReviewCount + txResult.staffMatterUnassignedCount;
-  if (totalUnassignedCount > 0) {
+  if (txResult.unassignedBarrierReviewCount > 0) {
     try {
       await notifyUnassignedLeaverBarrierReviews({
         ctx: reassignCtx,
@@ -1475,8 +1490,45 @@ export async function reassignLeaverOwnedRecords(
         teams: txResult.teams,
         rbacConfig: txResult.rbacConfig,
         tenantConfig: tenantCfg,
-        unassignedCount: totalUnassignedCount,
+        unassignedCount: txResult.unassignedBarrierReviewCount,
         affectedRecordCount: txResult.unassignedAffectedRecordCount,
+        excludePersonIds: new Set(txResult.flaggedExcludeIds),
+        byId,
+        nowIso,
+      });
+    } catch {
+      // Operational admin alert failure must not fail committed leaver reassignment.
+    }
+  }
+  if (txResult.staffMatterUnassignedCount > 0) {
+    try {
+      await notifyUnassignedLeaverBarrierReviews({
+        ctx: reassignCtx,
+        people: txResult.people,
+        teams: txResult.teams,
+        rbacConfig: txResult.rbacConfig,
+        tenantConfig: tenantCfg,
+        unassignedCount: txResult.staffMatterUnassignedCount,
+        affectedRecordCount: txResult.staffMatterUnassignedCount,
+        excludePersonIds: new Set(txResult.staffMatterAlertExcludeIds),
+        byId,
+        nowIso,
+      });
+    } catch {
+      // Operational admin alert failure must not fail committed leaver reassignment.
+    }
+  }
+  if (txResult.flaggedRegisterUnassignedCount > 0) {
+    try {
+      await notifyUnassignedLeaverBarrierReviews({
+        ctx: reassignCtx,
+        people: txResult.people,
+        teams: txResult.teams,
+        rbacConfig: txResult.rbacConfig,
+        tenantConfig: tenantCfg,
+        unassignedCount: txResult.flaggedRegisterUnassignedCount,
+        affectedRecordCount: txResult.flaggedRegisterUnassignedCount,
+        excludePersonIds: new Set(txResult.flaggedExcludeIds),
         byId,
         nowIso,
       });
@@ -1770,7 +1822,13 @@ export async function loadLeaverHandoverPreviewForViewer(
         `SELECT id FROM public.tasks
           WHERE tenant_id = $1
             AND status NOT IN ('Done', 'Cancelled')
-            AND COALESCE(auto_trigger, '') NOT IN ('handover_accept', 'handover_confirm')
+            AND COALESCE(auto_trigger, profile_json->>'autoTrigger', '') NOT IN (${[
+              'handover_accept',
+              'handover_confirm',
+              ...ASSIGNEE_ONLY_REVIEW_TASK_TRIGGERS,
+            ]
+              .map((k) => `'${k}'`)
+              .join(', ')})
             AND (
               assigned_person_id = $2
               OR (jsonb_typeof(assigned_person_ids_json) = 'array' AND assigned_person_ids_json ? $2)

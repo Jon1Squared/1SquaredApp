@@ -1239,6 +1239,17 @@ describe('S2-06b Commit 3: Unified leaver handover transaction (R1128, R1131-R11
         );
       }
 
+      const beforeRunnerTasks = await getTaskWorkflowRepository().listVisibleTasks(
+        runnerRecipCtx,
+        runnerRecip.id,
+      );
+      const beforeRunnerTaskPage = await getTaskWorkflowRepository().listVisibleTasksPageWithCount(
+        runnerRecipCtx,
+        runnerRecip.id,
+        { limit: 200, offset: 0 },
+      );
+      const beforeTaskIdSet = new Set(beforeRunnerTasks.map((t) => t.id));
+
       const res = await runAsTestActor(
         runnerRecip.id,
         () => reassignLeaverOwnedRecords(fix.leaver.id, runnerRecip.id, runnerRecip.id),
@@ -1283,12 +1294,30 @@ describe('S2-06b Commit 3: Unified leaver handover transaction (R1128, R1131-R11
         () => listAuditEntriesForRecord('matter_handover', res.handoverId!, 'P-000003'),
         rcCtx,
       );
+      const runnerTasks = await getTaskWorkflowRepository().listVisibleTasks(
+        runnerRecipCtx,
+        runnerRecip.id,
+      );
+      const runnerTaskPage = await getTaskWorkflowRepository().listVisibleTasksPageWithCount(
+        runnerRecipCtx,
+        runnerRecip.id,
+        { limit: 200, offset: 0 },
+      );
       return {
         reassignedCount: res.reassignedCount,
         notice: res.notice,
         hasUnassignedKey: 'unassignedBarrierReviewCount' in res,
         auditNewValue: reassignAudit?.newValue ?? null,
         runnerHandoverAuditActions: runnerHandoverAudits.map((a) => a.action),
+        runnerAddedTaskIds: runnerTasks.map((t) => t.id).filter((id) => !beforeTaskIdSet.has(id)).sort(),
+        runnerAddedTaskCount: runnerTaskPage.totalCount - beforeRunnerTaskPage.totalCount,
+        runnerVisibleReviewTriggers: runnerTasks
+          .map((t) => (t as { autoTrigger?: string | null }).autoTrigger)
+          .filter((at) =>
+            at === 'barrier_leaver_reassignment' ||
+            at === 'staff_matter_leaver_reassignment' ||
+            at === 'flagged_register_leaver_reassignment',
+          ),
         runnerVisibleLedgerKeys: runnerVisibleLedger
           .map((i) => `${i.recordType}:${i.recordId}:${i.fieldKey}:${i.outcome}`)
           .sort(),
@@ -1308,6 +1337,10 @@ describe('S2-06b Commit 3: Unified leaver handover transaction (R1128, R1131-R11
     const onlyInWith = withHidden.runnerVisibleLedgerKeys.filter(
       (k) => !withoutHidden.runnerVisibleLedgerKeys.includes(k),
     );
+    expect(withHidden.runnerAddedTaskIds).toEqual(withoutHidden.runnerAddedTaskIds);
+    expect(withHidden.runnerAddedTaskCount).toBe(withoutHidden.runnerAddedTaskCount);
+    expect(withHidden.runnerVisibleReviewTriggers).toEqual([]);
+    expect(withoutHidden.runnerVisibleReviewTriggers).toEqual([]);
     expect(withHidden.runnerVisibleLedgerKeys, JSON.stringify({ onlyInWithout, onlyInWith })).toEqual(
       withoutHidden.runnerVisibleLedgerKeys,
     );

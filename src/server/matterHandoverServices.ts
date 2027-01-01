@@ -48,12 +48,18 @@ import {
   getActiveTenantConfiguration,
   getAuditRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getMatterHandoverRepository,
   getMatterRepository,
   getOutboxRepository,
   getRegisterRepository,
   getTaskWorkflowRepository,
 } from '@/platform/tenantRuntime';
+import {
+  computeReviewTaskAssigneesOnReviewerDeparture,
+  extractExcludedPersonIdsFromProfile,
+  isAssigneeOnlyReviewTaskTrigger,
+} from './reviewTaskAccess';
 import { buildBarrierLookupForMatter } from './handoverBarrierCancellation';
 import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
 import {
@@ -189,6 +195,10 @@ export interface HandoverPersonParticipantContext {
   readonly heldBackMatterIds: ReadonlySet<string>;
   readonly undertakingsHeldBackMatterIds: ReadonlySet<string>;
   readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
+  readonly allPeople?: readonly Person[];
+  readonly teams?: readonly Team[];
+  readonly rbacConfig?: RbacConfiguration;
+  readonly tenantConfig?: TenantConfiguration;
 }
 
 export interface HandoverPersonParticipantResult {
@@ -792,6 +802,63 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
             completedById: params.actorId,
           });
           cancelledConfirmTaskIds.push(task.id);
+          continue;
+        }
+
+        // R1142: Review tasks must NOT move to a leaving reviewer's handover replacement.
+        if (isAssigneeOnlyReviewTaskTrigger(task.autoTrigger)) {
+          const excludedIds = extractExcludedPersonIdsFromProfile(task.profileJson);
+          let barrierDeniedIds: Set<string> | undefined;
+          if (task.autoTrigger === 'barrier_leaver_reassignment') {
+            barrierDeniedIds = new Set<string>();
+            const barrierRepo = getInformationBarrierRepository();
+            for (const lr of task.linkedRecords) {
+              if (lr.recordType === 'information_barrier') {
+                const b = await barrierRepo.getBarrierByIdInTx(
+                  params.tx,
+                  params.ctx,
+                  lr.recordId,
+                );
+                for (const p of b?.principals ?? []) {
+                  if (p.effect === 'deny') barrierDeniedIds.add(p.personId);
+                }
+              }
+            }
+          }
+          const nextReview =
+            params.allPeople && params.teams && params.rbacConfig
+              ? computeReviewTaskAssigneesOnReviewerDeparture({
+                  leavingPersonId: params.fromPersonId,
+                  currentAssignedPersonId: task.assignedPersonId,
+                  currentAssignedPersonIds: task.assignedPersonIds,
+                  trigger: task.autoTrigger,
+                  excludedPersonIds: excludedIds,
+                  barrierDeniedPersonIds: barrierDeniedIds,
+                  allPeople: params.allPeople,
+                  teams: params.teams,
+                  rbacConfig: params.rbacConfig,
+                  tenantConfig: params.tenantConfig,
+                })
+              : (() => {
+                  const kept = Array.from(
+                    new Set(
+                      [
+                        ...task.assignedPersonIds,
+                        ...(task.assignedPersonId ? [task.assignedPersonId] : []),
+                      ].filter((id) => id && id !== params.fromPersonId),
+                    ),
+                  );
+                  return {
+                    assignedPersonId: kept[0] ?? null,
+                    assignedPersonIds: kept,
+                  };
+                })();
+          updates.push({
+            id: task.id,
+            assignedPersonId: nextReview.assignedPersonId,
+            assignedPersonIds: nextReview.assignedPersonIds,
+            profileJson: task.profileJson,
+          });
           continue;
         }
 
@@ -2873,9 +2940,13 @@ async function filterVisibleTaskIdsInTx(params: {
   const taskRes = await params.tx.query<{
     tenant_id: string;
     id: string;
+    auto_trigger: string | null;
+    assigned_person_id: string | null;
+    assigned_person_ids_json: unknown;
     linked_records_json: unknown;
+    profile_json: unknown;
   }>(
-    `SELECT tenant_id, id, linked_records_json
+    `SELECT tenant_id, id, auto_trigger, assigned_person_id, assigned_person_ids_json, linked_records_json, profile_json
        FROM public.tasks
       WHERE tenant_id = $1 AND id = ANY($2::text[])`,
     [params.ctx.tenantId, uniqueIds],
@@ -2915,11 +2986,30 @@ async function filterVisibleTaskIdsInTx(params: {
     else if (cleanRt === 'quote') quoteIds.add(cleanRid);
   };
 
+  const hiddenAssigneeOnlyReviewTaskIds = new Set<string>();
   for (const row of taskRes.rows) {
     if (row.tenant_id !== params.ctx.tenantId) {
       const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
       err.code = 'TENANCY_FORGERY_DETECTED';
       throw err;
+    }
+    const profileObj =
+      row.profile_json && typeof row.profile_json === 'object' && !Array.isArray(row.profile_json)
+        ? (row.profile_json as Record<string, unknown>)
+        : null;
+    const effectiveTrigger =
+      row.auto_trigger ??
+      (typeof profileObj?.autoTrigger === 'string' ? profileObj.autoTrigger : null);
+    if (isAssigneeOnlyReviewTaskTrigger(effectiveTrigger)) {
+      const assignedIds = Array.isArray(row.assigned_person_ids_json)
+        ? row.assigned_person_ids_json.filter((v): v is string => typeof v === 'string')
+        : [];
+      const isAssigned =
+        row.assigned_person_id === params.viewerId ||
+        assignedIds.includes(params.viewerId);
+      if (!isAssigned) {
+        hiddenAssigneeOnlyReviewTaskIds.add(row.id);
+      }
     }
     if (!linksByTask.has(row.id)) linksByTask.set(row.id, []);
     if (Array.isArray(row.linked_records_json)) {
@@ -3029,6 +3119,7 @@ async function filterVisibleTaskIdsInTx(params: {
   }
 
   for (const taskId of uniqueIds) {
+    if (hiddenAssigneeOnlyReviewTaskIds.has(taskId)) continue;
     const links = linksByTask.get(taskId) ?? [];
     let allowed = true;
     for (const lr of links) {

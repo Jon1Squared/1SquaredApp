@@ -59,6 +59,11 @@ import {
   type NotificationAccessContext,
 } from './notificationDeliveryServices';
 import { validateMatterStageChange } from './matterStageHelpers';
+import {
+  extractExcludedPersonIdsFromProfile,
+  isAssigneeOnlyReviewTaskTrigger,
+  isPersonEligibleForReviewTask,
+} from './reviewTaskAccess';
 export { enqueueNotificationEmailIfImmediate, enqueueNotificationTeamsActivityIfEnabled };
 import {
   loadTaskTargetBarrierLookup,
@@ -13196,7 +13201,7 @@ export async function saveTaskRecord(
   const now = new Date().toISOString();
   const taskCtx = resolveDefaultServiceTenantContext(null, byId);
   const taskRepo = getTaskWorkflowRepository();
-  return taskRepo.withTenantTransaction(taskCtx, async () => {
+  return taskRepo.withTenantTransaction(taskCtx, async (tx) => {
   const [store, staffPeople, existing, teams, rbacConfig] = await Promise.all([
     loadTenantCatalogueStoreView(taskCtx),
     loadStaffPeople(taskCtx),
@@ -13245,6 +13250,20 @@ export async function saveTaskRecord(
       ...buildActionDenied('FORBIDDEN', HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE),
       error: HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
     };
+  }
+  // R1142: Review tasks cannot be forged, switched to/from another trigger, or assigned to ineligible people.
+  if (
+    !opts?.internalSystemStep &&
+    ((input.autoTrigger !== undefined &&
+      isAssigneeOnlyReviewTaskTrigger(input.autoTrigger) &&
+      input.autoTrigger !== existing?.autoTrigger) ||
+      (existing &&
+        isAssigneeOnlyReviewTaskTrigger(existing.autoTrigger) &&
+        input.autoTrigger !== undefined &&
+        input.autoTrigger !== existing.autoTrigger))
+  ) {
+    const msg = 'Review task trigger cannot be set or changed directly.';
+    return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
   }
 
   const candidateLinks = input.linkedRecords ?? existing?.linkedRecords ?? [];
@@ -13530,6 +13549,52 @@ export async function saveTaskRecord(
     internalSystemStep: Boolean(opts?.internalSystemStep),
   });
   if (assigneeOrTeamDenial) return assigneeOrTeamDenial;
+
+  // R1142: Existing review tasks may only be assigned to eligible non-excluded individuals (never teams).
+  if (
+    existing &&
+    !opts?.internalSystemStep &&
+    isAssigneeOnlyReviewTaskTrigger(existing.autoTrigger)
+  ) {
+    if (targetTeamId) {
+      const msg = 'Review tasks cannot be assigned to a team.';
+      return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+    }
+    const excludedIds = extractExcludedPersonIdsFromProfile(
+      existing as unknown as Record<string, unknown>,
+    );
+    const barrierDeniedIds = new Set<string>();
+    if (existing.autoTrigger === 'barrier_leaver_reassignment') {
+      const barrierRepo = getInformationBarrierRepository();
+      for (const lr of existing.linkedRecords ?? []) {
+        if (lr.recordType === 'information_barrier') {
+          const b = await barrierRepo.getBarrierByIdInTx(tx, taskCtx, lr.recordId);
+          for (const p of b?.principals ?? []) {
+            if (p.effect === 'deny') barrierDeniedIds.add(p.personId);
+          }
+        }
+      }
+    }
+    const tenantConfig = getActiveTenantConfiguration();
+    for (const pid of targetAssigneeIds) {
+      const person = staffPeople.find((p) => p.id === pid) ?? null;
+      if (
+        !isPersonEligibleForReviewTask({
+          person,
+          trigger: existing.autoTrigger,
+          excludedPersonIds: excludedIds,
+          barrierDeniedPersonIds: barrierDeniedIds,
+          allPeople: staffPeople,
+          teams,
+          rbacConfig,
+          tenantConfig,
+        })
+      ) {
+        const msg = 'This person is not eligible to be assigned this review task.';
+        return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+      }
+    }
+  }
 
   if (existing && !opts?.viaTakeTask && !opts?.internalSystemStep) {
     const nextTeamId =
@@ -13928,6 +13993,10 @@ export async function takeTaskRecord(
         ...buildActionDenied('FORBIDDEN', HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE),
         error: HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
       };
+    }
+    if (isAssigneeOnlyReviewTaskTrigger(existing.autoTrigger)) {
+      const msg = 'Review tasks cannot be claimed directly.';
+      return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
     }
     if (!canUserTakeTask(byId, existing, teams, people, store.values)) {
       const msg = 'You do not have permission to claim this task.';
