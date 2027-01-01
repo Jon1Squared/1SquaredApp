@@ -17,10 +17,10 @@ import {
   sendNonEngagementLetterAction,
 } from '@/app/actions';
 import type {
-  CorrespondenceEntryRecord,
   EngagementDispatchRecord,
 } from '@platform/core-api';
 import { CorrespondenceLogPanel } from './CorrespondenceLogPanel';
+import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import { isActionDenied } from '@/domain/actionResult';
 import { enquiryStatusTone, urgencyTone } from '@/domain/badges';
 import {
@@ -136,7 +136,8 @@ interface Props {
   canAnonymise?: boolean;
   nonEngagementDispatches?: EngagementDispatchRecord[];
   emailProviderDisabled?: boolean;
-  correspondenceEntries?: readonly CorrespondenceEntryRecord[];
+  correspondenceEntries?: readonly CorrespondencePanelEntry[];
+  correspondenceHasMore?: boolean;
   canDownloadCorrespondenceAttachments?: boolean;
   canSendNonEngagement?: boolean;
   firmName?: string;
@@ -166,6 +167,7 @@ export function EnquiryFormClient({
   nonEngagementDispatches = [],
   emailProviderDisabled = false,
   correspondenceEntries = [],
+  correspondenceHasMore = false,
   canDownloadCorrespondenceAttachments = false,
   canSendNonEngagement = false,
   firmName = 'the firm',
@@ -3932,6 +3934,7 @@ export function EnquiryFormClient({
             {savedPanelTab === 'correspondence' ? (
               <CorrespondenceLogPanel
                 entries={correspondenceEntries}
+                hasMore={correspondenceHasMore}
                 emailProviderDisabled={emailProviderDisabled}
                 canDownloadAttachments={canDownloadCorrespondenceAttachments}
               />

@@ -55,7 +55,7 @@ import {
 import { formatRateTierBadgeLabel } from '@/domain/matterCosts';
 import { QuoteFormClient } from './QuoteFormClient';
 import { CorrespondenceLogPanel } from './CorrespondenceLogPanel';
-import type { CorrespondenceEntryRecord } from '@platform/core-api';
+import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import { createSendIdempotencyController } from './sendIdempotency';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
@@ -81,7 +81,8 @@ interface Props {
     events: CommunicationChaseEventRecord[];
   }>;
   emailProviderDisabled?: boolean;
-  correspondenceEntries?: readonly CorrespondenceEntryRecord[];
+  correspondenceEntries?: readonly CorrespondencePanelEntry[];
+  correspondenceHasMore?: boolean;
   canDownloadCorrespondenceAttachments?: boolean;
 }
 
@@ -104,6 +105,7 @@ export function QuoteDetailClient({
   quoteChases = [],
   emailProviderDisabled = false,
   correspondenceEntries = [],
+  correspondenceHasMore = false,
   canDownloadCorrespondenceAttachments = false,
 }: Props) {
   const router = useRouter();
@@ -776,6 +778,7 @@ export function QuoteDetailClient({
       {detailTab === 'correspondence' ? (
         <CorrespondenceLogPanel
           entries={correspondenceEntries}
+          hasMore={correspondenceHasMore}
           emailProviderDisabled={emailProviderDisabled}
           canDownloadAttachments={canDownloadCorrespondenceAttachments}
         />

@@ -45,6 +45,15 @@ import {
   sendEnquiryEmailRecord,
   sendQuoteEmailRecord,
 } from '@/server/services';
+import {
+  loadEnquiryDetailPageData,
+  loadMatterDetailPageData,
+  loadQuoteDetailPageData,
+} from '@/server/pageLoaders';
+import {
+  createAndSendMoneyOnAccountRequestRecord,
+  saveMoneyOnAccountConfigRecord,
+} from '@/server/moneyOnAccountServices';
 import * as docGenServices from '@/server/documentGenerationServices';
 import { sendNonEngagementLetterRecord } from '@/server/engagementServices';
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
@@ -2108,5 +2117,335 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
     expect(bMatter.some((e) => e.id === enqEntry!.id || e.id === qEntry!.id)).toBe(false);
     expect(bEnq.some((e) => e.id === enqEntry!.id)).toBe(false);
     expect(bQuote.some((e) => e.id === qEntry!.id)).toBe(false);
+  });
+
+  it('12. R1189: Matter, Enquiry, and Quote detail page loaders strip all internal correspondence fields', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA)).find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+    const enqA = (await getIntakeQuoteRepository().listAllEnquiriesUnfiltered<Enquiry>(ctxA)).find(
+      (e) => !e.convertedMatterId && e.status !== 'Draft',
+    )!;
+    const quoteA = (await getIntakeQuoteRepository().listAllQuotesUnfiltered<{ id: string }>(ctxA))[0]!;
+
+    const suffix = Date.now();
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      for (const spec of [
+        { key: `r1189-m-${suffix}`, tpl: 'engagement.client_care', cat: 'client_care' as const, matterId: matterA.id, enquiryId: null, quoteId: null },
+        { key: `r1189-e-${suffix}`, tpl: 'enquiry.email', cat: 'enquiry' as const, matterId: null, enquiryId: enqA.id, quoteId: null },
+        { key: `r1189-q-${suffix}`, tpl: 'quote.send', cat: 'quote' as const, matterId: null, enquiryId: null, quoteId: quoteA.id },
+      ]) {
+        await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+          outbox: {
+            idempotencyKey: spec.key,
+            templateKey: spec.tpl,
+            recipients: { to: ['r1189@example.test'] },
+            subject: `R1189 ${spec.key}`,
+            htmlBody: '<p>R1189</p>',
+            textBody: 'R1189',
+            matterId: spec.matterId,
+            enquiryId: spec.enquiryId,
+            quoteId: spec.quoteId,
+            createdByPersonId: 'P-000001',
+            correlationId: ctxA.correlationId,
+          },
+          correspondence: {
+            category: spec.cat,
+            matterId: spec.matterId,
+            enquiryId: spec.enquiryId,
+            quoteId: spec.quoteId,
+            subject: `R1189 ${spec.key}`,
+            bodyText: 'R1189 body',
+            senderDisplay: 'Law Firm',
+            recipients: ['r1189@example.test'],
+            loggedById: 'P-000001',
+            attachments: [
+              {
+                storageMode: 'correspondence_blob',
+                storageProvider: 'local-fs',
+                storageKey: `tenant-${tenantA}-test/correspondence/r1189/${spec.key}.pdf`,
+                fileName: `${spec.key}.pdf`,
+                mimeType: 'application/pdf',
+                sizeBytes: 12,
+                sha256: 'c'.repeat(64),
+                scanStatus: 'clean',
+              },
+            ],
+          },
+        });
+      }
+    });
+
+    const forbiddenKeys = new Set([
+      'storageKey', 'storageProvider', 'sha256', 'outboxId', 'outboxTemplateKey',
+      'tenantId', 'linkedPersonIds', 'linkedOrganisationIds', 'storageMode',
+      'documentId', 'mimeType', 'sizeBytes', 'scanStatus', 'entrySource',
+      'loggedById', 'loggedAt', 'deliveryUpdatedAt', 'deliveryFailureCode',
+      'matterId', 'enquiryId', 'quoteId', 'summary', 'isMisfiled',
+      'misfiledReason', 'misfiledById', 'misfiledAt', 'refiledToEntryId',
+      'anonymisedAt', 'createdAt', 'entryId',
+    ]);
+    function findForbiddenKeys(val: unknown, out: string[] = []): string[] {
+      if (Array.isArray(val)) {
+        for (const item of val) findForbiddenKeys(item, out);
+      } else if (val && typeof val === 'object') {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (forbiddenKeys.has(k)) out.push(k);
+          findForbiddenKeys(v, out);
+        }
+      }
+      return out;
+    }
+
+    const [mData, eData, qData] = await Promise.all([
+      runAsTestActor('P-000001', () => loadMatterDetailPageData('P-000001', matterA.id, undefined, { tenantCtx: ctxA }), ctxA),
+      runAsTestActor('P-000001', () => loadEnquiryDetailPageData('P-000001', enqA.id, { tenantCtx: ctxA }), ctxA),
+      runAsTestActor('P-000001', () => loadQuoteDetailPageData('P-000001', quoteA.id, { tenantCtx: ctxA }), ctxA),
+    ]);
+    expect(mData?.kind).toBe('profile');
+    expect(eData).not.toBeNull();
+    expect(qData).not.toBeNull();
+    if (mData?.kind !== 'profile' || !eData || !qData) return;
+
+    for (const [label, entries] of [
+      ['matter', mData.correspondenceEntries],
+      ['enquiry', eData.correspondenceEntries],
+      ['quote', qData.correspondenceEntries],
+    ] as const) {
+      expect(entries.length, `${label} entries`).toBeGreaterThan(0);
+      expect(findForbiddenKeys(entries), `${label} forbidden keys`).toEqual([]);
+      const first = entries[0] as unknown as Record<string, unknown>;
+      for (const required of ['id', 'channel', 'direction', 'category', 'subject', 'bodyText', 'senderDisplay', 'recipients', 'occurredAt', 'deliveryStatus', 'attachments']) {
+        expect(required in first, `${label} missing ${required}`).toBe(true);
+      }
+    }
+  });
+
+  it('13. R1190: shows truncation notice only when more than 100 VISIBLE entries exist', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA)).find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+    const suffix = Date.now();
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      for (let i = 0; i < 100; i += 1) {
+        await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+          outbox: {
+            idempotencyKey: `r1190-vis-${suffix}-${i}`,
+            templateKey: 'engagement.client_care',
+            recipients: { to: ['r1190@example.test'] },
+            subject: `R1190 Visible ${i}`,
+            htmlBody: '<p>Vis</p>',
+            textBody: 'Vis',
+            matterId: matterA.id,
+            createdByPersonId: 'P-000001',
+            correlationId: ctxA.correlationId,
+          },
+          correspondence: {
+            category: 'client_care',
+            matterId: matterA.id,
+            subject: `R1190 Visible ${i}`,
+            bodyText: 'Vis',
+            senderDisplay: 'Law Firm',
+            recipients: ['r1190@example.test'],
+            loggedById: 'P-000001',
+          },
+        });
+      }
+      for (let i = 0; i < 3; i += 1) {
+        await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+          outbox: {
+            idempotencyKey: `r1190-hid-${suffix}-${i}`,
+            templateKey: 'enquiry.email',
+            recipients: { to: ['r1190-hid@example.test'] },
+            subject: `R1190 Hidden Costs ${i}`,
+            htmlBody: '<p>Hid</p>',
+            textBody: 'Hid',
+            matterId: matterA.id,
+            createdByPersonId: 'P-000001',
+            correlationId: ctxA.correlationId,
+          },
+          correspondence: {
+            category: 'costs_update',
+            matterId: matterA.id,
+            subject: `R1190 Hidden Costs ${i}`,
+            bodyText: 'Hid',
+            senderDisplay: 'Law Firm',
+            recipients: ['r1190-hid@example.test'],
+            loggedById: 'P-000001',
+          },
+        });
+      }
+    });
+
+    // Legal secretary (no finance:view_matter) sees 100 visible + 3 hidden -> hasMore MUST be false
+    const secCtx = makeCtx(tenantA, 'P-000010', ['legal_secretary', 'enquiries_coordinator'], false);
+    const data100 = await runAsTestActor(
+      'P-000010',
+      () => loadMatterDetailPageData('P-000010', matterA.id, undefined, { tenantCtx: secCtx }),
+      secCtx,
+    );
+    expect(data100?.kind).toBe('profile');
+    if (data100?.kind !== 'profile') return;
+    expect(data100.correspondenceEntries.length).toBe(100);
+    expect((data100 as unknown as { correspondenceHasMore?: boolean }).correspondenceHasMore).toBe(false);
+
+    // Add 1 more visible entry (101 visible total) -> hasMore MUST be true
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `r1190-vis101-${suffix}`,
+          templateKey: 'engagement.client_care',
+          recipients: { to: ['r1190@example.test'] },
+          subject: 'R1190 Visible 101',
+          htmlBody: '<p>Vis 101</p>',
+          textBody: 'Vis 101',
+          matterId: matterA.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'client_care',
+          matterId: matterA.id,
+          subject: 'R1190 Visible 101',
+          bodyText: 'Vis 101',
+          senderDisplay: 'Law Firm',
+          recipients: ['r1190@example.test'],
+          loggedById: 'P-000001',
+        },
+      });
+    });
+
+    const data101 = await runAsTestActor(
+      'P-000010',
+      () => loadMatterDetailPageData('P-000010', matterA.id, undefined, { tenantCtx: secCtx }),
+      secCtx,
+    );
+    expect(data101?.kind).toBe('profile');
+    if (data101?.kind !== 'profile') return;
+    expect(data101.correspondenceEntries.length).toBe(100);
+    expect((data101 as unknown as { correspondenceHasMore?: boolean }).correspondenceHasMore).toBe(true);
+  });
+
+  it('14. R1191: masks MOA sort code, account number, and IBAN to last 2 characters and redacts BIC in request and chase log entries', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA)).find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+    const moaSave = await runAsTestActor(
+      'P-000001',
+      () =>
+        saveMoneyOnAccountConfigRecord(
+          {
+            enabled: true,
+            paymentReferencePrefix: 'NALF',
+            clientAccount: {
+              accountName: 'Test Client Account',
+              bankName: 'Example Bank',
+              sortCode: '12-34-56',
+              accountNumber: '87654321',
+              iban: 'GB29NWBK60161331926819',
+              bic: 'NWBKGB2L',
+              allowDemoPlaceholderDetails: true,
+            },
+          },
+          'R1191 test setup',
+          'P-000001',
+          { mfaVerified: true, tenantCtx: ctxA, tenantConfig: cfgA },
+        ),
+      ctxA,
+    );
+    expect(moaSave.ok, JSON.stringify(moaSave)).toBe(true);
+
+    const moaStorage = new LocalTenantStorageProvider({
+      inMemoryOnly: true,
+      environment: 'test',
+      tokenSigningKey: 's209a-r1191-moa-key',
+    });
+    const suffix = Date.now();
+    const moaReq = await runAsTestActor(
+      'P-000001',
+      () =>
+        createAndSendMoneyOnAccountRequestRecord(
+          {
+            matterId: matterA.id,
+            requestedAmountPence: 50_000,
+            recipientEmail: 'r1191@example.test',
+            recipientName: 'R1191 Client',
+            idempotencyKey: `r1191-moa-${suffix}`,
+          },
+          'P-000001',
+          { tenantCtx: ctxA, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: moaStorage },
+        ),
+      ctxA,
+    );
+    expect(moaReq.ok, JSON.stringify(moaReq)).toBe(true);
+
+    const chaseBody = [
+      'Please pay on account using these details:',
+      'Sort code: 12-34-56',
+      'Account number: 87654321',
+      'IBAN: GB29NWBK60161331926819',
+      'BIC: NWBKGB2L',
+    ].join('\n');
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `r1191-chase-${suffix}`,
+          templateKey: 'communication.chase.money_on_account.step1',
+          recipients: { to: ['r1191@example.test'] },
+          subject: `R1191 Chase ${suffix}`,
+          htmlBody: '<p>Chase</p>',
+          textBody: chaseBody,
+          matterId: matterA.id,
+          createdByPersonId: null,
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'money_on_account_chase',
+          matterId: matterA.id,
+          subject: `R1191 Chase ${suffix}`,
+          bodyText: chaseBody,
+          senderDisplay: 'Law Firm',
+          recipients: ['r1191@example.test'],
+          loggedById: SYSTEM_CHASE_ACTOR_ID,
+        },
+      });
+    });
+
+    const entries = await corrRepo.listVisibleEntriesForParent(ctxA, {
+      parentType: 'matter',
+      parentId: matterA.id,
+      visibility: {
+        viewerPersonId: 'P-000001',
+        hasRestrictedAccess: true,
+        canViewQuotes: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+      },
+      limit: 200,
+    });
+    const reqEntry = entries.find((e) => e.category === 'money_on_account')!;
+    const chaseEntry = entries.find((e) => e.subject === `R1191 Chase ${suffix}`)!;
+    expect(reqEntry).toBeTruthy();
+    expect(chaseEntry).toBeTruthy();
+    for (const [label, entry] of [
+      ['request', reqEntry],
+      ['chase', chaseEntry],
+    ] as const) {
+      expect(entry.bodyText, `${label} raw sort`).not.toContain('12-34-56');
+      expect(entry.bodyText, `${label} raw acct`).not.toContain('87654321');
+      expect(entry.bodyText, `${label} raw iban`).not.toContain('GB29NWBK60161331926819');
+      expect(entry.bodyText, `${label} raw bic`).not.toContain('NWBKGB2L');
+      expect(entry.bodyText, `${label} masked sort`).toContain('Sort code: **-**-56');
+      expect(entry.bodyText, `${label} masked acct`).toContain('Account number: ******21');
+      expect(entry.bodyText, `${label} masked iban`).toContain('IBAN: ********************19');
+      expect(entry.bodyText, `${label} redacted bic`).toContain('BIC: [redacted]');
+    }
   });
 });

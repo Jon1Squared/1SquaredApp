@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import { createSendIdempotencyController } from './sendIdempotency';
 import { MatterHandoverDrawer } from './MatterHandoverDrawer';
 import { CorrespondenceLogPanel } from './CorrespondenceLogPanel';
+import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import {
   MATTER_HANDOVER_ROLE_LABELS,
   MATTER_HANDOVER_STATUS_LABELS,
@@ -16,7 +17,6 @@ import {
   withdrawMatterHandoverAction,
 } from '@/app/actions';
 import type {
-  CorrespondenceEntryRecord,
   MatterHandoverItemRecord,
   MatterHandoverRecord,
 } from '@platform/core-api';
@@ -215,7 +215,8 @@ interface MatterProfileClientProps {
   canRecordMoneyOnAccountReceipt?: boolean;
   canMatchPmsClientLedgerReceipt?: boolean;
   emailProviderDisabled?: boolean;
-  correspondenceEntries?: readonly CorrespondenceEntryRecord[];
+  correspondenceEntries?: readonly CorrespondencePanelEntry[];
+  correspondenceHasMore?: boolean;
   canDownloadCorrespondenceAttachments?: boolean;
   firmName?: string;
   notes: Note[];
@@ -465,6 +466,7 @@ export function MatterProfileClient({
   canMatchPmsClientLedgerReceipt = false,
   emailProviderDisabled = false,
   correspondenceEntries = [],
+  correspondenceHasMore = false,
   canDownloadCorrespondenceAttachments = false,
   firmName,
   notes,
@@ -6288,6 +6290,7 @@ export function MatterProfileClient({
       {tab === 'correspondence' ? (
         <CorrespondenceLogPanel
           entries={correspondenceEntries}
+          hasMore={correspondenceHasMore}
           emailProviderDisabled={emailProviderDisabled}
           canDownloadAttachments={canDownloadCorrespondenceAttachments}
         />

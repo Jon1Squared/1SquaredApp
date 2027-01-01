@@ -1,19 +1,20 @@
 'use client';
 
 import { useState } from 'react';
-import type { CorrespondenceEntryRecord } from '@platform/core';
 import {
   CORRESPONDENCE_CATEGORY_LABELS,
   CORRESPONDENCE_CHANNEL_LABELS,
   CORRESPONDENCE_DIRECTION_LABELS,
   getCorrespondenceDeliveryStatusLabel,
   isCorrespondenceDeliveryFailure,
+  type CorrespondencePanelEntry,
 } from '@/domain/correspondenceLabels';
 import { issueCorrespondenceAttachmentDownloadAction } from '@/app/actions';
 import { formatDateTime } from '@/domain/dates';
 
 interface CorrespondenceLogPanelProps {
-  readonly entries: readonly CorrespondenceEntryRecord[];
+  readonly entries: readonly CorrespondencePanelEntry[];
+  readonly hasMore?: boolean;
   readonly emailProviderDisabled?: boolean;
   readonly canDownloadAttachments?: boolean;
   readonly emptyMessage?: string;
@@ -21,6 +22,7 @@ interface CorrespondenceLogPanelProps {
 
 export function CorrespondenceLogPanel({
   entries,
+  hasMore = false,
   emailProviderDisabled = false,
   canDownloadAttachments = false,
   emptyMessage = 'No correspondence has been logged yet.',
@@ -208,7 +210,7 @@ export function CorrespondenceLogPanel({
                     }}
                   >
                     {entry.attachments.map((att) =>
-                      canDownloadAttachments && !att.anonymisedAt ? (
+                      canDownloadAttachments && !att.isAnonymised ? (
                         <button
                           key={att.id}
                           type="button"
@@ -238,6 +240,16 @@ export function CorrespondenceLogPanel({
           })}
         </div>
       )}
+
+      {hasMore ? (
+        <div
+          className="muted"
+          data-testid="correspondence-truncated-notice"
+          style={{ fontSize: 13 }}
+        >
+          Showing the 100 most recent entries.
+        </div>
+      ) : null}
     </section>
   );
 }

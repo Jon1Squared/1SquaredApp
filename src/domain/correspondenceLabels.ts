@@ -74,3 +74,31 @@ export function isCorrespondenceDeliveryFailure(
     status === 'failed_permanent'
   );
 }
+
+/**
+ * Browser-safe correspondence attachment DTO (`R1189`).
+ * Exposes only fields rendered by `CorrespondenceLogPanel` plus the attachment ID.
+ */
+export interface CorrespondencePanelAttachment {
+  readonly id: string;
+  readonly fileName: string;
+  readonly isAnonymised: boolean;
+}
+
+/**
+ * Browser-safe correspondence entry DTO (`R1189`).
+ * Strips storage keys, hashes, outbox metadata, tenant IDs and linked party IDs.
+ */
+export interface CorrespondencePanelEntry {
+  readonly id: string;
+  readonly channel: CorrespondenceChannel;
+  readonly direction: CorrespondenceDirection;
+  readonly category: CorrespondenceCategory;
+  readonly subject: string;
+  readonly bodyText: string;
+  readonly senderDisplay: string;
+  readonly recipients: readonly string[];
+  readonly occurredAt: string;
+  readonly deliveryStatus: CorrespondenceDeliveryStatus;
+  readonly attachments: readonly CorrespondencePanelAttachment[];
+}

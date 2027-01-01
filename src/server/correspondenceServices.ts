@@ -36,6 +36,8 @@ import {
   type TenantSqlClient,
 } from '@platform/core';
 import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
+import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
+import { maskBankDetailForAudit } from '@/domain/moneyOnAccount';
 import {
   getActiveTenantConfiguration,
   getCorrespondenceRepository,
@@ -361,8 +363,20 @@ function maskBankDetailsInCorrespondenceBody(
     return bodyText;
   }
   return bodyText.replace(
-    /^(Sort code|Account number|IBAN|BIC):.*$/gim,
-    '$1: [redacted]',
+    /^(Sort code|Account number|IBAN|BIC):[ \t]*(.*)$/gim,
+    (_match, rawLabel: string, rawValue: string) => {
+      const lower = rawLabel.toLowerCase();
+      if (lower === 'sort code') {
+        return `${rawLabel}: ${maskBankDetailForAudit(rawValue, 'sortCode')}`;
+      }
+      if (lower === 'account number') {
+        return `${rawLabel}: ${maskBankDetailForAudit(rawValue, 'accountNumber')}`;
+      }
+      if (lower === 'iban') {
+        return `${rawLabel}: ${maskBankDetailForAudit(rawValue, 'iban')}`;
+      }
+      return `${rawLabel}: [redacted]`;
+    },
   );
 }
 
@@ -704,6 +718,63 @@ export async function listVisibleCorrespondenceForParent(
     },
   );
   return { entries, canDownloadAttachments };
+}
+
+export function toCorrespondencePanelEntry(
+  entry: CorrespondenceEntryRecord,
+): CorrespondencePanelEntry {
+  return {
+    id: entry.id,
+    channel: entry.channel,
+    direction: entry.direction,
+    category: entry.category,
+    subject: entry.subject,
+    bodyText: entry.bodyText,
+    senderDisplay: entry.senderDisplay,
+    recipients: [...entry.recipients],
+    occurredAt: entry.occurredAt,
+    deliveryStatus: entry.deliveryStatus,
+    attachments: entry.attachments.map((att) => ({
+      id: att.id,
+      fileName: att.fileName,
+      isAnonymised: Boolean(att.anonymisedAt),
+    })),
+  };
+}
+
+/**
+ * Shared loader helper used by Matter, Enquiry, and Quote pages (`R1189`, `R1190`).
+ * Fetches `limit + 1` visible entries to detect truncation strictly among entries
+ * the viewer can see, and strips all internal storage/outbox/party fields.
+ */
+export async function loadCorrespondencePanelDataForParent(
+  ctx: TenantContext,
+  actorId: string | null | undefined,
+  input: {
+    readonly parentType: 'matter' | 'enquiry' | 'quote';
+    readonly parentId: string;
+    readonly limit?: number;
+    readonly tenantConfig?: TenantConfiguration;
+  },
+): Promise<{
+  readonly correspondenceEntries: CorrespondencePanelEntry[];
+  readonly correspondenceHasMore: boolean;
+  readonly canDownloadCorrespondenceAttachments: boolean;
+}> {
+  const displayLimit = Math.min(Math.max(input.limit ?? 100, 1), 499);
+  const corr = await listVisibleCorrespondenceForParent(ctx, actorId, {
+    parentType: input.parentType,
+    parentId: input.parentId,
+    limit: displayLimit + 1,
+    tenantConfig: input.tenantConfig,
+  });
+  const hasMore = corr.entries.length > displayLimit;
+  const visibleSlice = hasMore ? corr.entries.slice(0, displayLimit) : corr.entries;
+  return {
+    correspondenceEntries: visibleSlice.map(toCorrespondencePanelEntry),
+    correspondenceHasMore: hasMore,
+    canDownloadCorrespondenceAttachments: corr.canDownloadAttachments,
+  };
 }
 
 export async function issueCorrespondenceAttachmentDownloadToken(

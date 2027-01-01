@@ -42,6 +42,7 @@ export default async function QuoteDetailPage({
         quoteChases={data.quoteChases}
         emailProviderDisabled={data.emailProviderDisabled}
         correspondenceEntries={data.correspondenceEntries}
+        correspondenceHasMore={data.correspondenceHasMore}
         canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
       />
     );
