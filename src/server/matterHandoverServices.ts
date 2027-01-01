@@ -435,7 +435,7 @@ function canPersonBeAssignedRegisterApprover(params: {
         perm === 'register:approve' &&
         recipientPerms.has('signoff:approve'));
     if (!hasPerm) return false;
-    // R1121: Share mustDifferFromPreviousApprover check with core/src/domain/registers/index.ts.
+    // R1121: Share mustDifferFromPreviousApprover check via @platform/core.
     if (
       t.mustDifferFromPreviousApprover &&
       hasActorAlreadyApprovedInActiveCycle({

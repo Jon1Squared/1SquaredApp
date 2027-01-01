@@ -9607,11 +9607,6 @@ export async function liftMatterRestriction(
         { matterIds: [existing.id] },
       );
       if (!freshMatter) return;
-      if (!freshMatter.isStaffMatter) {
-        saved = freshMatter;
-        prevMatter = structuredClone(freshMatter);
-        return;
-      }
       prevMatter = structuredClone(freshMatter);
       const oldVal = String(Boolean(freshMatter.isStaffMatter));
       const now = touchMatter(freshMatter, byId);
