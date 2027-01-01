@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
   DEFAULT_REGISTERS_CONFIG,
@@ -2220,25 +2220,51 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
     expect(mAfterLast?.recordOwnerId).toBe(incoming.id);
   }, 90_000);
 
-  it('12. R1126: deterministic BOTH-order race tests for accept vs edit, close, withdraw, undertaking transfer, second accept, and client barrier', async () => {
+  describe('12. R1126: deterministic BOTH-order race tests', () => {
     const tenantId = 's206a-lc-r1126-race';
-    const { ctx } = await seedTenant(tenantId);
-    const { openedMatter, proposer, outgoing, incoming, thirdPartyColleague } =
-      await findFixtureActors(ctx);
-    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
-    const incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
-    const riskCtx = makeCtx(tenantId, 'P-000003', ['risk_compliance', 'partner', 'fee_earner'], true);
+    const hoRepo = new TenantMatterHandoverRepository();
+    const taskRepo = getTaskWorkflowRepository();
+    let ctx!: TenantContext;
+    let openedMatter!: Matter;
+    let proposer!: Person;
+    let outgoing!: Person;
+    let incoming!: Person;
+    let thirdPartyColleague!: Person;
+    let proposerCtx!: TenantContext;
+    let incomingCtx!: TenantContext;
+    let riskCtx!: TenantContext;
 
-    const deptKey = incoming.employment?.departmentId || incoming.departmentId || 'DEPT-HO-TEST';
-    await getHrAndRbacRepository().putRbacConfigOverride(
-      ctx,
-      {
-        departmentGrants: {
-          [deptKey]: ['matter:edit', 'undertaking:manage'],
-        },
-      } as unknown as Record<string, unknown>,
-      proposer.id,
-    );
+    beforeAll(async () => {
+      const seeded = await seedTenant(tenantId);
+      ctx = seeded.ctx;
+      const actors = await findFixtureActors(ctx);
+      openedMatter = actors.openedMatter;
+      proposer = actors.proposer;
+      outgoing = actors.outgoing;
+      incoming = actors.incoming;
+      thirdPartyColleague = actors.thirdPartyColleague;
+      proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
+      incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
+      riskCtx = makeCtx(tenantId, 'P-000003', ['risk_compliance', 'partner', 'fee_earner'], true);
+
+      const deptKey = incoming.employment?.departmentId || incoming.departmentId || 'DEPT-HO-TEST';
+      await getHrAndRbacRepository().putRbacConfigOverride(
+        ctx,
+        {
+          departmentGrants: {
+            [deptKey]: ['matter:edit', 'undertaking:manage'],
+          },
+        } as unknown as Record<string, unknown>,
+        proposer.id,
+      );
+    }, 60_000);
+
+    beforeEach(() => {
+      setActiveTenantConfigForTesting({
+        ...getActiveTenantConfiguration(),
+        tenantId,
+      });
+    });
 
     // Deterministic FIFO row-lock runner: holds FOR UPDATE on public.matters until `first`
     // is actually queued on a Lock wait event, then starts `second`, waits until 2 are waiting
@@ -2344,179 +2370,196 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
       return (await getMatterRepository().getMatterById<Matter>(proposerCtx, openedMatter.id))!;
     };
 
-    const hoRepo = new TenantMatterHandoverRepository();
-    const taskRepo = getTaskWorkflowRepository();
-
     // 1. Accept vs saveMatterRecord (both orders)
-    for (const order of ['accept-first', 'edit-first'] as const) {
-      const m0 = await resetMatter();
-      const prop = await proposeMatterHandoverRecord(proposerCtx, {
-        matterId: m0.id,
-        roles: ['leadFeeEarner'],
-        toPersonId: incoming.id,
-      });
-      if (!prop.ok) throw new Error(prop.message);
-      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
-      const doEdit = () =>
-        runAsTestActor(
-          proposer.id,
-          () =>
-            saveMatterRecord(
-              {
-                title: `${m0.title} ${order}`,
-                clientId: m0.clientId,
-                practiceAreaId: m0.practiceAreaId,
-                workTypeSubcategoryId: m0.workTypeSubcategoryId,
-              },
-              { id: m0.id, byId: proposer.id, expectedRowVersion: m0.rowVersion },
-            ),
-          proposerCtx,
-        );
-      if (order === 'accept-first') {
-        const [acc, edit] = await runOrderedPair(doAcc, doEdit);
-        expect(acc.ok).toBe(true);
-        expect(edit.matter).toBeNull();
-        expect(edit.code).toBe('MATTER_CONCURRENCY_CONFLICT');
-      } else {
-        const [edit, acc] = await runOrderedPair(doEdit, doAcc);
-        expect(edit.matter).not.toBeNull();
-        expect(acc.ok).toBe(true);
-      }
-      const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
-      const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
-      const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
-      expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
-      expect(hEnd?.status).toBe('accepted');
-      expect(tEnd?.status).toBe('Done');
+    for (const [label, order] of [
+      ['12a', 'accept-first'],
+      ['12b', 'edit-first'],
+    ] as const) {
+      it(`${label}. accept vs saveMatterRecord (${order})`, async () => {
+        const m0 = await resetMatter();
+        const prop = await proposeMatterHandoverRecord(proposerCtx, {
+          matterId: m0.id,
+          roles: ['leadFeeEarner'],
+          toPersonId: incoming.id,
+        });
+        if (!prop.ok) throw new Error(prop.message);
+        const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+        const doEdit = () =>
+          runAsTestActor(
+            proposer.id,
+            () =>
+              saveMatterRecord(
+                {
+                  title: `${m0.title} ${order}`,
+                  clientId: m0.clientId,
+                  practiceAreaId: m0.practiceAreaId,
+                  workTypeSubcategoryId: m0.workTypeSubcategoryId,
+                },
+                { id: m0.id, byId: proposer.id, expectedRowVersion: m0.rowVersion },
+              ),
+            proposerCtx,
+          );
+        if (order === 'accept-first') {
+          const [acc, edit] = await runOrderedPair(doAcc, doEdit);
+          expect(acc.ok).toBe(true);
+          expect(edit.matter).toBeNull();
+          expect(edit.code).toBe('MATTER_CONCURRENCY_CONFLICT');
+        } else {
+          const [edit, acc] = await runOrderedPair(doEdit, doAcc);
+          expect(edit.matter).not.toBeNull();
+          expect(acc.ok).toBe(true);
+        }
+        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+        expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+        expect(hEnd?.status).toBe('accepted');
+        expect(tEnd?.status).toBe('Done');
+      }, 30_000);
     }
 
     // 2. Accept vs close (both orders)
-    for (const order of ['accept-first', 'close-first'] as const) {
-      const m0 = await resetMatter();
-      const prop = await proposeMatterHandoverRecord(proposerCtx, {
-        matterId: m0.id,
-        roles: ['leadFeeEarner'],
-        toPersonId: incoming.id,
-      });
-      if (!prop.ok) throw new Error(prop.message);
-      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
-      const doClose = () =>
-        runAsTestActor(
-          proposer.id,
-          () =>
-            updateMatterLifecycleStatusRecord(
-              m0.id,
-              'close',
-              { closedAt: new Date().toISOString().slice(0, 10) },
-              proposer.id,
-            ),
-          proposerCtx,
-        );
-      if (order === 'accept-first') {
-        const [acc, close] = await runOrderedPair(doAcc, doClose);
-        expect(acc.ok).toBe(true);
-        expect(close.matter).not.toBeNull();
-        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
-        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
-        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
-        expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
-        expect(hEnd?.status).toBe('accepted');
-        expect(tEnd?.status).toBe('Done');
-      } else {
-        const [close, acc] = await runOrderedPair(doClose, doAcc);
-        expect(close.matter).not.toBeNull();
-        expect(acc.ok).toBe(false);
-        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
-        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
-        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
-        expect(mEnd?.leadFeeEarnerId).toBe(outgoing.id);
-        expect(hEnd?.status).toBe('cancelled');
-        expect(tEnd?.status).toBe('Cancelled');
-      }
+    for (const [label, order] of [
+      ['12c', 'accept-first'],
+      ['12d', 'close-first'],
+    ] as const) {
+      it(`${label}. accept vs close (${order})`, async () => {
+        const m0 = await resetMatter();
+        const prop = await proposeMatterHandoverRecord(proposerCtx, {
+          matterId: m0.id,
+          roles: ['leadFeeEarner'],
+          toPersonId: incoming.id,
+        });
+        if (!prop.ok) throw new Error(prop.message);
+        const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+        const doClose = () =>
+          runAsTestActor(
+            proposer.id,
+            () =>
+              updateMatterLifecycleStatusRecord(
+                m0.id,
+                'close',
+                { closedAt: new Date().toISOString().slice(0, 10) },
+                proposer.id,
+              ),
+            proposerCtx,
+          );
+        if (order === 'accept-first') {
+          const [acc, close] = await runOrderedPair(doAcc, doClose);
+          expect(acc.ok).toBe(true);
+          expect(close.matter).not.toBeNull();
+          const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+          const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+          const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+          expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+          expect(hEnd?.status).toBe('accepted');
+          expect(tEnd?.status).toBe('Done');
+        } else {
+          const [close, acc] = await runOrderedPair(doClose, doAcc);
+          expect(close.matter).not.toBeNull();
+          expect(acc.ok).toBe(false);
+          const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+          const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+          const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+          expect(mEnd?.leadFeeEarnerId).toBe(outgoing.id);
+          expect(hEnd?.status).toBe('cancelled');
+          expect(tEnd?.status).toBe('Cancelled');
+        }
+      }, 30_000);
     }
 
     // 3. Accept vs withdraw (both orders)
-    for (const order of ['accept-first', 'withdraw-first'] as const) {
-      const m0 = await resetMatter();
-      const prop = await proposeMatterHandoverRecord(proposerCtx, {
-        matterId: m0.id,
-        roles: ['leadFeeEarner'],
-        toPersonId: incoming.id,
-      });
-      if (!prop.ok) throw new Error(prop.message);
-      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
-      const doWd = () => withdrawMatterHandoverRecord(proposerCtx, { handoverId: prop.handover.id });
-      if (order === 'accept-first') {
-        const [acc, wd] = await runOrderedPair(doAcc, doWd);
-        expect(acc.ok).toBe(true);
-        expect(wd.ok).toBe(false);
+    for (const [label, order] of [
+      ['12e', 'accept-first'],
+      ['12f', 'withdraw-first'],
+    ] as const) {
+      it(`${label}. accept vs withdraw (${order})`, async () => {
+        const m0 = await resetMatter();
+        const prop = await proposeMatterHandoverRecord(proposerCtx, {
+          matterId: m0.id,
+          roles: ['leadFeeEarner'],
+          toPersonId: incoming.id,
+        });
+        if (!prop.ok) throw new Error(prop.message);
+        const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+        const doWd = () => withdrawMatterHandoverRecord(proposerCtx, { handoverId: prop.handover.id });
+        if (order === 'accept-first') {
+          const [acc, wd] = await runOrderedPair(doAcc, doWd);
+          expect(acc.ok).toBe(true);
+          expect(wd.ok).toBe(false);
+          const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+          const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+          const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+          expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+          expect(hEnd?.status).toBe('accepted');
+          expect(tEnd?.status).toBe('Done');
+        } else {
+          const [wd, acc] = await runOrderedPair(doWd, doAcc);
+          expect(wd.ok).toBe(true);
+          expect(acc.ok).toBe(false);
+          const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+          const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+          const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+          expect(mEnd?.leadFeeEarnerId).toBe(outgoing.id);
+          expect(hEnd?.status).toBe('withdrawn');
+          expect(tEnd?.status).toBe('Cancelled');
+        }
+      }, 30_000);
+    }
+
+    // 4. Accept vs undertaking transfer (both orders — NO .catch()!)
+    for (const [label, order] of [
+      ['12g', 'accept-first'],
+      ['12h', 'transfer-first'],
+    ] as const) {
+      it(`${label}. accept vs undertaking transfer (${order})`, async () => {
+        const m0 = await resetMatter({ includeUndertaking: true });
+        const prop = await proposeMatterHandoverRecord(proposerCtx, {
+          matterId: m0.id,
+          roles: ['leadFeeEarner'],
+          toPersonId: incoming.id,
+        });
+        if (!prop.ok) throw new Error(prop.message);
+        const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+        const doTransfer = () =>
+          runAsTestActor(
+            proposer.id,
+            () =>
+              transferUndertakingOwnerService(
+                {
+                  recordId: 'UND-RACE-DET',
+                  newOwnerId: thirdPartyColleague.id,
+                  reason: `Deterministic race ${order}`,
+                },
+                proposer.id,
+              ),
+            proposerCtx,
+          );
+        if (order === 'accept-first') {
+          const [acc, tr] = await runOrderedPair(doAcc, doTransfer);
+          expect(acc.ok).toBe(true);
+          expect(tr.ok).toBe(true);
+          const undEnd = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'UND-RACE-DET');
+          expect(undEnd?.ownerId).toBe(thirdPartyColleague.id);
+        } else {
+          const [tr, acc] = await runOrderedPair(doTransfer, doAcc);
+          expect(tr.ok).toBe(true);
+          expect(acc.ok).toBe(true);
+          // Undertaking had already moved away from outgoing, so accept left it with thirdPartyColleague!
+          const undEnd = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'UND-RACE-DET');
+          expect(undEnd?.ownerId).toBe(thirdPartyColleague.id);
+        }
         const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
         const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
         const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
         expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
         expect(hEnd?.status).toBe('accepted');
         expect(tEnd?.status).toBe('Done');
-      } else {
-        const [wd, acc] = await runOrderedPair(doWd, doAcc);
-        expect(wd.ok).toBe(true);
-        expect(acc.ok).toBe(false);
-        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
-        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
-        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
-        expect(mEnd?.leadFeeEarnerId).toBe(outgoing.id);
-        expect(hEnd?.status).toBe('withdrawn');
-        expect(tEnd?.status).toBe('Cancelled');
-      }
-    }
-
-    // 4. Accept vs undertaking transfer (both orders — NO .catch()!)
-    for (const order of ['accept-first', 'transfer-first'] as const) {
-      const m0 = await resetMatter({ includeUndertaking: true });
-      const prop = await proposeMatterHandoverRecord(proposerCtx, {
-        matterId: m0.id,
-        roles: ['leadFeeEarner'],
-        toPersonId: incoming.id,
-      });
-      if (!prop.ok) throw new Error(prop.message);
-      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
-      const doTransfer = () =>
-        runAsTestActor(
-          proposer.id,
-          () =>
-            transferUndertakingOwnerService(
-              {
-                recordId: 'UND-RACE-DET',
-                newOwnerId: thirdPartyColleague.id,
-                reason: `Deterministic race ${order}`,
-              },
-              proposer.id,
-            ),
-          proposerCtx,
-        );
-      if (order === 'accept-first') {
-        const [acc, tr] = await runOrderedPair(doAcc, doTransfer);
-        expect(acc.ok).toBe(true);
-        expect(tr.ok).toBe(true);
-        const undEnd = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'UND-RACE-DET');
-        expect(undEnd?.ownerId).toBe(thirdPartyColleague.id);
-      } else {
-        const [tr, acc] = await runOrderedPair(doTransfer, doAcc);
-        expect(tr.ok).toBe(true);
-        expect(acc.ok).toBe(true);
-        // Undertaking had already moved away from outgoing, so accept left it with thirdPartyColleague!
-        const undEnd = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'UND-RACE-DET');
-        expect(undEnd?.ownerId).toBe(thirdPartyColleague.id);
-      }
-      const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
-      const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
-      const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
-      expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
-      expect(hEnd?.status).toBe('accepted');
-      expect(tEnd?.status).toBe('Done');
+      }, 30_000);
     }
 
     // 5. Second accept (both directions)
-    {
+    it('12i. accept vs second accept', async () => {
       const m0 = await resetMatter();
       const prop = await proposeMatterHandoverRecord(proposerCtx, {
         matterId: m0.id,
@@ -2533,58 +2576,63 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
       const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
       expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
       expect(hEnd?.status).toBe('accepted');
-    }
+    }, 30_000);
 
     // 6. Accept vs client barrier (both orders — zero deadlock!)
-    for (const order of ['accept-first', 'barrier-first'] as const) {
-      const m0 = await resetMatter();
-      const prop = await proposeMatterHandoverRecord(proposerCtx, {
-        matterId: m0.id,
-        roles: ['leadFeeEarner'],
-        toPersonId: incoming.id,
-      });
-      if (!prop.ok) throw new Error(prop.message);
-      const clientTarget = m0.clientId.startsWith('P-')
-        ? { targetType: 'person' as const, targetId: m0.clientId }
-        : { targetType: 'organisation' as const, targetId: m0.clientId };
-      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
-      const doBar = () =>
-        runAsTestActor(
-          'P-000003',
-          () =>
-            createInformationBarrierRecord(
-              {
-                name: `Race barrier ${order}`,
-                reason: 'Deterministic lock-order check',
-                approvedByPersonId: 'P-000038',
-                targets: [clientTarget],
-                principals: [
-                  { personId: proposer.id, effect: 'allow' },
-                  { personId: 'P-000003', effect: 'allow' },
-                  { personId: incoming.id, effect: 'deny' },
-                ],
-              },
-              'P-000003',
-            ),
-          riskCtx,
-        );
-      if (order === 'accept-first') {
-        const [acc, bar] = await runOrderedPair(doAcc, doBar);
-        expect(acc.ok).toBe(true);
-        expect(bar.ok).toBe(true);
-        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
-        expect(hEnd?.status).toBe('accepted');
-      } else {
-        const [bar, acc] = await runOrderedPair(doBar, doAcc);
-        expect(bar.ok).toBe(true);
-        expect(acc.ok).toBe(false);
-        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
-        expect(hEnd?.status).toBe('cancelled');
-        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
-        expect(tEnd?.status).toBe('Cancelled');
-      }
+    for (const [label, order] of [
+      ['12j', 'accept-first'],
+      ['12k', 'barrier-first'],
+    ] as const) {
+      it(`${label}. accept vs client barrier (${order})`, async () => {
+        const m0 = await resetMatter();
+        const prop = await proposeMatterHandoverRecord(proposerCtx, {
+          matterId: m0.id,
+          roles: ['leadFeeEarner'],
+          toPersonId: incoming.id,
+        });
+        if (!prop.ok) throw new Error(prop.message);
+        const clientTarget = m0.clientId.startsWith('P-')
+          ? { targetType: 'person' as const, targetId: m0.clientId }
+          : { targetType: 'organisation' as const, targetId: m0.clientId };
+        const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+        const doBar = () =>
+          runAsTestActor(
+            'P-000003',
+            () =>
+              createInformationBarrierRecord(
+                {
+                  name: `Race barrier ${order}`,
+                  reason: 'Deterministic lock-order check',
+                  approvedByPersonId: 'P-000038',
+                  targets: [clientTarget],
+                  principals: [
+                    { personId: proposer.id, effect: 'allow' },
+                    { personId: 'P-000003', effect: 'allow' },
+                    { personId: incoming.id, effect: 'deny' },
+                  ],
+                },
+                'P-000003',
+              ),
+            riskCtx,
+          );
+        if (order === 'accept-first') {
+          const [acc, bar] = await runOrderedPair(doAcc, doBar);
+          expect(acc.ok).toBe(true);
+          expect(bar.ok).toBe(true);
+          const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+          expect(hEnd?.status).toBe('accepted');
+        } else {
+          const [bar, acc] = await runOrderedPair(doBar, doAcc);
+          expect(bar.ok).toBe(true);
+          expect(acc.ok).toBe(false);
+          const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+          expect(hEnd?.status).toBe('cancelled');
+          const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+          expect(tEnd?.status).toBe('Cancelled');
+        }
+      }, 30_000);
     }
-  }, 120_000);
+  });
 
   it('13. R1126 task page hides handoverNote on barred and staff matters; R1127 uniform NOT_FOUND; R1123 saveMatterRecord closure & cancelStale single audit', async () => {
     const tenantId = 's206a-lc-r1126-r1127';
