@@ -178,9 +178,13 @@ export interface HandoverRecordParticipant {
     readonly ctx: TenantContext;
     readonly matterId: string;
     readonly fromPersonId: string;
+    readonly viewer?: Person | null;
     readonly viewerPerms: ReadonlySet<PermissionKey>;
     readonly viewerBarrierCtx: ViewerBarrierContext;
     readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
+    readonly allPeople?: readonly Person[];
+    readonly teams?: readonly Team[];
+    readonly rbacConfig?: RbacConfiguration;
   }) => Promise<{
     readonly visibleCount: number;
     readonly visibleUndertakings?: number;
@@ -626,13 +630,23 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         params.matterId,
         { forUpdate: false },
       );
-      const count = tasks.filter(
+      const matching = tasks.filter(
         (t) =>
           t.autoTrigger !== 'handover_accept' &&
           (t.assignedPersonId === params.fromPersonId ||
             t.assignedPersonIds.includes(params.fromPersonId)),
-      ).length;
-      return { visibleCount: count };
+      );
+      const visibleIds = await filterVisibleTaskIdsInTx({
+        tx: params.tx,
+        ctx: params.ctx,
+        taskIds: matching.map((t) => t.id),
+        viewerId: params.ctx.actorId,
+        viewer: params.viewer ?? null,
+        allPeople: params.allPeople ?? [],
+        teams: params.teams ?? [],
+        rbacConfig: params.rbacConfig ?? null,
+      });
+      return { visibleCount: visibleIds.size };
     },
     async transferInTx(params) {
       const handoverRepo = getMatterHandoverRepository();
@@ -697,9 +711,14 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         params.matterId,
         { forUpdate: false },
       );
-      return {
-        visibleCount: quotes.filter((q) => q.preparedById === params.fromPersonId).length,
-      };
+      const matching = quotes.filter((q) => q.preparedById === params.fromPersonId);
+      const visibleIds = await filterVisibleQuoteIdsInTx({
+        tx: params.tx,
+        ctx: params.ctx,
+        quoteIds: matching.map((q) => q.id),
+        viewerId: params.ctx.actorId,
+      });
+      return { visibleCount: visibleIds.size };
     },
     async transferInTx(params) {
       const handoverRepo = getMatterHandoverRepository();
@@ -813,6 +832,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
       let visibleCount = 0;
       let visibleUndertakings = 0;
       let hasOpenUndertakingsForFromPerson = false;
+      const matchingRegs: Array<{ id: string; registerTypeKey: string }> = [];
       for (const rec of records) {
         const regType = params.registerTypeMap.get(rec.registerTypeKey);
         if (!regType || isRegisterStatusTerminal(regType, rec.status)) continue;
@@ -827,7 +847,18 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         if (rec.registerTypeKey === 'undertaking') {
           hasOpenUndertakingsForFromPerson = true;
         }
-        if (actorCanViewRegisterType(params.viewerPerms, regType)) {
+        matchingRegs.push({ id: rec.id, registerTypeKey: rec.registerTypeKey });
+      }
+      const visibleRegIds = await filterVisibleRegisterIdsInTx({
+        tx: params.tx,
+        ctx: params.ctx,
+        registerIds: matchingRegs.map((r) => r.id),
+        viewerId: params.ctx.actorId,
+        viewerPerms: params.viewerPerms,
+        registerTypeMap: params.registerTypeMap,
+      });
+      for (const rec of matchingRegs) {
+        if (visibleRegIds.has(rec.id)) {
           visibleCount += 1;
           if (rec.registerTypeKey === 'undertaking') {
             visibleUndertakings += 1;
@@ -1570,36 +1601,52 @@ export async function previewMatterHandoverRecord(
       ctx,
       matterId: matter.id,
       fromPersonId: roleCheck.fromPersonId,
+      viewer: actor,
       viewerPerms: actorPermSet.permissions,
       viewerBarrierCtx,
       registerTypeMap,
+      allPeople: people,
+      teams,
+      rbacConfig,
     });
     const quotePreview = await HANDOVER_RECORD_PARTICIPANTS[1]!.previewInTx({
       tx,
       ctx,
       matterId: matter.id,
       fromPersonId: roleCheck.fromPersonId,
+      viewer: actor,
       viewerPerms: actorPermSet.permissions,
       viewerBarrierCtx,
       registerTypeMap,
+      allPeople: people,
+      teams,
+      rbacConfig,
     });
     const keyDatePreview = await HANDOVER_RECORD_PARTICIPANTS[2]!.previewInTx({
       tx,
       ctx,
       matterId: matter.id,
       fromPersonId: roleCheck.fromPersonId,
+      viewer: actor,
       viewerPerms: actorPermSet.permissions,
       viewerBarrierCtx,
       registerTypeMap,
+      allPeople: people,
+      teams,
+      rbacConfig,
     });
     const regPreview = await HANDOVER_RECORD_PARTICIPANTS[3]!.previewInTx({
       tx,
       ctx,
       matterId: matter.id,
       fromPersonId: roleCheck.fromPersonId,
+      viewer: actor,
       viewerPerms: actorPermSet.permissions,
       viewerBarrierCtx,
       registerTypeMap,
+      allPeople: people,
+      teams,
+      rbacConfig,
     });
 
     return {
@@ -2113,6 +2160,20 @@ export async function acceptMatterHandoverRecord(
       nowIso,
     });
 
+    // R1117: Never return hidden ledger items (e.g. flagged_manual registers the accepting user cannot view)
+    const visibleAcceptedItems = await filterVisibleHandoverItemsInTx({
+      tx,
+      ctx,
+      items: insertedItems,
+      viewerId: actor.id,
+      viewer: actor,
+      viewerPerms: recipientPerms,
+      registerTypeMap,
+      allPeople: people,
+      teams,
+      rbacConfig,
+    });
+
     await appendAuditInTxOrRepo(ctx, [
       {
         recordType: 'matter_handover',
@@ -2120,7 +2181,7 @@ export async function acceptMatterHandoverRecord(
         action: 'matter-handover-accepted',
         field: 'status',
         oldValue: 'proposed',
-        newValue: `accepted (${handover.rolesToTransfer.join(',')}; items=${insertedItems.length})`,
+        newValue: `accepted (${handover.rolesToTransfer.join(',')})`,
         byId: actor.id,
         at: nowIso,
       },
@@ -2129,7 +2190,7 @@ export async function acceptMatterHandoverRecord(
     return {
       ok: true as const,
       handover: accepted,
-      items: insertedItems,
+      items: visibleAcceptedItems,
       matterRowVersion: updatedMatterVer.rowVersion,
       previousMatter: {
         ...matterShape,
@@ -2406,66 +2467,97 @@ export async function withdrawMatterHandoverRecord(
   });
 }
 
-async function filterVisibleHandoverItemsInTx(params: {
+async function filterVisibleTaskIdsInTx(params: {
   readonly tx: TenantSqlClient;
   readonly ctx: TenantContext;
-  readonly items: readonly MatterHandoverItemRecord[];
+  readonly taskIds: readonly string[];
   readonly viewerId: string;
-  readonly viewerPerms: ReadonlySet<PermissionKey>;
-  readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
-}): Promise<MatterHandoverItemRecord[]> {
-  if (params.items.length === 0) return [];
-  const regIds = Array.from(
-    new Set(
-      params.items
-        .filter((i) => i.recordType === 'register_record')
-        .map((i) => i.recordId),
-    ),
+  readonly viewer: Person | null;
+  readonly allPeople: readonly Person[];
+  readonly teams: readonly Team[];
+  readonly rbacConfig: RbacConfiguration | null;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.taskIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+
+  const taskRes = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    linked_records_json: unknown;
+  }>(
+    `SELECT tenant_id, id, linked_records_json
+       FROM public.tasks
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
   );
-  const regMetaById = new Map<
-    string,
-    { typeKey: string; personId: string | null; organisationId: string | null }
-  >();
-  const quoteIds = Array.from(
-    new Set(params.items.filter((i) => i.recordType === 'quote').map((i) => i.recordId)),
+  const tlrRes = await params.tx.query<{
+    tenant_id: string;
+    task_id: string;
+    record_type: string;
+    record_id: string;
+  }>(
+    `SELECT tenant_id, task_id, record_type, record_id
+       FROM public.task_linked_records
+      WHERE tenant_id = $1 AND task_id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
   );
-  const quoteMetaById = new Map<
-    string,
-    { personId: string | null; organisationId: string | null }
-  >();
+
+  const linksByTask = new Map<string, Array<{ recordType: string; recordId: string }>>();
+  const matterIds = new Set<string>();
   const personIds = new Set<string>();
   const orgIds = new Set<string>();
+  const docIds = new Set<string>();
+  const enquiryIds = new Set<string>();
+  const quoteIds = new Set<string>();
 
-  if (regIds.length > 0) {
-    const res = await params.tx.query<{
-      tenant_id: string;
-      id: string;
-      register_type_key: string;
-      person_id: string | null;
-      organisation_id: string | null;
-    }>(
-      `SELECT tenant_id, id, register_type_key, person_id, organisation_id
-         FROM public.register_records
-        WHERE tenant_id = $1 AND id = ANY($2::text[])`,
-      [params.ctx.tenantId, regIds],
-    );
-    for (const row of res.rows) {
-      if (row.tenant_id !== params.ctx.tenantId) {
-        const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
-        err.code = 'TENANCY_FORGERY_DETECTED';
-        throw err;
+  const pushLink = (taskId: string, rt: string, rid: string) => {
+    const cleanRt = rt.trim();
+    const cleanRid = rid.trim();
+    if (!cleanRt || !cleanRid) return;
+    const arr = linksByTask.get(taskId) ?? [];
+    arr.push({ recordType: cleanRt, recordId: cleanRid });
+    linksByTask.set(taskId, arr);
+    if (cleanRt === 'matter') matterIds.add(cleanRid);
+    else if (cleanRt === 'person') personIds.add(cleanRid);
+    else if (cleanRt === 'organisation') orgIds.add(cleanRid);
+    else if (cleanRt === 'document') docIds.add(cleanRid);
+    else if (cleanRt === 'enquiry') enquiryIds.add(cleanRid);
+    else if (cleanRt === 'quote') quoteIds.add(cleanRid);
+  };
+
+  for (const row of taskRes.rows) {
+    if (row.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    if (!linksByTask.has(row.id)) linksByTask.set(row.id, []);
+    if (Array.isArray(row.linked_records_json)) {
+      for (const lr of row.linked_records_json) {
+        if (lr && typeof lr === 'object' && !Array.isArray(lr)) {
+          const rt = (lr as { recordType?: unknown }).recordType;
+          const rid = (lr as { recordId?: unknown }).recordId;
+          if (typeof rt === 'string' && typeof rid === 'string') {
+            pushLink(row.id, rt, rid);
+          }
+        }
       }
-      regMetaById.set(row.id, {
-        typeKey: row.register_type_key,
-        personId: row.person_id,
-        organisationId: row.organisation_id,
-      });
-      if (row.person_id) personIds.add(row.person_id);
-      if (row.organisation_id) orgIds.add(row.organisation_id);
     }
   }
-  if (quoteIds.length > 0) {
-    const res = await params.tx.query<{
+  for (const row of tlrRes.rows) {
+    if (row.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    pushLink(row.task_id, row.record_type, row.record_id);
+  }
+
+  // Also check quote client links for any quote linked to a task
+  const quoteMetaById = new Map<string, { personId: string | null; orgId: string | null }>();
+  if (quoteIds.size > 0) {
+    const qRes = await params.tx.query<{
       tenant_id: string;
       id: string;
       client_person_id: string | null;
@@ -2474,9 +2566,9 @@ async function filterVisibleHandoverItemsInTx(params: {
       `SELECT tenant_id, id, client_person_id, client_organisation_id
          FROM public.quotes
         WHERE tenant_id = $1 AND id = ANY($2::text[])`,
-      [params.ctx.tenantId, quoteIds],
+      [params.ctx.tenantId, Array.from(quoteIds)],
     );
-    for (const row of res.rows) {
+    for (const row of qRes.rows) {
       if (row.tenant_id !== params.ctx.tenantId) {
         const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
         err.code = 'TENANCY_FORGERY_DETECTED';
@@ -2484,61 +2576,330 @@ async function filterVisibleHandoverItemsInTx(params: {
       }
       quoteMetaById.set(row.id, {
         personId: row.client_person_id,
-        organisationId: row.client_organisation_id,
+        orgId: row.client_organisation_id,
       });
       if (row.client_person_id) personIds.add(row.client_person_id);
       if (row.client_organisation_id) orgIds.add(row.client_organisation_id);
     }
   }
 
-  const extraBarrierCtx =
+    const enqMetaById = new Map<
+      string,
+      { personId: string | null; orgId: string | null; referrerId: string | null }
+    >();
+    if (enquiryIds.size > 0) {
+      const eRes = await params.tx.query<{
+        tenant_id: string;
+        id: string;
+        linked_person_id: string | null;
+        linked_organisation_id: string | null;
+        referrer_person_id: string | null;
+      }>(
+        `SELECT tenant_id, id, linked_person_id, linked_organisation_id, referrer_person_id
+           FROM public.enquiries
+          WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+        [params.ctx.tenantId, Array.from(enquiryIds)],
+      );
+      for (const row of eRes.rows) {
+        if (row.tenant_id !== params.ctx.tenantId) {
+          const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+          err.code = 'TENANCY_FORGERY_DETECTED';
+          throw err;
+        }
+        enqMetaById.set(row.id, {
+          personId: row.linked_person_id,
+          orgId: row.linked_organisation_id,
+          referrerId: row.referrer_person_id,
+        });
+        if (row.linked_person_id) personIds.add(row.linked_person_id);
+        if (row.linked_organisation_id) orgIds.add(row.linked_organisation_id);
+        if (row.referrer_person_id) personIds.add(row.referrer_person_id);
+      }
+    }
+
+  const barrierCtx =
+    matterIds.size > 0 ||
+    personIds.size > 0 ||
+    orgIds.size > 0 ||
+    docIds.size > 0
+      ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          ...(matterIds.size > 0 ? { matterIds: Array.from(matterIds) } : {}),
+          ...(personIds.size > 0 ? { personIds: Array.from(personIds) } : {}),
+          ...(orgIds.size > 0 ? { organisationIds: Array.from(orgIds) } : {}),
+          ...(docIds.size > 0 ? { documentIds: Array.from(docIds) } : {}),
+        })
+      : null;
+
+  const handoverRepo = getMatterHandoverRepository();
+  const matterShapeCache = new Map<string, ReturnType<typeof toMatterAccessShape> | null>();
+  for (const mId of matterIds) {
+    const locked = await handoverRepo.lockMatterRowForHandoverInTx(params.tx, params.ctx, mId, {
+      forUpdate: false,
+    });
+    matterShapeCache.set(mId, locked ? toMatterAccessShape(locked) : null);
+  }
+
+  for (const taskId of uniqueIds) {
+    const links = linksByTask.get(taskId) ?? [];
+    let allowed = true;
+    for (const lr of links) {
+      if (
+        barrierCtx &&
+        (lr.recordType === 'matter' ||
+          lr.recordType === 'person' ||
+          lr.recordType === 'organisation' ||
+          lr.recordType === 'document') &&
+        !canPersonAccessBarrierTarget(lr.recordType, lr.recordId, params.viewerId, barrierCtx)
+      ) {
+        allowed = false;
+        break;
+      }
+      if (lr.recordType === 'matter' && barrierCtx && params.viewer && params.rbacConfig) {
+        const shape = matterShapeCache.get(lr.recordId);
+        if (
+          shape &&
+          !canPersonAccessMatter(
+            shape,
+            params.viewerId,
+            params.viewer,
+            {
+              allPeople: [...params.allPeople],
+              teams: [...params.teams],
+              config: { rbac: params.rbacConfig },
+            },
+            barrierCtx,
+          )
+        ) {
+          allowed = false;
+          break;
+        }
+      }
+      if (lr.recordType === 'enquiry' && barrierCtx) {
+        const eMeta = enqMetaById.get(lr.recordId);
+        if (
+          (eMeta?.personId &&
+            !canPersonAccessBarrierTarget('person', eMeta.personId, params.viewerId, barrierCtx)) ||
+          (eMeta?.orgId &&
+            !canPersonAccessBarrierTarget('organisation', eMeta.orgId, params.viewerId, barrierCtx)) ||
+          (eMeta?.referrerId &&
+            !canPersonAccessBarrierTarget('person', eMeta.referrerId, params.viewerId, barrierCtx))
+        ) {
+          allowed = false;
+          break;
+        }
+      }
+      if (lr.recordType === 'quote' && barrierCtx) {
+        const qMeta = quoteMetaById.get(lr.recordId);
+        if (
+          qMeta?.personId &&
+          !canPersonAccessBarrierTarget('person', qMeta.personId, params.viewerId, barrierCtx)
+        ) {
+          allowed = false;
+          break;
+        }
+        if (
+          qMeta?.orgId &&
+          !canPersonAccessBarrierTarget('organisation', qMeta.orgId, params.viewerId, barrierCtx)
+        ) {
+          allowed = false;
+          break;
+        }
+      }
+    }
+    if (allowed) visible.add(taskId);
+  }
+  return visible;
+}
+
+async function filterVisibleQuoteIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly quoteIds: readonly string[];
+  readonly viewerId: string;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.quoteIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const quoteMetaById = new Map<
+    string,
+    { personId: string | null; organisationId: string | null }
+  >();
+  const personIds = new Set<string>();
+  const orgIds = new Set<string>();
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    client_person_id: string | null;
+    client_organisation_id: string | null;
+  }>(
+    `SELECT tenant_id, id, client_person_id, client_organisation_id
+       FROM public.quotes
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  for (const row of res.rows) {
+    if (row.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    quoteMetaById.set(row.id, {
+      personId: row.client_person_id,
+      organisationId: row.client_organisation_id,
+    });
+    if (row.client_person_id) personIds.add(row.client_person_id);
+    if (row.client_organisation_id) orgIds.add(row.client_organisation_id);
+  }
+  const barrierCtx =
     personIds.size > 0 || orgIds.size > 0
       ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
           personIds: Array.from(personIds),
           organisationIds: Array.from(orgIds),
         })
       : null;
+  for (const qId of uniqueIds) {
+    const meta = quoteMetaById.get(qId);
+    if (
+      barrierCtx &&
+      meta?.personId &&
+      !canPersonAccessBarrierTarget('person', meta.personId, params.viewerId, barrierCtx)
+    ) {
+      continue;
+    }
+    if (
+      barrierCtx &&
+      meta?.organisationId &&
+      !canPersonAccessBarrierTarget('organisation', meta.organisationId, params.viewerId, barrierCtx)
+    ) {
+      continue;
+    }
+    visible.add(qId);
+  }
+  return visible;
+}
+
+async function filterVisibleRegisterIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly registerIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms: ReadonlySet<PermissionKey>;
+  readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.registerIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const regMetaById = new Map<
+    string,
+    { typeKey: string; personId: string | null; organisationId: string | null }
+  >();
+  const personIds = new Set<string>();
+  const orgIds = new Set<string>();
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    register_type_key: string;
+    person_id: string | null;
+    organisation_id: string | null;
+  }>(
+    `SELECT tenant_id, id, register_type_key, person_id, organisation_id
+       FROM public.register_records
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  for (const row of res.rows) {
+    if (row.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    regMetaById.set(row.id, {
+      typeKey: row.register_type_key,
+      personId: row.person_id,
+      organisationId: row.organisation_id,
+    });
+    if (row.person_id) personIds.add(row.person_id);
+    if (row.organisation_id) orgIds.add(row.organisation_id);
+  }
+  const barrierCtx =
+    personIds.size > 0 || orgIds.size > 0
+      ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          personIds: Array.from(personIds),
+          organisationIds: Array.from(orgIds),
+        })
+      : null;
+  for (const rId of uniqueIds) {
+    const meta = regMetaById.get(rId);
+    const regType = meta ? params.registerTypeMap.get(meta.typeKey) : undefined;
+    if (!regType || !meta) continue;
+    if (!actorCanViewRegisterType(params.viewerPerms, regType)) continue;
+    if (
+      barrierCtx &&
+      meta.personId &&
+      !canPersonAccessBarrierTarget('person', meta.personId, params.viewerId, barrierCtx)
+    ) {
+      continue;
+    }
+    if (
+      barrierCtx &&
+      meta.organisationId &&
+      !canPersonAccessBarrierTarget('organisation', meta.organisationId, params.viewerId, barrierCtx)
+    ) {
+      continue;
+    }
+    visible.add(rId);
+  }
+  return visible;
+}
+
+async function filterVisibleHandoverItemsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly items: readonly MatterHandoverItemRecord[];
+  readonly viewerId: string;
+  readonly viewer?: Person | null;
+  readonly viewerPerms: ReadonlySet<PermissionKey>;
+  readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
+  readonly allPeople?: readonly Person[];
+  readonly teams?: readonly Team[];
+  readonly rbacConfig?: RbacConfiguration | null;
+}): Promise<MatterHandoverItemRecord[]> {
+  if (params.items.length === 0) return [];
+  const taskIds = params.items.filter((i) => i.recordType === 'task').map((i) => i.recordId);
+  const regIds = params.items.filter((i) => i.recordType === 'register_record').map((i) => i.recordId);
+  const quoteIds = params.items.filter((i) => i.recordType === 'quote').map((i) => i.recordId);
+
+  const [visibleTaskIds, visibleRegIds, visibleQuoteIds] = await Promise.all([
+    filterVisibleTaskIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      taskIds,
+      viewerId: params.viewerId,
+      viewer: params.viewer ?? null,
+      allPeople: params.allPeople ?? [],
+      teams: params.teams ?? [],
+      rbacConfig: params.rbacConfig ?? null,
+    }),
+    filterVisibleRegisterIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      registerIds: regIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+      registerTypeMap: params.registerTypeMap,
+    }),
+    filterVisibleQuoteIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      quoteIds,
+      viewerId: params.viewerId,
+    }),
+  ]);
 
   return params.items.filter((item) => {
-    if (item.recordType === 'register_record') {
-      const meta = regMetaById.get(item.recordId);
-      const regType = meta ? params.registerTypeMap.get(meta.typeKey) : undefined;
-      if (!regType || !meta) return false;
-      if (!actorCanViewRegisterType(params.viewerPerms, regType)) return false;
-      if (
-        extraBarrierCtx &&
-        meta.personId &&
-        !canPersonAccessBarrierTarget('person', meta.personId, params.viewerId, extraBarrierCtx)
-      ) {
-        return false;
-      }
-      if (
-        extraBarrierCtx &&
-        meta.organisationId &&
-        !canPersonAccessBarrierTarget('organisation', meta.organisationId, params.viewerId, extraBarrierCtx)
-      ) {
-        return false;
-      }
-      return true;
-    }
-    if (item.recordType === 'quote') {
-      const meta = quoteMetaById.get(item.recordId);
-      if (
-        extraBarrierCtx &&
-        meta?.personId &&
-        !canPersonAccessBarrierTarget('person', meta.personId, params.viewerId, extraBarrierCtx)
-      ) {
-        return false;
-      }
-      if (
-        extraBarrierCtx &&
-        meta?.organisationId &&
-        !canPersonAccessBarrierTarget('organisation', meta.organisationId, params.viewerId, extraBarrierCtx)
-      ) {
-        return false;
-      }
-      return true;
-    }
+    if (item.recordType === 'task') return visibleTaskIds.has(item.recordId);
+    if (item.recordType === 'register_record') return visibleRegIds.has(item.recordId);
+    if (item.recordType === 'quote') return visibleQuoteIds.has(item.recordId);
     return true;
   });
 }
@@ -2617,8 +2978,12 @@ export async function listMatterHandoversForMatterRecord(
         ctx,
         items: itemsByHo.get(h.id) ?? [],
         viewerId: actor.id,
+        viewer: actor,
         viewerPerms,
         registerTypeMap,
+        allPeople: people,
+        teams,
+        rbacConfig,
       });
       out.push({ ...h, items: visibleItems });
     }

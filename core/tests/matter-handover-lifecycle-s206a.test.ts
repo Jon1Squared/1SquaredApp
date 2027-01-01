@@ -535,13 +535,42 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
     expect((undAfter?.fieldValues as Record<string, unknown>)?.givenByPersonId).toBe(outgoing.id);
     const cmpAfter = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'CMP-HO-MOVE-1');
     expect(cmpAfter?.ownerId).toBe(incoming.id);
+    // R1117: Verify hidden custom restricted register flagged_manual is NOT returned to incoming person,
+    // IS stored in DB ledger, audit text has no item count, and permitted viewer DOES see it in history.
     const copAfter = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'COP-HO-FLAG-1');
     expect(copAfter?.ownerId).toBe(outgoing.id);
     expect(
-      acceptRes.items.some(
+      acceptRes.items.some((i) => i.recordId === 'COP-HO-FLAG-1'),
+    ).toBe(false);
+    const storedHoItems = await new TenantMatterHandoverRepository().listHandoverItems(
+      proposerCtx,
+      handover.id,
+    );
+    expect(
+      storedHoItems.some(
         (i) => i.recordId === 'COP-HO-FLAG-1' && i.outcome === 'flagged_manual',
       ),
     ).toBe(true);
+    const acceptedAudits = await getAuditRepository().listAuditEntriesForRecord(
+      proposerCtx,
+      'matter_handover',
+      handover.id,
+    );
+    const acceptedAudit = acceptedAudits.find((a) => a.action === 'matter-handover-accepted');
+    expect(acceptedAudit).toBeDefined();
+    expect(acceptedAudit?.newValue).not.toMatch(/items=\d+/i);
+    // Permitted viewer (admin/proposer with register:configure) sees COP-HO-FLAG-1 in history
+    const adminCtx = makeCtx(tenantId, 'P-000004', ['admin', 'partner'], true);
+    const historyForAdmin = await listMatterHandoversForMatterRecord(adminCtx, openedMatter.id);
+    expect(historyForAdmin.ok).toBe(true);
+    if (historyForAdmin.ok) {
+      const hoInHistory = historyForAdmin.handovers.find((h) => h.id === handover.id);
+      expect(
+        hoInHistory?.items.some(
+          (i) => i.recordId === 'COP-HO-FLAG-1' && i.outcome === 'flagged_manual',
+        ),
+      ).toBe(true);
+    }
     const sigAfter = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'SIG-HO-KEEP-1');
     expect(sigAfter?.ownerId).toBe(outgoing.id); // requester preserved!
     expect(sigAfter?.assignedApproverId).toBe(incoming.id); // self-approval guard passes since outgoing !== incoming
@@ -1187,5 +1216,189 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
       pRaceClose.handover.id,
     );
     expect(['accepted', 'cancelled']).toContain(finalHo?.status);
+  }, 90_000);
+
+  it('5. R1118 & R1119: preview and handover history hide tasks, quotes and register records blocked by linked barriers', async () => {
+    const tenantId = 's206a-lc-vis';
+    const { ctx } = await seedTenant(tenantId);
+    const { openedMatter, proposer, outgoing, incoming } = await findFixtureActors(ctx);
+    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
+    const incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
+    const riskCtx = makeCtx(tenantId, 'P-000003', ['risk_compliance', 'partner', 'fee_earner'], true);
+    const allPeople = await getPartyRepository().listAllPeople<Person>(ctx);
+    const barredPerson = allPeople.find(
+      (p) => !p.isEmployee && !p.mergedIntoId && p.id !== openedMatter.clientId,
+    )!;
+    const otherPerson = allPeople.find(
+      (p) => !p.isEmployee && !p.mergedIntoId && p.id !== openedMatter.clientId && p.id !== barredPerson.id,
+    )!;
+    expect(barredPerson).toBeDefined();
+    expect(otherPerson).toBeDefined();
+
+    // Seed 1 visible task, quote, and register record on openedMatter
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `UPDATE public.matters
+            SET responsible_fee_earner_id = $3,
+                responsible_partner_id = $4,
+                supervisor_id = $4
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, openedMatter.id, outgoing.id, proposer.id],
+      );
+      await direct.query(
+        `INSERT INTO public.tasks (
+           tenant_id, id, reference, title, description, status, assigned_person_id, assigned_person_ids_json, linked_records_json, profile_json
+         ) VALUES (
+           $1, 'TSK-VIS-1', 'TSK-VIS-1', 'Visible task', 'Visible task', 'To do', $2, $3::jsonb, $4::jsonb, '{}'::jsonb
+         )`,
+        [
+          tenantId,
+          outgoing.id,
+          JSON.stringify([outgoing.id]),
+          JSON.stringify([
+            { recordType: 'matter', recordId: openedMatter.id },
+            { recordType: 'person', recordId: otherPerson.id },
+          ]),
+        ],
+      );
+      await direct.query(
+        `INSERT INTO public.quotes (
+           tenant_id, id, quote_reference, version, status, converted_matter_id, prepared_by_id,
+           client_person_id, profile_json
+         ) VALUES (
+           $1, 'Q-VIS-1', 'Q-VIS-1', 1, 'Sent', $2, $3, $4, '{}'::jsonb
+         )`,
+        [tenantId, openedMatter.id, outgoing.id, otherPerson.id],
+      );
+      await direct.query(
+        `INSERT INTO public.register_records (
+           tenant_id, id, register_type_key, reference, title, status, owner_id,
+           matter_id, person_id, field_values_json, created_by_id, updated_by_id
+         ) VALUES
+         ($1, 'CMP-VIS-1', 'complaint', 'CMP-V1', 'Visible complaint', 'open', $2, $3, $4, '{}'::jsonb, $2, $2)`,
+        [tenantId, outgoing.id, openedMatter.id, otherPerson.id],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    // Baseline preview WITHOUT any hidden records
+    const baselinePreview = await previewMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+    });
+    expect(baselinePreview.ok).toBe(true);
+    if (!baselinePreview.ok) return;
+    expect(baselinePreview.visibleCounts.tasks).toBeGreaterThanOrEqual(1);
+    expect(baselinePreview.visibleCounts.quotes).toBeGreaterThanOrEqual(1);
+    expect(baselinePreview.visibleCounts.registerRecords).toBeGreaterThanOrEqual(1);
+
+    // Add hidden task, quote, and register record linked to barredPerson (still on openedMatter)
+    const direct2 = await createDirectMigrationClient({ ctx });
+    try {
+      await direct2.query(
+        `INSERT INTO public.tasks (
+           tenant_id, id, reference, title, description, status, assigned_person_id, assigned_person_ids_json, linked_records_json, profile_json
+         ) VALUES (
+           $1, 'TSK-HID-1', 'TSK-HID-1', 'Hidden barred task', 'Hidden task', 'To do', $2, $3::jsonb, $4::jsonb, '{}'::jsonb
+         )`,
+        [
+          tenantId,
+          outgoing.id,
+          JSON.stringify([outgoing.id]),
+          JSON.stringify([
+            { recordType: 'matter', recordId: openedMatter.id },
+            { recordType: 'person', recordId: barredPerson.id },
+          ]),
+        ],
+      );
+      await direct2.query(
+        `INSERT INTO public.quotes (
+           tenant_id, id, quote_reference, version, status, converted_matter_id, prepared_by_id,
+           client_person_id, profile_json
+         ) VALUES (
+           $1, 'Q-HID-1', 'Q-HID-1', 1, 'Sent', $2, $3, $4, '{}'::jsonb
+         )`,
+        [tenantId, openedMatter.id, outgoing.id, barredPerson.id],
+      );
+      await direct2.query(
+        `INSERT INTO public.register_records (
+           tenant_id, id, register_type_key, reference, title, status, owner_id,
+           matter_id, person_id, field_values_json, created_by_id, updated_by_id
+         ) VALUES
+         ($1, 'CMP-HID-1', 'complaint', 'CMP-H1', 'Hidden complaint', 'open', $2, $3, $4, '{}'::jsonb, $2, $2)`,
+        [tenantId, outgoing.id, openedMatter.id, barredPerson.id],
+      );
+    } finally {
+      await direct2.end();
+    }
+
+    // Create a barrier on barredPerson that allows incoming & risk officer, excludes proposer
+    const barrierRes = await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'R1118/R1119 linked person barrier',
+            reason: 'Isolate linked person for visibility test.',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'person', targetId: barredPerson.id }],
+            principals: [
+              { personId: incoming.id, effect: 'allow' },
+              { personId: 'P-000003', effect: 'allow' },
+              { personId: outgoing.id, effect: 'allow' },
+              { personId: proposer.id, effect: 'deny' },
+            ],
+          },
+          'P-000003',
+        ),
+      riskCtx,
+    );
+    expect(barrierRes.ok).toBe(true);
+
+    // R1118: Preview for proposer MUST be identical to baseline (1 task, 1 quote, 1 register)
+    const previewWithHidden = await previewMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+    });
+    expect(previewWithHidden).toEqual(baselinePreview);
+
+    // Propose & accept handover (hidden records still move since incoming IS allowed)
+    const propRes = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+      toPersonId: incoming.id,
+      moveTeamMembership: false,
+    });
+    expect(propRes.ok).toBe(true);
+    if (!propRes.ok) return;
+    const accRes = await acceptMatterHandoverRecord(incomingCtx, {
+      handoverId: propRes.handover.id,
+    });
+    expect(accRes.ok).toBe(true);
+
+    // R1119: Barred viewer (proposer) who CAN still see openedMatter MUST NOT see TSK-HID-1, Q-HID-1 or CMP-HID-1
+    const historyProposer = await listMatterHandoversForMatterRecord(proposerCtx, openedMatter.id);
+    expect(historyProposer.ok).toBe(true);
+    if (historyProposer.ok) {
+      const ho = historyProposer.handovers.find((h) => h.id === propRes.handover.id)!;
+      expect(ho.items.some((i) => i.recordId === 'TSK-VIS-1')).toBe(true);
+      expect(ho.items.some((i) => i.recordId === 'TSK-HID-1')).toBe(false);
+      expect(ho.items.some((i) => i.recordId === 'Q-HID-1')).toBe(false);
+      expect(ho.items.some((i) => i.recordId === 'CMP-HID-1')).toBe(false);
+    }
+    const detailProposer = await getMatterHandoverDetailRecord(proposerCtx, propRes.handover.id);
+    expect(detailProposer.ok).toBe(true);
+    if (detailProposer.ok) {
+      expect(detailProposer.items.some((i) => i.recordId === 'TSK-HID-1')).toBe(false);
+    }
+
+    // Viewer WITH access (incoming) DOES see TSK-HID-1
+    const detailIncoming = await getMatterHandoverDetailRecord(incomingCtx, propRes.handover.id);
+    expect(detailIncoming.ok).toBe(true);
+    if (detailIncoming.ok) {
+      expect(detailIncoming.items.some((i) => i.recordId === 'TSK-HID-1')).toBe(true);
+    }
   }, 90_000);
 });
