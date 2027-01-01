@@ -1475,6 +1475,52 @@ export function actorCanExecuteRegisterTransition(
   return false;
 }
 
+/**
+ * Returns `true` when `actorId` has already executed a distinct approval transition
+ * within the record's current approval cycle (since the last `resetsApprovalCycle`
+ * or return to `initialStatus`). Shared between transition validation and handover
+ * approver reassignment (`R1121`).
+ */
+export function hasActorAlreadyApprovedInActiveCycle(params: {
+  readonly registerType: RegisterTypeDefinition;
+  readonly transition: RegisterTransitionDefinition;
+  readonly priorTransitions: readonly Pick<RegisterTransition, 'transitionKey' | 'actorId'>[];
+  readonly actorId: string;
+}): boolean {
+  const { registerType, transition, priorTransitions, actorId } = params;
+  const targetKeySet = transition.distinctFromTransitionKeys?.length
+    ? new Set(transition.distinctFromTransitionKeys)
+    : null;
+  const transitionDefByKey = new Map(
+    registerType.transitions.map((t) => [t.key, t] as const),
+  );
+  let activeCycleStartIndex = 0;
+  for (let idx = priorTransitions.length - 1; idx >= 0; idx -= 1) {
+    const prior = priorTransitions[idx];
+    const priorDef = transitionDefByKey.get(prior.transitionKey);
+    if (
+      priorDef?.resetsApprovalCycle === true ||
+      priorDef?.toStatus === registerType.initialStatus
+    ) {
+      activeCycleStartIndex = idx + 1;
+      break;
+    }
+  }
+  const activeCycleTransitions = priorTransitions.slice(activeCycleStartIndex);
+  return activeCycleTransitions.some((prior) => {
+    if (prior.actorId !== actorId) return false;
+    if (targetKeySet) {
+      return targetKeySet.has(prior.transitionKey);
+    }
+    const priorDef = transitionDefByKey.get(prior.transitionKey);
+    return Boolean(
+      priorDef &&
+        (priorDef.forbidSelfAction ||
+          priorDef.requiredPermission !== registerType.editPermission),
+    );
+  });
+}
+
 export function validateRegisterTransitionExecution(params: {
   registerType: RegisterTypeDefinition;
   record: RegisterRecord;
@@ -1631,36 +1677,11 @@ export function validateRegisterTransitionExecution(params: {
     }
 
     if (transition.mustDifferFromPreviousApprover) {
-      const targetKeySet = transition.distinctFromTransitionKeys?.length
-        ? new Set(transition.distinctFromTransitionKeys)
-        : null;
-      const transitionDefByKey = new Map(
-        registerType.transitions.map((t) => [t.key, t] as const),
-      );
-      let activeCycleStartIndex = 0;
-      for (let idx = priorTransitions.length - 1; idx >= 0; idx -= 1) {
-        const prior = priorTransitions[idx];
-        const priorDef = transitionDefByKey.get(prior.transitionKey);
-        if (
-          priorDef?.resetsApprovalCycle === true ||
-          priorDef?.toStatus === registerType.initialStatus
-        ) {
-          activeCycleStartIndex = idx + 1;
-          break;
-        }
-      }
-      const activeCycleTransitions = priorTransitions.slice(activeCycleStartIndex);
-      const sameActorAlreadyApproved = activeCycleTransitions.some((prior) => {
-        if (prior.actorId !== actorId) return false;
-        if (targetKeySet) {
-          return targetKeySet.has(prior.transitionKey);
-        }
-        const priorDef = transitionDefByKey.get(prior.transitionKey);
-        return Boolean(
-          priorDef &&
-            (priorDef.forbidSelfAction ||
-              priorDef.requiredPermission !== registerType.editPermission),
-        );
+      const sameActorAlreadyApproved = hasActorAlreadyApprovedInActiveCycle({
+        registerType,
+        transition,
+        priorTransitions,
+        actorId,
       });
       if (sameActorAlreadyApproved) {
         throw createRegisterDomainError(

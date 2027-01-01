@@ -87,7 +87,6 @@ import {
   getIntakeCheckRepository,
   getIntakeQuoteRepository,
   getKeyDateRepository,
-  getMatterHandoverRepository,
   getMatterRepository,
   getMoneyOnAccountRepository,
   getOutboxRepository,
@@ -95,6 +94,7 @@ import {
   getRateOverrideRepository,
   getTaskWorkflowRepository,
 } from '@/platform/tenantRuntime';
+import { cancelBlockedHandoversInTx } from './handoverBarrierCancellation';
 import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
 import {
   getSigningSecret,
@@ -1768,7 +1768,16 @@ export async function createInformationBarrierRecord(
         },
         actorCtx.actor.id,
       );
-      await cancelBlockedHandoversInTx(tx, actorCtx.ctx, affectedMatterIds, actorCtx.actor.id, actorCtx.people, actorCtx.teams, actorCtx.rbacConfig);
+      await cancelBlockedHandoversInTx({
+        tx,
+        ctx: actorCtx.ctx,
+        matterIds: affectedMatterIds,
+        actorId: actorCtx.actor.id,
+        people: actorCtx.people,
+        teams: actorCtx.teams,
+        rbacConfig: actorCtx.rbacConfig,
+        hydrateBarrierCtxInTx: hydrateViewerBarrierContextInTx,
+      });
       return { record, affectedMatterIds };
     });
 
@@ -2033,7 +2042,16 @@ export async function updateInformationBarrierRecord(
         },
         actorCtx.actor.id,
       );
-      await cancelBlockedHandoversInTx(tx, actorCtx.ctx, updated.affectedMatterIds, actorCtx.actor.id, actorCtx.people, actorCtx.teams, actorCtx.rbacConfig);
+      await cancelBlockedHandoversInTx({
+        tx,
+        ctx: actorCtx.ctx,
+        matterIds: updated.affectedMatterIds,
+        actorId: actorCtx.actor.id,
+        people: actorCtx.people,
+        teams: actorCtx.teams,
+        rbacConfig: actorCtx.rbacConfig,
+        hydrateBarrierCtxInTx: hydrateViewerBarrierContextInTx,
+      });
       return updated;
     });
 
@@ -2393,7 +2411,16 @@ export async function createOrSyncConflictInformationBarrierInTx(
     dropScope,
     input.actorId,
   );
-  await cancelBlockedHandoversInTx(tx, ctx, affectedMatterIds, input.actorId, input.people, input.teams, input.rbacConfig);
+  await cancelBlockedHandoversInTx({
+    tx,
+    ctx,
+    matterIds: affectedMatterIds,
+    actorId: input.actorId,
+    people: input.people,
+    teams: input.teams,
+    rbacConfig: input.rbacConfig,
+    hydrateBarrierCtxInTx: hydrateViewerBarrierContextInTx,
+  });
 
   return { barrier, affectedMatterIds };
 }
@@ -5224,36 +5251,6 @@ export function collectEffectiveTargetKeysForRecord(
  * Never leaves blocked tasks unassigned, never widens barrier allow-lists, and preserves team queues;
  * blocking barriers are surfaced via count-only Risk & Compliance review tasks.
  */
-async function cancelBlockedHandoversInTx(
-  tx: TenantSqlClient,
-  ctx: TenantContext,
-  matterIds: readonly string[],
-  actorId: string,
-  people: readonly Person[],
-  teams: readonly Team[],
-  rbacConfig: RbacConfiguration,
-): Promise<void> {
-  if (matterIds.length === 0) return;
-  const hoRepo = getMatterHandoverRepository();
-  const proposals = await hoRepo.listOpenProposalsForMattersInTx(tx, ctx, matterIds);
-  for (const p of proposals) {
-    if (!p.matterId) continue;
-    const m = await hoRepo.lockMatterRowForHandoverInTx(tx, ctx, p.matterId);
-    if (!m) continue;
-    const recipient = people.find((u) => u.id === p.toPersonId) ?? null;
-    const bCtx = await hydrateViewerBarrierContextInTx(tx, ctx, p.toPersonId, {
-      matterIds: [m.id],
-      ...(m.clientType === 'organisation' && m.clientId ? { organisationIds: [m.clientId] } : m.clientId ? { personIds: [m.clientId] } : {}),
-    });
-    const rawTeam = m.openingRecordJson.teamMemberIds;
-    const teamMemberIds = Array.isArray(rawTeam) ? rawTeam.filter((x): x is string => typeof x === 'string') : [];
-    const shape = { id: m.id, clientType: (m.clientType === 'person' ? 'person' : 'organisation') as 'person' | 'organisation', clientId: m.clientId, additionalClientIds: [...m.additionalClientIds], isStaffMatter: m.isStaffMatter, hasEthicalWall: m.hasEthicalWall, restrictedAccessUserIds: [...m.restrictedAccessUserIds], responsiblePartnerId: m.responsiblePartnerId, supervisingPartnerId: m.supervisingPartnerId, leadFeeEarnerId: m.leadFeeEarnerId, teamMemberIds };
-    if (!recipient || !canPersonAccessMatter(shape, p.toPersonId, recipient, { allPeople: [...people], teams: [...teams], config: { rbac: rbacConfig } }, bCtx)) {
-      await hoRepo.cancelOpenHandoverProposalAndCloseTaskInTx(tx, ctx, { handoverId: p.id, actorId, decisionNote: 'This handover proposal is no longer valid and has been cancelled.' });
-    }
-  }
-}
-
 export function reassignLeaverOpenTasksForHandover(params: {
   readonly fromLeaverId: string;
   readonly toEmployeeId: string;

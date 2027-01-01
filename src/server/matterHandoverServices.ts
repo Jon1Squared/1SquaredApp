@@ -16,6 +16,7 @@ import {
   actorCanViewRegisterType,
   emitTenantTelemetryEvent,
   hasActiveTenantTransaction,
+  hasActorAlreadyApprovedInActiveCycle,
   resolveEffectiveRegisterTypes,
   type FirmAuditEntryInput,
   type LockedMatterHandoverRow,
@@ -26,6 +27,7 @@ import {
   type MatterHandoverRoleKey,
   type PermissionKey,
   type RbacConfiguration,
+  type RegisterTransition,
   type RegisterTypeDefinition,
   type RegistersConfiguration,
   type TenantConfiguration,
@@ -47,10 +49,12 @@ import {
   getAuditRepository,
   getHrAndRbacRepository,
   getMatterHandoverRepository,
+  getMatterRepository,
   getOutboxRepository,
   getRegisterRepository,
   getTaskWorkflowRepository,
 } from '@/platform/tenantRuntime';
+import { buildBarrierLookupForMatter } from './handoverBarrierCancellation';
 import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
 import {
   hydrateViewerBarrierContext,
@@ -378,24 +382,6 @@ function toMatterAccessShape(locked: LockedMatterHandoverRow): Pick<
   };
 }
 
-function buildBarrierLookupForMatter(
-  matter: Pick<Matter, 'id' | 'clientId'> & { readonly clientType?: 'person' | 'organisation' | null },
-  extraMatterIds: readonly string[] = [],
-): {
-  readonly matterIds: readonly string[];
-  readonly personIds?: readonly string[];
-  readonly organisationIds?: readonly string[];
-} {
-  return {
-    matterIds: Array.from(new Set([matter.id, ...extraMatterIds])),
-    ...(matter.clientType === 'organisation' && matter.clientId
-      ? { organisationIds: [matter.clientId] }
-      : matter.clientId
-        ? { personIds: [matter.clientId] }
-        : {}),
-  };
-}
-
 function isRegisterStatusTerminal(
   registerType: RegisterTypeDefinition | undefined,
   status: string,
@@ -421,8 +407,16 @@ function canPersonBeAssignedRegisterApprover(params: {
   readonly recordOwnerId: string | null;
   readonly recipientId: string;
   readonly recipientPerms: ReadonlySet<PermissionKey>;
+  readonly priorTransitions?: readonly RegisterTransition[];
 }): boolean {
-  const { registerType, recordStatus, recordOwnerId, recipientId, recipientPerms } = params;
+  const {
+    registerType,
+    recordStatus,
+    recordOwnerId,
+    recipientId,
+    recipientPerms,
+    priorTransitions = [],
+  } = params;
   if (!actorCanViewRegisterType(recipientPerms, registerType)) return false;
   if (registerType.approvalRules?.forbidSelfApproval && recordOwnerId === recipientId) {
     return false;
@@ -435,15 +429,25 @@ function canPersonBeAssignedRegisterApprover(params: {
   }
   return approveTransitions.some((t) => {
     const perm = t.requiredPermission as PermissionKey;
-    if (recipientPerms.has(perm)) return true;
+    const hasPerm =
+      recipientPerms.has(perm) ||
+      (registerType.key === 'sign_off' &&
+        perm === 'register:approve' &&
+        recipientPerms.has('signoff:approve'));
+    if (!hasPerm) return false;
+    // R1121: Share mustDifferFromPreviousApprover check with core/src/domain/registers/index.ts.
     if (
-      registerType.key === 'sign_off' &&
-      perm === 'register:approve' &&
-      recipientPerms.has('signoff:approve')
+      t.mustDifferFromPreviousApprover &&
+      hasActorAlreadyApprovedInActiveCycle({
+        registerType,
+        transition: t,
+        priorTransitions,
+        actorId: recipientId,
+      })
     ) {
-      return true;
+      return false;
     }
-    return false;
+    return true;
   });
 }
 
@@ -887,15 +891,22 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         if (!regType || isRegisterStatusTerminal(regType, rec.status)) continue;
         if (rec.registerTypeKey === 'cdd') continue;
 
-        // R1067: Approval-gated registers keep owner_id untouched; only pending assigned_approver_id may move.
+        // R1067 & R1121: Approval-gated registers keep owner_id untouched; only pending assigned_approver_id may move,
+        // respecting both forbidSelfApproval and mustDifferFromPreviousApprover against transition history.
         if (regType.approvalRules !== null) {
           if (rec.assignedApproverId !== params.fromPersonId) continue;
+          const priorTransitions = await registerRepo.listTransitionsForRecordInTx(
+            params.tx,
+            params.ctx,
+            rec.id,
+          );
           const canApprove = canPersonBeAssignedRegisterApprover({
             registerType: regType,
             recordStatus: rec.status,
             recordOwnerId: rec.ownerId,
             recipientId: params.toPersonId,
             recipientPerms: params.recipientPerms,
+            priorTransitions,
           });
           if (canApprove) {
             await handoverRepo.updateRegisterAssignedApproverInTx(params.tx, params.ctx, {
@@ -1050,9 +1061,9 @@ export async function evaluateHandoverRecipientEligibility(params: {
     if (!params.suppressAudit && params.tx) {
       await getAuditRepository().appendAuditEntries(ctx, [
         {
-          recordType: 'matter_handover',
+          recordType: 'matter',
           recordId: matter.id,
-          action: 'matter-handover-cancelled',
+          action: 'matter-handover-refused',
           field: 'recipientEligibility',
           oldValue: null,
           newValue: HANDOVER_RECIPIENT_INELIGIBLE_CODE,
@@ -1933,7 +1944,14 @@ export async function acceptMatterHandoverRecord(
 
   const nowIso = new Date().toISOString();
   const txOutcome = await handoverRepo.withTenantTransaction(ctx, async (tx) => {
-    // 1. Lock matter FIRST (`R1111`)
+    // 1. Lock matter FIRST (`R1111`), reading the full record for SharePoint sync (`R1120`)
+    const [fullLockedMatter] = await getMatterRepository().lockMattersForRestrictionRecompute<Matter>(
+      ctx,
+      { matterIds: [preHandover.matterId!] },
+    );
+    const previousMatterSnapshot = fullLockedMatter
+      ? structuredClone(fullLockedMatter)
+      : null;
     const matter = await handoverRepo.lockMatterRowForHandoverInTx(
       tx,
       ctx,
@@ -1962,24 +1980,13 @@ export async function acceptMatterHandoverRecord(
     }
 
     const cancelStale = async (): Promise<HandoverFailureResult> => {
+      // cancelOpenHandoverProposalAndCloseTaskInTx writes the single matter-handover-cancelled audit entry (R1123).
       await handoverRepo.cancelOpenHandoverProposalAndCloseTaskInTx(tx, ctx, {
         handoverId: handover.id,
         actorId: actor.id,
         nowIso,
         decisionNote: HANDOVER_CANCELLED_GENERIC_NOTICE,
       });
-      await appendAuditInTxOrRepo(ctx, [
-        {
-          recordType: 'matter_handover',
-          recordId: handover.id,
-          action: 'matter-handover-cancelled',
-          field: 'status',
-          oldValue: 'proposed',
-          newValue: 'cancelled',
-          byId: actor.id,
-          at: nowIso,
-        },
-      ]);
       return {
         ok: false,
         code: 'HANDOVER_CANCELLED',
@@ -2192,50 +2199,37 @@ export async function acceptMatterHandoverRecord(
       handover: accepted,
       items: visibleAcceptedItems,
       matterRowVersion: updatedMatterVer.rowVersion,
-      previousMatter: {
-        ...matterShape,
-        matterNumber: matter.matterNumber,
-        title: matter.title,
-        practiceAreaId: matter.practiceAreaId,
-        workTypeSubcategoryId: matter.workTypeSubcategoryId,
-        matterStatusId: matter.statusId,
-        owningDepartmentId: matter.departmentId ?? undefined,
-        owningTeamId: matter.teamId ?? undefined,
-      } as unknown as Matter,
-      nextMatter: {
-        ...matterShape,
-        matterNumber: matter.matterNumber,
-        title: matter.title,
-        practiceAreaId: matter.practiceAreaId,
-        workTypeSubcategoryId: matter.workTypeSubcategoryId,
-        matterStatusId: matter.statusId,
-        owningDepartmentId: matter.departmentId ?? undefined,
-        owningTeamId: matter.teamId ?? undefined,
-        responsiblePartnerId: nextMatterFields.responsiblePartnerId,
-        supervisingPartnerId: nextMatterFields.supervisingPartnerId,
-        leadFeeEarnerId: nextMatterFields.leadFeeEarnerId,
-        rowVersion: updatedMatterVer.rowVersion,
-      } as unknown as Matter,
+      previousMatter: previousMatterSnapshot,
     };
   });
 
   if (!txOutcome.ok) return txOutcome;
 
-  // Post-commit external syncs: caught & recorded, never undo the handover (`R1111` / prompt requirement)
+  // Post-commit external syncs: reload full saved matter (`R1120`); failures never undo the handover
   const warnings: HandoverExternalSyncWarning[] = [];
   if (!hasActiveTenantTransaction(ctx)) {
+    const matterId = txOutcome.handover.matterId!;
     try {
-      const spRes = await syncMatterLifecycleOnSaveSync({
-        matter: txOutcome.nextMatter,
-        previousMatter: txOutcome.previousMatter,
-        userId: actor.id,
-        correlationId: ctx.correlationId,
-      });
-      if (!spRes.ok) {
-        warnings.push({
-          kind: 'sharepoint',
-          code: spRes.errorCode ?? 'sharepoint_sync_failed',
+      const reloadedNextMatter = await getMatterRepository().getMatterById<Matter>(
+        ctx,
+        matterId,
+        { viewerUserId: actor.id },
+      );
+      if (reloadedNextMatter) {
+        const spRes = await syncMatterLifecycleOnSaveSync({
+          matter: reloadedNextMatter,
+          ...(txOutcome.previousMatter
+            ? { previousMatter: txOutcome.previousMatter }
+            : {}),
+          userId: actor.id,
+          correlationId: ctx.correlationId,
         });
+        if (!spRes.ok) {
+          warnings.push({
+            kind: 'sharepoint',
+            code: spRes.errorCode ?? 'sharepoint_sync_failed',
+          });
+        }
       }
     } catch (err) {
       warnings.push({
@@ -2249,14 +2243,14 @@ export async function acceptMatterHandoverRecord(
         severity: 'warn',
         properties: {
           handoverId: txOutcome.handover.id,
-          matterId: txOutcome.nextMatter.id,
+          matterId,
           code: (err as { code?: string })?.code ?? 'sharepoint_sync_failed',
         },
       });
     }
 
     try {
-      const calRes = await syncKeyDateCalendarsForMatterIds(ctx, [txOutcome.nextMatter.id], {
+      const calRes = await syncKeyDateCalendarsForMatterIds(ctx, [matterId], {
         nowIso,
       });
       if (calRes.calendarSyncWarning) {
@@ -2274,7 +2268,7 @@ export async function acceptMatterHandoverRecord(
         severity: 'warn',
         properties: {
           handoverId: txOutcome.handover.id,
-          matterId: txOutcome.nextMatter.id,
+          matterId,
           code: (err as { code?: string })?.code ?? 'calendar_sync_failed',
         },
       });
@@ -3065,19 +3059,8 @@ export async function cancelOpenHandoversAffectedByLeaverInTx(
       decisionNote: HANDOVER_CANCELLED_GENERIC_NOTICE,
     });
     if (cancelled) {
+      // cancelOpenHandoverProposalAndCloseTaskInTx writes the single matter-handover-cancelled audit entry (R1123).
       cancelledCount += 1;
-      await appendAuditInTxOrRepo(ctx, [
-        {
-          recordType: 'matter_handover',
-          recordId: proposal.id,
-          action: 'matter-handover-cancelled',
-          field: 'status',
-          oldValue: 'proposed',
-          newValue: 'cancelled',
-          byId: params.actorId,
-          at: params.nowIso,
-        },
-      ]);
     }
   }
   return cancelledCount;

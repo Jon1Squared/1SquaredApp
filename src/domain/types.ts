@@ -1595,6 +1595,7 @@ export type AuditAction =
   | 'matter-handover-declined'
   | 'matter-handover-withdrawn'
   | 'matter-handover-cancelled'
+  | 'matter-handover-refused'
   | 'data-reset'
   | 'data-cleared'
   | 'conflict-decision'

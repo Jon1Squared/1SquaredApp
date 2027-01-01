@@ -23,6 +23,7 @@ import type {
   MatterHandoverStatus,
   TenantContext,
 } from '../api/index';
+import { TenantAuditRepository } from './auditRepository';
 import {
   TenantScopedRepository,
   type TenantSqlClient,
@@ -236,8 +237,11 @@ function mapHandoverItemRow(row: DbHandoverItemRow): MatterHandoverItemRecord {
 }
 
 export class TenantMatterHandoverRepository extends TenantScopedRepository {
+  private readonly auditRepo: TenantAuditRepository;
+
   public constructor() {
     super();
+    this.auditRepo = new TenantAuditRepository({ poolManager: this.explicitPoolManager });
   }
 
   public async allocateNextHandoverIdInTx(
@@ -1247,6 +1251,20 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       actorId: params.actorId,
       nowIso,
     });
+    // R1123: Write one generic cancellation audit entry per cancelled proposal in the same transaction.
+    // Never include a reason string that could reveal an information barrier.
+    await this.auditRepo.appendAuditEntries(ctx, [
+      {
+        recordType: 'matter_handover',
+        recordId: locked.id,
+        action: 'matter-handover-cancelled',
+        field: 'status',
+        oldValue: 'proposed',
+        newValue: 'cancelled',
+        byId: params.actorId,
+        at: nowIso,
+      },
+    ]);
     return updated;
   }
 
