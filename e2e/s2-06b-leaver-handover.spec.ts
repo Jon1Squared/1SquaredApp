@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { createDirectMigrationClient, resolveTenantFromVerifiedToken } from '../core/src/tenancy/index';
+import { resolveTenantFromVerifiedToken } from '../core/src/tenancy/index';
 import { TenantPartyRepository } from '../core/src/tenancy/partyRepository';
 import { TenantMatterHandoverRepository } from '../core/src/tenancy/matterHandoverRepository';
 import { getGlobalTenantPostgresPoolManager } from '../core/src/tenancy/postgresPoolManager';
@@ -89,24 +89,20 @@ test.describe('S2-06b: Unified leaver handover panel and confirmation task', () 
       await adminContext.close();
 
       // Locate created confirmation task for this leaver handover
-      const direct = await createDirectMigrationClient({ ctx });
-      let created: { id: string; confirmation_task_id: string | null } | undefined;
-      try {
-        const res = await direct.query<{ id: string; confirmation_task_id: string | null }>(
+      const created = await hoRepo.withTenantReadTransaction(ctx, async (tx) => {
+        const res = await tx.query<{ id: string; confirmation_task_id: string | null }>(
           `SELECT id, confirmation_task_id
              FROM public.matter_handovers
             WHERE tenant_id = $1
               AND kind = 'leaver'
               AND from_person_id = $2
               AND to_person_id = 'P-000002'
-            ORDER BY created_at DESC
+            ORDER BY proposed_at DESC, id DESC
             LIMIT 1`,
           [ctx.tenantId, targetLeaver.id],
         );
-        created = res.rows[0];
-      } finally {
-        await direct.end();
-      }
+        return res.rows[0];
+      });
       expect(created?.confirmation_task_id).toBeTruthy();
       handoverId = created!.id;
 
