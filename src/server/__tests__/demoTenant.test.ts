@@ -331,6 +331,22 @@ describe('S0-11b: Demo tenant configuration, clean store fallback, and seed:demo
     );
   });
 
+  it('6b. buildCommittedSeedStoreSnapshot produces the same snapshot when the system clock is in a later year (R1105)', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2031-06-15T12:00:00.000Z'));
+    try {
+      const regenerated = buildCommittedSeedStoreSnapshot();
+      const committed = loadCommittedSeedStore();
+
+      expect(regenerated).toEqual(committed);
+      expect(JSON.stringify(regenerated, null, 2)).toBe(
+        loadCommittedSeedStoreRaw().replace(/\r\n/g, '\n').trim(),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('7. PostgreSQL catalogue import in training environment with enableDemoMode=true preserves a custom firm.name instead of overwriting with Not A Law Firm LLP (R313)', async () => {
     const baseCfg = getActiveTenantRawBaseConfig();
     const trainingTenantConfig = loadAndValidateTenantConfig(

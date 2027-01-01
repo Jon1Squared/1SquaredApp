@@ -1585,7 +1585,11 @@ export function migrateEmployeesToEmploymentRecords(
         emp.roleType === 'Partner/Member' ? 25000 : 2500;
       emp.feeEarner.sraNumber = `SRA-${600000 + parseInt(person.id.replace(/\D/g, '') || '1', 10)}`;
       emp.feeEarner.practisingCertificateStatus = 'Current';
-      emp.feeEarner.practisingCertificateRenewalDate = `${new Date().getFullYear() + 1}-10-31`;
+      const parsedNowYear = Number.parseInt(nowIso.slice(0, 4), 10);
+      const baseYear = Number.isFinite(parsedNowYear)
+        ? parsedNowYear
+        : new Date(nowIso).getUTCFullYear();
+      emp.feeEarner.practisingCertificateRenewalDate = `${baseYear + 1}-10-31`;
       emp.feeEarner.admissionDate = seedStartDate;
     }
 
