@@ -118,6 +118,7 @@ export interface LockedTaskForHandoverRow {
   readonly autoTrigger: string | null;
   readonly assignedPersonId: string | null;
   readonly assignedPersonIds: readonly string[];
+  readonly linkedKeyDateId?: string | null;
   readonly linkedRecords: readonly { readonly recordType: string; readonly recordId: string }[];
   readonly profileJson: Record<string, unknown>;
 }
@@ -137,6 +138,7 @@ export interface LockedKeyDateForHandoverRow {
   readonly tenantId: string;
   readonly id: string;
   readonly matterId: string | null;
+  readonly enquiryId?: string | null;
   readonly status: string;
   readonly responsiblePersonIds: readonly string[];
   readonly version: number;
@@ -1452,6 +1454,79 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
               AND e.assigned_to_id = $2
               AND e.converted_matter_id IS NOT NULL
               AND e.status NOT IN ('Converted', 'Declined', 'Referred out', 'No response')
+           UNION
+           -- R1145 indirect: task -> quote -> matter (or quote -> enquiry -> matter, or matters.source_quote_id)
+           SELECT m_q.id AS matter_id
+             FROM public.tasks t
+             JOIN public.task_linked_records tlr
+               ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id AND tlr.record_type = 'quote'
+             JOIN public.quotes q
+               ON q.tenant_id = t.tenant_id AND q.id = tlr.record_id
+             JOIN public.matters m_q
+               ON m_q.tenant_id = t.tenant_id AND (m_q.id = q.converted_matter_id OR m_q.source_quote_id = q.id)
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: task -> enquiry -> matter (or matters.source_enquiry_id)
+           SELECT m_e.id AS matter_id
+             FROM public.tasks t
+             JOIN public.task_linked_records tlr
+               ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id AND tlr.record_type = 'enquiry'
+             JOIN public.enquiries e
+               ON e.tenant_id = t.tenant_id AND e.id = tlr.record_id
+             JOIN public.matters m_e
+               ON m_e.tenant_id = t.tenant_id AND (m_e.id = e.converted_matter_id OR m_e.source_enquiry_id = e.id)
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: task -> key_date (via linked_key_date_id column) -> matter (or enquiry -> matter)
+           SELECT COALESCE(kd.matter_id, e_kd.converted_matter_id) AS matter_id
+             FROM public.tasks t
+             JOIN public.key_dates kd
+               ON kd.tenant_id = t.tenant_id AND kd.id = t.linked_key_date_id
+             LEFT JOIN public.enquiries e_kd
+               ON e_kd.tenant_id = kd.tenant_id AND e_kd.id = kd.enquiry_id
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND t.linked_key_date_id IS NOT NULL
+              AND COALESCE(kd.matter_id, e_kd.converted_matter_id) IS NOT NULL
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: task -> key_date (via task_linked_records) -> matter (or enquiry -> matter)
+           SELECT COALESCE(kd.matter_id, e_kd.converted_matter_id) AS matter_id
+             FROM public.tasks t
+             JOIN public.task_linked_records tlr
+               ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id AND tlr.record_type = 'key_date'
+             JOIN public.key_dates kd
+               ON kd.tenant_id = t.tenant_id AND kd.id = tlr.record_id
+             LEFT JOIN public.enquiries e_kd
+               ON e_kd.tenant_id = kd.tenant_id AND e_kd.id = kd.enquiry_id
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND COALESCE(kd.matter_id, e_kd.converted_matter_id) IS NOT NULL
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: key_date -> enquiry -> matter
+           SELECT e_kd.converted_matter_id AS matter_id
+             FROM public.key_dates kd
+             JOIN public.enquiries e_kd
+               ON e_kd.tenant_id = kd.tenant_id AND e_kd.id = kd.enquiry_id
+            WHERE kd.tenant_id = $1
+              AND kd.status = ANY($5::text[])
+              AND jsonb_typeof(kd.responsible_person_ids) = 'array'
+              AND kd.responsible_person_ids ? $2
+              AND e_kd.converted_matter_id IS NOT NULL
+           UNION
+           -- R1145 indirect: register_record -> enquiry -> matter
+           SELECT e_rr.converted_matter_id AS matter_id
+             FROM public.register_records rr
+             JOIN public.enquiries e_rr
+               ON e_rr.tenant_id = rr.tenant_id AND e_rr.id = rr.enquiry_id
+            WHERE rr.tenant_id = $1
+              AND (rr.owner_id = $2 OR rr.assigned_approver_id = $2)
+              AND e_rr.converted_matter_id IS NOT NULL
          ) AS candidates
         WHERE matter_id IS NOT NULL AND matter_id <> ''
         ORDER BY matter_id ASC`,
@@ -1567,12 +1642,13 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       auto_trigger: string | null;
       assigned_person_id: string | null;
       assigned_person_ids_json: unknown;
+      linked_key_date_id: string | null;
       linked_records_json: unknown;
       profile_json: unknown;
     }>(
       `SELECT tenant_id, id, status, auto_trigger,
               assigned_person_id, assigned_person_ids_json,
-              linked_records_json, profile_json
+              linked_key_date_id, linked_records_json, profile_json
          FROM public.tasks
         WHERE tenant_id = $1
           AND status = ANY($3::text[])
@@ -1639,6 +1715,7 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
         autoTrigger,
         assignedPersonId: row.assigned_person_id,
         assignedPersonIds: parseStringArray(row.assigned_person_ids_json),
+        linkedKeyDateId: row.linked_key_date_id ?? null,
         linkedRecords: Array.from(linkedMap.values()),
         profileJson: profile,
       };
@@ -1746,11 +1823,12 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       tenant_id: string;
       id: string;
       matter_id: string | null;
+      enquiry_id: string | null;
       status: string;
       responsible_person_ids: unknown;
       version: number;
     }>(
-      `SELECT tenant_id, id, matter_id, status, responsible_person_ids, version
+      `SELECT tenant_id, id, matter_id, enquiry_id, status, responsible_person_ids, version
          FROM public.key_dates
         WHERE tenant_id = $1
           AND status = ANY($3::text[])
@@ -1766,6 +1844,7 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
         tenantId: row.tenant_id,
         id: row.id,
         matterId: row.matter_id,
+        enquiryId: row.enquiry_id ?? null,
         status: row.status,
         responsiblePersonIds: parseStringArray(row.responsible_person_ids),
         version: Number(row.version ?? 1),
@@ -2227,6 +2306,272 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, row.tenant_id, 'MatterHandoverItem');
       return mapHandoverItemRow(row);
     });
+  }
+
+  /**
+   * R1143: Locks and re-reads all staff/required actors plus all leaver-owned people
+   * in ascending ID order (`FOR UPDATE`) so concurrent edits are never lost.
+   */
+  public async lockAndLoadPeopleForLeaverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly requiredPersonIds: readonly string[];
+      readonly fromLeaverId: string;
+    },
+  ): Promise<
+    Array<{
+      readonly id: string;
+      readonly mergedIntoId: string | null;
+      readonly profileJson: Record<string, unknown>;
+      readonly relationshipOwnerId: string | null;
+      readonly recordOwnerId: string | null;
+      readonly verificationReviewerId: string | null;
+    }>
+  > {
+    const reqIds = Array.from(new Set(params.requiredPersonIds.filter(Boolean)));
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      merged_into_id: string | null;
+      profile_json: unknown;
+    }>(
+      `SELECT tenant_id, id, merged_into_id, profile_json
+         FROM public.people
+        WHERE tenant_id = $1
+          AND (
+            id = ANY($2::text[])
+            OR profile_json->>'relationshipOwnerId' = $3
+            OR profile_json->>'recordOwnerId' = $3
+            OR profile_json->>'verificationReviewerId' = $3
+          )
+        ORDER BY id ASC
+        FOR NO KEY UPDATE`,
+      [ctx.tenantId, reqIds, params.fromLeaverId],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Person');
+      const profile = isObjectRecord(row.profile_json) ? { ...row.profile_json } : {};
+      return {
+        id: row.id,
+        mergedIntoId: row.merged_into_id,
+        profileJson: profile,
+        relationshipOwnerId:
+          typeof profile.relationshipOwnerId === 'string' ? profile.relationshipOwnerId : null,
+        recordOwnerId:
+          typeof profile.recordOwnerId === 'string' ? profile.recordOwnerId : null,
+        verificationReviewerId:
+          typeof profile.verificationReviewerId === 'string'
+            ? profile.verificationReviewerId
+            : null,
+      };
+    });
+  }
+
+  /**
+   * R1143: Locks and re-reads all organisations currently owned by `fromLeaverId`
+   * in ascending ID order (`FOR UPDATE`).
+   */
+  public async lockAndLoadOrganisationsForLeaverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    fromLeaverId: string,
+  ): Promise<
+    Array<{
+      readonly id: string;
+      readonly mergedIntoId: string | null;
+      readonly relationshipPartnerId: string | null;
+      readonly recordOwnerId: string | null;
+      readonly reviewerId: string | null;
+      readonly profileJson: Record<string, unknown>;
+    }>
+  > {
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      merged_into_id: string | null;
+      relationship_partner_id: string | null;
+      profile_json: unknown;
+    }>(
+      `SELECT tenant_id, id, merged_into_id, relationship_partner_id, profile_json
+         FROM public.organisations
+        WHERE tenant_id = $1
+          AND (
+            relationship_partner_id = $2
+            OR profile_json->>'relationshipPartnerId' = $2
+            OR profile_json->>'recordOwnerId' = $2
+            OR profile_json->>'reviewerId' = $2
+          )
+        ORDER BY id ASC
+        FOR NO KEY UPDATE`,
+      [ctx.tenantId, fromLeaverId],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Organisation');
+      const profile = isObjectRecord(row.profile_json) ? { ...row.profile_json } : {};
+      return {
+        id: row.id,
+        mergedIntoId: row.merged_into_id,
+        relationshipPartnerId:
+          row.relationship_partner_id ??
+          (typeof profile.relationshipPartnerId === 'string'
+            ? profile.relationshipPartnerId
+            : null),
+        recordOwnerId:
+          typeof profile.recordOwnerId === 'string' ? profile.recordOwnerId : null,
+        reviewerId:
+          typeof profile.reviewerId === 'string' ? profile.reviewerId : null,
+        profileJson: profile,
+      };
+    });
+  }
+
+  /**
+   * R1143: Merges ONLY owner keys into `people.profile_json` using JSONB `||`
+   * so unrelated concurrent edits (such as `jobTitle`) are never overwritten.
+   */
+  public async batchPatchPersonOwnersInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    patches: ReadonlyArray<{
+      readonly id: string;
+      readonly patch: Record<string, unknown>;
+    }>,
+    options: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (patches.length === 0) return;
+    await tx.query(
+      `UPDATE public.people p
+          SET profile_json = COALESCE(p.profile_json, '{}'::jsonb) || u.patch::jsonb,
+              updated_at = $4::timestamptz
+         FROM unnest($2::text[], $3::text[]) AS u(id, patch)
+        WHERE p.tenant_id = $1
+          AND p.id = u.id`,
+      [
+        ctx.tenantId,
+        patches.map((x) => x.id),
+        patches.map((x) =>
+          JSON.stringify({
+            ...x.patch,
+            updatedAt: options.nowIso,
+            updatedById: options.actorId,
+          }),
+        ),
+        options.nowIso,
+      ],
+    );
+  }
+
+  /**
+   * R1143: Merges ONLY owner keys into `organisations.profile_json` (and updates
+   * `relationship_partner_id` when included) so concurrent edits are never lost.
+   */
+  public async batchPatchOrganisationOwnersInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    patches: ReadonlyArray<{
+      readonly id: string;
+      readonly relationshipPartnerId?: string | null;
+      readonly updateRelationshipPartnerColumn: boolean;
+      readonly patch: Record<string, unknown>;
+    }>,
+    options: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (patches.length === 0) return;
+    await tx.query(
+      `UPDATE public.organisations o
+          SET relationship_partner_id = CASE
+                WHEN u.update_rp THEN u.rp_id
+                ELSE o.relationship_partner_id
+              END,
+              profile_json = COALESCE(o.profile_json, '{}'::jsonb) || u.patch::jsonb,
+              updated_at = $6::timestamptz
+         FROM unnest($2::text[], $3::boolean[], $4::text[], $5::text[]) AS u(id, update_rp, rp_id, patch)
+        WHERE o.tenant_id = $1
+          AND o.id = u.id`,
+      [
+        ctx.tenantId,
+        patches.map((x) => x.id),
+        patches.map((x) => x.updateRelationshipPartnerColumn),
+        patches.map((x) => x.relationshipPartnerId ?? null),
+        patches.map((x) =>
+          JSON.stringify({
+            ...x.patch,
+            updatedAt: options.nowIso,
+            updatedById: options.actorId,
+          }),
+        ),
+        options.nowIso,
+      ],
+    );
+  }
+
+  /**
+   * R1145: Maps enquiries, quotes, and key dates linked to any matter in `matterIds`
+   * so child-record transfers can detect indirect staff-matter hold-backs.
+   */
+  public async loadIndirectHoldBackLinkMapsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<{
+    readonly enquiryIdToMatterIds: Map<string, Set<string>>;
+    readonly quoteIdToMatterIds: Map<string, Set<string>>;
+    readonly keyDateIdToMatterIds: Map<string, Set<string>>;
+  }> {
+    const enquiryIdToMatterIds = new Map<string, Set<string>>();
+    const quoteIdToMatterIds = new Map<string, Set<string>>();
+    const keyDateIdToMatterIds = new Map<string, Set<string>>();
+    if (matterIds.length === 0) {
+      return { enquiryIdToMatterIds, quoteIdToMatterIds, keyDateIdToMatterIds };
+    }
+    const add = (map: Map<string, Set<string>>, key: string | null | undefined, matterId: string) => {
+      if (!key) return;
+      const set = map.get(key) ?? new Set<string>();
+      set.add(matterId);
+      map.set(key, set);
+    };
+
+    const [enqRes, quoteRes, kdRes] = await Promise.all([
+      tx.query<{ id: string; matter_id: string }>(
+        `SELECT e.id, m.id AS matter_id
+           FROM public.enquiries e
+           JOIN public.matters m
+             ON m.tenant_id = e.tenant_id
+            AND (m.id = e.converted_matter_id OR m.source_enquiry_id = e.id)
+          WHERE e.tenant_id = $1 AND m.id = ANY($2::text[])`,
+        [ctx.tenantId, [...matterIds]],
+      ),
+      tx.query<{ id: string; matter_id: string }>(
+        `SELECT q.id, m.id AS matter_id
+           FROM public.quotes q
+           JOIN public.matters m
+             ON m.tenant_id = q.tenant_id
+            AND (m.id = q.converted_matter_id OR m.source_quote_id = q.id)
+          WHERE q.tenant_id = $1 AND m.id = ANY($2::text[])`,
+        [ctx.tenantId, [...matterIds]],
+      ),
+      tx.query<{ id: string; matter_id: string }>(
+        `SELECT kd.id, COALESCE(kd.matter_id, m_e.id) AS matter_id
+           FROM public.key_dates kd
+           LEFT JOIN public.enquiries e
+             ON e.tenant_id = kd.tenant_id AND e.id = kd.enquiry_id
+           LEFT JOIN public.matters m_e
+             ON m_e.tenant_id = e.tenant_id AND (m_e.id = e.converted_matter_id OR m_e.source_enquiry_id = e.id)
+          WHERE kd.tenant_id = $1
+            AND (
+              (kd.matter_id IS NOT NULL AND kd.matter_id = ANY($2::text[]))
+              OR (m_e.id IS NOT NULL AND m_e.id = ANY($2::text[]))
+            )`,
+        [ctx.tenantId, [...matterIds]],
+      ),
+    ]);
+
+    for (const r of enqRes.rows) add(enquiryIdToMatterIds, r.id, r.matter_id);
+    for (const r of quoteRes.rows) add(quoteIdToMatterIds, r.id, r.matter_id);
+    for (const r of kdRes.rows) add(keyDateIdToMatterIds, r.id, r.matter_id);
+
+    return { enquiryIdToMatterIds, quoteIdToMatterIds, keyDateIdToMatterIds };
   }
 
   public async clearTenantData(ctx: TenantContext): Promise<void> {

@@ -1309,7 +1309,12 @@ describe('S2-06b Commit 3: Unified leaver handover transaction (R1128, R1131-R11
         hasUnassignedKey: 'unassignedBarrierReviewCount' in res,
         auditNewValue: reassignAudit?.newValue ?? null,
         runnerHandoverAuditActions: runnerHandoverAudits.map((a) => a.action),
-        runnerAddedTaskIds: runnerTasks.map((t) => t.id).filter((id) => !beforeTaskIdSet.has(id)).sort(),
+        runnerAddedTaskShapes: runnerTasks
+          .filter((t) => !beforeTaskIdSet.has(t.id))
+          .map((t) => ({
+            title: t.title,
+            autoTrigger: (t as { autoTrigger?: string | null }).autoTrigger ?? null,
+          })),
         runnerAddedTaskCount: runnerTaskPage.totalCount - beforeRunnerTaskPage.totalCount,
         runnerVisibleReviewTriggers: runnerTasks
           .map((t) => (t as { autoTrigger?: string | null }).autoTrigger)
@@ -1337,8 +1342,9 @@ describe('S2-06b Commit 3: Unified leaver handover transaction (R1128, R1131-R11
     const onlyInWith = withHidden.runnerVisibleLedgerKeys.filter(
       (k) => !withoutHidden.runnerVisibleLedgerKeys.includes(k),
     );
-    expect(withHidden.runnerAddedTaskIds).toEqual(withoutHidden.runnerAddedTaskIds);
+    expect(withHidden.runnerAddedTaskShapes).toEqual(withoutHidden.runnerAddedTaskShapes);
     expect(withHidden.runnerAddedTaskCount).toBe(withoutHidden.runnerAddedTaskCount);
+    expect(withHidden.runnerAddedTaskCount).toBe(1);
     expect(withHidden.runnerVisibleReviewTriggers).toEqual([]);
     expect(withoutHidden.runnerVisibleReviewTriggers).toEqual([]);
     expect(withHidden.runnerVisibleLedgerKeys, JSON.stringify({ onlyInWithout, onlyInWith })).toEqual(

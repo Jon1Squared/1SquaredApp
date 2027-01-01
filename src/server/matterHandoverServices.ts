@@ -165,6 +165,7 @@ export interface HandoverParticipantItemInput {
   readonly recordId: string;
   readonly fieldKey: string;
   readonly outcome: MatterHandoverItemOutcome;
+  readonly newOwnerId?: string;
 }
 
 export interface HandoverParticipantContext {
@@ -194,6 +195,10 @@ export interface HandoverPersonParticipantContext {
   readonly nowIso: string;
   readonly heldBackMatterIds: ReadonlySet<string>;
   readonly undertakingsHeldBackMatterIds: ReadonlySet<string>;
+  readonly heldBackEnquiryIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly heldBackQuoteIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly heldBackKeyDateIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly undertakingsHeldBackEnquiryIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
   readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
   readonly allPeople?: readonly Person[];
   readonly teams?: readonly Team[];
@@ -212,9 +217,11 @@ export interface HandoverPersonParticipantResult {
     readonly enquiryId?: string | null;
     readonly fieldKey: string;
     readonly outcome: MatterHandoverItemOutcome;
+    readonly newOwnerId?: string;
   }>;
   readonly cancelledConfirmTaskIds?: readonly string[];
   readonly flaggedManualRegisterCount?: number;
+  readonly heldBackMatterIdsHit?: readonly string[];
 }
 
 export interface HandoverRecordParticipant {
@@ -777,18 +784,45 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         outcome: MatterHandoverItemOutcome;
       }> = [];
       const cancelledConfirmTaskIds: string[] = [];
+      const heldBackMatterIdsHit = new Set<string>();
 
       for (const task of tasks) {
         if (task.autoTrigger === 'handover_accept') continue;
-        const linkedMatterIds = task.linkedRecords
-          .filter((lr) => lr.recordType === 'matter')
-          .map((lr) => lr.recordId);
-        if (linkedMatterIds.some((mid) => params.heldBackMatterIds.has(mid))) {
-          continue;
-        }
         const singleMatch = task.assignedPersonId === params.fromPersonId;
         const multiMatch = task.assignedPersonIds.includes(params.fromPersonId);
         if (!singleMatch && !multiMatch) continue;
+
+        const linkedMatterIds = task.linkedRecords
+          .filter((lr) => lr.recordType === 'matter')
+          .map((lr) => lr.recordId);
+        const indirectMatterHits: string[] = [];
+        for (const mid of linkedMatterIds) {
+          if (params.heldBackMatterIds.has(mid)) indirectMatterHits.push(mid);
+        }
+        for (const lr of task.linkedRecords) {
+          if (lr.recordType === 'quote') {
+            for (const mid of params.heldBackQuoteIdToMatterIds?.get(lr.recordId) ?? []) {
+              indirectMatterHits.push(mid);
+            }
+          } else if (lr.recordType === 'enquiry') {
+            for (const mid of params.heldBackEnquiryIdToMatterIds?.get(lr.recordId) ?? []) {
+              indirectMatterHits.push(mid);
+            }
+          } else if ((lr as { recordType: string }).recordType === 'key_date') {
+            for (const mid of params.heldBackKeyDateIdToMatterIds?.get(lr.recordId) ?? []) {
+              indirectMatterHits.push(mid);
+            }
+          }
+        }
+        if (task.linkedKeyDateId) {
+          for (const mid of params.heldBackKeyDateIdToMatterIds?.get(task.linkedKeyDateId) ?? []) {
+            indirectMatterHits.push(mid);
+          }
+        }
+        if (indirectMatterHits.length > 0) {
+          for (const mid of indirectMatterHits) heldBackMatterIdsHit.add(mid);
+          continue;
+        }
 
         // R1138: If the replacement later leaves, close handover_confirm tasks rather than moving them.
         if (task.autoTrigger === 'handover_confirm') {
@@ -886,6 +920,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
           recordId: task.id,
           fieldKey,
           outcome: 'moved',
+          newOwnerId: params.toPersonId,
         });
         const firstPersonLink = task.linkedRecords.find((lr) => lr.recordType === 'person')?.recordId ?? null;
         const firstOrgLink = task.linkedRecords.find((lr) => lr.recordType === 'organisation')?.recordId ?? null;
@@ -906,7 +941,12 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         actorId: params.actorId,
         nowIso: params.nowIso,
       });
-      return { items, movedRecords, cancelledConfirmTaskIds };
+      return {
+        items,
+        movedRecords,
+        cancelledConfirmTaskIds,
+        heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit),
+      };
     },
   },
   {
@@ -985,9 +1025,11 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         outcome: MatterHandoverItemOutcome;
       }> = [];
 
+      const heldBackMatterIdsHit = new Set<string>();
       for (const quote of quotes) {
         if (quote.preparedById !== params.fromPersonId) continue;
         if (quote.convertedMatterId && params.heldBackMatterIds.has(quote.convertedMatterId)) {
+          heldBackMatterIdsHit.add(quote.convertedMatterId);
           continue;
         }
         updates.push({
@@ -1000,6 +1042,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
           recordId: quote.id,
           fieldKey: 'preparedById',
           outcome: 'moved',
+          newOwnerId: params.toPersonId,
         });
         movedRecords.push({
           recordId: quote.id,
@@ -1014,7 +1057,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
       await handoverRepo.batchUpdateQuotesForHandoverInTx(params.tx, params.ctx, updates, {
         nowIso: params.nowIso,
       });
-      return { items, movedRecords };
+      return { items, movedRecords, heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit) };
     },
   },
   {
@@ -1090,9 +1133,20 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         outcome: MatterHandoverItemOutcome;
       }> = [];
 
+      const heldBackMatterIdsHit = new Set<string>();
       for (const kd of keyDates) {
         if (!kd.responsiblePersonIds.includes(params.fromPersonId)) continue;
-        if (kd.matterId && params.heldBackMatterIds.has(kd.matterId)) continue;
+        const kdIndirectHits = kd.enquiryId
+          ? Array.from(params.heldBackEnquiryIdToMatterIds?.get(kd.enquiryId) ?? [])
+          : [];
+        if (kd.matterId && params.heldBackMatterIds.has(kd.matterId)) {
+          heldBackMatterIdsHit.add(kd.matterId);
+          continue;
+        }
+        if (kdIndirectHits.length > 0) {
+          for (const mid of kdIndirectHits) heldBackMatterIdsHit.add(mid);
+          continue;
+        }
         const nextIds = Array.from(
           new Set(
             kd.responsiblePersonIds.map((id) =>
@@ -1106,6 +1160,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
           recordId: kd.id,
           fieldKey: 'responsiblePersonIds',
           outcome: 'moved',
+          newOwnerId: params.toPersonId,
         });
         movedRecords.push({
           recordId: kd.id,
@@ -1119,7 +1174,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         actorId: params.actorId,
         nowIso: params.nowIso,
       });
-      return { items, movedRecords };
+      return { items, movedRecords, heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit) };
     },
   },
   {
@@ -1336,6 +1391,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         outcome: MatterHandoverItemOutcome;
       }> = [];
       let flaggedManualRegisterCount = 0;
+      const heldBackMatterIdsHit = new Set<string>();
 
       for (const rec of records) {
         const regType = params.registerTypeMap.get(rec.registerTypeKey);
@@ -1345,7 +1401,28 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         const heldBackSet = isUndertaking
           ? params.undertakingsHeldBackMatterIds
           : params.heldBackMatterIds;
-        if (rec.matterId && heldBackSet.has(rec.matterId)) continue;
+        const heldBackEnqMap = isUndertaking
+          ? params.undertakingsHeldBackEnquiryIdToMatterIds
+          : params.heldBackEnquiryIdToMatterIds;
+        const isOwnedOrPending =
+          regType.approvalRules !== null
+            ? rec.assignedApproverId === params.fromPersonId
+            : rec.ownerId === params.fromPersonId;
+        if (isOwnedOrPending) {
+          if (rec.matterId && heldBackSet.has(rec.matterId)) {
+            heldBackMatterIdsHit.add(rec.matterId);
+            continue;
+          }
+          const indirectEnqHits = rec.enquiryId
+            ? Array.from(heldBackEnqMap?.get(rec.enquiryId) ?? [])
+            : [];
+          if (indirectEnqHits.length > 0) {
+            for (const mid of indirectEnqHits) heldBackMatterIdsHit.add(mid);
+            continue;
+          }
+        } else {
+          continue;
+        }
 
         const meta = {
           recordId: rec.id,
@@ -1374,6 +1451,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
               recordId: rec.id,
               fieldKey: 'assignedApproverId',
               outcome: 'moved',
+              newOwnerId: params.toPersonId,
             });
             movedRecords.push({ ...meta, fieldKey: 'assignedApproverId', outcome: 'moved' });
           } else {
@@ -1400,6 +1478,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
             recordId: rec.id,
             fieldKey: 'ownerId',
             outcome: 'moved',
+            newOwnerId: params.undertakingsToPersonId,
           });
           movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'moved' });
           continue;
@@ -1413,6 +1492,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
             recordId: rec.id,
             fieldKey: 'ownerId',
             outcome: 'moved',
+            newOwnerId: params.toPersonId,
           });
           movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'moved' });
         } else {
@@ -1439,7 +1519,12 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         approverUpdates,
         { actorId: params.actorId, nowIso: params.nowIso },
       );
-      return { items, movedRecords, flaggedManualRegisterCount };
+      return {
+        items,
+        movedRecords,
+        flaggedManualRegisterCount,
+        heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit),
+      };
     },
   },
 ];

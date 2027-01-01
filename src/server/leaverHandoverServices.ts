@@ -343,7 +343,42 @@ export async function reassignLeaverOwnedRecords(
       };
     }
 
-    // 2. Single load inside TX (`R1131`, `R1132`).
+    // 2. Lock matters & open proposals FIRST, then lock people & organisations in ID order (`R1128`, `R1131`, `R1143`).
+    const candidateMatterIds = await handoverRepo.discoverLeaverCandidateMatterIdsInTx(
+      tx,
+      reassignCtx,
+      fromLeaverId,
+    );
+    const lockedMatters =
+      candidateMatterIds.length > 0
+        ? await matterRepo.lockMattersForRestrictionRecompute<Matter>(reassignCtx, {
+            matterIds: candidateMatterIds,
+          })
+        : [];
+    const lockedMatterIds = lockedMatters.map((m) => m.id);
+    const lockedMatterById = new Map(lockedMatters.map((m) => [m.id, m]));
+
+    const openProposals = await handoverRepo.lockOpenProposalsForLeaverInTx(
+      tx,
+      reassignCtx,
+      { matterIds: lockedMatterIds, leaverPersonId: fromLeaverId },
+    );
+
+    // R1143: Lock people (core actors + staff + leaver-owned) and leaver-owned organisations in ID order
+    // AFTER matters & proposals, then re-read everything while all locks are held.
+    const [lockedPeopleRows, lockedOrgRows] = await Promise.all([
+      handoverRepo.lockAndLoadPeopleForLeaverInTx(tx, reassignCtx, {
+        requiredPersonIds: [
+          byId,
+          fromLeaverId,
+          toEmployeeId,
+          effectiveUndertakingsRecipientId,
+        ],
+        fromLeaverId,
+      }),
+      handoverRepo.lockAndLoadOrganisationsForLeaverInTx(tx, reassignCtx, fromLeaverId),
+    ]);
+
     const [
       staffPeople,
       ownedParties,
@@ -361,6 +396,8 @@ export async function reassignLeaverOwnedRecords(
     ]);
     const { ownedExternalPeople, organisations } = ownedParties;
     const people = dedupeById([...staffPeople, ...ownedExternalPeople]);
+    const peopleById = new Map(people.map((p) => [p.id, p]));
+    const lockedOrgById = new Map(organisations.map((o) => [o.id, o]));
     const effectiveRbac = txRbacOverride
       ? mergeRbacConfigOverlay(
           getDefaultTenantRbacConfig(reassignCtx.tenantId),
@@ -369,7 +406,7 @@ export async function reassignLeaverOwnedRecords(
       : rbacConfig;
     const effectiveTenantConfig = { ...tenantCfg, rbac: effectiveRbac };
 
-    // 3. In-TX rechecks of permissions, leaver status & active recipients (`R1132`).
+    // 3. In-TX rechecks of permissions, leaver status & active recipients AFTER locks are held (`R1132`, `R1143`).
     const actor = people.find((p) => p.id === byId) ?? null;
     const actorPerms = resolvePersonPermissionSet(actor, {
       allPeople: people,
@@ -452,27 +489,6 @@ export async function reassignLeaverOwnedRecords(
             config: { rbac: effectiveRbac },
           }).permissions;
 
-    // 4. Discover candidate matters & lock STRICTLY: matters -> proposals -> linked records (`R1128`).
-    const candidateMatterIds = await handoverRepo.discoverLeaverCandidateMatterIdsInTx(
-      tx,
-      reassignCtx,
-      fromLeaverId,
-    );
-    const lockedMatters =
-      candidateMatterIds.length > 0
-        ? await matterRepo.lockMattersForRestrictionRecompute<Matter>(reassignCtx, {
-            matterIds: candidateMatterIds,
-          })
-        : [];
-    const lockedMatterIds = lockedMatters.map((m) => m.id);
-    const lockedMatterById = new Map(lockedMatters.map((m) => [m.id, m]));
-
-    const openProposals = await handoverRepo.lockOpenProposalsForLeaverInTx(
-      tx,
-      reassignCtx,
-      { matterIds: lockedMatterIds, leaverPersonId: fromLeaverId },
-    );
-
     const [activeBarriersByMatterId, partyPersonIdsByMatterId] =
       lockedMatterIds.length > 0
         ? await Promise.all([
@@ -484,9 +500,10 @@ export async function reassignLeaverOwnedRecords(
             new Map<string, Set<string>>(),
           ];
 
-    // 5. Compute staff-matter hold-back sets for BOTH recipients (`R1134`).
+    // 5. Compute staff-matter hold-back sets & indirect link maps for BOTH recipients (`R1134`, `R1145`).
     const heldBackMatterIds = new Set<string>();
     const undertakingsHeldBackMatterIds = new Set<string>();
+    const actuallyHeldBackMatterIds = new Set<string>();
     for (const m of lockedMatters) {
       const hasBarrier = (activeBarriersByMatterId.get(m.id)?.length ?? 0) > 0;
       const partyIds = partyPersonIdsByMatterId.get(m.id);
@@ -504,6 +521,18 @@ export async function reassignLeaverOwnedRecords(
         undertakingsHeldBackMatterIds.add(m.id);
       }
     }
+    const [heldBackIndirectMaps, undertakingsIndirectMaps] = await Promise.all([
+      handoverRepo.loadIndirectHoldBackLinkMapsInTx(
+        tx,
+        reassignCtx,
+        Array.from(heldBackMatterIds),
+      ),
+      handoverRepo.loadIndirectHoldBackLinkMapsInTx(
+        tx,
+        reassignCtx,
+        Array.from(undertakingsHeldBackMatterIds),
+      ),
+    ]);
 
     // 6. Pre-check undertaking:manage on non-held-back open undertakings BEFORE any mutation (`R1084`, `R1132`, `R1134`).
     const undertakingRegType = choiceCtx.registerTypeMap.get('undertaking');
@@ -558,57 +587,69 @@ export async function reassignLeaverOwnedRecords(
     }> = [];
     let count = 0;
 
-    // 7. Transfer People & Organisations (CRM ownership).
+    // 7. Transfer People & Organisations (CRM ownership) using JSONB owner-only patches (`R1143`).
     const changedPeople: Array<{ person: Person; prevPerson: Person }> = [];
-    for (const p of people) {
-      if (p.mergedIntoId) continue;
+    const personOwnerPatches: Array<{ id: string; patch: Record<string, unknown> }> = [];
+    for (const lp of lockedPeopleRows) {
+      if (lp.mergedIntoId) continue;
+      const patch: Record<string, unknown> = {};
       const movedRoles: string[] = [];
-      const prevPerson =
-        p.relationshipOwnerId === fromLeaverId ||
-        p.recordOwnerId === fromLeaverId ||
-        p.verificationReviewerId === fromLeaverId
-          ? structuredClone(p)
-          : null;
-      if (p.relationshipOwnerId === fromLeaverId) {
-        p.relationshipOwnerId = toEmployeeId;
+      if (lp.relationshipOwnerId === fromLeaverId) {
+        patch.relationshipOwnerId = toEmployeeId;
         count += 1;
         movedRoles.push('Relationship owner');
         ledgerInputs.push({
           recordType: 'person',
-          recordId: p.id,
+          recordId: lp.id,
           fieldKey: 'relationshipOwnerId',
           outcome: 'moved',
         });
       }
-      if (p.recordOwnerId === fromLeaverId) {
-        p.recordOwnerId = toEmployeeId;
+      if (lp.recordOwnerId === fromLeaverId) {
+        patch.recordOwnerId = toEmployeeId;
         count += 1;
         movedRoles.push('Record owner');
         ledgerInputs.push({
           recordType: 'person',
-          recordId: p.id,
+          recordId: lp.id,
           fieldKey: 'recordOwnerId',
           outcome: 'moved',
         });
       }
-      if (p.verificationReviewerId === fromLeaverId) {
-        p.verificationReviewerId = toEmployeeId;
+      if (lp.verificationReviewerId === fromLeaverId) {
+        patch.verificationReviewerId = toEmployeeId;
         count += 1;
         movedRoles.push('Verification reviewer');
         ledgerInputs.push({
           recordType: 'person',
-          recordId: p.id,
+          recordId: lp.id,
           fieldKey: 'verificationReviewerId',
           outcome: 'moved',
         });
       }
-      if (movedRoles.length > 0 && prevPerson) {
-        p.updatedAt = nowIso;
-        p.updatedById = byId;
-        changedPeople.push({ person: p, prevPerson });
+      if (movedRoles.length > 0) {
+        const existingPerson = peopleById.get(lp.id);
+        const prevPerson = existingPerson ? structuredClone(existingPerson) : ({ id: lp.id } as Person);
+        const nextPerson: Person = existingPerson
+          ? {
+              ...existingPerson,
+              ...(patch.relationshipOwnerId ? { relationshipOwnerId: toEmployeeId } : {}),
+              ...(patch.recordOwnerId ? { recordOwnerId: toEmployeeId } : {}),
+              ...(patch.verificationReviewerId ? { verificationReviewerId: toEmployeeId } : {}),
+              updatedAt: nowIso,
+              updatedById: byId,
+            }
+          : ({
+              id: lp.id,
+              ...patch,
+              updatedAt: nowIso,
+              updatedById: byId,
+            } as unknown as Person);
+        personOwnerPatches.push({ id: lp.id, patch });
+        changedPeople.push({ person: nextPerson, prevPerson });
         auditEntries.push({
           recordType: 'person',
-          recordId: p.id,
+          recordId: lp.id,
           action: 'assign',
           field: `Leaver reassignment (${movedRoles.join(', ')})`,
           oldValue: `${fromName} (${fromLeaverId})`,
@@ -620,55 +661,79 @@ export async function reassignLeaverOwnedRecords(
     }
 
     const changedOrganisations: Array<{ org: Organisation; prevOrg: Organisation }> = [];
-    for (const o of organisations) {
-      if (o.mergedIntoId) continue;
+    const orgOwnerPatches: Array<{
+      id: string;
+      relationshipPartnerId?: string | null;
+      updateRelationshipPartnerColumn: boolean;
+      patch: Record<string, unknown>;
+    }> = [];
+    for (const lo of lockedOrgRows) {
+      if (lo.mergedIntoId) continue;
+      const patch: Record<string, unknown> = {};
       const movedRoles: string[] = [];
-      const prevOrg =
-        o.relationshipPartnerId === fromLeaverId ||
-        o.recordOwnerId === fromLeaverId ||
-        o.reviewerId === fromLeaverId
-          ? structuredClone(o)
-          : null;
-      if (o.relationshipPartnerId === fromLeaverId) {
-        o.relationshipPartnerId = toEmployeeId;
+      let updateRp = false;
+      if (lo.relationshipPartnerId === fromLeaverId) {
+        patch.relationshipPartnerId = toEmployeeId;
+        updateRp = true;
         count += 1;
         movedRoles.push('Relationship partner');
         ledgerInputs.push({
           recordType: 'organisation',
-          recordId: o.id,
+          recordId: lo.id,
           fieldKey: 'relationshipPartnerId',
           outcome: 'moved',
         });
       }
-      if (o.recordOwnerId === fromLeaverId) {
-        o.recordOwnerId = toEmployeeId;
+      if (lo.recordOwnerId === fromLeaverId) {
+        patch.recordOwnerId = toEmployeeId;
         count += 1;
         movedRoles.push('Record owner');
         ledgerInputs.push({
           recordType: 'organisation',
-          recordId: o.id,
+          recordId: lo.id,
           fieldKey: 'recordOwnerId',
           outcome: 'moved',
         });
       }
-      if (o.reviewerId === fromLeaverId) {
-        o.reviewerId = toEmployeeId;
+      if (lo.reviewerId === fromLeaverId) {
+        patch.reviewerId = toEmployeeId;
         count += 1;
         movedRoles.push('Reviewer');
         ledgerInputs.push({
           recordType: 'organisation',
-          recordId: o.id,
+          recordId: lo.id,
           fieldKey: 'reviewerId',
           outcome: 'moved',
         });
       }
-      if (movedRoles.length > 0 && prevOrg) {
-        o.updatedAt = nowIso;
-        o.updatedById = byId;
-        changedOrganisations.push({ org: o, prevOrg });
+      if (movedRoles.length > 0) {
+        const existingOrg = lockedOrgById.get(lo.id);
+        const prevOrg = existingOrg ? structuredClone(existingOrg) : ({ id: lo.id } as Organisation);
+        const nextOrg: Organisation = existingOrg
+          ? {
+              ...existingOrg,
+              ...(updateRp ? { relationshipPartnerId: toEmployeeId } : {}),
+              ...(patch.recordOwnerId ? { recordOwnerId: toEmployeeId } : {}),
+              ...(patch.reviewerId ? { reviewerId: toEmployeeId } : {}),
+              updatedAt: nowIso,
+              updatedById: byId,
+            }
+          : ({
+              id: lo.id,
+              ...patch,
+              updatedAt: nowIso,
+              updatedById: byId,
+            } as unknown as Organisation);
+        orgOwnerPatches.push({
+          id: lo.id,
+          updateRelationshipPartnerColumn: updateRp,
+          ...(updateRp ? { relationshipPartnerId: toEmployeeId } : {}),
+          patch,
+        });
+        changedOrganisations.push({ org: nextOrg, prevOrg });
         auditEntries.push({
           recordType: 'organisation',
-          recordId: o.id,
+          recordId: lo.id,
           action: 'assign',
           field: `Leaver reassignment (${movedRoles.join(', ')})`,
           oldValue: `${fromName} (${fromLeaverId})`,
@@ -695,8 +760,20 @@ export async function reassignLeaverOwnedRecords(
     }> = [];
 
     for (const m of lockedMatters) {
-      if (heldBackMatterIds.has(m.id)) continue;
       if (isClosedArchivedOrAbortedMatterStatus(m.matterStatusId, choiceCtx.values)) continue;
+      const leaverHoldsRoleOnMatter =
+        m.responsiblePartnerId === fromLeaverId ||
+        m.supervisingPartnerId === fromLeaverId ||
+        m.leadFeeEarnerId === fromLeaverId ||
+        (m.teamMemberIds ?? []).includes(fromLeaverId) ||
+        m.relationshipPartnerId === fromLeaverId ||
+        m.recordOwnerId === fromLeaverId;
+      if (heldBackMatterIds.has(m.id)) {
+        if (leaverHoldsRoleOnMatter) {
+          actuallyHeldBackMatterIds.add(m.id);
+        }
+        continue;
+      }
 
       const prevMatter = structuredClone(m);
       const movedRoles: string[] = [];
@@ -860,25 +937,34 @@ export async function reassignLeaverOwnedRecords(
       });
     }
 
-    // Persist matters, people, organisations in bulk / TX.
+    // Persist matters, people, organisations in bulk / TX (JSONB owner patches preserve concurrent edits, R1143).
     await handoverRepo.batchUpdateMattersForLeaverInTx(
       tx,
       reassignCtx,
       matterBatchUpdates,
       { actorId: byId, nowIso },
     );
-    for (const { person: p } of changedPeople) {
-      await partyRepo.putPerson(reassignCtx, p);
-    }
-    for (const { org: o } of changedOrganisations) {
-      await partyRepo.putOrganisation(reassignCtx, o);
-    }
+    await handoverRepo.batchPatchPersonOwnersInTx(
+      tx,
+      reassignCtx,
+      personOwnerPatches,
+      { actorId: byId, nowIso },
+    );
+    await handoverRepo.batchPatchOrganisationOwnersInTx(
+      tx,
+      reassignCtx,
+      orgOwnerPatches,
+      { actorId: byId, nowIso },
+    );
 
-    // 9. Cancel affected open interactive proposals (`R1106`, `R1134`).
+    // 9. Cancel affected open interactive proposals (`R1106`, `R1134`, `R1145`).
     for (const prop of openProposals) {
       if (prop.status !== 'proposed') continue;
       const incomingIsLeaver = prop.toPersonId === fromLeaverId;
       if (prop.matterId && heldBackMatterIds.has(prop.matterId) && !incomingIsLeaver) {
+        if (prop.fromPersonId === fromLeaverId) {
+          actuallyHeldBackMatterIds.add(prop.matterId);
+        }
         continue;
       }
       const movedRoles = prop.matterId ? movedRolesByMatterId.get(prop.matterId) : undefined;
@@ -913,28 +999,36 @@ export async function reassignLeaverOwnedRecords(
         nowIso,
         heldBackMatterIds,
         undertakingsHeldBackMatterIds,
+        heldBackEnquiryIdToMatterIds: heldBackIndirectMaps.enquiryIdToMatterIds,
+        heldBackQuoteIdToMatterIds: heldBackIndirectMaps.quoteIdToMatterIds,
+        heldBackKeyDateIdToMatterIds: heldBackIndirectMaps.keyDateIdToMatterIds,
+        undertakingsHeldBackEnquiryIdToMatterIds: undertakingsIndirectMaps.enquiryIdToMatterIds,
         registerTypeMap: choiceCtx.registerTypeMap,
         allPeople: people,
         teams,
         rbacConfig: effectiveRbac,
         tenantConfig: effectiveTenantConfig,
       });
+      for (const hitMid of partRes.heldBackMatterIdsHit ?? []) {
+        actuallyHeldBackMatterIds.add(hitMid);
+      }
       flaggedManualRegisterCount += partRes.flaggedManualRegisterCount ?? 0;
       for (const item of partRes.items) {
         ledgerInputs.push(item);
         if (item.outcome === 'moved') count += 1;
         if (item.outcome === 'moved') {
+          const targetOwnerId = item.newOwnerId ?? toEmployeeId;
+          const targetOwnerPerson = peopleById.get(targetOwnerId);
+          const targetOwnerName = targetOwnerPerson
+            ? personDisplayName(targetOwnerPerson)
+            : toName;
           auditEntries.push({
             recordType: item.recordType as FirmAuditEntryInput['recordType'],
             recordId: item.recordId,
             action: 'assign',
             field: `Leaver reassignment (${item.fieldKey})`,
             oldValue: `${fromName} (${fromLeaverId})`,
-            newValue: `${toName} (${
-              item.recordType === 'register_record'
-                ? effectiveUndertakingsRecipientId
-                : toEmployeeId
-            })`,
+            newValue: `${targetOwnerName} (${targetOwnerId})`,
             byId,
             at: nowIso,
           });
@@ -989,10 +1083,11 @@ export async function reassignLeaverOwnedRecords(
     }> = [];
     const changedEnquiries: Array<{ enquiry: Enquiry }> = [];
     for (const enq of openEnquiries) {
+      if (!isEnquiryOpen({ status: enq.status } as Enquiry)) continue;
       if (enq.convertedMatterId && heldBackMatterIds.has(enq.convertedMatterId)) {
+        actuallyHeldBackMatterIds.add(enq.convertedMatterId);
         continue;
       }
-      if (!isEnquiryOpen({ status: enq.status } as Enquiry)) continue;
       enquiryUpdates.push({
         id: enq.id,
         assignedToId: toEmployeeId,
@@ -1056,12 +1151,25 @@ export async function reassignLeaverOwnedRecords(
       { leaverPersonId: fromLeaverId, nowIso },
     );
     for (const em of outboxCancelRes.cancelledEmails) {
-      const touchesHeldBack =
-        (em.matterId && heldBackMatterIds.has(em.matterId)) ||
-        (em.quoteId && heldBackQuoteIds.has(em.quoteId)) ||
-        (em.enquiryId && heldBackEnquiryIds.has(em.enquiryId)) ||
-        em.relatedMatterIds.some((mid) => heldBackMatterIds.has(mid));
-      if (touchesHeldBack) continue;
+      const hitMids: string[] = [];
+      if (em.matterId && heldBackMatterIds.has(em.matterId)) hitMids.push(em.matterId);
+      if (em.quoteId) {
+        for (const mid of heldBackIndirectMaps.quoteIdToMatterIds.get(em.quoteId) ?? []) {
+          hitMids.push(mid);
+        }
+      }
+      if (em.enquiryId) {
+        for (const mid of heldBackIndirectMaps.enquiryIdToMatterIds.get(em.enquiryId) ?? []) {
+          hitMids.push(mid);
+        }
+      }
+      for (const mid of em.relatedMatterIds) {
+        if (heldBackMatterIds.has(mid)) hitMids.push(mid);
+      }
+      if (hitMids.length > 0) {
+        for (const mid of hitMids) actuallyHeldBackMatterIds.add(mid);
+        continue;
+      }
       ledgerInputs.push({
         recordType: 'outbox_email',
         recordId: em.id,
@@ -1070,12 +1178,25 @@ export async function reassignLeaverOwnedRecords(
       });
     }
     for (const tm of outboxCancelRes.cancelledTeams) {
-      const touchesHeldBack =
-        (tm.matterId && heldBackMatterIds.has(tm.matterId)) ||
-        (tm.quoteId && heldBackQuoteIds.has(tm.quoteId)) ||
-        (tm.enquiryId && heldBackEnquiryIds.has(tm.enquiryId)) ||
-        tm.relatedMatterIds.some((mid) => heldBackMatterIds.has(mid));
-      if (touchesHeldBack) continue;
+      const hitMids: string[] = [];
+      if (tm.matterId && heldBackMatterIds.has(tm.matterId)) hitMids.push(tm.matterId);
+      if (tm.quoteId) {
+        for (const mid of heldBackIndirectMaps.quoteIdToMatterIds.get(tm.quoteId) ?? []) {
+          hitMids.push(mid);
+        }
+      }
+      if (tm.enquiryId) {
+        for (const mid of heldBackIndirectMaps.enquiryIdToMatterIds.get(tm.enquiryId) ?? []) {
+          hitMids.push(mid);
+        }
+      }
+      for (const mid of tm.relatedMatterIds) {
+        if (heldBackMatterIds.has(mid)) hitMids.push(mid);
+      }
+      if (hitMids.length > 0) {
+        for (const mid of hitMids) actuallyHeldBackMatterIds.add(mid);
+        continue;
+      }
       ledgerInputs.push({
         recordType: 'outbox_teams',
         recordId: tm.id,
@@ -1207,11 +1328,8 @@ export async function reassignLeaverOwnedRecords(
       at: nowIso,
     });
 
-    // R1134: Urgent count-only staff-matter review task & restricted audit entry (zero leakage to runner/recipients).
-    const combinedHeldBackMatterIds = new Set<string>([
-      ...heldBackMatterIds,
-      ...undertakingsHeldBackMatterIds,
-    ]);
+    // R1134 / R1145: Urgent count-only staff-matter review task & restricted audit entry ONLY when something was really held back.
+    const combinedHeldBackMatterIds = actuallyHeldBackMatterIds;
     let staffMatterUnassignedCount = 0;
     let staffMatterAlertExcludeIds: string[] = [
       fromLeaverId,

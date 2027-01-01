@@ -13,10 +13,14 @@ import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgr
 import {
   getActiveTenantConfiguration,
   getAuditRepository,
+  getMatterRepository,
   getPartyRepository,
+  getRegisterRepository,
   getTaskWorkflowRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
+import { personDisplayName } from '@/domain/names';
+import type { Matter } from '@/domain/types';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
 import {
   clearMigratedPostgresModulesForTenant,
@@ -439,4 +443,373 @@ describe('S2-06b PR #108 Review Fixes (R1142-R1150)', () => {
       expect(fallbackSelected.length).toBeGreaterThan(0);
     }
   }, 30_000);
+
+  it('R1143: preserves concurrent person/organisation edits and third-party owner changes made while waiting on a matter lock', async () => {
+    const tenantId = 's206b-r1143-lock';
+    const ctx = await seedTenant(tenantId);
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const leaverId = 'P-000005';
+    const recipId = 'P-000004';
+    const thirdPartyId = 'P-000006';
+    await markLeaver(ctx, leaverId);
+
+    const matters = await matterRepo.listAllMattersUnfiltered<Matter>(ctx);
+    const lockedMatter = matters.find((m) => !m.closedAt && !m.isStaffMatter)!;
+    const allPeople = await partyRepo.listAllPeople<Person>(ctx);
+    const personA = allPeople.find((p) => !p.isEmployee && !p.mergedIntoId)!;
+    const personB = allPeople.find((p) => !p.isEmployee && !p.mergedIntoId && p.id !== personA.id)!;
+
+    const directSetup = await createDirectMigrationClient({ ctx });
+    try {
+      await directSetup.query(
+        `UPDATE public.matters SET responsible_fee_earner_id = $3 WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, lockedMatter.id, leaverId],
+      );
+      await directSetup.query(
+        `UPDATE public.people SET profile_json = COALESCE(profile_json, '{}'::jsonb) || jsonb_build_object('recordOwnerId', $3::text, 'jobTitle', 'Old Title') WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+        [tenantId, [personA.id, personB.id], leaverId],
+      );
+      await directSetup.query(
+        `INSERT INTO public.organisations (tenant_id, id, legal_name, profile_json, created_at, updated_at)
+         VALUES ($1, 'ORG-R1143', 'R1143 Org Ltd', jsonb_build_object('recordOwnerId', $2::text, 'sector', 'Old Sector'), NOW(), NOW())
+         ON CONFLICT (tenant_id, id) DO UPDATE SET profile_json = EXCLUDED.profile_json`,
+        [tenantId, leaverId],
+      );
+    } finally {
+      await directSetup.end();
+    }
+
+    const blocker = await createDirectMigrationClient({ ctx });
+    const editor = await createDirectMigrationClient({ ctx });
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query(
+        `SELECT id FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, lockedMatter.id],
+      );
+
+      const runnerCtx = makeCtx(tenantId, 'P-000001', ['partner', 'admin'], true);
+      const handoverPromise = runAsTestActor(
+        'P-000001',
+        () => reassignLeaverOwnedRecords(leaverId, recipId, 'P-000001'),
+        runnerCtx,
+      );
+
+      // Give handover time to hit the matter row lock.
+      await new Promise((r) => setTimeout(r, 400));
+
+      // Concurrent edits while handover is waiting on the matter lock:
+      await editor.query(
+        `UPDATE public.people
+            SET profile_json = COALESCE(profile_json, '{}'::jsonb) || '{"jobTitle":"Concurrent Title"}'::jsonb
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, personA.id],
+      );
+      await editor.query(
+        `UPDATE public.people
+            SET profile_json = COALESCE(profile_json, '{}'::jsonb) || jsonb_build_object('recordOwnerId', $3::text)
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, personB.id, thirdPartyId],
+      );
+      await editor.query(
+        `UPDATE public.organisations
+            SET profile_json = COALESCE(profile_json, '{}'::jsonb) || '{"sector":"Concurrent Sector"}'::jsonb
+          WHERE tenant_id = $1 AND id = 'ORG-R1143'`,
+        [tenantId],
+      );
+
+      await blocker.query('COMMIT');
+      const res = await handoverPromise;
+      expect(isActionDenied(res)).toBe(false);
+
+      const verify = await editor.query<{ id: string; job_title: string | null; owner: string | null }>(
+        `SELECT id, profile_json->>'jobTitle' AS job_title, profile_json->>'recordOwnerId' AS owner
+           FROM public.people
+          WHERE tenant_id = $1 AND id = ANY($2::text[])
+          ORDER BY id ASC`,
+        [tenantId, [personA.id, personB.id]],
+      );
+      const rowA = verify.rows.find((r) => r.id === personA.id)!;
+      const rowB = verify.rows.find((r) => r.id === personB.id)!;
+      expect(rowA.job_title).toBe('Concurrent Title');
+      expect(rowA.owner).toBe(recipId);
+      expect(rowB.owner).toBe(thirdPartyId);
+
+      const orgVerify = await editor.query<{ sector: string | null; owner: string | null }>(
+        `SELECT profile_json->>'sector' AS sector, profile_json->>'recordOwnerId' AS owner
+           FROM public.organisations
+          WHERE tenant_id = $1 AND id = 'ORG-R1143'`,
+        [tenantId],
+      );
+      expect(orgVerify.rows[0]?.sector).toBe('Concurrent Sector');
+      expect(orgVerify.rows[0]?.owner).toBe(recipId);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => {});
+      await blocker.end();
+      await editor.end();
+    }
+  }, 30_000);
+
+  it('R1144: register audit entries record the real new owner display name and ID for undertaking, complaint and approver', async () => {
+    const tenantId = 's206b-r1144-audit';
+    const ctx = await seedTenant(tenantId);
+    const people = await getPartyRepository().listAllPeople<Person>(ctx);
+    const teams = await getHrAndRbacRepository().listAllTeams<Team>(ctx);
+    const rbacCfg = (await loadEffectiveTenantRbacConfig(ctx)) ?? getDefaultTenantRbacConfig(tenantId);
+    const tenantCfg = getActiveTenantConfiguration();
+    const { resolvePersonPermissionSet } = await import('@/server/rbacRuntime');
+
+    const leaverId = 'P-000005';
+    await markLeaver(ctx, leaverId);
+    const activeOthers = people.filter(
+      (p) => p.isEmployee && !p.mergedIntoId && p.id !== leaverId && p.id !== 'P-000001' && p.id !== 'P-000003',
+    );
+    const permsOf = (p: Person) =>
+      resolvePersonPermissionSet(p, {
+        allPeople: people,
+        teams,
+        mfaVerified: true,
+        config: { ...tenantCfg, rbac: rbacCfg },
+      }).permissions;
+    const undRecip = activeOthers.find((p) => permsOf(p).has('undertaking:manage'))!;
+    const mainRecip = activeOthers.find(
+      (p) =>
+        p.id !== undRecip.id &&
+        permsOf(p).has('risk:view') &&
+        (permsOf(p).has('register:approve') || permsOf(p).has('signoff:approve')),
+    ) ?? activeOthers.find((p) => p.id !== undRecip.id && permsOf(p).has('risk:view'))
+      ?? activeOthers.find((p) => p.id !== undRecip.id)!;
+
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `INSERT INTO public.register_records (
+           tenant_id, id, reference, register_type_key, title, status, matter_id, owner_id, assigned_approver_id, field_values_json, created_by_id, updated_by_id
+         ) VALUES
+           ($1, 'UND-R1144', 'UND-44', 'undertaking', 'R1144 Undertaking', 'open', NULL, $2, NULL, jsonb_build_object('givenByPersonId', $2::text), $2, $2),
+           ($1, 'CMP-R1144', 'CMP-44', 'complaint', 'R1144 Complaint', 'open', NULL, $2, NULL, '{}'::jsonb, $2, $2),
+           ($1, 'SO-R1144', 'SO-44', 'sign_off', 'R1144 Sign-off', 'pending', NULL, 'P-000001', $2, '{}'::jsonb, 'P-000001', 'P-000001')`,
+        [tenantId, leaverId],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    const runnerCtx = makeCtx(tenantId, 'P-000001', ['partner', 'admin'], true);
+    const res = await runAsTestActor(
+      'P-000001',
+      () =>
+        reassignLeaverOwnedRecords(leaverId, mainRecip.id, 'P-000001', {
+          undertakingsToEmployeeId: undRecip.id,
+        }),
+      runnerCtx,
+    );
+    expect(isActionDenied(res)).toBe(false);
+
+    const audits = await getAuditRepository().listAuditEntriesForRecord(ctx, 'register_record', 'UND-R1144');
+    const cmpAudits = await getAuditRepository().listAuditEntriesForRecord(ctx, 'register_record', 'CMP-R1144');
+    const soAudits = await getAuditRepository().listAuditEntriesForRecord(ctx, 'register_record', 'SO-R1144');
+
+    const undMove = audits.find((a) => a.field?.includes('ownerId'));
+    const cmpMove = cmpAudits.find((a) => a.field?.includes('ownerId'));
+    const soMove = soAudits.find((a) => a.field?.includes('assignedApproverId'));
+
+    expect(undMove?.newValue).toBe(`${personDisplayName(undRecip)} (${undRecip.id})`);
+    expect(cmpMove?.newValue).toBe(`${personDisplayName(mainRecip)} (${mainRecip.id})`);
+    expect(soMove?.newValue).toBe(`${personDisplayName(mainRecip)} (${mainRecip.id})`);
+    expect(await getRegisterRepository().getRegisterRecordById(ctx, 'UND-R1144')).toMatchObject({
+      ownerId: undRecip.id,
+    });
+  }, 30_000);
+
+  it('R1145: avoids false staff-matter reviews (closed matter; undertakings-only without undertaking) and holds back indirect links', async () => {
+    // Part A: False review 1 — closed staff matter about replacement
+    const tClosed = 's206b-r1145-closed';
+    const ctxClosed = await seedTenant(tClosed);
+    await markLeaver(ctxClosed, 'P-000005');
+    const mClosed = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxClosed)).find(
+      (m) => !m.isStaffMatter,
+    )!;
+    const d1 = await createDirectMigrationClient({ ctx: ctxClosed });
+    try {
+      await d1.query(
+        `UPDATE public.matters
+            SET is_staff_matter = true,
+                status_id = 'matter_status.closed',
+                client_type = 'person',
+                client_id = 'P-000004',
+                responsible_fee_earner_id = 'P-000005'
+          WHERE tenant_id = $1 AND id = $2`,
+        [tClosed, mClosed.id],
+      );
+    } finally {
+      await d1.end();
+    }
+    const resClosed = await runAsTestActor(
+      'P-000001',
+      () => reassignLeaverOwnedRecords('P-000005', 'P-000004', 'P-000001'),
+      makeCtx(tClosed, 'P-000001', ['partner', 'admin'], true),
+    );
+    expect(isActionDenied(resClosed)).toBe(false);
+    const d1Check = await createDirectMigrationClient({ ctx: ctxClosed });
+    try {
+      const closedCnt = await d1Check.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM public.tasks WHERE tenant_id = $1 AND auto_trigger = 'staff_matter_leaver_reassignment'`,
+        [tClosed],
+      );
+      expect(Number(closedCnt.rows[0]?.cnt ?? 0)).toBe(0);
+    } finally {
+      await d1Check.end();
+    }
+    const closedAudits = await getAuditRepository().listAuditEntriesForRecord(ctxClosed, 'matter_handover', resClosed.handoverId!);
+    expect(closedAudits.some((a) => a.action === 'staff_matter_review')).toBe(false);
+
+    // Part B: False review 2 — open staff matter about ONLY undertakings recipient with NO undertaking
+    const tUnd = 's206b-r1145-undonly';
+    const ctxUnd = await seedTenant(tUnd);
+    await markLeaver(ctxUnd, 'P-000005');
+    const mUnd = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxUnd)).find(
+      (m) => !m.closedAt && !m.isStaffMatter,
+    )!;
+    const d2 = await createDirectMigrationClient({ ctx: ctxUnd });
+    try {
+      await d2.query(
+        `UPDATE public.matters
+            SET is_staff_matter = true,
+                client_type = 'person',
+                client_id = 'P-000002',
+                responsible_fee_earner_id = 'P-000005'
+          WHERE tenant_id = $1 AND id = $2`,
+        [tUnd, mUnd.id],
+      );
+      await d2.query(
+        `DELETE FROM public.register_records WHERE tenant_id = $1 AND matter_id = $2`,
+        [tUnd, mUnd.id],
+      );
+    } finally {
+      await d2.end();
+    }
+    const resUnd = await runAsTestActor(
+      'P-000001',
+      () =>
+        reassignLeaverOwnedRecords('P-000005', 'P-000004', 'P-000001', {
+          undertakingsToEmployeeId: 'P-000002',
+        }),
+      makeCtx(tUnd, 'P-000001', ['partner', 'admin'], true),
+    );
+    expect(isActionDenied(resUnd)).toBe(false);
+    const d2Check = await createDirectMigrationClient({ ctx: ctxUnd });
+    try {
+      const mRow = await d2Check.query<{ fe: string | null }>(
+        `SELECT responsible_fee_earner_id AS fe FROM public.matters WHERE tenant_id = $1 AND id = $2`,
+        [tUnd, mUnd.id],
+      );
+      expect(mRow.rows[0]?.fe).toBe('P-000004');
+      const revRow = await d2Check.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM public.tasks WHERE tenant_id = $1 AND auto_trigger = 'staff_matter_leaver_reassignment'`,
+        [tUnd],
+      );
+      expect(Number(revRow.rows[0]?.cnt ?? 0)).toBe(0);
+    } finally {
+      await d2Check.end();
+    }
+    const undAudits = await getAuditRepository().listAuditEntriesForRecord(ctxUnd, 'matter_handover', resUnd.handoverId!);
+    expect(undAudits.some((a) => a.action === 'staff_matter_review')).toBe(false);
+
+    // Part C: Indirect links on an open staff matter about replacement
+    const tInd = 's206b-r1145-indirect';
+    const ctxInd = await seedTenant(tInd);
+    await markLeaver(ctxInd, 'P-000005');
+    const mInd = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxInd)).find(
+      (m) => !m.closedAt && !m.isStaffMatter,
+    )!;
+    const d3 = await createDirectMigrationClient({ ctx: ctxInd });
+    try {
+      await d3.query(
+        `UPDATE public.matters
+            SET is_staff_matter = true,
+                client_type = 'person',
+                client_id = 'P-000004',
+                responsible_fee_earner_id = 'P-000003',
+                responsible_partner_id = 'P-000003',
+                supervisor_id = 'P-000003',
+                opening_record_json = COALESCE(opening_record_json, '{}'::jsonb) || '{"teamMemberIds":[],"relationshipPartnerId":"P-000003","recordOwnerId":"P-000003"}'::jsonb
+          WHERE tenant_id = $1 AND id = $2`,
+        [tInd, mInd.id],
+      );
+      await d3.query(
+        `INSERT INTO public.enquiries (tenant_id, id, reference, status, first_name, last_name, assigned_to_id, converted_matter_id, received_at, profile_json)
+         VALUES ($1, 'ENQ-R1145', 'ENQ-45', 'Converted', 'Staff', 'Subject', 'P-000003', $2, NOW(), '{}'::jsonb)`,
+        [tInd, mInd.id],
+      );
+      await d3.query(
+        `INSERT INTO public.quotes (tenant_id, id, quote_reference, status, prepared_by_id, converted_matter_id, profile_json)
+         VALUES ($1, 'Q-R1145', 'QUO-45', 'Accepted', 'P-000003', $2, '{}'::jsonb)`,
+        [tInd, mInd.id],
+      );
+      await d3.query(
+        `INSERT INTO public.key_dates (tenant_id, id, matter_id, enquiry_id, key_date_type_id, category, title, due_date, status, source, team_id, responsible_person_ids, verification_json, created_by_id, created_at, updated_by_id, updated_at)
+         VALUES
+           ($1, 'KD-R1145-MAT', $2, NULL, 'kd_type.limitation', 'deadline', 'Direct KD', '2027-06-01', 'confirmed', 'manual', 'TM-01', '["P-000003"]'::jsonb, '{}'::jsonb, 'P-000003', NOW(), 'P-000003', NOW()),
+           ($1, 'KD-R1145-ENQ', NULL, 'ENQ-R1145', 'kd_type.limitation', 'deadline', 'Enq KD', '2027-06-02', 'confirmed', 'manual', 'TM-01', '["P-000005"]'::jsonb, '{}'::jsonb, 'P-000005', NOW(), 'P-000005', NOW())`,
+        [tInd, mInd.id],
+      );
+      await d3.query(
+        `INSERT INTO public.register_records (tenant_id, id, reference, register_type_key, title, status, matter_id, enquiry_id, owner_id, field_values_json, created_by_id, updated_by_id)
+         VALUES ($1, 'CMP-R1145-ENQ', 'CMP-45E', 'complaint', 'Enq complaint', 'open', NULL, 'ENQ-R1145', 'P-000005', '{}'::jsonb, 'P-000005', 'P-000005')`,
+        [tInd],
+      );
+      await d3.query(
+        `INSERT INTO public.tasks (tenant_id, id, reference, title, status, assigned_person_id, assigned_person_ids_json, linked_key_date_id, linked_records_json, profile_json, created_by_id, updated_by_id, created_at, updated_at)
+         VALUES
+           ($1, 'TSK-R1145-Q', 'TSK-R1145-Q', 'Via Quote', 'To do', 'P-000005', '["P-000005"]'::jsonb, NULL, '[{"recordType":"quote","recordId":"Q-R1145"}]'::jsonb, '{}'::jsonb, 'P-000005', 'P-000005', NOW(), NOW()),
+           ($1, 'TSK-R1145-E', 'TSK-R1145-E', 'Via Enq', 'To do', 'P-000005', '["P-000005"]'::jsonb, NULL, '[{"recordType":"enquiry","recordId":"ENQ-R1145"}]'::jsonb, '{}'::jsonb, 'P-000005', 'P-000005', NOW(), NOW()),
+           ($1, 'TSK-R1145-KDCOL', 'TSK-R1145-KDCOL', 'Via KD col', 'To do', 'P-000005', '["P-000005"]'::jsonb, 'KD-R1145-MAT', '[]'::jsonb, '{}'::jsonb, 'P-000005', 'P-000005', NOW(), NOW()),
+           ($1, 'TSK-R1145-KDLR', 'TSK-R1145-KDLR', 'Via KD link', 'To do', 'P-000005', '["P-000005"]'::jsonb, NULL, '[{"recordType":"key_date","recordId":"KD-R1145-MAT"}]'::jsonb, '{}'::jsonb, 'P-000005', 'P-000005', NOW(), NOW())`,
+        [tInd],
+      );
+      await d3.query(
+        `INSERT INTO public.task_linked_records (tenant_id, task_id, record_type, record_id)
+         VALUES
+           ($1, 'TSK-R1145-Q', 'quote', 'Q-R1145'),
+           ($1, 'TSK-R1145-E', 'enquiry', 'ENQ-R1145'),
+           ($1, 'TSK-R1145-KDLR', 'key_date', 'KD-R1145-MAT')`,
+        [tInd],
+      );
+    } finally {
+      await d3.end();
+    }
+
+    const resInd = await runAsTestActor(
+      'P-000001',
+      () => reassignLeaverOwnedRecords('P-000005', 'P-000004', 'P-000001'),
+      makeCtx(tInd, 'P-000001', ['partner', 'admin'], true),
+    );
+    expect(isActionDenied(resInd)).toBe(false);
+
+    const d3Check = await createDirectMigrationClient({ ctx: ctxInd });
+    try {
+      const taskOwners = await d3Check.query<{ id: string; owner: string | null }>(
+        `SELECT id, assigned_person_id AS owner FROM public.tasks
+          WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id ASC`,
+        [tInd, ['TSK-R1145-Q', 'TSK-R1145-E', 'TSK-R1145-KDCOL', 'TSK-R1145-KDLR']],
+      );
+      for (const r of taskOwners.rows) {
+        expect(r.owner, `task ${r.id} must be held back`).toBe('P-000005');
+      }
+      const kdOwner = await d3Check.query<{ ids: string[] }>(
+        `SELECT responsible_person_ids AS ids FROM public.key_dates WHERE tenant_id = $1 AND id = 'KD-R1145-ENQ'`,
+        [tInd],
+      );
+      expect(kdOwner.rows[0]?.ids).toEqual(['P-000005']);
+      const rrOwner = await d3Check.query<{ owner: string }>(
+        `SELECT owner_id AS owner FROM public.register_records WHERE tenant_id = $1 AND id = 'CMP-R1145-ENQ'`,
+        [tInd],
+      );
+      expect(rrOwner.rows[0]?.owner).toBe('P-000005');
+    } finally {
+      await d3Check.end();
+    }
+  }, 45_000);
 });

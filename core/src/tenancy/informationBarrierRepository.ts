@@ -1473,18 +1473,37 @@ export class TenantInformationBarrierRepository extends TenantScopedRepository {
       .filter((t) => t.targetType === 'document')
       .map((t) => t.targetId);
 
-    if (matterIds.length > 0) {
-      const mRes = await tx.query<{ tenant_id: string; id: string }>(
-        `SELECT tenant_id, id
+    // Lock direct AND client-cascaded matters in ascending ID order FIRST so concurrent
+    // leaver handovers (matters -> proposals -> people -> organisations) never deadlock (R1143).
+    const cascadedMatterIds =
+      targetPersonIds.length > 0 || orgIds.length > 0
+        ? await this.resolveCascadedMatterIdsForClientsInTx(tx, ctx, targets)
+        : [];
+    const allLockMatterIds = Array.from(
+      new Set([...matterIds, ...cascadedMatterIds]),
+    ).sort();
+    if (allLockMatterIds.length > 0) {
+      const mRes = await tx.query<{
+        tenant_id: string;
+        id: string;
+        client_id: string | null;
+      }>(
+        `SELECT tenant_id, id, client_id
            FROM public.matters
           WHERE tenant_id = $1
             AND id = ANY($2::text[])
-            AND client_id <> 'O-KEYDATE-STUB'
-          FOR SHARE`,
-        [ctx.tenantId, matterIds],
+          ORDER BY id ASC
+          FOR UPDATE`,
+        [ctx.tenantId, allLockMatterIds],
       );
-      for (const r of mRes.rows) this.assertRowTenant(ctx, r.tenant_id, 'Matter');
-      if (mRes.rows.length !== matterIds.length) {
+      const validDirectMatterIds = new Set<string>();
+      for (const r of mRes.rows) {
+        this.assertRowTenant(ctx, r.tenant_id, 'Matter');
+        if (r.client_id !== 'O-KEYDATE-STUB') {
+          validDirectMatterIds.add(r.id);
+        }
+      }
+      if (matterIds.some((mid) => !validDirectMatterIds.has(mid))) {
         throw makeCodedError(
           BARRIER_TARGET_INVALID_CODE,
           'One or more target matters do not exist in this tenant.',
