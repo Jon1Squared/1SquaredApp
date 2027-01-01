@@ -86,9 +86,12 @@ import {
   validateMatterClosurePreconditionsInTx,
 } from './matterClosureServices';
 import {
+  HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+  cancelOpenHandoversAffectedByLeaverInTx,
   resolveMatterRoleFieldsForSave,
   validateOpenedMatterOwnershipEdit,
 } from './matterHandoverServices';
+import type { MatterHandoverRoleKey } from '@platform/core';
 import {
   guardedJob,
   type GuardedJobOptions,
@@ -138,6 +141,7 @@ import {
   getIntakeQuoteRepository,
   getJobRunRepository,
   getKeyDateRepository,
+  getMatterHandoverRepository,
   getMatterRepository,
   getMoneyOnAccountRepository,
   getPartyRepository,
@@ -172,6 +176,7 @@ export {
   getIntakeQuoteRepository,
   getJobRunRepository,
   getKeyDateRepository,
+  getMatterHandoverRepository,
   getMatterRepository,
   getMoneyOnAccountRepository,
   getPartyRepository,
@@ -682,6 +687,7 @@ import type {
   AuditAction,
   AuditEntry,
   AutoTaskTrigger,
+  TaskAutoTrigger,
   CapacityGroupName,
   ChoiceList,
   ChoiceValue,
@@ -1844,8 +1850,10 @@ export async function reassignLeaverOwnedRecords(
         }
       }
 
+      const movedRolesByMatterId = new Map<string, Set<MatterHandoverRoleKey>>();
       for (const m of matters) {
         const movedRoles: string[] = [];
+        const movedRoleKeys = new Set<MatterHandoverRoleKey>();
         const prevMatter =
           m.responsiblePartnerId === fromLeaverId ||
           m.supervisingPartnerId === fromLeaverId ||
@@ -1857,16 +1865,22 @@ export async function reassignLeaverOwnedRecords(
           m.responsiblePartnerId = toEmployeeId;
           count++;
           movedRoles.push('Responsible partner');
+          movedRoleKeys.add('responsiblePartner');
         }
         if (m.supervisingPartnerId === fromLeaverId) {
           m.supervisingPartnerId = toEmployeeId;
           count++;
           movedRoles.push('Supervising partner');
+          movedRoleKeys.add('supervisingPartner');
         }
         if (m.leadFeeEarnerId === fromLeaverId) {
           m.leadFeeEarnerId = toEmployeeId;
           count++;
           movedRoles.push('Lead fee earner');
+          movedRoleKeys.add('leadFeeEarner');
+        }
+        if (movedRoleKeys.size > 0) {
+          movedRolesByMatterId.set(m.id, movedRoleKeys);
         }
         if (movedRoles.length > 0) {
           const activeBarriersForMatter =
@@ -1959,6 +1973,13 @@ export async function reassignLeaverOwnedRecords(
       for (const { enquiry: e } of changedEnquiries) {
         await intakeRepo.putEnquiry(reassignCtx, e);
       }
+      // R1106: Cancel open proposals where leaver is incoming person or where a selected role moved.
+      await cancelOpenHandoversAffectedByLeaverInTx(tx, reassignCtx, {
+        fromLeaverId,
+        movedRolesByMatterId,
+        actorId: byId,
+        nowIso: now,
+      });
 
       // Decisions 13 & 15 (#27) & R935: For reassigned barriered matters and clients where
       // new owner is blocked, raise count-only Risk & Compliance review tasks.
@@ -8810,6 +8831,24 @@ export async function saveMatterRecord(
       }
 
       if (isClosedArchivedOrAbortedMatterStatus(matter.matterStatusId, inTxDbValues)) {
+        const openHo = await getMatterHandoverRepository().getOpenProposalForMatterInTx(
+          tx,
+          extensionCtx,
+          matter.id,
+          { forUpdate: true },
+        );
+        if (openHo) {
+          await getMatterHandoverRepository().cancelOpenHandoverProposalAndCloseTaskInTx(
+            tx,
+            extensionCtx,
+            {
+              handoverId: openHo.id,
+              actorId: opts.byId,
+              nowIso: now,
+              decisionNote: 'Cancelled because the matter was closed, archived, or aborted.',
+            },
+          );
+        }
         const stoppedChases = await getChasingRepository().stopActiveChasesForMatterInTx(
           tx,
           extensionCtx,
@@ -13515,7 +13554,7 @@ export async function saveTaskRecord(
     status?: TaskStatus;
     linkedRecords?: TaskLinkedRecord[];
     linkedKeyDateId?: string | null;
-    autoTrigger?: AutoTaskTrigger | null;
+    autoTrigger?: TaskAutoTrigger | null;
   },
   byId: string,
   opts?: { viaTakeTask?: boolean; internalSystemStep?: boolean },
@@ -13553,6 +13592,17 @@ export async function saveTaskRecord(
   if (input.id && !existing) {
     const msg = 'Task not found.';
     return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+  }
+
+  // R1107: Only the handover service may complete, cancel, or reassign handover_accept tasks.
+  if (
+    !opts?.internalSystemStep &&
+    (existing?.autoTrigger === 'handover_accept' || input.autoTrigger === 'handover_accept')
+  ) {
+    return {
+      ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
+      error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+    };
   }
 
   const candidateLinks = input.linkedRecords ?? existing?.linkedRecords ?? [];
@@ -14224,6 +14274,12 @@ export async function takeTaskRecord(
     if (!visibility.canViewTask(existing)) {
       const msg = 'Task not found.';
       return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+    }
+    if (existing.autoTrigger === 'handover_accept') {
+      return {
+        ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
+        error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+      };
     }
     if (!canUserTakeTask(byId, existing, teams, people, store.values)) {
       const msg = 'You do not have permission to claim this task.';
@@ -28679,6 +28735,24 @@ export async function updateMatterLifecycleStatusRecord(
         });
 
         if (action === 'close' || action === 'abort') {
+          const openHo = await getMatterHandoverRepository().getOpenProposalForMatterInTx(
+            tx,
+            ctx,
+            saved.id,
+            { forUpdate: true },
+          );
+          if (openHo) {
+            await getMatterHandoverRepository().cancelOpenHandoverProposalAndCloseTaskInTx(
+              tx,
+              ctx,
+              {
+                handoverId: openHo.id,
+                actorId,
+                nowIso: now,
+                decisionNote: 'Cancelled because the matter was closed, archived, or aborted.',
+              },
+            );
+          }
           const stoppedChases = await getChasingRepository().stopActiveChasesForMatterInTx(
             tx,
             ctx,

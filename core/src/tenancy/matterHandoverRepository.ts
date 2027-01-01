@@ -117,6 +117,7 @@ export interface LockedTaskForHandoverRow {
   readonly autoTrigger: string | null;
   readonly assignedPersonId: string | null;
   readonly assignedPersonIds: readonly string[];
+  readonly linkedRecords: readonly { readonly recordType: string; readonly recordId: string }[];
   readonly profileJson: Record<string, unknown>;
 }
 
@@ -126,6 +127,8 @@ export interface LockedQuoteForHandoverRow {
   readonly status: string;
   readonly convertedMatterId: string | null;
   readonly preparedById: string | null;
+  readonly clientPersonId: string | null;
+  readonly clientOrganisationId: string | null;
   readonly profileJson: Record<string, unknown>;
 }
 
@@ -144,6 +147,8 @@ export interface LockedRegisterRecordForHandoverRow {
   readonly registerTypeKey: string;
   readonly status: string;
   readonly matterId: string | null;
+  readonly personId: string | null;
+  readonly organisationId: string | null;
   readonly ownerId: string | null;
   readonly assignedApproverId: string | null;
   readonly rowVersion: number;
@@ -621,28 +626,40 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     ctx: TenantContext,
     handoverIds: readonly string[],
   ): Promise<Map<string, MatterHandoverItemRecord[]>> {
+    const cleanIds = Array.from(
+      new Set(handoverIds.map((id) => id.trim()).filter(Boolean)),
+    );
+    if (cleanIds.length === 0) return new Map();
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listHandoverItemsForHandoversInTx(tx, ctx, cleanIds),
+    );
+  }
+
+  public async listHandoverItemsForHandoversInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    handoverIds: readonly string[],
+  ): Promise<Map<string, MatterHandoverItemRecord[]>> {
     const map = new Map<string, MatterHandoverItemRecord[]>();
     const cleanIds = Array.from(
       new Set(handoverIds.map((id) => id.trim()).filter(Boolean)),
     );
     if (cleanIds.length === 0) return map;
-    return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbHandoverItemRow>(
-        `SELECT *
-           FROM public.matter_handover_items
-          WHERE tenant_id = $1 AND handover_id = ANY($2::text[])
-          ORDER BY handover_id ASC, occurred_at ASC, id ASC`,
-        [ctx.tenantId, cleanIds],
-      );
-      for (const row of res.rows) {
-        this.assertRowTenant(ctx, row.tenant_id, 'MatterHandoverItem');
-        const item = mapHandoverItemRow(row);
-        const list = map.get(item.handoverId) ?? [];
-        list.push(item);
-        map.set(item.handoverId, list);
-      }
-      return map;
-    });
+    const res = await tx.query<DbHandoverItemRow>(
+      `SELECT *
+         FROM public.matter_handover_items
+        WHERE tenant_id = $1 AND handover_id = ANY($2::text[])
+        ORDER BY handover_id ASC, occurred_at ASC, id ASC`,
+      [ctx.tenantId, cleanIds],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'MatterHandoverItem');
+      const item = mapHandoverItemRow(row);
+      const list = map.get(item.handoverId) ?? [];
+      list.push(item);
+      map.set(item.handoverId, list);
+    }
+    return map;
   }
 
   public async hasHandoversForMatterInTx(
@@ -687,7 +704,9 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     ctx: TenantContext,
     matterId: string,
+    options?: { readonly forUpdate?: boolean },
   ): Promise<LockedMatterHandoverRow | null> {
+    const lockSql = options?.forUpdate === false ? '' : ' FOR UPDATE';
     const res = await tx.query<{
       tenant_id: string;
       id: string;
@@ -718,8 +737,7 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
               is_staff_matter, has_ethical_wall, restricted_access_user_ids_json,
               row_version, opening_record_json, fields_json
          FROM public.matters
-        WHERE tenant_id = $1 AND id = $2
-        FOR UPDATE`,
+        WHERE tenant_id = $1 AND id = $2${lockSql}`,
       [ctx.tenantId, matterId],
     );
     const row = res.rows[0];
@@ -799,7 +817,9 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     ctx: TenantContext,
     matterId: string,
+    options?: { readonly forUpdate?: boolean },
   ): Promise<LockedTaskForHandoverRow[]> {
+    const lockSql = options?.forUpdate === false ? '' : ' FOR UPDATE OF t';
     const res = await tx.query<{
       tenant_id: string;
       id: string;
@@ -807,10 +827,12 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       auto_trigger: string | null;
       assigned_person_id: string | null;
       assigned_person_ids_json: unknown;
+      linked_records_json: unknown;
       profile_json: unknown;
     }>(
       `SELECT t.tenant_id, t.id, t.status, t.auto_trigger,
-              t.assigned_person_id, t.assigned_person_ids_json, t.profile_json
+              t.assigned_person_id, t.assigned_person_ids_json,
+              t.linked_records_json, t.profile_json
          FROM public.tasks t
         WHERE t.tenant_id = $1
           AND t.status = ANY($3::text[])
@@ -825,8 +847,7 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
             )
             OR t.linked_records_json @> jsonb_build_array(jsonb_build_object('recordType', 'matter', 'recordId', $2::text))
           )
-        ORDER BY t.id ASC
-        FOR UPDATE OF t`,
+        ORDER BY t.id ASC${lockSql}`,
       [ctx.tenantId, matterId, [...OPEN_TASK_STATUSES_FOR_HANDOVER]],
     );
     return res.rows.map((row) => {
@@ -835,6 +856,18 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       const autoTrigger =
         row.auto_trigger ??
         (typeof profile.autoTrigger === 'string' ? profile.autoTrigger : null);
+      const linkedRecords: Array<{ recordType: string; recordId: string }> = [];
+      if (Array.isArray(row.linked_records_json)) {
+        for (const lr of row.linked_records_json) {
+          if (lr && typeof lr === 'object' && !Array.isArray(lr)) {
+            const rt = (lr as { recordType?: unknown }).recordType;
+            const rid = (lr as { recordId?: unknown }).recordId;
+            if (typeof rt === 'string' && typeof rid === 'string' && rt.trim() && rid.trim()) {
+              linkedRecords.push({ recordType: rt.trim(), recordId: rid.trim() });
+            }
+          }
+        }
+      }
       return {
         tenantId: row.tenant_id,
         id: row.id,
@@ -842,6 +875,7 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
         autoTrigger,
         assignedPersonId: row.assigned_person_id,
         assignedPersonIds: parseStringArray(row.assigned_person_ids_json),
+        linkedRecords,
         profileJson: profile,
       };
     });
@@ -890,22 +924,26 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     ctx: TenantContext,
     matterId: string,
+    options?: { readonly forUpdate?: boolean },
   ): Promise<LockedQuoteForHandoverRow[]> {
+    const lockSql = options?.forUpdate === false ? '' : ' FOR UPDATE';
     const res = await tx.query<{
       tenant_id: string;
       id: string;
       status: string;
       converted_matter_id: string | null;
       prepared_by_id: string | null;
+      client_person_id: string | null;
+      client_organisation_id: string | null;
       profile_json: unknown;
     }>(
-      `SELECT tenant_id, id, status, converted_matter_id, prepared_by_id, profile_json
+      `SELECT tenant_id, id, status, converted_matter_id, prepared_by_id,
+              client_person_id, client_organisation_id, profile_json
          FROM public.quotes
         WHERE tenant_id = $1
           AND converted_matter_id = $2
           AND status = ANY($3::text[])
-        ORDER BY id ASC
-        FOR UPDATE`,
+        ORDER BY id ASC${lockSql}`,
       [ctx.tenantId, matterId, [...OPEN_QUOTE_STATUSES_FOR_HANDOVER]],
     );
     return res.rows.map((row) => {
@@ -916,6 +954,8 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
         status: row.status,
         convertedMatterId: row.converted_matter_id,
         preparedById: row.prepared_by_id,
+        clientPersonId: row.client_person_id,
+        clientOrganisationId: row.client_organisation_id,
         profileJson: isObjectRecord(row.profile_json) ? { ...row.profile_json } : {},
       };
     });
@@ -956,7 +996,9 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     ctx: TenantContext,
     matterId: string,
+    options?: { readonly forUpdate?: boolean },
   ): Promise<LockedKeyDateForHandoverRow[]> {
+    const lockSql = options?.forUpdate === false ? '' : ' FOR UPDATE';
     const res = await tx.query<{
       tenant_id: string;
       id: string;
@@ -970,8 +1012,7 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
         WHERE tenant_id = $1
           AND matter_id = $2
           AND status = ANY($3::text[])
-        ORDER BY id ASC
-        FOR UPDATE`,
+        ORDER BY id ASC${lockSql}`,
       [ctx.tenantId, matterId, [...OPEN_KEY_DATE_STATUSES_FOR_HANDOVER]],
     );
     return res.rows.map((row) => {
@@ -1018,24 +1059,27 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     ctx: TenantContext,
     matterId: string,
+    options?: { readonly forUpdate?: boolean },
   ): Promise<LockedRegisterRecordForHandoverRow[]> {
+    const lockSql = options?.forUpdate === false ? '' : ' FOR UPDATE';
     const res = await tx.query<{
       tenant_id: string;
       id: string;
       register_type_key: string;
       status: string;
       matter_id: string | null;
+      person_id: string | null;
+      organisation_id: string | null;
       owner_id: string | null;
       assigned_approver_id: string | null;
       row_version: number;
     }>(
       `SELECT tenant_id, id, register_type_key, status, matter_id,
-              owner_id, assigned_approver_id, row_version
+              person_id, organisation_id, owner_id, assigned_approver_id, row_version
          FROM public.register_records
         WHERE tenant_id = $1
           AND matter_id = $2
-        ORDER BY id ASC
-        FOR UPDATE`,
+        ORDER BY id ASC${lockSql}`,
       [ctx.tenantId, matterId],
     );
     return res.rows.map((row) => {
@@ -1046,6 +1090,8 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
         registerTypeKey: row.register_type_key,
         status: row.status,
         matterId: row.matter_id,
+        personId: row.person_id,
+        organisationId: row.organisation_id,
         ownerId: row.owner_id,
         assignedApproverId: row.assigned_approver_id,
         rowVersion: Number(row.row_version ?? 1),
@@ -1115,6 +1161,7 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       autoTrigger,
       assignedPersonId: row.assigned_person_id,
       assignedPersonIds: parseStringArray(row.assigned_person_ids_json),
+      linkedRecords: [],
       profileJson: profile,
     };
   }
