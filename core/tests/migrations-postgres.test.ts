@@ -1835,7 +1835,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       expect(idxDown.rowCount).toBe(0);
 
       const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-      expect(reapplied.map((m) => m.version)).toEqual(['0020', '0021', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+      expect(reapplied.map((m) => m.version)).toEqual(['0020', '0021', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
 
       const teamsReapplied = await client.query<{ table_name: string }>(
         `SELECT table_name
@@ -1942,7 +1942,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
 
       const applied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-      expect(applied.map((m) => m.version)).toEqual(['0021', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+      expect(applied.map((m) => m.version)).toEqual(['0021', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
 
       // R619: Tenant runtime role has ZERO privileges on migration_0021_backfill_audit
       const dbRoleRes = await client.query<{
@@ -2041,7 +2041,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         [tenantId],
       );
       const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-      expect(reapplied.map((m) => m.version)).toEqual(['0021', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+      expect(reapplied.map((m) => m.version)).toEqual(['0021', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
     } finally {
       await client.end();
     }
@@ -2285,7 +2285,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     expect(activeDown).not.toContain('email_outbox_attachments');
 
     const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-    expect(reapplied.map((m) => m.version)).toEqual(['0023', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+    expect(reapplied.map((m) => m.version)).toEqual(['0023', '0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
     const activeReapplied = await runner.getActiveTables(ctx);
     expect(activeReapplied).toContain('intake_check_records');
     expect(activeReapplied).toContain('email_outbox_attachments');
@@ -2706,7 +2706,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         m.version !== '0030' &&
         m.version !== '0031' &&
         m.version !== '0032' &&
-        m.version !== '0033' && m.version !== '0034',
+        m.version !== '0033' && m.version !== '0034' && m.version !== '0035',
     );
     await runner.applyUp(ctxAlpha, pre0025);
     await runner.rollbackVersion(ctxAlpha, '0035');
@@ -2805,9 +2805,9 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     }
 
     const alphaApplied = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-    expect(alphaApplied.map((m) => m.version)).toEqual(['0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+    expect(alphaApplied.map((m) => m.version)).toEqual(['0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
     const bravoApplied = await runner.applyUp(ctxBravo, CORE_TENANT_MIGRATIONS);
-    expect(bravoApplied.map((m) => m.version)).toEqual(['0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+    expect(bravoApplied.map((m) => m.version)).toEqual(['0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
 
     const poolManager = new TenantPostgresPoolManager();
     const alphaDirectAfter = await createDirectMigrationClient({ ctx: ctxAlpha });
@@ -3064,7 +3064,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       expect(downMap.get('organisation_type.plc')).toBe('admin_plc');
 
       const reapplied = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(reapplied.map((m) => m.version)).toEqual(['0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+      expect(reapplied.map((m) => m.version)).toEqual(['0025', '0026', '0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
     } finally {
       await alphaDirectAfter.end();
       await bravoDirectAfter.end();
@@ -3953,9 +3953,9 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     expect(upSweep.exitCode).toBe(0);
     expect(
       (await runner.listAppliedMigrations(ctx)).slice(-1)[0]?.version,
-    ).toBe('0034');
+    ).toBe('0035');
 
-    // Non-newest target 0031 is refused cleanly while at 0032
+    // Non-newest target 0031 is refused cleanly while at 0035
     const refused0031Out: string[] = [];
     const refused0031Code = await executeCliJobRunner(
       [
@@ -3973,14 +3973,38 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     expect(JSON.parse(refused0031Out[0]!)).toMatchObject({
       event: 'job.migrate.down',
       tenantId,
-      previousVersion: '0034',
+      previousVersion: '0035',
       targetVersion: '0031',
-      resultingVersion: '0034',
+      resultingVersion: '0035',
       outcome: 'refused',
       errorCode: 'MIGRATION_ROLLBACK_NOT_NEWEST',
     });
 
-    // Roll back newest target 0034 -> 0033 first
+    // Roll back newest target 0035 -> 0034 first
+    const down0035Out: string[] = [];
+    const down0035Code = await executeCliJobRunner(
+      [
+        'node',
+        'dist/jobs/run-job.mjs',
+        'migrate',
+        '--down',
+        '--target',
+        '0035',
+        '--confirm-rollback',
+      ],
+      { stdout: (l) => down0035Out.push(l), env: {}, registry, runner },
+    );
+    expect(down0035Code).toBe(0);
+    expect(JSON.parse(down0035Out[0]!)).toEqual({
+      event: 'job.migrate.down',
+      tenantId,
+      previousVersion: '0035',
+      targetVersion: '0035',
+      resultingVersion: '0034',
+      outcome: 'rolled_back',
+    });
+
+    // Roll back newest target 0034 -> 0033 next
     const down0034Out: string[] = [];
     const down0034Code = await executeCliJobRunner(
       [
@@ -3990,7 +4014,6 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         '--down',
         '--target',
         '0034',
-        '0035',
         '--confirm-rollback',
       ],
       { stdout: (l) => down0034Out.push(l), env: {}, registry, runner },
@@ -4315,7 +4338,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       await direct.end();
     }
 
-    // Re-applying via migrate CLI returns to 0032 cleanly
+    // Re-applying via migrate CLI returns to 0035 cleanly
     const reUpCode = await executeCliJobRunner(
       ['node', 'dist/jobs/run-job.mjs', 'migrate'],
       { env: {}, registry, runner },
@@ -4323,7 +4346,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     expect(reUpCode).toBe(0);
     expect(
       (await runner.listAppliedMigrations(ctx)).slice(-1)[0]?.version,
-    ).toBe('0034');
+    ).toBe('0035');
   }, 45_000);
 
 
@@ -4483,7 +4506,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
       // Re-apply up on Alpha -> down -> up round-trip succeeds cleanly
       const reapplied = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(reapplied.map((m) => m.version)).toEqual(['0028', '0029', '0030', '0031', '0032', '0033', '0034']);
+      expect(reapplied.map((m) => m.version)).toEqual(['0028', '0029', '0030', '0031', '0032', '0033', '0034', '0035']);
       await checkSchema(alphaDirect);
     } finally {
       await alphaDirect.end();
@@ -4554,7 +4577,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
 
       const appliedAlpha = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(appliedAlpha.map((m) => m.version)).toEqual(['0029', '0030', '0031', '0032', '0033', '0034']);
+      expect(appliedAlpha.map((m) => m.version)).toEqual(['0029', '0030', '0031', '0032', '0033', '0034', '0035']);
 
       const checkCols = async (
         client: Awaited<ReturnType<typeof createDirectMigrationClient>>,
@@ -4708,7 +4731,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
       // Re-apply 0029 on Alpha cleanly
       const reapplied = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(reapplied.map((m) => m.version)).toEqual(['0029', '0030', '0031', '0032', '0033', '0034']);
+      expect(reapplied.map((m) => m.version)).toEqual(['0029', '0030', '0031', '0032', '0033', '0034', '0035']);
       await checkCols(alphaDirect, 6);
     } finally {
       await alphaDirect.end();
@@ -5080,7 +5103,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
       getPlatformTelemetryRecorder().clearForTesting();
       const applied = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(applied.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034']);
+      expect(applied.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034', '0035']);
       expect(applied[0]?.verificationMetadata).toEqual({
         migratedEthicalWallCount: 3,
         migratedWithoutPrincipalsCount: 0,
@@ -5311,7 +5334,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         [tenantAlpha],
       );
       const reapplied0031 = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(reapplied0031.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034']);
+      expect(reapplied0031.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034', '0035']);
       expect(await barrierRepo.countActiveBarriers(ctxAlpha)).toBe(2);
     } finally {
       await alphaDirect.end();
@@ -5509,7 +5532,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
       getPlatformTelemetryRecorder().clearForTesting();
       const up1 = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(up1.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034']);
+      expect(up1.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034', '0035']);
       expect(up1[0]?.verificationMetadata).toEqual({
         migratedEthicalWallCount: 1,
         migratedWithoutPrincipalsCount: 1,
@@ -5583,7 +5606,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       expect(teamsColDown.rowCount).toBe(0);
 
       const up2 = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(up2.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034']);
+      expect(up2.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034', '0035']);
       const teamsColReup = await direct.query(
         `SELECT column_name
            FROM information_schema.columns
@@ -5646,7 +5669,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         CORE_TENANT_MIGRATIONS,
       );
       await Promise.all(pendingVisibilityChecks);
-      expect(appliedWithThrowingEmitter.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034']);
+      expect(appliedWithThrowingEmitter.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034', '0035']);
       expect(observedAfterCommitVersionRowCount).toBe(1);
 
       // 2. Restore real emitter and re-test malformed correlationId triggering TELEMETRY_CORRELATION_REQUIRED -> 0031 STILL commits!
@@ -5661,7 +5684,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         badCorrCtx,
         CORE_TENANT_MIGRATIONS,
       );
-      expect(appliedWithBadCorrelation.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034']);
+      expect(appliedWithBadCorrelation.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034', '0035']);
       const rowAfterBadCorr = await direct.query(
         `SELECT version FROM public.tenant_schema_migrations WHERE tenant_id = $1 AND version = '0031'`,
         [tenantId],
@@ -5761,7 +5784,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       expect(bravoStillUp.rows[0]?.status).toBe('dropped_chase_stopped');
 
       const reapplied = await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
-      expect(reapplied.map((m) => m.version)).toEqual(['0032', '0033', '0034']);
+      expect(reapplied.map((m) => m.version)).toEqual(['0032', '0033', '0034', '0035']);
 
       await alphaDirect.query(
         `INSERT INTO public.email_outbox (

@@ -3169,15 +3169,23 @@ describe('External Document Store Integration (Sections 1–14)', () => {
           )?.owningTeamId,
         ).toBeUndefined();
 
-        // R107: (2) A fee earner without matter:reassign_ownership (P-000002) cannot change an existing matter's owning team
+        // R107 / S2-D14: (2) A fee earner without matter:reassign_ownership (P-000002) cannot change an opened matter's owning team
+        const freshTargetMatterA = (await getMatterRepository().getMatterById<typeof targetMatterA>(
+          testTenantCtx('P-000001'),
+          targetMatterA.id,
+        ))!;
         const feeEarnerReassignRes = await asEmployee('P-000002', async () =>
           saveMatterRecord(
             {
-              ...resavedByOtherUser.matter!,
-              owningDepartmentId: targetMatterA.owningDepartmentId,
-              owningTeamId: targetMatterA.owningTeamId,
+              ...freshTargetMatterA,
+              owningDepartmentId: 'DEPT-CORP',
+              owningTeamId: 'TPG-CORP-MA',
             },
-            { id: noTeamMatterId, byId: 'P-000002' },
+            {
+              id: freshTargetMatterA.id,
+              byId: 'P-000002',
+              expectedRowVersion: freshTargetMatterA.rowVersion,
+            },
           ),
         );
         expect(feeEarnerReassignRes.errors?.owningTeamId).toMatch(
@@ -3187,10 +3195,10 @@ describe('External Document Store Integration (Sections 1–14)', () => {
           (
             await getMatterRepository().getMatterById(
               testTenantCtx('P-000001'),
-              noTeamMatterId,
+              freshTargetMatterA.id,
             )
           )?.owningTeamId,
-        ).toBeUndefined();
+        ).toBe(freshTargetMatterA.owningTeamId);
 
         // R107: Setting owningDepartmentId and owningTeamId via saveMatterRecord by a partner (with matter:reassign_ownership) persists both and allows provisioning to succeed
         const savedWithTeamMatterRes = await asEmployee('P-000001', async () =>

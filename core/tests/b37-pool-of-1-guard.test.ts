@@ -210,18 +210,15 @@ describe('B37: Pool-of-1 connection starvation guard & CTE visibility parity', (
     await runAsGuardActor(
       'P-000001',
       async () => {
-        const prepMatter = await saveMatterRecord(
+        // S2-D10/R1109: assign leadFeeEarnerId via direct repository setup on opened matter M-000011
+        await matterRepo.updateMatter(
+          ctx,
           {
             ...existingM11,
             leadFeeEarnerId: 'P-000010',
           },
-          {
-            id: 'M-000011',
-            byId: 'P-000001',
-            expectedRowVersion: existingM11.rowVersion,
-          },
+          existingM11.rowVersion,
         );
-        expect(prepMatter.matter).not.toBeNull();
 
         const prepLeaver = await savePersonRecord(
           {

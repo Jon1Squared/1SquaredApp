@@ -2397,7 +2397,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
     expect(await runner.rollbackVersion(ctx, '0031')).toBe(true);
     await runner.applyUp(ctx, pre0031Migrations);
     const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-    expect(reapplied.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034']);
+    expect(reapplied.map((m) => m.version)).toEqual(['0031', '0032', '0033', '0034', '0035']);
     expect(INFORMATION_BARRIERS_MIGRATION_0031.version).toBe('0031');
   });
 
