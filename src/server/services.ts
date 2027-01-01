@@ -86,6 +86,10 @@ import {
   validateMatterClosurePreconditionsInTx,
 } from './matterClosureServices';
 import {
+  resolveMatterRoleFieldsForSave,
+  validateOpenedMatterOwnershipEdit,
+} from './matterHandoverServices';
+import {
   guardedJob,
   type GuardedJobOptions,
 } from './authorize';
@@ -6776,11 +6780,18 @@ export async function saveMatterRecord(
   }
 
   if (existing) {
+    const existingHasOpenedForDeptCheck = matterHasOpened(
+      existing,
+      resolveProspectiveStatusId(store),
+      store.values,
+    );
     if (
+      existingHasOpenedForDeptCheck &&
       (deptChanged || teamChanged) &&
       !hasPersonPermission(actingUser, 'matter:reassign_ownership', {
         allPeople: people,
         teams,
+        config: { rbac: matterRbacConfig },
       })
     ) {
       if (deptChanged) {
@@ -7327,18 +7338,15 @@ export async function saveMatterRecord(
       ? [...organisations, ...pendingOrganisations]
       : organisations;
 
-  const effectiveResponsiblePartnerId =
-    input.responsiblePartnerId !== undefined
-      ? input.responsiblePartnerId
-      : existing?.responsiblePartnerId ?? opts.byId;
-  const effectiveSupervisingPartnerId =
-    input.supervisingPartnerId !== undefined
-      ? input.supervisingPartnerId
-      : existing?.supervisingPartnerId ?? opts.byId;
-  const effectiveLeadFeeEarnerId =
-    input.leadFeeEarnerId !== undefined
-      ? input.leadFeeEarnerId
-      : existing?.leadFeeEarnerId ?? opts.byId;
+  // R1109: On existing matters, omitted role fields mean "no change" (never fall back to opts.byId).
+  const resolvedSaveRoles = resolveMatterRoleFieldsForSave({
+    input,
+    existing,
+    byId: opts.byId,
+  });
+  const effectiveResponsiblePartnerId = resolvedSaveRoles.responsiblePartnerId;
+  const effectiveSupervisingPartnerId = resolvedSaveRoles.supervisingPartnerId;
+  const effectiveLeadFeeEarnerId = resolvedSaveRoles.leadFeeEarnerId;
   const effectiveTeamMemberIds = input.teamMemberIds ?? existing?.teamMemberIds ?? [];
   const resolvedAdditionalClientIds: string[] = [];
   for (const cid of input.additionalClientIds ?? existing?.additionalClientIds ?? []) {
@@ -7505,6 +7513,39 @@ export async function saveMatterRecord(
   );
   const isPmsImport = opts.source === 'pms_import';
   const persistedIsPmsImport = Boolean(isPmsImport || existing?.isPmsImport);
+
+  // S2-D10 / S2-D14 / R1092 / R1109: Enforce opened-matter ownership rules for EVERY caller (including pms_import).
+  let filledEmptyRolesOnSave: readonly {
+    readonly roleKey: string;
+    readonly fieldKey: string;
+    readonly newPersonId: string;
+  }[] = [];
+  if (existing && existingHasOpened) {
+    const practiceAreaValues = store.values.filter((v) => v.listKey === 'practice_area');
+    const ownershipCheck = await validateOpenedMatterOwnershipEdit({
+      ctx: extensionCtx,
+      existing,
+      nextRoles: resolvedSaveRoles,
+      nextPracticeAreaId:
+        input.practiceAreaId !== undefined
+          ? input.practiceAreaId
+          : existing.practiceAreaId ?? '',
+      actingUser,
+      allPeople: people,
+      teams,
+      practiceAreas: practiceAreaValues,
+      rbacConfig: matterRbacConfig,
+    });
+    if (!ownershipCheck.ok) {
+      return {
+        matter: null,
+        code: ownershipCheck.code,
+        message: ownershipCheck.message,
+        errors: ownershipCheck.errors,
+      };
+    }
+    filledEmptyRolesOnSave = ownershipCheck.filledEmptyRoles;
+  }
   if (existingHasOpened && !isPmsImport) {
     if (opts.saveMode === 'draft') {
       return {
@@ -7805,7 +7846,14 @@ export async function saveMatterRecord(
     id: candidateMatterId,
     recordType: 'matter',
     rowVersion: existing?.rowVersion ?? 1,
-    recordOwnerId: input.leadFeeEarnerId || input.responsiblePartnerId || existing?.recordOwnerId || opts.byId,
+    recordOwnerId: existing
+      ? existing.recordOwnerId ||
+        resolvedSaveRoles.leadFeeEarnerId ||
+        resolvedSaveRoles.responsiblePartnerId ||
+        opts.byId
+      : resolvedSaveRoles.leadFeeEarnerId ||
+        resolvedSaveRoles.responsiblePartnerId ||
+        opts.byId,
     recordStatusId: nextStatusId,
     createdById: existing?.createdById ?? opts.byId,
     createdAt: existing?.createdAt ?? now,
@@ -7853,12 +7901,9 @@ export async function saveMatterRecord(
     jurisdictionIds: input.jurisdictionIds ?? existing?.jurisdictionIds ?? [],
     governingLawId: input.governingLawId !== undefined ? input.governingLawId : existing?.governingLawId ?? null,
     forumCourt: (input.forumCourt ?? existing?.forumCourt ?? '').trim(),
-    responsiblePartnerId:
-      input.responsiblePartnerId !== undefined ? input.responsiblePartnerId : existing?.responsiblePartnerId ?? opts.byId,
-    supervisingPartnerId:
-      input.supervisingPartnerId !== undefined ? input.supervisingPartnerId : existing?.supervisingPartnerId ?? opts.byId,
-    leadFeeEarnerId:
-      input.leadFeeEarnerId !== undefined ? input.leadFeeEarnerId : existing?.leadFeeEarnerId ?? opts.byId,
+    responsiblePartnerId: resolvedSaveRoles.responsiblePartnerId,
+    supervisingPartnerId: resolvedSaveRoles.supervisingPartnerId,
+    leadFeeEarnerId: resolvedSaveRoles.leadFeeEarnerId,
     teamMemberIds: input.teamMemberIds ?? existing?.teamMemberIds ?? [],
     relationshipPartnerId:
       input.relationshipPartnerId !== undefined ? input.relationshipPartnerId : existing?.relationshipPartnerId ?? opts.byId,
@@ -8906,6 +8951,18 @@ export async function saveMatterRecord(
           byId: opts.byId,
           at: now,
         });
+        for (const filled of filledEmptyRolesOnSave) {
+          writeAudit(store, {
+            recordType: 'matter',
+            recordId: matter.id,
+            action: 'matter-empty-role-filled',
+            field: filled.fieldKey,
+            oldValue: null,
+            newValue: filled.newPersonId,
+            byId: opts.byId,
+            at: now,
+          });
+        }
         if (
           !existingHasOpened &&
           (opts.saveMode === 'submit_cleared' || opts.saveMode === 'submit_referred')

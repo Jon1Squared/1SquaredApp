@@ -1589,6 +1589,12 @@ export type AuditAction =
   | 'keydate-export'
   | 'matter-restriction-lift'
   | 'matter-imported-open'
+  | 'matter-empty-role-filled'
+  | 'matter-handover-proposed'
+  | 'matter-handover-accepted'
+  | 'matter-handover-declined'
+  | 'matter-handover-withdrawn'
+  | 'matter-handover-cancelled'
   | 'data-reset'
   | 'data-cleared'
   | 'conflict-decision'
@@ -1613,7 +1619,8 @@ export interface AuditEntry {
     | 'employee_sensitive'
     | 'key_date'
     | 'client_rate_override'
-    | 'matter_rate_override';
+    | 'matter_rate_override'
+    | 'matter_handover';
   recordId: string;
   action: AuditAction;
   field: string | null;

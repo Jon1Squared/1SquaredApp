@@ -65,6 +65,7 @@ import {
   resolveNewMatterDepartmentDefaults,
 } from '@/domain/employment';
 import { resolveLabel, valueBySystemKey } from '@/domain/lists';
+import { isProspectiveMatterStatus } from '@/domain/workTypeConfig';
 import {
   formatMatterStageStatusText,
   resolveMatterStageList,
@@ -497,6 +498,22 @@ export function MatterFormClient({
       existing.matterNumber !== 'DRAFT' &&
       existing.conflictCheckStatus !== 'Draft' &&
       !isReopenedDraft,
+  );
+  // S2-D14 / R1110: Draft and prospective matters remain editable by matter:edit holders.
+  const isOpenedMatter = Boolean(
+    isEditingExistingMatter &&
+      existing &&
+      !existing.matterNumber.startsWith('DRAFT') &&
+      !isProspectiveMatterStatus(existing.matterStatusId, values),
+  );
+  const existingResponsiblePartnerLocked = Boolean(
+    isOpenedMatter && existing?.responsiblePartnerId?.trim(),
+  );
+  const existingLeadFeeEarnerLocked = Boolean(
+    isOpenedMatter && existing?.leadFeeEarnerId?.trim(),
+  );
+  const existingSupervisingPartnerLocked = Boolean(
+    isOpenedMatter && existing?.supervisingPartnerId?.trim(),
   );
 
   // Support unlimited multiple clients on a matter
@@ -5117,7 +5134,12 @@ export function MatterFormClient({
     let finalSupervisingPartnerId = supervisingPartnerId;
     let finalRelationshipPartnerId = relationshipPartnerId;
     for (const r of finalRoles) {
-      if (r.role === 'Supervising partner') finalSupervisingPartnerId = r.personId;
+      if (
+        r.role === 'Supervising partner' &&
+        (!isOpenedMatter || (!existingSupervisingPartnerLocked && canReassignOwnership))
+      ) {
+        finalSupervisingPartnerId = r.personId;
+      }
       if (r.role === 'Relationship partner') finalRelationshipPartnerId = r.personId;
     }
 
@@ -7184,7 +7206,7 @@ export function MatterFormClient({
                     const nextPa = e.target.value;
                     setPracticeAreaId(nextPa);
                     if (
-                      (!isEditingExistingMatter || canReassignOwnership) &&
+                      (!isOpenedMatter || canReassignOwnership) &&
                       !owningDepartmentExplicitlyChosen &&
                       !owningTeamId
                     ) {
@@ -7208,44 +7230,48 @@ export function MatterFormClient({
                       isEditingExistingMatter ? (firstSub?.id ?? '') : '',
                     );
 
-                    const nextPartnerOpts = filterEmployeesForMatterDepartment({
-                      employees,
-                      practiceAreaId: nextPa,
-                      practiceAreas,
-                      includeSupervisingPartners: true,
-                      supervisingPartnerByEmployeeId,
-                    });
                     const nextFeOpts = filterEmployeesForMatterDepartment({
                       employees,
                       practiceAreaId: nextPa,
                       practiceAreas,
                       includeSupervisingPartners: false,
                     });
-                    const nextPartnerIds = new Set(nextPartnerOpts.map((p) => p.id));
                     const nextFeIds = new Set(nextFeOpts.map((p) => p.id));
 
-                    if (
-                      nextPa === userMatterDefaults.practiceAreaId &&
-                      userMatterDefaults.responsiblePartnerId &&
-                      nextPartnerIds.has(userMatterDefaults.responsiblePartnerId)
-                    ) {
-                      if (!responsiblePartnerId || !nextPartnerIds.has(responsiblePartnerId)) {
-                        setResponsiblePartnerId(userMatterDefaults.responsiblePartnerId);
-                      }
-                    } else if (responsiblePartnerId && !nextPartnerIds.has(responsiblePartnerId)) {
-                      setResponsiblePartnerId(null);
-                    }
+                    // R1110: On opened matters, changing practiceAreaId must leave all three roles alone.
+                    if (!isOpenedMatter) {
+                      const nextPartnerOpts = filterEmployeesForMatterDepartment({
+                        employees,
+                        practiceAreaId: nextPa,
+                        practiceAreas,
+                        includeSupervisingPartners: true,
+                        supervisingPartnerByEmployeeId,
+                      });
+                      const nextPartnerIds = new Set(nextPartnerOpts.map((p) => p.id));
 
-                    if (
-                      nextPa === userMatterDefaults.practiceAreaId &&
-                      userMatterDefaults.leadFeeEarnerId &&
-                      nextFeIds.has(userMatterDefaults.leadFeeEarnerId)
-                    ) {
-                      if (!leadFeeEarnerId || !nextFeIds.has(leadFeeEarnerId)) {
-                        setLeadFeeEarnerId(userMatterDefaults.leadFeeEarnerId);
+                      if (
+                        nextPa === userMatterDefaults.practiceAreaId &&
+                        userMatterDefaults.responsiblePartnerId &&
+                        nextPartnerIds.has(userMatterDefaults.responsiblePartnerId)
+                      ) {
+                        if (!responsiblePartnerId || !nextPartnerIds.has(responsiblePartnerId)) {
+                          setResponsiblePartnerId(userMatterDefaults.responsiblePartnerId);
+                        }
+                      } else if (responsiblePartnerId && !nextPartnerIds.has(responsiblePartnerId)) {
+                        setResponsiblePartnerId(null);
                       }
-                    } else if (leadFeeEarnerId && !nextFeIds.has(leadFeeEarnerId)) {
-                      setLeadFeeEarnerId(null);
+
+                      if (
+                        nextPa === userMatterDefaults.practiceAreaId &&
+                        userMatterDefaults.leadFeeEarnerId &&
+                        nextFeIds.has(userMatterDefaults.leadFeeEarnerId)
+                      ) {
+                        if (!leadFeeEarnerId || !nextFeIds.has(leadFeeEarnerId)) {
+                          setLeadFeeEarnerId(userMatterDefaults.leadFeeEarnerId);
+                        }
+                      } else if (leadFeeEarnerId && !nextFeIds.has(leadFeeEarnerId)) {
+                        setLeadFeeEarnerId(null);
+                      }
                     }
 
                     if (newTeamPersonId && !nextFeIds.has(newTeamPersonId)) {
@@ -7290,7 +7316,7 @@ export function MatterFormClient({
                   id="nm-owning-department"
                   className="field-select"
                   value={owningDepartmentId}
-                  disabled={isReadOnlyFeeEarner || (isEditingExistingMatter && !canReassignOwnership)}
+                  disabled={isReadOnlyFeeEarner || (isOpenedMatter && !canReassignOwnership)}
                   onChange={(e) => {
                     const nextDeptId = e.target.value;
                     setOwningDepartmentExplicitlyChosen(Boolean(nextDeptId));
@@ -7314,7 +7340,7 @@ export function MatterFormClient({
                       </option>
                     ))}
                 </select>
-                {isEditingExistingMatter && !canReassignOwnership ? (
+                {isOpenedMatter && !canReassignOwnership ? (
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
                     Reassigning an opened matter’s owning department requires matter ownership reassignment permission.
                   </div>
@@ -7334,7 +7360,7 @@ export function MatterFormClient({
                   id="nm-owning-team"
                   className="field-select"
                   value={owningTeamId}
-                  disabled={isReadOnlyFeeEarner || (isEditingExistingMatter && !canReassignOwnership)}
+                  disabled={isReadOnlyFeeEarner || (isOpenedMatter && !canReassignOwnership)}
                   onChange={(e) => setOwningTeamId(e.target.value)}
                 >
                   <option value="">Select owning team…</option>
@@ -7344,7 +7370,7 @@ export function MatterFormClient({
                     </option>
                   ))}
                 </select>
-                {isEditingExistingMatter && !canReassignOwnership ? (
+                {isOpenedMatter && !canReassignOwnership ? (
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
                     Reassigning an opened matter’s owning team requires matter ownership reassignment permission.
                   </div>
@@ -7365,7 +7391,10 @@ export function MatterFormClient({
                   id="nm-partner"
                   className="field-select"
                   value={responsiblePartnerId ?? ''}
-                  disabled={isReadOnlyFeeEarner}
+                  disabled={
+                    isReadOnlyFeeEarner ||
+                    (isOpenedMatter && (existingResponsiblePartnerLocked || !canReassignOwnership))
+                  }
                   onChange={(e) => setResponsiblePartnerId(e.target.value || null)}
                 >
                   <option value="">Select partner…</option>
@@ -7375,6 +7404,20 @@ export function MatterFormClient({
                     </option>
                   ))}
                 </select>
+                {isOpenedMatter && existingResponsiblePartnerLocked ? (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                    Change responsible partner on an opened matter using Hand over matter.
+                  </div>
+                ) : isOpenedMatter && !canReassignOwnership ? (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                    Assigning an empty responsible partner requires matter ownership reassignment permission.
+                  </div>
+                ) : null}
+                {serverSaveErrors.responsiblePartnerId ? (
+                  <div className="field-error" style={{ color: 'var(--status-alert)', fontSize: 12, marginTop: 4 }}>
+                    {serverSaveErrors.responsiblePartnerId}
+                  </div>
+                ) : null}
               </div>
 
               <div className="field-group">
@@ -7385,7 +7428,10 @@ export function MatterFormClient({
                   id="nm-fee-earner"
                   className="field-select"
                   value={leadFeeEarnerId ?? ''}
-                  disabled={isReadOnlyFeeEarner}
+                  disabled={
+                    isReadOnlyFeeEarner ||
+                    (isOpenedMatter && (existingLeadFeeEarnerLocked || !canReassignOwnership))
+                  }
                   onChange={(e) => setLeadFeeEarnerId(e.target.value || null)}
                 >
                   <option value="">Select fee earner…</option>
@@ -7395,6 +7441,20 @@ export function MatterFormClient({
                     </option>
                   ))}
                 </select>
+                {isOpenedMatter && existingLeadFeeEarnerLocked ? (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                    Change fee earner on an opened matter using Hand over matter.
+                  </div>
+                ) : isOpenedMatter && !canReassignOwnership ? (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                    Assigning an empty fee earner requires matter ownership reassignment permission.
+                  </div>
+                ) : null}
+                {serverSaveErrors.leadFeeEarnerId ? (
+                  <div className="field-error" style={{ color: 'var(--status-alert)', fontSize: 12, marginTop: 4 }}>
+                    {serverSaveErrors.leadFeeEarnerId}
+                  </div>
+                ) : null}
               </div>
 
               {/* OTHER TEAM MEMBERS */}
@@ -12440,10 +12500,16 @@ export function MatterFormClient({
                       </select>
                     </div>
                     <div className="field-group">
-                      <label className="field-label">Supervising partner</label>
+                      <label className="field-label" htmlFor="nm-supervising-partner">Supervising partner</label>
                       <select
+                        id="nm-supervising-partner"
                         className="field-select"
                         value={supervisingPartnerId ?? ''}
+                        disabled={
+                          isReadOnlyFeeEarner ||
+                          (isOpenedMatter &&
+                            (existingSupervisingPartnerLocked || !canReassignOwnership))
+                        }
                         onChange={(e) => setSupervisingPartnerId(e.target.value || null)}
                       >
                         <option value="">Unknown value</option>
@@ -12453,6 +12519,20 @@ export function MatterFormClient({
                           </option>
                         ))}
                       </select>
+                      {isOpenedMatter && existingSupervisingPartnerLocked ? (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                          Change supervising partner on an opened matter using Hand over matter.
+                        </div>
+                      ) : isOpenedMatter && !canReassignOwnership ? (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                          Assigning an empty supervising partner requires matter ownership reassignment permission.
+                        </div>
+                      ) : null}
+                      {serverSaveErrors.supervisingPartnerId ? (
+                        <div className="field-error" style={{ color: 'var(--status-alert)', fontSize: 12, marginTop: 4 }}>
+                          {serverSaveErrors.supervisingPartnerId}
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                 ) : null}

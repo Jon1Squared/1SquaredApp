@@ -16,6 +16,8 @@ import {
 import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
 import {
   getActiveTenantConfiguration,
+  getCatalogueRepository,
+  getHrAndRbacRepository,
   getMatterRepository,
   getPartyRepository,
   getTaskWorkflowRepository,
@@ -26,8 +28,17 @@ import {
   clearMigratedPostgresModulesForTenant,
   importFirmStoreModulesToPostgres,
 } from '@/server/storePostgresImport';
-import { reassignLeaverOwnedRecords } from '@/server/services';
-import type { Matter, Person } from '@/domain/types';
+import {
+  reassignLeaverOwnedRecords,
+  saveMatterRecord,
+} from '@/server/services';
+import {
+  HANDOVER_RECIPIENT_INELIGIBLE_CODE,
+  MATTER_OWNERSHIP_HANDOVER_REQUIRED_CODE,
+  resolveMatterRoleFieldsForSave,
+} from '@/server/matterHandoverServices';
+import { getAuditRepository } from '@/platform/tenantRuntime';
+import type { Matter, OrgStructureCatalogue, Person } from '@/domain/types';
 
 function makeCtx(
   tenantId: string,
@@ -479,5 +490,457 @@ describe('S2-06a Commit 2: Migration 0035, @platform/core-api 2.11.0, outbox can
     await clearMigratedPostgresModulesForTenant({ ctx: ctxA });
     expect(await handoverRepo.listHandoversForMatter(ctxA, matterA1.id)).toEqual([]);
     expect(await handoverRepo.listHandoversForMatter(ctxA, matterA2.id)).toEqual([]);
+  }, 60_000);
+});
+
+describe('S2-06a Commit 3: S2-D10/S2-D14 ownership controls, R1109 omitted/null/empty & pms_import, R1092 clear-then-fill', () => {
+  afterEach(() => {
+    setTestActorSession(null);
+    vi.restoreAllMocks();
+  });
+
+  it('5. resolveMatterRoleFieldsForSave treats undefined as no-change on existing matters and falls back to byId only on create (R1109)', () => {
+    expect(
+      resolveMatterRoleFieldsForSave({
+        input: {},
+        existing: {
+          responsiblePartnerId: null,
+          supervisingPartnerId: 'P-SUP',
+          leadFeeEarnerId: null,
+        },
+        byId: 'P-ACTOR',
+      }),
+    ).toEqual({
+      responsiblePartnerId: null,
+      supervisingPartnerId: 'P-SUP',
+      leadFeeEarnerId: null,
+    });
+
+    expect(
+      resolveMatterRoleFieldsForSave({
+        input: {
+          responsiblePartnerId: '',
+          supervisingPartnerId: null,
+          leadFeeEarnerId: '  P-NEW  ',
+        },
+        existing: {
+          responsiblePartnerId: 'P-OLD',
+          supervisingPartnerId: 'P-SUP',
+          leadFeeEarnerId: null,
+        },
+        byId: 'P-ACTOR',
+      }),
+    ).toEqual({
+      responsiblePartnerId: null,
+      supervisingPartnerId: null,
+      leadFeeEarnerId: 'P-NEW',
+    });
+
+    expect(
+      resolveMatterRoleFieldsForSave({
+        input: {},
+        existing: null,
+        byId: 'P-ACTOR',
+      }),
+    ).toEqual({
+      responsiblePartnerId: 'P-ACTOR',
+      supervisingPartnerId: 'P-ACTOR',
+      leadFeeEarnerId: 'P-ACTOR',
+    });
+  });
+
+  it('6. saveMatterRecord enforces handover-only on opened matters (including pms_import & clear-then-fill R1092), keeps omitted empty roles null (R1109), allows teamMemberIds on matter:edit (R1076), and allows empty-role fill with audit', async () => {
+    const tenantId = 'not-a-law-firm';
+    const ctx = makeCtx(tenantId, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
+    const seed = createSeedStore();
+    await clearMigratedPostgresModulesForTenant({ ctx });
+    await importFirmStoreModulesToPostgres({
+      ctx,
+      store: seed,
+      tenantConfig: { ...getActiveTenantConfiguration(), tenantId },
+    });
+
+    const matterRepo = getMatterRepository();
+    const partyRepo = getPartyRepository();
+    const allMatters = await matterRepo.listAllMattersUnfiltered<Matter>(ctx);
+    const allPeople = await partyRepo.listAllPeople<Person>(ctx);
+    const openedMatter = allMatters.find(
+      (m) =>
+        m.matterNumber &&
+        !m.matterNumber.startsWith('DRAFT') &&
+        !m.isStaffMatter &&
+        !m.hasEthicalWall &&
+        m.responsiblePartnerId &&
+        m.leadFeeEarnerId &&
+        m.practiceAreaId,
+    )!;
+    expect(openedMatter).toBeDefined();
+
+    // Find an active fee earner/partner in the same practice area as the opened matter
+    const actor = allPeople.find((p) => p.id === openedMatter.responsiblePartnerId)!;
+    const altColleague = allPeople.find(
+      (p) =>
+        p.isEmployee &&
+        p.employment?.status === 'Active' &&
+        p.id !== openedMatter.responsiblePartnerId &&
+        p.id !== openedMatter.leadFeeEarnerId &&
+        p.id !== openedMatter.supervisingPartnerId &&
+        p.id !== openedMatter.clientId &&
+        !(openedMatter.additionalClientIds ?? []).includes(p.id),
+    )!;
+    expect(actor).toBeDefined();
+    expect(altColleague).toBeDefined();
+
+    // 6a. Replacing a populated role on an opened matter is refused (MATTER_OWNERSHIP_HANDOVER_REQUIRED)
+    const replaceRes = await runAsTestActor(
+      actor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: openedMatter.title,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            responsiblePartnerId: altColleague.id,
+          },
+          { id: openedMatter.id, byId: actor.id },
+        ),
+      ctx,
+    );
+    expect(replaceRes.matter).toBeNull();
+    expect(replaceRes.code).toBe(MATTER_OWNERSHIP_HANDOVER_REQUIRED_CODE);
+
+    // 6b. Clearing a populated role with '' or null is refused (R1092 / R1109)
+    const clearEmptyStrRes = await runAsTestActor(
+      actor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: openedMatter.title,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            leadFeeEarnerId: '',
+          },
+          { id: openedMatter.id, byId: actor.id },
+        ),
+      ctx,
+    );
+    expect(clearEmptyStrRes.matter).toBeNull();
+    expect(clearEmptyStrRes.code).toBe(MATTER_OWNERSHIP_HANDOVER_REQUIRED_CODE);
+
+    const clearNullRes = await runAsTestActor(
+      actor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: openedMatter.title,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            supervisingPartnerId: null,
+          },
+          { id: openedMatter.id, byId: actor.id },
+        ),
+      ctx,
+    );
+    expect(clearNullRes.matter).toBeNull();
+    expect(clearNullRes.code).toBe(MATTER_OWNERSHIP_HANDOVER_REQUIRED_CODE);
+
+    // 6c. pms_import caller is ALSO bound by opened-matter ownership rules (R1109)
+    const pmsReplaceRes = await runAsTestActor(
+      actor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: openedMatter.title,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            leadFeeEarnerId: altColleague.id,
+          },
+          { id: openedMatter.id, byId: actor.id, source: 'pms_import' },
+        ),
+      ctx,
+    );
+    expect(pmsReplaceRes.matter).toBeNull();
+    expect(pmsReplaceRes.code).toBe(MATTER_OWNERSHIP_HANDOVER_REQUIRED_CODE);
+
+    // 6d. Editing teamMemberIds stays allowed under matter:edit (R1076)
+    const nextTeam = Array.from(
+      new Set([...(openedMatter.teamMemberIds ?? []), altColleague.id]),
+    );
+    const teamEditRes = await runAsTestActor(
+      actor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: openedMatter.title,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            teamMemberIds: nextTeam,
+          },
+          { id: openedMatter.id, byId: actor.id },
+        ),
+      ctx,
+    );
+    expect(teamEditRes.errors).toBeUndefined();
+    expect(teamEditRes.matter?.teamMemberIds).toContain(altColleague.id);
+
+    // 6e. Clear supervisingPartnerId directly in DB to simulate an empty role on an opened matter
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `UPDATE public.matters SET supervisor_id = NULL WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, openedMatter.id],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    // Omitting supervisingPartnerId on save leaves it NULL (never falls back to opts.byId, R1109)
+    const omitRes = await runAsTestActor(
+      actor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: `${openedMatter.title} (edited)`,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+          },
+          { id: openedMatter.id, byId: actor.id },
+        ),
+      ctx,
+    );
+    expect(omitRes.errors).toBeUndefined();
+    expect(omitRes.matter?.supervisingPartnerId).toBeNull();
+
+    // Filling the empty role with an ineligible recipient (client/leaver) returns HANDOVER_RECIPIENT_INELIGIBLE
+    const leaver = allPeople.find((p) => p.isEmployee && p.employment?.status === 'Leaver');
+    if (leaver) {
+      const badFillRes = await runAsTestActor(
+        actor.id,
+        () =>
+          saveMatterRecord(
+            {
+              title: omitRes.matter!.title,
+              clientId: openedMatter.clientId,
+              practiceAreaId: openedMatter.practiceAreaId,
+              workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+              supervisingPartnerId: leaver.id,
+            },
+            { id: openedMatter.id, byId: actor.id },
+          ),
+        ctx,
+      );
+      expect(badFillRes.matter).toBeNull();
+      expect(badFillRes.code).toBe(HANDOVER_RECIPIENT_INELIGIBLE_CODE);
+    }
+
+    // Filling the empty role with an eligible active colleague by a matter:reassign_ownership holder succeeds and writes audit
+    const fillRes = await runAsTestActor(
+      actor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: omitRes.matter!.title,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            supervisingPartnerId: actor.id,
+          },
+          { id: openedMatter.id, byId: actor.id },
+        ),
+      ctx,
+    );
+    expect(fillRes.errors).toBeUndefined();
+    expect(fillRes.matter?.supervisingPartnerId).toBe(actor.id);
+
+    const auditEntries = await getAuditRepository().listAuditEntriesForRecord(
+      ctx,
+      'matter',
+      openedMatter.id,
+    );
+    expect(
+      auditEntries.some(
+        (e) => e.action === 'matter-empty-role-filled' && e.field === 'supervisingPartnerId',
+      ),
+    ).toBe(true);
+  }, 60_000);
+
+  it('6b. Draft/prospective matters allow dept/team/role edits on matter:edit (S2-D14) and tenant RBAC override for matter:reassign_ownership is respected on opened matters (S2-D10)', async () => {
+    const tenantId = 'not-a-law-firm';
+    const ctx = makeCtx(tenantId, 'P-000001');
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
+    const seed = createSeedStore();
+    await clearMigratedPostgresModulesForTenant({ ctx });
+    await importFirmStoreModulesToPostgres({
+      ctx,
+      store: seed,
+      tenantConfig: { ...getActiveTenantConfiguration(), tenantId },
+    });
+
+    const partyRepo = getPartyRepository();
+    const matterRepo = getMatterRepository();
+    const hrRepo = getHrAndRbacRepository();
+    const catRepo = getCatalogueRepository();
+    const allPeople = await partyRepo.listAllPeople<Person>(ctx);
+    const allMatters = await matterRepo.listAllMattersUnfiltered<Matter>(ctx);
+    const orgStructure = await catRepo.getOrgStructureConfig<OrgStructureCatalogue>(ctx);
+    const activeDepts = (orgStructure?.departments ?? []).filter((d) => d.active);
+    const deptA = activeDepts[0]!;
+    const deptB = activeDepts[1] ?? deptA;
+    const teamB = (orgStructure?.teamsOrPracticeGroups ?? []).find(
+      (t) => t.active && t.parentDepartmentId === deptB.id,
+    );
+
+    const openedMatter = allMatters.find(
+      (m) =>
+        m.matterNumber &&
+        !m.matterNumber.startsWith('DRAFT') &&
+        !m.isStaffMatter &&
+        !m.hasEthicalWall &&
+        m.responsiblePartnerId &&
+        m.leadFeeEarnerId &&
+        m.practiceAreaId &&
+        m.owningDepartmentId,
+    )!;
+    const secretary = allPeople.find(
+      (p) =>
+        p.isEmployee &&
+        p.employment?.status === 'Active' &&
+        (p.employment?.jobTitle ?? p.jobTitle ?? '').toLowerCase().includes('secretary'),
+    );
+    const altColleague = allPeople.find(
+      (p) =>
+        p.isEmployee &&
+        p.employment?.status === 'Active' &&
+        p.id !== openedMatter.responsiblePartnerId &&
+        p.id !== openedMatter.clientId,
+    )!;
+
+    // S2-D14: Create a fresh draft matter and edit owningDepartmentId, owningTeamId & all 3 roles with matter:edit only
+    const draftEditor = secretary ?? altColleague;
+    expect(draftEditor).toBeDefined();
+    const createdDraft = await runAsTestActor(
+      draftEditor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: 'S2-06a draft matter for S2-D14 test',
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            owningDepartmentId: deptA.id,
+            owningTeamId: null,
+          },
+          { byId: draftEditor.id, saveMode: 'draft' },
+        ),
+      ctx,
+    );
+    expect(createdDraft.errors).toBeUndefined();
+    const draftMatter = createdDraft.matter!;
+    expect(draftMatter).toBeDefined();
+    const draftRes = await runAsTestActor(
+      draftEditor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: draftMatter.title,
+            clientId: draftMatter.clientId,
+            practiceAreaId: draftMatter.practiceAreaId,
+            workTypeSubcategoryId: draftMatter.workTypeSubcategoryId,
+            owningDepartmentId: deptB.id,
+            owningTeamId: teamB?.id ?? null,
+            responsiblePartnerId: altColleague.id,
+            leadFeeEarnerId: altColleague.id,
+            supervisingPartnerId: altColleague.id,
+          },
+          { id: draftMatter.id, byId: draftEditor.id, saveMode: 'draft' },
+        ),
+      ctx,
+    );
+    expect(draftRes.errors).toBeUndefined();
+    expect(draftRes.matter?.owningDepartmentId).toBe(deptB.id);
+    expect(draftRes.matter?.responsiblePartnerId).toBe(altColleague.id);
+
+    // S2-D10: Tenant RBAC override (`config: { rbac }`) granting matter:reassign_ownership is respected on opened matter
+    const targetDept = activeDepts.find((d) => d.id !== openedMatter.owningDepartmentId)!;
+    const nonPartnerActor = allPeople.find(
+      (p) =>
+        p.isEmployee &&
+        p.employment?.status === 'Active' &&
+        p.id !== openedMatter.responsiblePartnerId &&
+        p.id !== openedMatter.supervisingPartnerId &&
+        p.id !== openedMatter.clientId &&
+        ((p.employment?.jobTitle ?? p.jobTitle ?? '').toLowerCase().includes('associate') ||
+          (p.employment?.jobTitle ?? p.jobTitle ?? '').toLowerCase().includes('solicitor')),
+    )!;
+    expect(targetDept).toBeDefined();
+    expect(nonPartnerActor).toBeDefined();
+
+    // First: without override, denied
+    const deniedRes = await runAsTestActor(
+      nonPartnerActor.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: openedMatter.title,
+            clientId: openedMatter.clientId,
+            practiceAreaId: openedMatter.practiceAreaId,
+            workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+            owningDepartmentId: targetDept.id,
+            owningTeamId: null,
+          },
+          { id: openedMatter.id, byId: nonPartnerActor.id },
+        ),
+      ctx,
+    );
+    expect(deniedRes.matter).toBeNull();
+    expect(deniedRes.errors?.owningDepartmentId).toBeDefined();
+
+    // Now grant matter:reassign_ownership via tenant RBAC override (`config: { rbac }`)
+    const actorDeptKey =
+      nonPartnerActor.employment?.departmentId || nonPartnerActor.departmentId || 'DEPT-S206A-TEST';
+    const currentRbacOverride = await hrRepo.getRbacConfigOverride(ctx);
+    await hrRepo.putRbacConfigOverride(
+      ctx,
+      {
+        ...(currentRbacOverride ?? {}),
+        departmentGrants: {
+          ...((currentRbacOverride as { departmentGrants?: Record<string, string[]> } | null)
+            ?.departmentGrants ?? {}),
+          [actorDeptKey]: ['matter:edit', 'matter:reassign_ownership'],
+        },
+      } as unknown as Record<string, unknown>,
+      'P-000001',
+    );
+    try {
+      const allowedRes = await runAsTestActor(
+        nonPartnerActor.id,
+        () =>
+          saveMatterRecord(
+            {
+              title: openedMatter.title,
+              clientId: openedMatter.clientId,
+              practiceAreaId: openedMatter.practiceAreaId,
+              workTypeSubcategoryId: openedMatter.workTypeSubcategoryId,
+              owningDepartmentId: targetDept.id,
+              owningTeamId: null,
+            },
+            { id: openedMatter.id, byId: nonPartnerActor.id },
+          ),
+        ctx,
+      );
+      expect(allowedRes.errors).toBeUndefined();
+      expect(allowedRes.matter?.owningDepartmentId).toBe(targetDept.id);
+    } finally {
+      await hrRepo.putRbacConfigOverride(ctx, currentRbacOverride ?? null, 'P-000001');
+    }
   }, 60_000);
 });
