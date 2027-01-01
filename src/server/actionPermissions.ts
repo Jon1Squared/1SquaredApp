@@ -219,11 +219,15 @@ export const ACTION_PERMISSIONS = {
     key: 'matter:reassign_ownership',
     enforcedBy: 'service',
   },
+  // R1130: Action gate requires matter:edit or task:edit; the service additionally requires
+  // the caller to be the named recipient (`toPersonId`) with live access to the matter.
   acceptMatterHandoverAction: {
     kind: 'permission',
     key: { anyOf: ['matter:edit', 'task:edit'] },
     enforcedBy: 'service',
   },
+  // R1130: Action gate requires matter:edit or task:edit; the service additionally requires
+  // the caller to be the named recipient (`toPersonId`) with live access to the matter.
   declineMatterHandoverAction: {
     kind: 'permission',
     key: { anyOf: ['matter:edit', 'task:edit'] },

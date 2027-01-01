@@ -58,6 +58,15 @@ import {
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
 import { transferUndertakingOwnerService } from '@/server/undertakingServices';
 import { loadTaskDetailPageData } from '@/server/pageLoaders';
+import {
+  acceptMatterHandoverAction,
+  declineMatterHandoverAction,
+} from '@/app/actions';
+import {
+  createSignedEntraSessionCookie,
+  setTestEntraSessionOverride,
+  verifySignedEntraSessionCookie,
+} from '@/server/entraAuth';
 import * as docStoreServices from '@/server/documentStoreServices';
 import * as calSyncServices from '@/server/keyDateCalendarSyncService';
 import type { ChoiceValue, Matter, Person } from '@/domain/types';
@@ -107,6 +116,7 @@ async function seedTenant(tenantId: string) {
 
 describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1115, barriers & staff matters', () => {
   afterEach(() => {
+    setTestEntraSessionOverride(null);
     setTestActorSession(null);
     setActiveTenantConfigForTesting(null);
     vi.restoreAllMocks();
@@ -2862,4 +2872,188 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
     );
     expect(staleAudits.filter((a) => a.action === 'matter-handover-cancelled')).toHaveLength(1);
   }, 90_000);
+
+  it('14. R1129: accept reloads staff matter using matter:restricted:access and warns if reload still returns null', async () => {
+    const tenantId = 's206a-lc-r1129';
+    const { ctx } = await seedTenant(tenantId);
+    const { openedMatter, proposer, outgoing, incoming } = await findFixtureActors(ctx);
+    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
+    const incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
+
+    // Grant incoming matter:restricted:access without putting them on restricted_access_user_ids_json
+    const incomingRow = (await getPartyRepository().getPersonById<Person>(ctx, incoming.id))!;
+    await getPartyRepository().putPerson(ctx, {
+      ...incomingRow,
+      permissionOverrides: {
+        grant: ['matter:restricted:access'],
+        revoke: [],
+      },
+    });
+
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `UPDATE public.matters
+            SET responsible_fee_earner_id = $3,
+                responsible_partner_id = $4,
+                supervisor_id = $4,
+                is_staff_matter = true,
+                restricted_access_user_ids_json = $5::jsonb,
+                opening_record_json = COALESCE(opening_record_json, '{}'::jsonb)
+                  || jsonb_build_object('hasRestrictedAccessUserIds', true, 'restrictedAccessUserIdsFallback', $5::jsonb)
+          WHERE tenant_id = $1 AND id = $2`,
+        [
+          tenantId,
+          openedMatter.id,
+          outgoing.id,
+          proposer.id,
+          JSON.stringify([proposer.id, outgoing.id]),
+        ],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    const syncSpy = vi
+      .spyOn(docStoreServices, 'syncMatterLifecycleOnSaveSync')
+      .mockResolvedValue({ ok: true } as Awaited<
+        ReturnType<typeof docStoreServices.syncMatterLifecycleOnSaveSync>
+      >);
+    const getMatterSpy = vi.spyOn(getMatterRepository(), 'getMatterById');
+
+    const prop1 = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+      toPersonId: incoming.id,
+    });
+    expect(prop1.ok).toBe(true);
+    if (!prop1.ok) return;
+
+    const acc1 = await acceptMatterHandoverRecord(incomingCtx, {
+      handoverId: prop1.handover.id,
+    });
+    expect(acc1.ok).toBe(true);
+    if (!acc1.ok) return;
+    expect(getMatterSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      openedMatter.id,
+      expect.objectContaining({
+        viewerUserId: incoming.id,
+        hasRestrictedMatterAccess: true,
+      }),
+    );
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(acc1.warnings).toEqual([]);
+
+    // Now simulate post-commit reload returning null -> must emit SharePoint warning (never silent skip)
+    syncSpy.mockClear();
+    const prop2 = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['supervisingPartner'],
+      toPersonId: incoming.id,
+    });
+    expect(prop2.ok).toBe(true);
+    if (!prop2.ok) return;
+
+    getMatterSpy.mockResolvedValueOnce(null);
+    const acc2 = await acceptMatterHandoverRecord(incomingCtx, {
+      handoverId: prop2.handover.id,
+    });
+    expect(acc2.ok).toBe(true);
+    if (!acc2.ok) return;
+    expect(syncSpy).not.toHaveBeenCalled();
+    expect(acc2.warnings.some((w) => w.kind === 'sharepoint')).toBe(true);
+  }, 60_000);
+
+  it('15. R1130: accept/decline actions require BOTH matter:edit|task:edit AND named toPersonId', async () => {
+    const tenantId = 's206a-lc-r1130';
+    const { ctx } = await seedTenant(tenantId);
+    const { openedMatter, proposer, outgoing, incoming, thirdPartyColleague } =
+      await findFixtureActors(ctx);
+    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
+
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `UPDATE public.matters
+            SET responsible_fee_earner_id = $3,
+                responsible_partner_id = $4,
+                supervisor_id = $4
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, openedMatter.id, outgoing.id, proposer.id],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    const prop = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+      toPersonId: incoming.id,
+    });
+    expect(prop.ok).toBe(true);
+    if (!prop.ok) return;
+
+    // Revoke BOTH matter:edit and task:edit on the named recipient -> action gate returns FORBIDDEN
+    const incomingRow = (await getPartyRepository().getPersonById<Person>(ctx, incoming.id))!;
+    await getPartyRepository().putPerson(ctx, {
+      ...incomingRow,
+      permissionOverrides: {
+        grant: [],
+        revoke: ['matter:edit', 'task:edit'],
+      },
+    });
+
+    const mkSession = (personId: string, roles: string[]) =>
+      verifySignedEntraSessionCookie(
+        createSignedEntraSessionCookie({
+          personId,
+          tenantId,
+          oid: `oid-${personId}`,
+          tid: '11111111-2222-3333-4444-000000000000',
+          sub: personId,
+          email: `${personId.toLowerCase()}@example.invalid`,
+          displayName: `Test ${personId}`,
+          entraRoles: roles,
+          mappedRoles: roles,
+          entraGroups: [],
+          mfaVerified: true,
+          amr: ['pwd', 'mfa'],
+          authenticatedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        }),
+      )!;
+
+    // (a) Named recipient lacking both matter:edit and task:edit is refused by action gate
+    setTestEntraSessionOverride(mkSession(incoming.id, ['fee_earner']));
+    const accDenied = await acceptMatterHandoverAction({ handoverId: prop.handover.id });
+    expect(accDenied.ok).toBe(false);
+    expect((accDenied as { code?: string }).code).toBe('FORBIDDEN');
+    const decDenied = await declineMatterHandoverAction({ handoverId: prop.handover.id });
+    expect(decDenied.ok).toBe(false);
+    expect((decDenied as { code?: string }).code).toBe('FORBIDDEN');
+
+    // (b) Another user holding both matter:edit and task:edit is refused by service (NOT_FOUND)
+    const otherRow = (await getPartyRepository().getPersonById<Person>(ctx, thirdPartyColleague.id))!;
+    await getPartyRepository().putPerson(ctx, {
+      ...otherRow,
+      permissionOverrides: {
+        grant: ['matter:edit', 'task:edit'],
+        revoke: [],
+      },
+    });
+    setTestEntraSessionOverride(mkSession(thirdPartyColleague.id, ['fee_earner']));
+    const accOther = await acceptMatterHandoverAction({ handoverId: prop.handover.id });
+    expect(accOther).toEqual({
+      ok: false,
+      code: 'NOT_FOUND',
+      message: 'Handover proposal not found.',
+    });
+    const decOther = await declineMatterHandoverAction({ handoverId: prop.handover.id });
+    expect(decOther).toEqual({
+      ok: false,
+      code: 'NOT_FOUND',
+      message: 'Handover proposal not found.',
+    });
+  }, 60_000);
 });

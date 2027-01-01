@@ -2190,12 +2190,13 @@ export async function acceptMatterHandoverRecord(
       items: visibleAcceptedItems,
       matterRowVersion: updatedMatterVer.rowVersion,
       previousMatter: previousMatterSnapshot,
+      recipientHasRestrictedAccess: recipientPerms.has('matter:restricted:access'),
     };
   });
 
   if (!txOutcome.ok) return txOutcome;
 
-  // Post-commit external syncs: reload full saved matter (`R1120`); failures never undo the handover
+  // Post-commit external syncs: reload full saved matter (`R1120`, `R1129`); failures never undo the handover
   const warnings: HandoverExternalSyncWarning[] = [];
   if (!hasActiveTenantTransaction(ctx)) {
     const matterId = txOutcome.handover.matterId!;
@@ -2203,7 +2204,10 @@ export async function acceptMatterHandoverRecord(
       const reloadedNextMatter = await getMatterRepository().getMatterById<Matter>(
         ctx,
         matterId,
-        { viewerUserId: actor.id },
+        {
+          viewerUserId: actor.id,
+          hasRestrictedMatterAccess: txOutcome.recipientHasRestrictedAccess,
+        },
       );
       if (reloadedNextMatter) {
         const spRes = await syncMatterLifecycleOnSaveSync({
@@ -2220,6 +2224,23 @@ export async function acceptMatterHandoverRecord(
             code: spRes.errorCode ?? 'sharepoint_sync_failed',
           });
         }
+      } else {
+        // R1129: Never silently skip SharePoint sync when post-commit reload returns null.
+        warnings.push({
+          kind: 'sharepoint',
+          code: 'sharepoint_sync_reload_failed',
+        });
+        emitTenantTelemetryEvent({
+          eventName: 'matter_handover.sharepoint_sync_reload_failed',
+          tenantId: ctx.tenantId,
+          correlationId: await resolveCurrentRequestCorrelationId(ctx.correlationId),
+          severity: 'warn',
+          properties: {
+            handoverId: txOutcome.handover.id,
+            matterId,
+            code: 'sharepoint_sync_reload_failed',
+          },
+        });
       }
     } catch (err) {
       warnings.push({
