@@ -1427,4 +1427,209 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
     expect(backfillAndMerge.backfilled).toBeGreaterThanOrEqual(1);
     expect(backfillAndMerge.repointed).toBe(1);
   });
+
+  it('8. R1185: blocks forged content with anonymised_at set on matter entries, enquiry entries, and attachments as role_tenant_*', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA)).find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+    const enq: Enquiry = {
+      id: `ENQ-R1185-${Date.now()}`,
+      reference: `ENQ-R1185-${Date.now()}`,
+      status: 'Declined',
+      closeReasonId: 'enq_close_reason.conflict_of_interest',
+      firstName: 'Test',
+      lastName: 'Prospect',
+      email: 'r1185@example.test',
+      phone: '',
+      postcode: '',
+      callingOnBehalfOf: '',
+      organisationName: '',
+      channelId: 'enq_channel.phone',
+      practiceAreaId: 'work_type.corporate_and_commercial',
+      workTypeSubcategoryId: '',
+      urgencyId: 'urgency.normal',
+      assignedTeamId: 'team.corporate',
+      assignedToId: 'P-000001',
+      takenById: 'P-000001',
+      summary: 'R1185 enquiry',
+      notes: '',
+      privacyNoticeGiven: true,
+      receivedAt: '2026-01-01T00:00:00.000Z',
+      closedAt: '2026-01-02T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      createdById: 'P-000001',
+      updatedById: 'P-000001',
+      contactLog: [],
+      keyDates: [],
+    } as unknown as Enquiry;
+    await getIntakeQuoteRepository().putEnquiry(ctxA, enq);
+
+    const suffix = Date.now();
+    const seeded = await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const mRes = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `r1185-matter-${suffix}`,
+          templateKey: 'engagement.client_care',
+          recipients: { to: ['r1185-m@example.test'] },
+          subject: 'Matter Original Subject',
+          htmlBody: '<p>Matter original</p>',
+          textBody: 'Matter original',
+          matterId: matterA.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'client_care',
+          matterId: matterA.id,
+          subject: 'Matter Original Subject',
+          bodyText: 'Matter original',
+          senderDisplay: 'Law Firm',
+          recipients: ['r1185-m@example.test'],
+          loggedById: 'P-000001',
+          attachments: [
+            {
+              storageMode: 'correspondence_blob',
+              storageProvider: 'local-fs',
+              storageKey: `tenants/${tenantA}/correspondence/r1185/m-${suffix}.pdf`,
+              fileName: 'matter-original.pdf',
+              mimeType: 'application/pdf',
+              sizeBytes: 12,
+              sha256: 'a'.repeat(64),
+              scanStatus: 'clean',
+            },
+          ],
+        },
+      });
+      const eRes = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `r1185-enq-${suffix}`,
+          templateKey: 'enquiry.email',
+          recipients: { to: ['r1185-e@example.test'] },
+          subject: 'Enquiry Original Subject',
+          htmlBody: '<p>Enquiry original</p>',
+          textBody: 'Enquiry original',
+          enquiryId: enq.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'enquiry',
+          enquiryId: enq.id,
+          subject: 'Enquiry Original Subject',
+          bodyText: 'Enquiry original',
+          senderDisplay: 'Law Firm',
+          recipients: ['r1185-e@example.test'],
+          loggedById: 'P-000001',
+          attachments: [
+            {
+              storageMode: 'correspondence_blob',
+              storageProvider: 'local-fs',
+              storageKey: `tenants/${tenantA}/correspondence/r1185/e-${suffix}.pdf`,
+              fileName: 'enquiry-original.pdf',
+              mimeType: 'application/pdf',
+              sizeBytes: 12,
+              sha256: 'b'.repeat(64),
+              scanStatus: 'clean',
+            },
+          ],
+        },
+      });
+      return {
+        matterEntry: mRes.correspondence,
+        matterAttId: mRes.correspondence.attachments[0]!.id,
+        enqEntry: eRes.correspondence,
+        enqAttId: eRes.correspondence.attachments[0]!.id,
+      };
+    });
+
+    // Forged content with anonymised_at set on a MATTER entry must be refused
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_entries
+              SET subject = 'FORGED', body_text = 'FORGED', anonymised_at = NOW()
+            WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, seeded.matterEntry.id],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_IMMUTABLE|42501/i);
+
+    // Even exact scrubbed values on a MATTER entry must be refused
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_entries
+              SET subject = 'Anonymised correspondence',
+                  summary = '',
+                  body_text = '',
+                  sender_display = 'Anonymised',
+                  recipients_json = '[]'::jsonb,
+                  linked_person_ids_json = '[]'::jsonb,
+                  linked_organisation_ids_json = '[]'::jsonb,
+                  anonymised_at = NOW()
+            WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, seeded.matterEntry.id],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_IMMUTABLE|42501/i);
+
+    // Forged content with anonymised_at set on an UNCONVERTED ENQUIRY entry must be refused
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_entries
+              SET subject = 'FORGED', body_text = 'FORGED', anonymised_at = NOW()
+            WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, seeded.enqEntry.id],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_IMMUTABLE|42501/i);
+
+    // Attachment anonymisation before parent entry is anonymised must be refused
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_attachments
+              SET file_name = 'anonymised-attachment', anonymised_at = NOW()
+            WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, seeded.enqAttId],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_ATTACHMENT_IMMUTABLE|42501/i);
+
+    // Forged attachment file_name with anonymised_at set (before entry anon) must be refused
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_attachments
+              SET file_name = 'forged.pdf', anonymised_at = NOW()
+            WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, seeded.matterAttId],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_ATTACHMENT_IMMUTABLE|42501/i);
+
+    // Real scrub on the unconverted enquiry entry works
+    const scrubbed = await corrRepo.anonymiseEnquiryCorrespondenceForEnquiry(ctxA, {
+      enquiryId: enq.id,
+      nowIso: '2027-01-01T12:00:00.000Z',
+    });
+    expect(scrubbed.scrubbedEntryCount).toBe(1);
+    expect(scrubbed.scrubbedAttachmentCount).toBe(1);
+
+    // Forged file_name on attachment AFTER another entry is anonymised must still be refused
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_attachments
+              SET file_name = 'forged-after.pdf', anonymised_at = NOW()
+            WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, seeded.matterAttId],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_ATTACHMENT_IMMUTABLE|42501/i);
+  });
 });

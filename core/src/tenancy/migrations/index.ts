@@ -5687,12 +5687,22 @@ BEGIN
       USING ERRCODE = '42501';
   END IF;
 
-  -- (5) One-time enquiry retention anonymisation scrub.
+  -- (5) One-time enquiry retention anonymisation scrub (R1185: non-matter entries and exact scrubbed values only).
   IF v_matter_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged THEN
-    IF OLD.anonymised_at IS NULL AND NEW.anonymised_at IS NOT NULL THEN
+    IF OLD.anonymised_at IS NULL
+       AND NEW.anonymised_at IS NOT NULL
+       AND OLD.matter_id IS NULL
+       AND NEW.subject = 'Anonymised correspondence'
+       AND NEW.summary = ''
+       AND NEW.body_text = ''
+       AND NEW.sender_display = 'Anonymised'
+       AND NEW.recipients_json = '[]'::jsonb
+       AND NEW.linked_person_ids_json = '[]'::jsonb
+       AND NEW.linked_organisation_ids_json = '[]'::jsonb
+    THEN
       RETURN NEW;
     END IF;
-    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be anonymised once.'
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be anonymised once with scrubbed values on a non-matter record.'
       USING ERRCODE = '42501';
   END IF;
 
@@ -5735,6 +5745,14 @@ BEGIN
      AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at
      AND OLD.anonymised_at IS NULL
      AND NEW.anonymised_at IS NOT NULL
+     AND NEW.file_name = 'anonymised-attachment'
+     AND EXISTS (
+       SELECT 1
+         FROM public.correspondence_entries ce
+        WHERE ce.tenant_id = OLD.tenant_id
+          AND ce.id = OLD.entry_id
+          AND ce.anonymised_at IS NOT NULL
+     )
   THEN
     RETURN NEW;
   END IF;
