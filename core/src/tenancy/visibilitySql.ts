@@ -1055,3 +1055,124 @@ export function buildCteRegisterRecordHiddenSql(alias = 'r'): string {
 export function buildCteRegisterRecordVisibleSql(alias = 'r'): string {
   return `(NOT ${buildCteRegisterRecordHiddenSql(alias)})`;
 }
+
+export interface CorrespondenceCategoryPermissionSqlExprs {
+  readonly canViewQuotes?: SqlBooleanExpr;
+  readonly canViewMoneyOnAccount?: SqlBooleanExpr;
+  readonly canViewFinanceMatter?: SqlBooleanExpr;
+}
+
+/**
+ * Shared SQL visibility predicate for `public.correspondence_entries` (`ADR 0048 §2.5`, `R1157`, `R1178`).
+ * Enforces:
+ * 1. Parent visibility across every linked parent (`matter_id`, `enquiry_id`, `quote_id`), including
+ *    information barriers and staff-matter allow-lists.
+ * 2. Direct `person` / `organisation` barrier checks on `linked_person_ids_json` and
+ *    `linked_organisation_ids_json` so a later client barrier hides the entry.
+ * 3. Category permission checks without adding any new user permission key (`R1157`):
+ *    - `'quote' | 'quote_chase'` -> `quote:view`
+ *    - `'money_on_account' | 'money_on_account_chase'` -> `money_on_account:view`
+ *    - `'costs_update'` -> `finance:view_matter`
+ *    - all other categories -> parent visibility only.
+ * Any omitted category permission flag defaults to `'FALSE'` (fail-closed).
+ */
+export function buildCorrespondenceVisibleSql(
+  alias = 'ce',
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+  categoryPerms: CorrespondenceCategoryPermissionSqlExprs = {},
+): string {
+  const canViewQuotesSql = toSqlBooleanExpr(categoryPerms.canViewQuotes ?? 'FALSE');
+  const canViewMoaSql = toSqlBooleanExpr(categoryPerms.canViewMoneyOnAccount ?? 'FALSE');
+  const canViewFinanceSql = toSqlBooleanExpr(categoryPerms.canViewFinanceMatter ?? 'FALSE');
+
+  return `(
+    (
+      ${alias}.matter_id IS NULL
+      OR EXISTS (
+        SELECT 1
+          FROM public.matters m_ce
+         WHERE m_ce.tenant_id = ${alias}.tenant_id
+           AND m_ce.id = ${alias}.matter_id
+           AND NOT ${buildMatterHiddenFromViewerSql('m_ce', viewerParamIndex, hasRestrictedAccessExpr)}
+      )
+    )
+    AND (
+      ${alias}.enquiry_id IS NULL
+      OR EXISTS (
+        SELECT 1
+          FROM public.enquiries e_ce
+         WHERE e_ce.tenant_id = ${alias}.tenant_id
+           AND e_ce.id = ${alias}.enquiry_id
+           AND ${buildEnquiryVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'e_ce')}
+      )
+    )
+    AND (
+      ${alias}.quote_id IS NULL
+      OR EXISTS (
+        SELECT 1
+          FROM public.quotes q_ce
+         WHERE q_ce.tenant_id = ${alias}.tenant_id
+           AND q_ce.id = ${alias}.quote_id
+           AND ${buildQuoteVisibleSqlPredicate(viewerParamIndex, hasRestrictedAccessExpr, 'q_ce')}
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1
+        FROM jsonb_array_elements_text(
+          CASE
+            WHEN jsonb_typeof(${alias}.linked_person_ids_json) = 'array'
+              THEN ${alias}.linked_person_ids_json
+            ELSE '[]'::jsonb
+          END
+        ) AS _ce_lp(id)
+       WHERE COALESCE(_ce_lp.id, '') <> ''
+         AND ${buildTargetBarrierHiddenSql('person', '_ce_lp.id', viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND NOT EXISTS (
+      SELECT 1
+        FROM jsonb_array_elements_text(
+          CASE
+            WHEN jsonb_typeof(${alias}.linked_organisation_ids_json) = 'array'
+              THEN ${alias}.linked_organisation_ids_json
+            ELSE '[]'::jsonb
+          END
+        ) AS _ce_lo(id)
+       WHERE COALESCE(_ce_lo.id, '') <> ''
+         AND ${buildTargetBarrierHiddenSql('organisation', '_ce_lo.id', viewerParamIndex, `${alias}.tenant_id`)}
+    )
+    AND (
+      (${alias}.category IN ('quote', 'quote_chase') AND ${canViewQuotesSql})
+      OR (${alias}.category IN ('money_on_account', 'money_on_account_chase') AND ${canViewMoaSql})
+      OR (${alias}.category = 'costs_update' AND ${canViewFinanceSql})
+      OR (${alias}.category NOT IN ('quote', 'quote_chase', 'money_on_account', 'money_on_account_chase', 'costs_update'))
+    )
+  )`;
+}
+
+/**
+ * Shared SQL visibility predicate for `public.correspondence_attachments` (`ADR 0048 §2.5`).
+ * Enforces visibility of the owning entry plus per-document barrier visibility for `'document_ref'`
+ * attachments so a barred document or its file name is never exposed.
+ */
+export function buildCorrespondenceAttachmentVisibleSql(
+  alias = 'ca',
+  entryAlias = 'ce',
+  viewerParamIndex = 2,
+  hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
+  categoryPerms: CorrespondenceCategoryPermissionSqlExprs = {},
+): string {
+  return `(
+    ${buildCorrespondenceVisibleSql(entryAlias, viewerParamIndex, hasRestrictedAccessExpr, categoryPerms)}
+    AND (
+      ${alias}.storage_mode <> 'document_ref'
+      OR EXISTS (
+        SELECT 1
+          FROM public.documents d_ca
+         WHERE d_ca.tenant_id = ${alias}.tenant_id
+           AND d_ca.id = ${alias}.document_id
+           AND ${buildDocumentVisibleSql('d_ca', viewerParamIndex, hasRestrictedAccessExpr)}
+      )
+    )
+  )`;
+}

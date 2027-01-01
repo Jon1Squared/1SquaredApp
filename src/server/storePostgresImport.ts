@@ -14,6 +14,7 @@ import {
   TenantAuditRepository,
   TenantCatalogueRepository,
   TenantChasingRepository,
+  TenantCorrespondenceRepository,
   TenantDocumentRepository,
   TenantDocumentStoreRepository,
   TenantEngagementRepository,
@@ -235,6 +236,18 @@ export async function clearMigratedPostgresModulesForTenant(options: {
 }): Promise<void> {
   const { ctx } = options;
   const modules = options.modules ?? DEFAULT_MIGRATED_POSTGRES_MODULES;
+
+  if (
+    modules.includes('documents') ||
+    modules.includes('tasks') ||
+    modules.includes('intake') ||
+    modules.includes('quotes') ||
+    modules.includes('matters')
+  ) {
+    // R1162 / R1177: clear permanent correspondence rows first (before documents, quotes,
+    // enquiries, matters, and email_outbox) via the non-live SECURITY DEFINER reset function.
+    await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctx);
+  }
 
   if (modules.includes('documents')) {
     const docRepo = new TenantDocumentRepository();

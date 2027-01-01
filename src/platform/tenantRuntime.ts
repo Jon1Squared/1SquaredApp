@@ -22,6 +22,7 @@ import {
   TenantAuditRepository,
   TenantCatalogueRepository,
   TenantChasingRepository,
+  TenantCorrespondenceRepository,
   TenantEngagementRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,
@@ -979,6 +980,7 @@ const taskWorkflowRepositoryInstance = new TenantTaskWorkflowRepository();
 const hrAndRbacRepositoryInstance = new TenantHrAndRbacRepository();
 const informationBarrierRepositoryInstance = new TenantInformationBarrierRepository();
 const matterHandoverRepositoryInstance = new TenantMatterHandoverRepository();
+const correspondenceRepositoryInstance = new TenantCorrespondenceRepository();
 const keyDateRepositoryInstance = new TenantKeyDateRepository();
 const catalogueRepositoryInstance = new TenantCatalogueRepository();
 const pmsRepositoryInstance = new TenantPmsRepository();
@@ -1022,6 +1024,10 @@ export function getInformationBarrierRepository(): TenantInformationBarrierRepos
 
 export function getMatterHandoverRepository(): TenantMatterHandoverRepository {
   return matterHandoverRepositoryInstance;
+}
+
+export function getCorrespondenceRepository(): TenantCorrespondenceRepository {
+  return correspondenceRepositoryInstance;
 }
 
 export function getKeyDateRepository(): TenantKeyDateRepository {
@@ -1341,6 +1347,7 @@ export {
   TenantAuditRepository,
   TenantCatalogueRepository,
   TenantChasingRepository,
+  TenantCorrespondenceRepository,
   TenantEngagementRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,

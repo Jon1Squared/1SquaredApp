@@ -56,6 +56,7 @@ export * from './engagementRepository';
 export * from './moneyOnAccountRepository';
 export * from './informationBarrierRepository';
 export * from './matterHandoverRepository';
+export * from './correspondenceRepository';
 
 export {
   isEntraMfaVerified,

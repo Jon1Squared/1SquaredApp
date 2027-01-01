@@ -189,7 +189,7 @@ abstract class BaseTenantStorageProvider implements DocumentStorageProvider {
   public async putObject(
     ctx: TenantContext,
     input: {
-      category: 'templates' | 'documents' | 'evidence';
+      category: 'templates' | 'documents' | 'evidence' | 'correspondence';
       objectId: string;
       fileName: string;
       contentType: string;
@@ -201,7 +201,8 @@ abstract class BaseTenantStorageProvider implements DocumentStorageProvider {
     if (
       input.category !== 'templates' &&
       input.category !== 'documents' &&
-      input.category !== 'evidence'
+      input.category !== 'evidence' &&
+      input.category !== 'correspondence'
     ) {
       throw new Error(
         `STORAGE_INVALID_CATEGORY: Unsupported storage category "${String(input.category)}".`,
@@ -405,6 +406,19 @@ abstract class BaseTenantStorageProvider implements DocumentStorageProvider {
         fs.unlinkSync(fullPath);
       }
     }
+  }
+
+  public async objectExists(
+    ctx: TenantContext,
+    ref: { blobKey: string; externalId?: string },
+  ): Promise<boolean> {
+    assertBlobKeyBelongsToTenant(ctx, ref.blobKey);
+    if (this.inMemoryOnly) {
+      return this.memoryBlobs.has(ref.blobKey);
+    }
+    const fs = getNodeFs();
+    const fullPath = path.join(this.rootDir, ...ref.blobKey.split('/'));
+    return fs.existsSync(fullPath);
   }
 
   public async getMalwareScanStatus(
