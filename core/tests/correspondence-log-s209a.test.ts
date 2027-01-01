@@ -45,6 +45,7 @@ import {
   sendEnquiryEmailRecord,
   sendQuoteEmailRecord,
 } from '@/server/services';
+import * as docGenServices from '@/server/documentGenerationServices';
 import { sendNonEngagementLetterRecord } from '@/server/engagementServices';
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
 import { GET as correspondenceDownloadGET } from '@/app/api/correspondence/download/route';
@@ -1631,5 +1632,481 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
         ),
       ),
     ).rejects.toThrow(/CORRESPONDENCE_ATTACHMENT_IMMUTABLE|42501/i);
+  });
+
+  it('9. R1186: pending blob deletions are drained before unavailable_local_fs and least-attempted rows first', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+    const diskStorage = new LocalTenantStorageProvider({
+      rootDir: tmpStorageDir,
+      inMemoryOnly: false,
+      environment: 'test',
+      tokenSigningKey: 's209a-r1186-test-key',
+    });
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA)).find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+    const targetBlob = await storeCorrespondencePdfBeforeTx(ctxA, diskStorage, {
+      objectId: `r1186-target-${Date.now()}`,
+      fileName: 'r1186-target.pdf',
+      pdfBytes: new Uint8Array(Buffer.from('%PDF-1.4\n% R1186\n%%EOF\n')),
+    });
+    expect(targetBlob.ok).toBe(true);
+    if (!targetBlob.ok) return;
+
+    const suffix = Date.now();
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const e = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `r1186-entry-${suffix}`,
+          templateKey: 'engagement.client_care',
+          recipients: { to: ['r1186@example.test'] },
+          subject: 'R1186 Blob Queue',
+          htmlBody: '<p>R1186</p>',
+          textBody: 'R1186',
+          matterId: matterA.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'client_care',
+          matterId: matterA.id,
+          subject: 'R1186 Blob Queue',
+          bodyText: 'R1186',
+          senderDisplay: 'Law Firm',
+          recipients: ['r1186@example.test'],
+          loggedById: 'P-000001',
+          attachments: [targetBlob.stored.attachmentInput],
+        },
+      });
+      const attId = e.correspondence.attachments[0]!.id;
+      for (let i = 0; i < 100; i += 1) {
+        const ts = new Date(Date.UTC(2025, 0, 1, 0, i)).toISOString();
+        await tx.query(
+          `INSERT INTO public.correspondence_pending_blob_deletions (
+             tenant_id, id, entry_id, attachment_id,
+             storage_provider, storage_key, reason, status, attempts, created_at
+           ) VALUES ($1, $2, $3, $4, 'local-fs', $5, 'enquiry_anonymisation', 'unavailable_local_fs', 1, $6::timestamptz)`,
+          [tenantA, `CORBLOB-UNAVAIL-${suffix}-${i}`, e.correspondence.id, attId, `tenant-${tenantA}-test/correspondence/unavail-${i}.pdf`, ts],
+        );
+      }
+      await tx.query(
+        `INSERT INTO public.correspondence_pending_blob_deletions (
+           tenant_id, id, entry_id, attachment_id,
+           storage_provider, storage_key, reason, status, attempts, created_at
+         ) VALUES ($1, $2, $3, $4, 'local-fs', $5, 'enquiry_anonymisation', 'pending', 0, $6::timestamptz)`,
+        [tenantA, `CORBLOB-TARGET-${suffix}`, e.correspondence.id, attId, targetBlob.stored.storageKey, new Date(Date.UTC(2026, 6, 1)).toISOString()],
+      );
+    });
+
+    // Part A: newer pending file MUST be deleted on the FIRST run despite 100 older unavailable_local_fs rows
+    await drainPendingCorrespondenceBlobDeletions(ctxA, {
+      storage: diskStorage,
+      tenantConfig: cfgA,
+      limit: 100,
+    });
+    expect(await diskStorage.objectExists(ctxA, { blobKey: targetBlob.stored.storageKey })).toBe(false);
+
+    // Part B: 100 older failing pending rows + 1 newer good pending row -> reached by the SECOND run
+    await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+    const targetBlob2 = await storeCorrespondencePdfBeforeTx(ctxA, diskStorage, {
+      objectId: `r1186-target2-${Date.now()}`,
+      fileName: 'r1186-target2.pdf',
+      pdfBytes: new Uint8Array(Buffer.from('%PDF-1.4\n% R1186-2\n%%EOF\n')),
+    });
+    expect(targetBlob2.ok).toBe(true);
+    if (!targetBlob2.ok) return;
+
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const e2 = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `r1186-entry2-${suffix}`,
+          templateKey: 'engagement.client_care',
+          recipients: { to: ['r1186-2@example.test'] },
+          subject: 'R1186 Failing Pending Queue',
+          htmlBody: '<p>R1186-2</p>',
+          textBody: 'R1186-2',
+          matterId: matterA.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'client_care',
+          matterId: matterA.id,
+          subject: 'R1186 Failing Pending Queue',
+          bodyText: 'R1186-2',
+          senderDisplay: 'Law Firm',
+          recipients: ['r1186-2@example.test'],
+          loggedById: 'P-000001',
+          attachments: [targetBlob2.stored.attachmentInput],
+        },
+      });
+      const attId2 = e2.correspondence.attachments[0]!.id;
+      for (let i = 0; i < 100; i += 1) {
+        const ts = new Date(Date.UTC(2025, 1, 1, 0, i)).toISOString();
+        await tx.query(
+          `INSERT INTO public.correspondence_pending_blob_deletions (
+             tenant_id, id, entry_id, attachment_id,
+             storage_provider, storage_key, reason, status, attempts, created_at
+           ) VALUES ($1, $2, $3, $4, 'local-fs', $5, 'enquiry_anonymisation', 'pending', 0, $6::timestamptz)`,
+          [tenantA, `CORBLOB-FAIL-${suffix}-${i}`, e2.correspondence.id, attId2, `tenant-${tenantA}-test/correspondence/fail-${i}.pdf`, ts],
+        );
+      }
+      await tx.query(
+        `INSERT INTO public.correspondence_pending_blob_deletions (
+           tenant_id, id, entry_id, attachment_id,
+           storage_provider, storage_key, reason, status, attempts, created_at
+         ) VALUES ($1, $2, $3, $4, 'local-fs', $5, 'enquiry_anonymisation', 'pending', 0, $6::timestamptz)`,
+        [tenantA, `CORBLOB-TARGET2-${suffix}`, e2.correspondence.id, attId2, targetBlob2.stored.storageKey, new Date(Date.UTC(2026, 6, 2)).toISOString()],
+      );
+    });
+
+    const flakyStorage: DocumentStorageProvider = {
+      providerId: 'local-fs',
+      putObject: (c, i) => diskStorage.putObject(c, i),
+      getObjectBytes: (c, r) => diskStorage.getObjectBytes(c, r),
+      issueScopedDownloadToken: (c, r, t) => diskStorage.issueScopedDownloadToken(c, r, t),
+      verifyScopedDownloadToken: (c, t) => diskStorage.verifyScopedDownloadToken(c, t),
+      getMalwareScanStatus: (c, k) => diskStorage.getMalwareScanStatus(c, k),
+      objectExists: async (c, r) => {
+        if (r.blobKey.includes('/fail-')) return true;
+        return diskStorage.objectExists(c, r);
+      },
+      deleteObject: async (c, r) => {
+        if (r.blobKey.includes('/fail-')) {
+          throw new Error('SIMULATED_DELETE_FAILURE');
+        }
+        return diskStorage.deleteObject(c, r);
+      },
+    };
+
+    await drainPendingCorrespondenceBlobDeletions(ctxA, {
+      storage: flakyStorage,
+      tenantConfig: cfgA,
+      limit: 100,
+    });
+    await drainPendingCorrespondenceBlobDeletions(ctxA, {
+      storage: flakyStorage,
+      tenantConfig: cfgA,
+      limit: 100,
+    });
+    expect(await diskStorage.objectExists(ctxA, { blobKey: targetBlob2.stored.storageKey })).toBe(false);
+  });
+
+  it('10. R1187: drain does not open storage with zero pending rows, and anonymisation succeeds when storage cannot be opened', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+
+    // Part A: zero pending rows -> storage factory is never called and drain returns cleanly
+    const storageSpy = vi
+      .spyOn(docGenServices, 'getDocumentStorage')
+      .mockImplementation(() => {
+        throw new Error('STORAGE_PROVIDER_NOT_SUPPORTED');
+      });
+    try {
+      const emptyDrain = await drainPendingCorrespondenceBlobDeletions(ctxA, {
+        tenantConfig: cfgA,
+      });
+      expect(emptyDrain).toEqual({
+        processed: 0,
+        deleted: 0,
+        unavailableLocalFs: 0,
+        failed: 0,
+      });
+      expect(storageSpy).not.toHaveBeenCalled();
+    } finally {
+      storageSpy.mockRestore();
+    }
+
+    // Part B: eligible closed enquiry with a correspondence PDF -> anonymisation reports executed
+    // even when storage cannot be opened; row stays pending; next run deletes file cleanly.
+    const diskStorage = new LocalTenantStorageProvider({
+      rootDir: tmpStorageDir,
+      inMemoryOnly: false,
+      environment: 'test',
+      tokenSigningKey: 's209a-r1187-test-key',
+    });
+    const pdf = await storeCorrespondencePdfBeforeTx(ctxA, diskStorage, {
+      objectId: `r1187-pdf-${Date.now()}`,
+      fileName: 'r1187.pdf',
+      pdfBytes: new Uint8Array(Buffer.from('%PDF-1.4\n% R1187\n%%EOF\n')),
+    });
+    expect(pdf.ok).toBe(true);
+    if (!pdf.ok) return;
+
+    const intakeRepo = getIntakeQuoteRepository();
+    const enqId = `ENQ-R1187-${Date.now()}`;
+    const oldDate = '2020-01-10T10:00:00.000Z';
+    const closeReasons = await getOutboxRepository().withTenantReadTransaction(ctxA, (tx) =>
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.choice_values WHERE tenant_id = $1 AND list_key = 'enquiry_close_reason' AND label = 'Conflict' LIMIT 1`,
+        [tenantA],
+      ),
+    );
+    await intakeRepo.putEnquiry(ctxA, {
+      id: enqId,
+      reference: enqId,
+      status: 'Declined',
+      closeReasonId: closeReasons.rows[0]?.id ?? null,
+      firstName: 'Old',
+      lastName: 'Prospect',
+      email: 'r1187@example.test',
+      phone: '',
+      postcode: '',
+      callingOnBehalfOf: '',
+      organisationName: '',
+      channelId: 'enq_channel.phone',
+      practiceAreaId: 'work_type.corporate_and_commercial',
+      workTypeSubcategoryId: '',
+      urgencyId: 'urgency.normal',
+      assignedTeamId: 'team.corporate',
+      assignedToId: 'P-000001',
+      takenById: 'P-000001',
+      summary: 'Old enquiry',
+      notes: '',
+      privacyNoticeGiven: true,
+      receivedAt: oldDate,
+      closedAt: oldDate,
+      convertedMatterId: null,
+      anonymisedAt: null,
+      createdAt: oldDate,
+      updatedAt: oldDate,
+      createdById: 'P-000001',
+      updatedById: 'P-000001',
+      contactLog: [],
+      keyDates: [],
+    } as unknown as Enquiry);
+
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `r1187-out-${Date.now()}`,
+          templateKey: 'enquiry.email',
+          recipients: { to: ['r1187@example.test'] },
+          subject: 'R1187 Enquiry Email',
+          htmlBody: '<p>R1187</p>',
+          textBody: 'R1187',
+          enquiryId: enqId,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'enquiry',
+          enquiryId: enqId,
+          subject: 'R1187 Enquiry Email',
+          bodyText: 'R1187',
+          senderDisplay: 'Law Firm',
+          recipients: ['r1187@example.test'],
+          loggedById: 'P-000001',
+          attachments: [pdf.stored.attachmentInput],
+        },
+      });
+    });
+
+    const failingStorageSpy = vi
+      .spyOn(docGenServices, 'getDocumentStorage')
+      .mockImplementation(() => {
+        throw new Error('STORAGE_PROVIDER_NOT_SUPPORTED');
+      });
+    try {
+      const outcome = await runEnquiryRetentionAnonymisationForTenant(ctxA, {
+        triggerSource: 'manual',
+        actorId: 'P-000001',
+        specificEnquiryId: enqId,
+        tenantConfig: cfgA,
+      });
+      expect(outcome.outcome).toBe('executed');
+      if (outcome.outcome === 'executed') {
+        expect(outcome.result.anonymisedCount).toBe(1);
+      }
+    } finally {
+      failingStorageSpy.mockRestore();
+    }
+
+    const stillPending = await corrRepo.listPendingBlobDeletions(ctxA, 100);
+    const matchingRow = stillPending.find((r) => r.storageKey === pdf.stored.storageKey);
+    expect(matchingRow?.status).toBe('pending');
+    expect(await diskStorage.objectExists(ctxA, { blobKey: pdf.stored.storageKey })).toBe(true);
+
+    // Next run with a working store deletes the file cleanly
+    const recoverDrain = await drainPendingCorrespondenceBlobDeletions(ctxA, {
+      storage: diskStorage,
+      tenantConfig: cfgA,
+    });
+    expect(recoverDrain.deleted).toBeGreaterThanOrEqual(1);
+    expect(await diskStorage.objectExists(ctxA, { blobKey: pdf.stored.storageKey })).toBe(false);
+  });
+
+  it('11. R1188: emails from a converted enquiry or a quote linked to one appear on the matter and inherit matter barriers', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const intakeRepo = getIntakeQuoteRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA)).find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall && Boolean(m.clientId),
+    )!;
+    const suffix = Date.now();
+    const convertedEnqId = `ENQ-R1188-${suffix}`;
+    await intakeRepo.putEnquiry(ctxA, {
+      id: convertedEnqId,
+      reference: convertedEnqId,
+      status: 'Converted',
+      firstName: 'Converted',
+      lastName: 'Client',
+      email: 'r1188-enq@example.test',
+      phone: '',
+      postcode: '',
+      callingOnBehalfOf: '',
+      organisationName: '',
+      channelId: 'enq_channel.phone',
+      practiceAreaId: 'work_type.corporate_and_commercial',
+      workTypeSubcategoryId: '',
+      urgencyId: 'urgency.normal',
+      assignedTeamId: 'team.corporate',
+      assignedToId: 'P-000001',
+      takenById: 'P-000001',
+      summary: 'Already converted',
+      notes: '',
+      privacyNoticeGiven: true,
+      receivedAt: '2026-01-01T00:00:00.000Z',
+      convertedMatterId: matterA.id,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      createdById: 'P-000001',
+      updatedById: 'P-000001',
+      contactLog: [],
+      keyDates: [],
+    } as unknown as Enquiry);
+
+    // 1. Send email from already-converted enquiry
+    const enqSend = await runAsTestActor(
+      'P-000001',
+      () =>
+        sendEnquiryEmailRecord(
+          convertedEnqId,
+          {
+            to: 'r1188-enq@example.test',
+            subject: `Post-conversion Enquiry ${suffix}`,
+            bodyHtml: '<p>Hello from converted enquiry</p>',
+            bodyText: 'Hello from converted enquiry',
+            submissionId: `r1188-enq-send-${suffix}`,
+          },
+          'P-000001',
+        ),
+      ctxA,
+    );
+    expect(enqSend.error).toBeUndefined();
+
+    // 2. Create & send quote linked to the converted enquiry (convertedMatterId = null)
+    const draftQuote = await runAsTestActor(
+      'P-000001',
+      () =>
+        saveQuoteRecord(
+          {
+            linkedEnquiryId: convertedEnqId,
+            clientType: 'prospect',
+            prospectName: 'Converted Prospect',
+            prospectEmail: 'r1188-quote@example.test',
+            practiceAreaId: 'work_type.corporate_and_commercial',
+            scope: 'Post-conversion quote scope',
+            feeBasis: 'Fixed fee',
+            feeAmountExVat: 1200,
+            validUntil: '2027-12-31',
+            feeEarnerId: 'P-000001',
+            followUpAfterDays: 7,
+          },
+          { byId: 'P-000001' },
+          { tenantCtx: ctxA, tenantConfig: cfgA },
+        ),
+      ctxA,
+    );
+    expect(draftQuote.quote?.id).toBeTruthy();
+    const quoteStorage = new LocalTenantStorageProvider({
+      inMemoryOnly: true,
+      environment: 'test',
+      tokenSigningKey: 's209a-r1188-quote-key',
+    });
+    const quoteSend = await runAsTestActor(
+      'P-000001',
+      () =>
+        sendQuoteEmailRecord(
+          { quoteId: draftQuote.quote!.id, idempotencyKey: `r1188-q-send-${suffix}` },
+          'P-000001',
+          { tenantCtx: ctxA, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: quoteStorage },
+        ),
+      ctxA,
+    );
+    expect(quoteSend.ok, JSON.stringify(quoteSend)).toBe(true);
+    if (!quoteSend.ok) return;
+
+    // Both entries appear on the matter and inherit matter linked client ID
+    const matterEntries = await corrRepo.listVisibleEntriesForParent(ctxA, {
+      parentType: 'matter',
+      parentId: matterA.id,
+      visibility: {
+        viewerPersonId: 'P-000001',
+        hasRestrictedAccess: true,
+        canViewQuotes: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+      },
+      limit: 200,
+    });
+    const enqEntry = matterEntries.find((e) => e.subject === `Post-conversion Enquiry ${suffix}`);
+    const qEntry = matterEntries.find((e) => e.quoteId === draftQuote.quote!.id);
+    expect(enqEntry?.matterId).toBe(matterA.id);
+    expect(qEntry?.matterId).toBe(matterA.id);
+    const combinedParties = (entry: CorrespondenceEntryRecord) => [
+      ...entry.linkedPersonIds,
+      ...entry.linkedOrganisationIds,
+    ];
+    expect(combinedParties(enqEntry!)).toContain(matterA.clientId);
+    expect(combinedParties(qEntry!)).toContain(matterA.clientId);
+
+    // Outbox matter_id was NOT changed by R1188
+    const enqOutbox = await getOutboxRepository().getOutboxRecordById(ctxA, enqEntry!.outboxId!);
+    expect(enqOutbox?.matterId ?? null).toBeNull();
+    const qOutbox = await getOutboxRepository().getOutboxRecordById(ctxA, qEntry!.outboxId!);
+    expect(qOutbox?.matterId ?? null).toBeNull();
+
+    // Barrier on the matter hides both entries from P-000002 on matter, enquiry, and quote
+    const riskCtx = makeCtx(tenantA, 'P-000003', ['risk_compliance', 'partner', 'fee_earner'], true);
+    const barRes = await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: `R1188 Barrier ${suffix}`,
+            reason: 'Conflict test',
+            targets: [{ targetType: 'matter', targetId: matterA.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: riskCtx },
+        ),
+      riskCtx,
+    );
+    expect(barRes.ok, JSON.stringify(barRes)).toBe(true);
+
+    const blockedVis = {
+      viewerPersonId: 'P-000002',
+      hasRestrictedAccess: false,
+      canViewQuotes: true,
+      canViewMoneyOnAccount: true,
+      canViewFinanceMatter: true,
+    };
+    const [bMatter, bEnq, bQuote] = await Promise.all([
+      corrRepo.listVisibleEntriesForParent(ctxA, { parentType: 'matter', parentId: matterA.id, visibility: blockedVis }),
+      corrRepo.listVisibleEntriesForParent(ctxA, { parentType: 'enquiry', parentId: convertedEnqId, visibility: blockedVis }),
+      corrRepo.listVisibleEntriesForParent(ctxA, { parentType: 'quote', parentId: draftQuote.quote!.id, visibility: blockedVis }),
+    ]);
+    expect(bMatter.some((e) => e.id === enqEntry!.id || e.id === qEntry!.id)).toBe(false);
+    expect(bEnq.some((e) => e.id === enqEntry!.id)).toBe(false);
+    expect(bQuote.some((e) => e.id === qEntry!.id)).toBe(false);
   });
 });

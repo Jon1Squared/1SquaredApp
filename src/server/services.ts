@@ -16892,27 +16892,46 @@ export async function runEnquiryRetentionAnonymisationForTenant(
     },
   });
 
-  // R1175: drain pending / unavailable_local_fs correspondence blob deletions strictly
+  // R1175 / R1187: drain pending / unavailable_local_fs correspondence blob deletions strictly
   // AFTER the anonymisation transaction commits (retries run on both job and web button).
+  // Any clean-up error is logged by code only so completed anonymisation still reports success.
   if (
     jobOutcome.outcome === 'executed' ||
     jobOutcome.outcome === 'already_succeeded_today'
   ) {
-    const blobDrain: DrainPendingBlobDeletionsResult =
-      await drainPendingCorrespondenceBlobDeletions(ctx, {
-        storage: opts.storageProvider,
-        tenantConfig,
-      });
-    if (blobDrain.failed > 0 || blobDrain.unavailableLocalFs > 0) {
+    try {
+      const blobDrain: DrainPendingBlobDeletionsResult =
+        await drainPendingCorrespondenceBlobDeletions(ctx, {
+          storage: opts.storageProvider,
+          tenantConfig,
+        });
+      if (blobDrain.failed > 0 || blobDrain.unavailableLocalFs > 0) {
+        console.warn(
+          JSON.stringify({
+            event: 'correspondence.blob_deletion_drain_incomplete',
+            tenantId: ctx.tenantId,
+            correlationId: ctx.correlationId,
+            processed: blobDrain.processed,
+            deleted: blobDrain.deleted,
+            unavailableLocalFs: blobDrain.unavailableLocalFs,
+            failed: blobDrain.failed,
+          }),
+        );
+      }
+    } catch (drainErr) {
+      const rawCode =
+        drainErr && typeof drainErr === 'object' && 'code' in drainErr
+          ? String((drainErr as { code?: unknown }).code ?? '')
+          : drainErr instanceof Error && drainErr.message
+            ? drainErr.message.split(':')[0] ?? 'BLOB_DRAIN_ERROR'
+            : 'BLOB_DRAIN_ERROR';
+      const safeCode = rawCode.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64) || 'BLOB_DRAIN_ERROR';
       console.warn(
         JSON.stringify({
-          event: 'correspondence.blob_deletion_drain_incomplete',
+          event: 'correspondence.blob_deletion_drain_error',
           tenantId: ctx.tenantId,
           correlationId: ctx.correlationId,
-          processed: blobDrain.processed,
-          deleted: blobDrain.deleted,
-          unavailableLocalFs: blobDrain.unavailableLocalFs,
-          failed: blobDrain.failed,
+          errorCode: safeCode,
         }),
       );
     }

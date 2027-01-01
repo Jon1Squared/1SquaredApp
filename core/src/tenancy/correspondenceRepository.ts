@@ -930,7 +930,11 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
            FROM public.correspondence_pending_blob_deletions
           WHERE tenant_id = $1
             AND status IN ('pending', 'unavailable_local_fs')
-          ORDER BY created_at ASC, id ASC
+          ORDER BY
+            CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC,
+            attempts ASC,
+            created_at ASC,
+            id ASC
           LIMIT $2`,
         [ctx.tenantId, boundedLimit],
       );

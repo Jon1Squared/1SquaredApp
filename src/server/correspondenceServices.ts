@@ -409,22 +409,106 @@ export async function enqueueClientEmailWithCorrespondenceInTx(
     input.correspondence.bodyText,
   );
 
+  const resolvedEnquiryId =
+    input.correspondence.enquiryId ?? input.outbox.enquiryId ?? null;
+  const resolvedQuoteId =
+    input.correspondence.quoteId ?? input.outbox.quoteId ?? null;
+  let resolvedMatterId =
+    input.correspondence.matterId ?? input.outbox.matterId ?? null;
+
+  // R1188: If no matterId was given, link correspondence to the enquiry's or quote's
+  // already-converted matter inside the same transaction without altering the outbox row.
+  if (!resolvedMatterId && resolvedQuoteId) {
+    const qRes = await tx.query<{
+      converted_matter_id: string | null;
+      source_enquiry_id: string | null;
+    }>(
+      `SELECT converted_matter_id, source_enquiry_id
+         FROM public.quotes
+        WHERE tenant_id = $1 AND id = $2
+        LIMIT 1`,
+      [ctx.tenantId, resolvedQuoteId],
+    );
+    const qRow = qRes.rows[0];
+    if (qRow?.converted_matter_id) {
+      resolvedMatterId = qRow.converted_matter_id;
+    } else if (qRow?.source_enquiry_id) {
+      const eFromQRes = await tx.query<{ converted_matter_id: string | null }>(
+        `SELECT converted_matter_id
+           FROM public.enquiries
+          WHERE tenant_id = $1 AND id = $2
+          LIMIT 1`,
+        [ctx.tenantId, qRow.source_enquiry_id],
+      );
+      if (eFromQRes.rows[0]?.converted_matter_id) {
+        resolvedMatterId = eFromQRes.rows[0].converted_matter_id;
+      }
+    }
+  }
+  if (!resolvedMatterId && resolvedEnquiryId) {
+    const eRes = await tx.query<{ converted_matter_id: string | null }>(
+      `SELECT converted_matter_id
+         FROM public.enquiries
+        WHERE tenant_id = $1 AND id = $2
+        LIMIT 1`,
+      [ctx.tenantId, resolvedEnquiryId],
+    );
+    if (eRes.rows[0]?.converted_matter_id) {
+      resolvedMatterId = eRes.rows[0].converted_matter_id;
+    }
+  }
+
+  let linkedPersonIds: readonly string[] =
+    input.correspondence.linkedPersonIds ?? [];
+  let linkedOrganisationIds: readonly string[] =
+    input.correspondence.linkedOrganisationIds ?? [];
+  if (resolvedMatterId) {
+    const mRes = await tx.query<{
+      client_id: string | null;
+      client_type: string | null;
+      additional_client_ids_json: unknown;
+      instructing_contact_id: string | null;
+    }>(
+      `SELECT client_id, client_type, additional_client_ids_json, instructing_contact_id
+         FROM public.matters
+        WHERE tenant_id = $1 AND id = $2
+        LIMIT 1`,
+      [ctx.tenantId, resolvedMatterId],
+    );
+    const mRow = mRes.rows[0];
+    if (mRow) {
+      const merged = mergeLinkedParties(
+        { personIds: linkedPersonIds, organisationIds: linkedOrganisationIds },
+        collectMatterLinkedParties({
+          clientId: mRow.client_id,
+          clientType: mRow.client_type,
+          additionalClientIds: Array.isArray(mRow.additional_client_ids_json)
+            ? (mRow.additional_client_ids_json as string[])
+            : null,
+          instructingContactId: mRow.instructing_contact_id,
+        }),
+      );
+      linkedPersonIds = merged.personIds;
+      linkedOrganisationIds = merged.organisationIds;
+    }
+  }
+
   const { entry, created } = await corrRepo.insertAutoOutboxEntryInTx(ctx, tx, {
     outboxId: outbox.record.id,
     outboxTemplateKey: input.outbox.templateKey,
     category: input.correspondence.category,
     channel: input.correspondence.channel ?? 'email',
     direction: input.correspondence.direction ?? 'outbound',
-    matterId: input.correspondence.matterId ?? input.outbox.matterId ?? null,
-    enquiryId: input.correspondence.enquiryId ?? input.outbox.enquiryId ?? null,
-    quoteId: input.correspondence.quoteId ?? input.outbox.quoteId ?? null,
+    matterId: resolvedMatterId,
+    enquiryId: resolvedEnquiryId,
+    quoteId: resolvedQuoteId,
     subject: input.correspondence.subject,
     summary: input.correspondence.summary ?? '',
     bodyText: safeBodyText,
     senderDisplay: input.correspondence.senderDisplay,
     recipients,
-    linkedPersonIds: input.correspondence.linkedPersonIds ?? [],
-    linkedOrganisationIds: input.correspondence.linkedOrganisationIds ?? [],
+    linkedPersonIds,
+    linkedOrganisationIds,
     occurredAt: input.correspondence.occurredAt,
     loggedById,
     attachments: input.correspondence.attachments ?? [],
@@ -455,15 +539,24 @@ export async function drainPendingCorrespondenceBlobDeletions(
   },
 ): Promise<DrainPendingBlobDeletionsResult> {
   const corrRepo = getCorrespondenceRepository();
+  const pending = await corrRepo.listPendingBlobDeletions(
+    ctx,
+    options?.limit ?? 100,
+  );
+  if (pending.length === 0) {
+    return {
+      processed: 0,
+      deleted: 0,
+      unavailableLocalFs: 0,
+      failed: 0,
+    };
+  }
+
   const tenantCfg = options?.tenantConfig
     ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
     : getActiveTenantConfiguration();
   const storage = options?.storage ?? getDocumentStorage(tenantCfg);
 
-  const pending = await corrRepo.listPendingBlobDeletions(
-    ctx,
-    options?.limit ?? 100,
-  );
   let deleted = 0;
   let unavailableLocalFs = 0;
   let failed = 0;
