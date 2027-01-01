@@ -203,6 +203,7 @@ export interface TenantTaskRecord {
     | 'barrier_leaver_reassignment'
     | 'staff_matter_leaver_reassignment'
     | 'handover_accept'
+    | 'handover_confirm'
     | null;
   linkedKeyDateId?: string | null;
   idempotencyKey?: string | null;

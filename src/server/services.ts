@@ -91,6 +91,7 @@ import {
 } from './matterClosureServices';
 import {
   HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+  HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
   cancelOpenHandoversAffectedByLeaverInTx,
   resolveMatterRoleFieldsForSave,
   validateOpenedMatterOwnershipEdit,
@@ -13226,7 +13227,7 @@ export async function saveTaskRecord(
     return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
   }
 
-  // R1107: Only the handover service may complete, cancel, or reassign handover_accept tasks.
+  // R1107 / R1138: Only the handover services may complete, cancel, or reassign handover_accept / handover_confirm tasks.
   if (
     !opts?.internalSystemStep &&
     (existing?.autoTrigger === 'handover_accept' || input.autoTrigger === 'handover_accept')
@@ -13234,6 +13235,15 @@ export async function saveTaskRecord(
     return {
       ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
       error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+    };
+  }
+  if (
+    !opts?.internalSystemStep &&
+    (existing?.autoTrigger === 'handover_confirm' || input.autoTrigger === 'handover_confirm')
+  ) {
+    return {
+      ...buildActionDenied('FORBIDDEN', HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE),
+      error: HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
     };
   }
 
@@ -13911,6 +13921,12 @@ export async function takeTaskRecord(
       return {
         ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
         error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+      };
+    }
+    if (existing.autoTrigger === 'handover_confirm') {
+      return {
+        ...buildActionDenied('FORBIDDEN', HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE),
+        error: HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
       };
     }
     if (!canUserTakeTask(byId, existing, teams, people, store.values)) {

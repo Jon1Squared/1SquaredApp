@@ -233,6 +233,13 @@ export const ACTION_PERMISSIONS = {
     key: { anyOf: ['matter:edit', 'task:edit'] },
     enforcedBy: 'service',
   },
+  // R1138: Action gate requires matter:edit or task:edit; the service additionally requires
+  // the caller to be the named replacement recipient (`toPersonId`) on the leaver handover.
+  confirmLeaverHandoverAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'task:edit'] },
+    enforcedBy: 'service',
+  },
   withdrawMatterHandoverAction: {
     kind: 'permission',
     key: 'matter:reassign_ownership',

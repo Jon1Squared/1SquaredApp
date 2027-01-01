@@ -5,31 +5,46 @@ export const leaversAndReassignmentArticle: DocArticle = {
   title: 'Leavers and record reassignment',
   section: 'people-organisations',
   summary:
-    'How employee leaver status is recorded and how open matters, enquiries, tasks, people, and organisations owned by a leaver are safely reassigned with full audit trails and restricted-matter access updates.',
-  updated: '2026-12-01',
+    'How to record an employee as a leaver, review the open records you can see, hand over active work in one step to a colleague, confirm receipt, and update the remaining HR checklist.',
+  updated: '2027-01-01',
   body: `
-When an employee leaves the firm, their employment status is moved to **Leaver** and any open records they own or supervise can be transferred to an active replacement employee via \`reassignLeaverOwnedRecords\` (\`reassignLeaverOwnedRecordsAction\`).
+When a colleague leaves the firm, mark their employment status as **Leaver** on their profile and use the **Leaver handover** panel on the **Works at the firm** tab to move their open work to an active colleague in one step.
 
-## Required permissions and validation
+For a full comparison of single-matter handovers and leaver handovers, see [Handing over matters and responsibilities](/docs/matter-handover).
 
-- **Dual permission check**: Reassigning records owned by a leaver touches both HR employment state and matter/client ownership. The acting user must hold **both** \`employee:edit_core\` and \`matter:reassign_ownership\` (for example \`managing_partner\` or \`admin\`, or an HR/partner user granted both permissions).
-- **Source leaver check**: The source person (\`fromLeaverId\`) must exist in the current tenant and be an actual leaver (\`isLeaverPerson(fromLeaver) === true\`). Attempts to run bulk leaver reassignment against a current active employee or a non-existent ID are rejected with \`FORBIDDEN\`.
-- **Replacement employee check**: The target person (\`toEmployeeId\`) must be an active employee selectable in firm ownership dropdowns (\`isSelectableInEmployeeDropdown\`).
+## Who can run a leaver handover
 
-## What is reassigned
+Running a leaver handover requires permission to edit core employee details and permission to reassign matter ownership. Both the person leaving and the chosen replacement are rechecked when the handover runs:
 
-1. **People (\`TenantPartyRepository\`, \`S0-16\`)**: Non-merged person records where the leaver held \`relationshipOwnerId\`, \`recordOwnerId\`, or \`verificationReviewerId\` are updated to \`toEmployeeId\`.
-2. **Organisations (\`TenantPartyRepository\`, \`S0-16\`)**: Non-merged organisation records where the leaver held \`relationshipPartnerId\`, \`recordOwnerId\`, or \`reviewerId\` are updated to \`toEmployeeId\`.
-   - **People and organisations protected by an active information barrier**: Reassigning a barriered client person or organisation **never** adds the new owner to the barrier's allow-list. Every reassigned client or related record moves to the chosen replacement and remains hidden from them until Risk & Compliance acts, while Risk & Compliance receives a count-only review task for each blocking barrier.
-3. **Matters (\`TenantMatterRepository\`, \`S0-16\`)**: Matters where the leaver held \`responsiblePartnerId\`, \`supervisingPartnerId\`, or \`leadFeeEarnerId\` are updated to \`toEmployeeId\` with optimistic concurrency (\`R409\`, \`R448\`).
-   - **Staff and restricted matters without an active information barrier**: When a reassigned matter is restricted without an active information barrier, the replacement colleague receives normal direct handover access without widening access to anyone else, and SharePoint folder permissions stay aligned.
-   - **Matters protected by an active information barrier**: Reassigning a leaver's barriered matter **never** adds the new owner to the barrier's allow-list. Open enquiries and open tasks move to the replacement and stay hidden from them until Risk & Compliance acts, while 1Squared creates a single count-only Risk & Compliance review task for each blocking barrier (with no confidential titles or names). If no eligible Risk & Compliance reviewer is available, Risk & Compliance barrier managers are alerted first (with firm administrators notified only as a fallback). See [Information barriers & ethical walls](/docs/information-barriers).
-4. **Open tasks (\`TenantTaskWorkflowRepository\`, \`S0-17a\`)**: Every open task assigned to the leaver moves to the replacement colleague, and team assignments remain unchanged. If an active barrier (covering a matter, client person or organisation, or generated document—including tasks on matters owned by someone else) hides any linked record from the new owner, the task stays hidden from them until Risk & Compliance acts and contributes to the count-only Risk & Compliance review task for that blocking barrier.
-5. **Open enquiries (\`TenantIntakeQuoteRepository\`, \`S0-17a\`)**: Only open enquiries (\`isEnquiryOpen(e)\`) assigned to the leaver are reassigned to \`toEmployeeId\`, matching \`findRecordsOwnedByLeavers\`. Closed or converted enquiries keep their historical assignee.
-6. **Employee employment and sensitive HR retention (\`TenantHrAndRbacRepository\`, \`S0-17b\`)**: Employment contracts, payroll details, and special-category HR records are protected against cascading hard deletion (\`R413\`) so statutory HR retention records cannot be deleted prematurely, updates to \`firmWorkEmail\` synchronise active contact addresses (\`R410\`) in the same transaction, and payroll/sensitive sections remain omitted from bulk snapshots until revealed on demand via \`revealEmployeePayrollAction\` / \`revealEmployeeSensitiveRecordAction\` (see [Employee records, payroll & sensitive HR](/docs/employee-records)).
+- The source colleague must already be saved as a **Leaver**.
+- The replacement colleague (and any separate undertakings recipient) must be an active employee.
+- If the leaver owns open undertakings that can move, the recipient chosen for undertakings must hold permission to manage undertakings.
 
-## Per-record audit trail
+Only one handover for the same leaver can run at a time. If another handover is already running, wait for it to finish and try again.
 
-- \`reassignLeaverOwnedRecords\` writes **one audit entry on each moved record** (\`person\`, \`organisation\`, \`matter\`, \`task\`, and \`enquiry\`) recording the reassigned role(s), the previous owner (\`fromLeaverId\`), and the new owner (\`toEmployeeId\`), in addition to the summary audit entry on the leaver's person record, committing all PostgreSQL \`people\`, \`organisations\`, \`matters\`, \`tasks\`, \`enquiries\`, and \`audit_entries\` updates in a single tenant transaction (\`S0-16\`, \`S0-17a\`, \`S0-17b\`).
+## What moves automatically
+
+- **Open and completed matters:** Responsible partner, supervising partner, lead fee earner, team membership, relationship partner, and record owner roles move to the replacement colleague.
+- **Open tasks, enquiries, quotes, and key dates:** Open items assigned to the leaver move to the replacement, even if they sit on someone else's matter, have no matter, or sit on a closed matter.
+- **Client and contact ownership:** Ownership and reviewer roles on non-merged people and organisations move to the replacement.
+- **Registers:** Non-approval registers (such as complaints and due diligence) move only when the replacement holds permission for that register type; otherwise they are left unchanged and flagged for manual reassignment, and Risk & Compliance receives a count-only review task. Approval registers keep their owner so approval history remains intact.
+- **Pending internal messages:** Pending internal emails (including digests) and Teams messages addressed to the leaver are cancelled so they are never sent after departure. Client-facing messages and messages already being sent are left alone.
+
+## What stays unchanged
+
+- **Closed, archived, and aborted matters:** Their own ownership fields remain untouched so historical records stay accurate. Any still-open tasks, key dates, or undertakings on those matters still move so nobody is left responsible for orphaned work.
+- **HR reporting lines and team memberships:** Line manager, supervising partner, timesheet approver, holiday approver, onboarding buddy, and team membership records are never moved automatically. Colleagues allowed to view employment records see a **Remaining HR checklist** both before and after the handover.
+
+## Protecting confidential and staff matters
+
+- **Information barriers:** Reassigning a leaver's work never adds the replacement colleague to an information barrier's allow-list. Protected items move and stay hidden from the replacement until Risk & Compliance reviews a count-only review task. See [Information barriers & ethical walls](/docs/information-barriers).
+- **Staff matters about the replacement:** A staff matter about the chosen replacement (or about the separate undertakings recipient) is never handed over to them automatically — including single open tasks or undertakings on a staff matter owned by someone else. Risk & Compliance receives a count-only review task so an eligible colleague can arrange a separate handover.
+- **Non-disclosing counts:** The preview, result, confirmation task, and audit summary only ever show counts of records the viewer is allowed to see, and always display the notice *"Records you can't view may also have moved"*.
+
+## After the handover
+
+- **Confirmation task:** The replacement colleague receives a protected confirmation task showing live counts of the records they can see. They can open it and select **Confirm handover** to record receipt. If that replacement later leaves, the confirmation task is closed rather than moved.
+- **Separate undertakings recipient:** When open undertakings move to a separate colleague, that colleague receives a non-confidential notification with no matter or client details.
+- **SharePoint folder updates:** Provisioned matter folders are queued for background permission updates (up to four at a time). If SharePoint is temporarily unavailable, updates retry automatically in the background without undoing the handover. Administrators can inspect updates that run out of attempts under **Administration → Document stores → Access review** and select **Try again** once resolved.
 `,
 };

@@ -22,8 +22,12 @@ import {
   type InformationBarrierRecord,
   type MatterHandoverItemOutcome,
   type MatterHandoverItemRecordType,
+  type MatterHandoverRecord,
   type MatterHandoverRoleKey,
+  type PermissionKey,
   type RbacConfiguration,
+  type TenantConfiguration,
+  type TenantContext,
 } from '@platform/core';
 import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
 import { isLeaverPerson } from '@/domain/employment';
@@ -63,7 +67,10 @@ import {
   createAllLeaverBarrierReviewTasksInTx,
   loadLeaverOwnedPartiesForHandover,
 } from './informationBarrierServices';
-import { notifyUnassignedLeaverBarrierReviews } from './notificationDeliveryServices';
+import {
+  enqueueNotificationInTx,
+  notifyUnassignedLeaverBarrierReviews,
+} from './notificationDeliveryServices';
 import {
   filterVisibleHandoverItemsInTx,
   HANDOVER_RECORD_PARTICIPANTS,
@@ -80,6 +87,44 @@ import { computeMatterRestrictionMetadataForStore } from './storePostgresImport'
 
 export const LEAVER_HIDDEN_RECORDS_NOTICE =
   "Records you can't view may also have moved";
+
+export const LEAVER_HANDOVER_PREVIEW_LIMIT = 500;
+
+export interface LeaverHandoverCountsByType {
+  readonly matters: number;
+  readonly tasks: number;
+  readonly enquiries: number;
+  readonly quotes: number;
+  readonly keyDates: number;
+  readonly registerRecords: number;
+  readonly people: number;
+  readonly organisations: number;
+  readonly total: number;
+}
+
+export interface LeaverHandoverPreviewSummary {
+  readonly leaverId: string;
+  readonly counts: LeaverHandoverCountsByType;
+  readonly hasVisibleOpenUndertakings: boolean;
+  readonly notice: string;
+  readonly hrChecklist: readonly LeaverHrChecklistItem[] | null;
+}
+
+export interface LeaverHandoverConfirmationSummary {
+  readonly handover: MatterHandoverRecord;
+  readonly movedCounts: LeaverHandoverCountsByType;
+  readonly flaggedManualCount: number;
+  readonly notice: string;
+  readonly canConfirm: boolean;
+}
+
+export type ConfirmLeaverHandoverResult =
+  | {
+      readonly ok: true;
+      readonly handover: MatterHandoverRecord;
+      readonly message?: string;
+    }
+  | (ActionDenied & { readonly message: string });
 
 export interface LeaverHrChecklistItem {
   readonly category:
@@ -1033,8 +1078,39 @@ export async function reassignLeaverOwnedRecords(
       });
     }
 
-    // 13. Persist leaver handover header + batch ledger items (`R1086`: handover_note = NULL).
+    // 13. Persist leaver handover header + confirmation task (`R1086`, `R1138`: zero counts/names stored).
+    const taskRepo = getTaskWorkflowRepository();
+    const dueDateYmd = resolveTenantLocalDateAndHour(
+      new Date(nowIso),
+      tenantCfg.timeZone || 'Europe/London',
+    ).localDate;
     const handoverId = await handoverRepo.allocateNextHandoverIdInTx(tx, reassignCtx);
+    const confirmTaskId = await taskRepo.allocateNextTaskId(reassignCtx);
+    await taskRepo.putTask(reassignCtx, {
+      id: confirmTaskId,
+      reference: confirmTaskId,
+      title: 'Confirm leaver handover',
+      description:
+        'Records from a colleague leaving the firm have been reassigned to you. Open this task to review the records you can view and confirm the handover.',
+      taskTypeId: choiceCtx.defaultTaskTypeId,
+      priorityId: choiceCtx.defaultTaskPriorityId,
+      dueAt: dueDateYmd,
+      assignedTeamId: null,
+      assignedPersonId: toEmployeeId,
+      assignedPersonIds: [toEmployeeId],
+      status: 'To do',
+      linkedRecords: [],
+      autoTrigger: 'handover_confirm',
+      idempotencyKey: `handover-confirm:${handoverId}`,
+      createdById: byId,
+      createdAt: nowIso,
+      updatedById: byId,
+      updatedAt: nowIso,
+      completedById: null,
+      completedAt: null,
+      comments: [],
+    });
+
     await handoverRepo.createHandoverInTx(tx, reassignCtx, {
       id: handoverId,
       kind: 'leaver',
@@ -1053,7 +1129,44 @@ export async function reassignLeaverOwnedRecords(
       proposedAt: nowIso,
       decidedById: byId,
       decidedAt: nowIso,
+      confirmationTaskId: confirmTaskId,
     });
+
+    // R1138: Non-confidential notification to separate undertakings recipient (zero counts/names/IDs).
+    const movedUndertakingToSeparateRecipient =
+      effectiveUndertakingsRecipientId !== toEmployeeId &&
+      ledgerInputs.some(
+        (i) =>
+          i.recordType === 'register_record' &&
+          i.outcome === 'moved' &&
+          i.fieldKey === 'ownerId',
+      );
+    if (movedUndertakingToSeparateRecipient) {
+      await enqueueNotificationInTx(
+        tx,
+        reassignCtx,
+        {
+          id: `NTF-LH-UND-${handoverId}`,
+          recipientId: effectiveUndertakingsRecipientId,
+          kind: 'general',
+          title: 'Undertakings reassigned to you',
+          detail:
+            'Open undertakings from a colleague leaving the firm have been reassigned to you.',
+          href: '/registers',
+          recordId: handoverId,
+          read: false,
+          createdAt: nowIso,
+          byId,
+        },
+        {
+          byId,
+          tenantConfig: effectiveTenantConfig,
+          recipientPerson: undertakingsTargetEmp,
+          accessAlreadyVerified: true,
+        },
+      );
+    }
+
     const insertedItems = await handoverRepo.batchInsertHandoverItemsInTx(
       tx,
       reassignCtx,
@@ -1089,16 +1202,11 @@ export async function reassignLeaverOwnedRecords(
     });
 
     // R1134: Urgent count-only staff-matter review task & restricted audit entry (zero leakage to runner/recipients).
-    const dueDateYmd = resolveTenantLocalDateAndHour(
-      new Date(nowIso),
-      tenantCfg.timeZone || 'Europe/London',
-    ).localDate;
     const combinedHeldBackMatterIds = new Set<string>([
       ...heldBackMatterIds,
       ...undertakingsHeldBackMatterIds,
     ]);
     let staffMatterUnassignedCount = 0;
-    const taskRepo = getTaskWorkflowRepository();
     if (combinedHeldBackMatterIds.size > 0) {
       const heldBackCount = combinedHeldBackMatterIds.size;
       const allConflictedPartyIds = new Set<string>([
@@ -1384,4 +1492,419 @@ export async function reassignLeaverOwnedRecords(
     notice: LEAVER_HIDDEN_RECORDS_NOTICE,
     hrChecklist: txResult.hrChecklist,
   };
+}
+
+function emptyCounts(): LeaverHandoverCountsByType {
+  return {
+    matters: 0,
+    tasks: 0,
+    enquiries: 0,
+    quotes: 0,
+    keyDates: 0,
+    registerRecords: 0,
+    people: 0,
+    organisations: 0,
+    total: 0,
+  };
+}
+
+function tallyItemsByRecordType(
+  items: ReadonlyArray<{ recordType: MatterHandoverItemRecordType; recordId: string }>,
+): LeaverHandoverCountsByType {
+  const seen = {
+    matter: new Set<string>(),
+    task: new Set<string>(),
+    enquiry: new Set<string>(),
+    quote: new Set<string>(),
+    key_date: new Set<string>(),
+    register_record: new Set<string>(),
+    person: new Set<string>(),
+    organisation: new Set<string>(),
+  };
+  for (const item of items) {
+    if (item.recordType === 'matter') seen.matter.add(item.recordId);
+    else if (item.recordType === 'task') seen.task.add(item.recordId);
+    else if (item.recordType === 'enquiry') seen.enquiry.add(item.recordId);
+    else if (item.recordType === 'quote') seen.quote.add(item.recordId);
+    else if (item.recordType === 'key_date') seen.key_date.add(item.recordId);
+    else if (item.recordType === 'register_record') seen.register_record.add(item.recordId);
+    else if (item.recordType === 'person') seen.person.add(item.recordId);
+    else if (item.recordType === 'organisation') seen.organisation.add(item.recordId);
+  }
+  const matters = seen.matter.size;
+  const tasks = seen.task.size;
+  const enquiries = seen.enquiry.size;
+  const quotes = seen.quote.size;
+  const keyDates = seen.key_date.size;
+  const registerRecords = seen.register_record.size;
+  const people = seen.person.size;
+  const organisations = seen.organisation.size;
+  return {
+    matters,
+    tasks,
+    enquiries,
+    quotes,
+    keyDates,
+    registerRecords,
+    people,
+    organisations,
+    total:
+      matters +
+      tasks +
+      enquiries +
+      quotes +
+      keyDates +
+      registerRecords +
+      people +
+      organisations,
+  };
+}
+
+/**
+ * Confirms receipt of a unified leaver handover (`S2-06b`, `R1138`).
+ * Only the named replacement recipient (`toPersonId`) may confirm it.
+ */
+export async function confirmLeaverHandoverRecord(
+  ctx: TenantContext,
+  input: { readonly handoverId: string },
+): Promise<ConfirmLeaverHandoverResult> {
+  const handoverId = input.handoverId?.trim();
+  if (!handoverId) {
+    return {
+      ...buildActionDenied('FORBIDDEN', 'Handover not found.'),
+      message: 'Handover not found.',
+    };
+  }
+  const handoverRepo = getMatterHandoverRepository();
+  const taskRepo = getTaskWorkflowRepository();
+  const auditRepo = getAuditRepository();
+  const nowIso = new Date().toISOString();
+
+  return handoverRepo.withTenantTransaction(ctx, async (tx) => {
+    const handover = await handoverRepo.getHandoverByIdInTx(tx, ctx, handoverId, {
+      forUpdate: true,
+    });
+    if (
+      !handover ||
+      handover.kind !== 'leaver' ||
+      handover.toPersonId !== ctx.actorId
+    ) {
+      return {
+        ...buildActionDenied('FORBIDDEN', 'Handover not found.'),
+        message: 'Handover not found.',
+      };
+    }
+    if (handover.confirmedAt) {
+      return { ok: true, handover };
+    }
+
+    const updated = await handoverRepo.updateHandoverInTx(tx, ctx, {
+      handoverId: handover.id,
+      confirmedAt: nowIso,
+      confirmedById: ctx.actorId,
+      nowIso,
+    });
+
+    if (handover.confirmationTaskId) {
+      const taskRows = await taskRepo.listTasksByIdsOrIdempotencyKeysInTx<Task>(tx, ctx, {
+        ids: [handover.confirmationTaskId],
+        openOnly: false,
+      });
+      const task = taskRows[0];
+      if (task && task.status !== 'Done' && task.status !== 'Cancelled') {
+        await taskRepo.putTask(ctx, {
+          ...task,
+          status: 'Done',
+          completedAt: nowIso,
+          completedById: ctx.actorId,
+          updatedAt: nowIso,
+          updatedById: ctx.actorId,
+        });
+      }
+    }
+
+    await auditRepo.appendAuditEntries(ctx, [
+      {
+        recordType: 'matter_handover',
+        recordId: handover.id,
+        action: 'update',
+        field: 'confirmation',
+        oldValue: 'unconfirmed',
+        newValue: 'confirmed',
+        byId: ctx.actorId,
+        at: nowIso,
+      },
+    ]);
+
+    return { ok: true, handover: updated };
+  });
+}
+
+/**
+ * Computes live viewer-filtered leaver handover counts when opening a `handover_confirm` task (`R1138`).
+ * Never relies on stored counts.
+ */
+export async function loadLeaverHandoverConfirmationSummary(
+  ctx: TenantContext,
+  params: {
+    readonly confirmationTaskId: string;
+    readonly taskStatus: string;
+    readonly viewerId: string;
+    readonly viewer?: Person | null;
+    readonly viewerPerms: ReadonlySet<PermissionKey>;
+    readonly allPeople: readonly Person[];
+    readonly teams: readonly Team[];
+    readonly rbacConfig: RbacConfiguration;
+    readonly tenantConfig: TenantConfiguration;
+  },
+): Promise<LeaverHandoverConfirmationSummary | null> {
+  const handoverRepo = getMatterHandoverRepository();
+  const handover = await handoverRepo.getHandoverByConfirmationTaskId(
+    ctx,
+    params.confirmationTaskId,
+  );
+  if (!handover || handover.kind !== 'leaver') {
+    return null;
+  }
+
+  return handoverRepo.withTenantReadTransaction(ctx, async (tx) => {
+    const choiceCtx = await loadMatterChoiceAndRegisterContextInTx(
+      tx,
+      ctx,
+      params.tenantConfig,
+    );
+    const items = await handoverRepo.listHandoverItems(ctx, handover.id);
+    const movedAndFlagged = items.filter(
+      (i) => i.outcome === 'moved' || i.outcome === 'flagged_manual',
+    );
+    const visible = await filterVisibleHandoverItemsInTx({
+      tx,
+      ctx,
+      items: movedAndFlagged,
+      viewerId: params.viewerId,
+      viewer: params.viewer,
+      viewerPerms: params.viewerPerms,
+      registerTypeMap: choiceCtx.registerTypeMap,
+      allPeople: params.allPeople,
+      teams: params.teams,
+      rbacConfig: params.rbacConfig,
+    });
+    const movedVisible = visible.filter((i) => i.outcome === 'moved');
+    const flaggedVisible = visible.filter((i) => i.outcome === 'flagged_manual');
+    const canConfirm =
+      handover.toPersonId === params.viewerId &&
+      !handover.confirmedAt &&
+      params.taskStatus !== 'Done' &&
+      params.taskStatus !== 'Cancelled';
+
+    return {
+      handover,
+      movedCounts: tallyItemsByRecordType(movedVisible),
+      flaggedManualCount: flaggedVisible.length,
+      notice: LEAVER_HIDDEN_RECORDS_NOTICE,
+      canConfirm,
+    };
+  });
+}
+
+/**
+ * Computes exact, viewer-filtered record totals for a leaver handover preview (`R1139`),
+ * batching visibility filtering in slices of `LEAVER_HANDOVER_PREVIEW_LIMIT` (500) so memory
+ * stays bounded while counts stay exact even past 500 records.
+ * `hrChecklist` is strictly `null` unless `canViewEmployment === true` (direct reports count as HR info).
+ */
+export async function loadLeaverHandoverPreviewForViewer(
+  ctx: TenantContext,
+  params: {
+    readonly leaverPersonId: string;
+    readonly viewer?: Person | null;
+    readonly viewerPerms: ReadonlySet<PermissionKey>;
+    readonly allPeople: readonly Person[];
+    readonly teams: readonly Team[];
+    readonly rbacConfig: RbacConfiguration;
+    readonly tenantConfig: TenantConfiguration;
+    readonly canViewEmployment: boolean;
+  },
+): Promise<LeaverHandoverPreviewSummary> {
+  const handoverRepo = getMatterHandoverRepository();
+  const nowIso = new Date().toISOString();
+
+  return handoverRepo.withTenantReadTransaction(ctx, async (tx) => {
+    const choiceCtx = await loadMatterChoiceAndRegisterContextInTx(
+      tx,
+      ctx,
+      params.tenantConfig,
+    );
+    const closedStatusIds = choiceCtx.values
+      .filter((v) =>
+        isClosedArchivedOrAbortedMatterStatus(v.id, [...choiceCtx.values]),
+      )
+      .map((v) => v.id);
+
+    const [
+      matterRes,
+      taskRes,
+      enqRes,
+      quoteRes,
+      kdRes,
+      regRes,
+      personRes,
+      orgRes,
+    ] = await Promise.all([
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.matters
+          WHERE tenant_id = $1
+            AND (cardinality($3::text[]) = 0 OR NOT (status_id = ANY($3::text[])))
+            AND (
+              responsible_partner_id = $2
+              OR responsible_fee_earner_id = $2
+              OR supervisor_id = $2
+              OR (jsonb_typeof(opening_record_json->'teamMemberIds') = 'array' AND (opening_record_json->'teamMemberIds') ? $2)
+              OR opening_record_json->>'relationshipPartnerId' = $2
+              OR opening_record_json->>'recordOwnerId' = $2
+            )
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId, closedStatusIds],
+      ),
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.tasks
+          WHERE tenant_id = $1
+            AND status NOT IN ('Done', 'Cancelled')
+            AND COALESCE(auto_trigger, '') NOT IN ('handover_accept', 'handover_confirm')
+            AND (
+              assigned_person_id = $2
+              OR (jsonb_typeof(assigned_person_ids_json) = 'array' AND assigned_person_ids_json ? $2)
+            )
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId],
+      ),
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.enquiries
+          WHERE tenant_id = $1
+            AND assigned_to_id = $2
+            AND status NOT IN ('Converted', 'Declined', 'Referred out', 'No response')
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId],
+      ),
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.quotes
+          WHERE tenant_id = $1
+            AND prepared_by_id = $2
+            AND status IN ('Draft', 'Internal review', 'Sent', 'Awaiting response')
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId],
+      ),
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.key_dates
+          WHERE tenant_id = $1
+            AND status IN ('Active', 'Due soon', 'Overdue', 'Extended')
+            AND jsonb_typeof(responsible_person_ids) = 'array'
+            AND responsible_person_ids ? $2
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId],
+      ),
+      tx.query<{ id: string; register_type_key: string; status: string }>(
+        `SELECT id, register_type_key, status FROM public.register_records
+          WHERE tenant_id = $1
+            AND (owner_id = $2 OR assigned_approver_id = $2)
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId],
+      ),
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.people
+          WHERE tenant_id = $1
+            AND merged_into_id IS NULL
+            AND id <> $2
+            AND (
+              profile_json->>'relationshipOwnerId' = $2
+              OR profile_json->>'recordOwnerId' = $2
+              OR profile_json->>'verificationReviewerId' = $2
+            )
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId],
+      ),
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.organisations
+          WHERE tenant_id = $1
+            AND merged_into_id IS NULL
+            AND (
+              profile_json->>'relationshipPartnerId' = $2
+              OR profile_json->>'recordOwnerId' = $2
+              OR profile_json->>'reviewerId' = $2
+            )
+          ORDER BY id ASC`,
+        [ctx.tenantId, params.leaverPersonId],
+      ),
+    ]);
+
+    const openRegisterRows = regRes.rows.filter((row) => {
+      const rt = choiceCtx.registerTypeMap.get(row.register_type_key);
+      return !rt?.states.find((s) => s.key === row.status)?.isTerminal;
+    });
+    const openUndertakingIdSet = new Set(
+      openRegisterRows
+        .filter((r) => r.register_type_key === 'undertaking')
+        .map((r) => r.id),
+    );
+
+    const candidateItems: Array<{
+      id: string;
+      tenantId: string;
+      handoverId: string;
+      recordType: MatterHandoverItemRecordType;
+      recordId: string;
+      fieldKey: string;
+      outcome: MatterHandoverItemOutcome;
+      occurredAt: string;
+    }> = [
+      ...matterRes.rows.map((r) => ({ id: `p-m-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'matter' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+      ...taskRes.rows.map((r) => ({ id: `p-t-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'task' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+      ...enqRes.rows.map((r) => ({ id: `p-e-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'enquiry' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+      ...quoteRes.rows.map((r) => ({ id: `p-q-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'quote' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+      ...kdRes.rows.map((r) => ({ id: `p-k-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'key_date' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+      ...openRegisterRows.map((r) => ({ id: `p-r-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'register_record' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+      ...personRes.rows.map((r) => ({ id: `p-p-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'person' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+      ...orgRes.rows.map((r) => ({ id: `p-o-${r.id}`, tenantId: ctx.tenantId, handoverId: 'preview', recordType: 'organisation' as const, recordId: r.id, fieldKey: 'owner', outcome: 'moved' as const, occurredAt: nowIso })),
+    ];
+
+    const visibleItems: Array<{ recordType: MatterHandoverItemRecordType; recordId: string }> = [];
+    let hasVisibleOpenUndertakings = false;
+    for (let i = 0; i < candidateItems.length; i += LEAVER_HANDOVER_PREVIEW_LIMIT) {
+      const chunk = candidateItems.slice(i, i + LEAVER_HANDOVER_PREVIEW_LIMIT);
+      const visChunk = await filterVisibleHandoverItemsInTx({
+        tx,
+        ctx,
+        items: chunk,
+        viewerId: params.viewer?.id ?? ctx.actorId,
+        viewer: params.viewer,
+        viewerPerms: params.viewerPerms,
+        registerTypeMap: choiceCtx.registerTypeMap,
+        allPeople: params.allPeople,
+        teams: params.teams,
+        rbacConfig: params.rbacConfig,
+      });
+      for (const item of visChunk) {
+        visibleItems.push(item);
+        if (item.recordType === 'register_record' && openUndertakingIdSet.has(item.recordId)) {
+          hasVisibleOpenUndertakings = true;
+        }
+      }
+    }
+
+    const hrChecklist = params.canViewEmployment
+      ? buildHrChecklistForLeaver({
+          fromLeaverId: params.leaverPersonId,
+          people: params.allPeople,
+          teams: params.teams,
+        })
+      : null;
+
+    return {
+      leaverId: params.leaverPersonId,
+      counts: visibleItems.length > 0 ? tallyItemsByRecordType(visibleItems) : emptyCounts(),
+      hasVisibleOpenUndertakings,
+      notice: LEAVER_HIDDEN_RECORDS_NOTICE,
+      hrChecklist,
+    };
+  });
 }

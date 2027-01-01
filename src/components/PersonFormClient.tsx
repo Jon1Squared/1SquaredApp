@@ -767,10 +767,11 @@ export function PersonFormClient({
         [],
         enquiries,
         existing.id,
+        { choiceValues: values },
       );
     }
     return [];
-  }, [existing, leaverOwnedRecordsProp, empStatus, allPeople, employees, organisations, matters, enquiries]);
+  }, [existing, leaverOwnedRecordsProp, empStatus, allPeople, employees, organisations, matters, enquiries, values]);
 
   // Right-to-work evidence on file (shown in Compliance tab without altering Client ID verification status)
   const rightToWorkEvidence = useMemo(() => {

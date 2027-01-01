@@ -64,6 +64,9 @@ export default async function PersonProfilePage({
         canManageOwnNotificationPreferences={data.canManageOwnNotificationPreferences}
         initialNotificationPreferences={data.initialNotificationPreferences}
         cddSummary={data.cddSummary}
+        leaverHandoverPreview={data.leaverHandoverPreview}
+        canRunLeaverHandover={data.canRunLeaverHandover}
+        activeEmployeesForHandover={data.activeEmployeesForHandover}
       />
     );
   }, buildRouteReturnTo(`/people/${encodeURIComponent(id)}`, resolvedSearch));

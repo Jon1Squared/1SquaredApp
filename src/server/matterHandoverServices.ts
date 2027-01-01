@@ -89,6 +89,9 @@ export const MATTER_OWNERSHIP_HANDOVER_REQUIRED_CODE =
 export const HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE =
   'This handover acceptance task can only be updated from the matter handover.';
 
+export const HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE =
+  'This handover confirmation task can only be confirmed from the handover confirmation screen.';
+
 export const HIDDEN_ITEMS_PREVIEW_NOTICE =
   "Open items you can't view may also move" as const;
 

@@ -44,6 +44,12 @@ import {
   type MatterOpenBlockersBannerSummary,
 } from './matterClosureServices';
 import { listMatterHandoversForMatterRecord } from './matterHandoverServices';
+import {
+  loadLeaverHandoverConfirmationSummary,
+  loadLeaverHandoverPreviewForViewer,
+  type LeaverHandoverConfirmationSummary,
+  type LeaverHandoverPreviewSummary,
+} from './leaverHandoverServices';
 import type {
   MatterHandoverItemRecord,
   MatterHandoverRecord,
@@ -1602,6 +1608,9 @@ export async function loadPersonDetailPageData(
       >;
       canTakeByTaskId: Record<string, boolean>;
       cddSummary: ClientCddSummary;
+      leaverHandoverPreview?: LeaverHandoverPreviewSummary | null;
+      canRunLeaverHandover: boolean;
+      activeEmployeesForHandover: Person[];
     }
   | null
 > {
@@ -1879,6 +1888,44 @@ export async function loadPersonDetailPageData(
       }).catch(() => undefined)
     : undefined;
 
+  const isLeaverTarget =
+    sanitizedPerson.isEmployee &&
+    sanitizedPerson.employment?.status === 'Leaver';
+  const rawIsLeaver =
+    rawPerson.isEmployee && rawPerson.employment?.status === 'Leaver';
+  const canRunLeaverHandover =
+    shell.currentUserPermissions.includes('employee:edit_core') &&
+    shell.currentUserPermissions.includes('matter:reassign_ownership');
+  const canViewEmploymentFields = Boolean(sanitizedPerson.employment);
+  const viewerPerson =
+    shell.filteredStaffPeople.find((p) => p.id === currentUserId) ?? null;
+  const activeEmployeesForHandover =
+    isLeaverTarget || rawIsLeaver
+      ? shell.filteredStaffPeople
+          .filter(
+            (p) =>
+              p.isEmployee &&
+              !p.mergedIntoId &&
+              p.employment?.status !== 'Leaver' &&
+              p.id !== sanitizedPerson.id,
+          )
+          .map((p) => sanitizePersonForClientPreview(p))
+      : [];
+  const leaverHandoverPreview =
+    (isLeaverTarget || rawIsLeaver) &&
+    (canRunLeaverHandover || canViewEmploymentFields)
+      ? await loadLeaverHandoverPreviewForViewer(ctx, {
+          leaverPersonId: sanitizedPerson.id,
+          viewer: viewerPerson,
+          viewerPerms: new Set(shell.currentUserPermissions),
+          allPeople: shell.filteredStaffPeople,
+          teams: shell.teams,
+          rbacConfig: shell.activeTenantCfg.rbac,
+          tenantConfig: shell.activeTenantCfg,
+          canViewEmployment: canViewEmploymentFields,
+        })
+      : null;
+
   return {
     shell,
     person: sanitizedPerson,
@@ -1905,6 +1952,9 @@ export async function loadPersonDetailPageData(
     initialNotificationPreferences,
     canTakeByTaskId,
     cddSummary,
+    leaverHandoverPreview,
+    canRunLeaverHandover,
+    activeEmployeesForHandover,
   };
   });
 }
@@ -2048,6 +2098,7 @@ export async function loadPersonFormPageData(
         ownedTasks,
         ownedEnquiries,
         existing.id,
+        { choiceValues: shell.values },
       )
     : [];
 
@@ -4673,6 +4724,7 @@ export async function loadTaskDetailPageData(
   canTake: boolean;
   canReassign: boolean;
   linkedHandover?: MatterHandoverRecord | null;
+  leaverConfirmation?: LeaverHandoverConfirmationSummary | null;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const taskRepo = getTaskWorkflowRepository();
@@ -4735,6 +4787,23 @@ export async function loadTaskDetailPageData(
       ? rawLinkedHandover
       : null;
 
+  const viewerPerson =
+    people.find((p) => p.id === shell.currentUserId) ?? null;
+  const leaverConfirmation =
+    task.autoTrigger === 'handover_confirm'
+      ? await loadLeaverHandoverConfirmationSummary(shell.ctx, {
+          confirmationTaskId: task.id,
+          taskStatus: task.status,
+          viewerId: shell.currentUserId,
+          viewer: viewerPerson,
+          viewerPerms: new Set(shell.currentUserPermissions),
+          allPeople: people,
+          teams: shell.teams,
+          rbacConfig: shell.activeTenantCfg.rbac,
+          tenantConfig: shell.activeTenantCfg,
+        })
+      : null;
+
   return {
     shell,
     task,
@@ -4747,6 +4816,7 @@ export async function loadTaskDetailPageData(
     canTake,
     canReassign,
     linkedHandover,
+    leaverConfirmation,
   };
   });
 }

@@ -65,6 +65,8 @@ import { ClientFinanceSection } from './ClientFinanceSection';
 import { CddChecklistCard } from './CddChecklistCard';
 import { ClientRateOverridesPanel } from './ClientRateOverridesPanel';
 import { DocumentListSection } from './DocumentListSection';
+import { LeaverHandoverPanel } from './LeaverHandoverPanel';
+import type { LeaverHandoverPreviewSummary } from '@/server/leaverHandoverServices';
 import {
   AuditAndMergeSection,
   KeyValue,
@@ -130,6 +132,9 @@ interface Props {
   canManageOwnNotificationPreferences?: boolean;
   initialNotificationPreferences?: readonly UserNotificationPreference[];
   cddSummary?: ClientCddSummary;
+  leaverHandoverPreview?: LeaverHandoverPreviewSummary | null;
+  canRunLeaverHandover?: boolean;
+  activeEmployeesForHandover?: Person[];
 }
 
 export interface PersonComplianceDisplay {
@@ -236,6 +241,9 @@ export function PersonProfileClient({
   canManageOwnNotificationPreferences = false,
   initialNotificationPreferences,
   cddSummary,
+  leaverHandoverPreview = null,
+  canRunLeaverHandover = false,
+  activeEmployeesForHandover = [],
 }: Props) {
   const router = useRouter();
   const { showToast } = useToast();
@@ -1829,6 +1837,18 @@ export function PersonProfileClient({
           </div>
         )}
 
+        {tab === 'works_at_firm' && leaverHandoverPreview ? (
+          <div style={{ marginBottom: 18 }}>
+            <LeaverHandoverPanel
+              leaverId={person.id}
+              leaverName={personDisplayName(person)}
+              activeEmployees={activeEmployeesForHandover}
+              preview={leaverHandoverPreview}
+              canRunHandover={canRunLeaverHandover}
+            />
+          </div>
+        ) : null}
+
         {tab === 'works_at_firm' && person.employment && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div className="subcard">
@@ -2842,6 +2862,18 @@ export function PersonProfileClient({
           </KeyValue>
         </div>
       )}
+
+      {tab === 'works_at_firm' && leaverHandoverPreview ? (
+        <div style={{ marginBottom: 18 }}>
+          <LeaverHandoverPanel
+            leaverId={person.id}
+            leaverName={personDisplayName(person)}
+            activeEmployees={activeEmployeesForHandover}
+            preview={leaverHandoverPreview}
+            canRunHandover={canRunLeaverHandover}
+          />
+        </div>
+      ) : null}
 
       {tab === 'works_at_firm' && person.employment && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>

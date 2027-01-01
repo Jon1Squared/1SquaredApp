@@ -3,6 +3,8 @@
  * conversion paths (contact/client <-> employee <-> leaver), and migration.
  */
 import type { ViewerBarrierContext } from '@platform/core';
+import { isClosedArchivedOrAbortedMatterStatus } from './workTypeConfig';
+import type { KeyDate } from './keyDates.types';
 import { addDays, toIsoDate } from './dates';
 import { resolveLabel } from './lists';
 import { personDisplayName } from './names';
@@ -44,10 +46,12 @@ import type {
   Person,
   Phone,
   PmsLink,
+  Quote,
   Task,
   Team,
   UnmappedEmployeeMigrationItem,
 } from './types';
+import type { RegisterRecord, RegisterTypeDefinition } from '@platform/core-api';
 
 export const ENGAGEMENT_TYPES: EngagementType[] = [
   'Employee',
@@ -437,15 +441,33 @@ export interface LeaverOwnedRecordItem {
   leaverId: string;
   leaverName: string;
   leavingDate: string | null;
-  recordType: 'person' | 'organisation' | 'matter' | 'task' | 'enquiry';
+  recordType:
+    | 'person'
+    | 'organisation'
+    | 'matter'
+    | 'task'
+    | 'enquiry'
+    | 'quote'
+    | 'key_date'
+    | 'register_record';
   recordId: string;
   recordLabel: string;
   roleField: string;
   roleLabel: string;
 }
 
+export interface FindRecordsOwnedByLeaversOptions {
+  readonly choiceValues?: readonly ChoiceValue[];
+  readonly quotes?: readonly Quote[];
+  readonly keyDates?: readonly KeyDate[];
+  readonly registerRecords?: readonly RegisterRecord[];
+  readonly registerTypes?: readonly RegisterTypeDefinition[];
+}
+
 /**
  * Builds a report of all active records still owned by or assigned to leavers so they can be reassigned.
+ * Excludes closed, archived, and aborted matters (`R1139`), includes team/relationship/record-owner
+ * matter roles, and optionally includes open quotes, key dates, and register records.
  */
 export function findRecordsOwnedByLeavers(
   people: Person[],
@@ -454,6 +476,7 @@ export function findRecordsOwnedByLeavers(
   tasks: Task[] = [],
   enquiries: Enquiry[] = [],
   filterLeaverId?: string,
+  options?: FindRecordsOwnedByLeaversOptions,
 ): LeaverOwnedRecordItem[] {
   const leavers = new Map<string, Person>();
   for (const p of people) {
@@ -503,10 +526,30 @@ export function findRecordsOwnedByLeavers(
   }
 
   for (const m of matters) {
+    if (
+      options?.choiceValues
+        ? isClosedArchivedOrAbortedMatterStatus(m.matterStatusId, [...options.choiceValues])
+        : Boolean(
+            m.closedAt ||
+              m.matterStatusId === 'matter_status.closed' ||
+              m.matterStatusId === 'matter_status.archived' ||
+              m.matterStatusId === 'matter_status.aborted' ||
+              m.matterStatusId === 'matter_status.aborted_lost',
+          )
+    ) {
+      continue;
+    }
     const label = `${m.matterNumber} — ${m.title}`;
     pushIfLeaver(m.responsiblePartnerId, 'matter', m.id, label, 'responsiblePartnerId', 'Responsible partner');
     pushIfLeaver(m.supervisingPartnerId, 'matter', m.id, label, 'supervisingPartnerId', 'Supervising partner');
     pushIfLeaver(m.leadFeeEarnerId, 'matter', m.id, label, 'leadFeeEarnerId', 'Lead fee earner');
+    if (Array.isArray(m.teamMemberIds)) {
+      for (const tid of new Set(m.teamMemberIds)) {
+        pushIfLeaver(tid, 'matter', m.id, label, 'teamMemberIds', 'Team member');
+      }
+    }
+    pushIfLeaver(m.relationshipPartnerId, 'matter', m.id, label, 'relationshipPartnerId', 'Relationship partner');
+    pushIfLeaver(m.recordOwnerId, 'matter', m.id, label, 'recordOwnerId', 'Record owner');
   }
 
   for (const t of tasks) {
@@ -540,6 +583,55 @@ export function findRecordsOwnedByLeavers(
       `${e.reference} — ${e.firstName} ${e.lastName}`.trim(),
       'assignedToId',
       'Assigned to',
+    );
+  }
+
+  const openQuoteStatuses = new Set(['Draft', 'Internal review', 'Sent', 'Awaiting response']);
+  for (const q of options?.quotes ?? []) {
+    if (!openQuoteStatuses.has(q.status)) continue;
+    pushIfLeaver(
+      q.feeEarnerId,
+      'quote',
+      q.id,
+      `${q.reference} — Quote`,
+      'preparedById',
+      'Prepared by',
+    );
+  }
+
+  const openKeyDateStatuses = new Set(['Active', 'Due soon', 'Overdue', 'Extended']);
+  for (const kd of options?.keyDates ?? []) {
+    if (!openKeyDateStatuses.has(kd.status)) continue;
+    for (const rid of new Set(kd.responsiblePersonIds ?? [])) {
+      pushIfLeaver(
+        rid,
+        'key_date',
+        kd.id,
+        kd.title || kd.id,
+        'responsiblePersonIds',
+        'Responsible person',
+      );
+    }
+  }
+
+  const regTypeMap = new Map(
+    (options?.registerTypes ?? []).map((rt) => [rt.key, rt]),
+  );
+  for (const rr of options?.registerRecords ?? []) {
+    const rt = regTypeMap.get(rr.registerTypeKey);
+    const isTerminal = Boolean(
+      rt?.states.find((s) => s.key === rr.status)?.isTerminal,
+    );
+    if (isTerminal) continue;
+    const label = `${rr.reference || rr.id} — ${rr.title}`;
+    pushIfLeaver(rr.ownerId, 'register_record', rr.id, label, 'ownerId', 'Owner');
+    pushIfLeaver(
+      rr.assignedApproverId,
+      'register_record',
+      rr.id,
+      label,
+      'assignedApproverId',
+      'Assigned approver',
     );
   }
 

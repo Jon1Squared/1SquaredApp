@@ -1130,7 +1130,8 @@ export type TaskAutoTrigger =
   | 'communication_chase_escalation'
   | 'barrier_leaver_reassignment'
   | 'staff_matter_leaver_reassignment'
-  | 'handover_accept';
+  | 'handover_accept'
+  | 'handover_confirm';
 
 export interface Task {
   id: string; // TSK-000001
