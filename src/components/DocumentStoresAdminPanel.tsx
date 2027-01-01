@@ -355,6 +355,28 @@ export function DocumentStoresAdminPanel({
     }
   };
 
+  const handleRetryLifecycleJob = async (jobId: string) => {
+    setBannerMessage(null);
+    const res = await fetch('/api/document-stores', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'retry_lifecycle_job', jobId }),
+    });
+    const json = await res.json();
+    if (json.ok && json.dashboard) {
+      hydrateDrafts(json.dashboard);
+      setBannerMessage({
+        kind: 'success',
+        text: 'SharePoint update has been put back in the queue.',
+      });
+    } else {
+      setBannerMessage({
+        kind: 'error',
+        text: json.error || 'Failed to queue SharePoint update retry.',
+      });
+    }
+  };
+
   const sampleRenderedMatterFolderName = useMemo(() => {
     return folderNameTemplateDraft
       .replace(/\{matterNumber\}/g, 'ABC123-0001')
@@ -1826,6 +1848,83 @@ export function DocumentStoresAdminPanel({
               </tbody>
             </table>
           )}
+
+          <div style={{ marginTop: 24 }}>
+            <h4 style={{ margin: '0 0 8px', fontSize: 14, color: '#0f172a' }}>
+              Failed SharePoint permission updates
+            </h4>
+            {(dashboard?.exhaustedJobs ?? []).length === 0 ? (
+              <div
+                style={{
+                  padding: 16,
+                  background: '#f8fafc',
+                  borderRadius: 8,
+                  fontSize: 13,
+                  color: '#475569',
+                }}
+              >
+                No SharePoint permission updates have run out of attempts.
+              </div>
+            ) : (
+              <table
+                style={{
+                  width: '100%',
+                  borderCollapse: 'collapse',
+                  fontSize: 13,
+                }}
+              >
+                <thead>
+                  <tr style={{ borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
+                    <th style={{ padding: 8 }}>Date</th>
+                    <th style={{ padding: 8 }}>Matter</th>
+                    <th style={{ padding: 8 }}>Update type</th>
+                    <th style={{ padding: 8 }}>Error code</th>
+                    <th style={{ padding: 8 }}>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(dashboard?.exhaustedJobs ?? []).map((job) => (
+                    <tr
+                      key={job.id}
+                      style={{ borderBottom: '1px solid #f1f5f9' }}
+                    >
+                      <td style={{ padding: 8 }}>
+                        {new Date(job.updatedAt).toLocaleString()}
+                      </td>
+                      <td style={{ padding: 8 }}>
+                        {job.isRestricted
+                          ? 'Restricted matter'
+                          : job.matterNumber
+                            ? `${job.matterNumber} — ${job.matterName}`
+                            : job.matterName}
+                      </td>
+                      <td style={{ padding: 8 }}>
+                        <code>{job.jobType}</code>
+                      </td>
+                      <td style={{ padding: 8 }}>
+                        <code>{job.lastErrorCode ?? 'unknown'}</code>
+                      </td>
+                      <td style={{ padding: 8 }}>
+                        {job.isRestricted ? (
+                          <span style={{ fontSize: 12, color: '#64748b' }}>
+                            Restricted — contact Risk &amp; Compliance
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => handleRetryLifecycleJob(job.id)}
+                          >
+                            Try again
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
     </div>

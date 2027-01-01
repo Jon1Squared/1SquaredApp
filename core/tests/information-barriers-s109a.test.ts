@@ -1603,13 +1603,13 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
         const firstRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
         expect(firstRun.errors).toBeUndefined();
         expect(firstRun.reassignedCount).toBeGreaterThan(0);
-        // R937 / Decision 13: eligible R&C reviewers exist for barrierId, so the single review task is assigned.
-        expect(firstRun.unassignedBarrierReviewCount).toBe(0);
+        // R1135: unassignedBarrierReviewCount is no longer returned in reply (verified via DB review task below).
+        expect((firstRun as unknown as Record<string, unknown>).unassignedBarrierReviewCount).toBeUndefined();
 
         // Idempotent second run
         const secondRun = await reassignLeaverOwnedRecords('P-000039', recipientId, 'P-000004');
         expect(secondRun.errors).toBeUndefined();
-        expect(secondRun.unassignedBarrierReviewCount).toBe(0);
+        expect((secondRun as unknown as Record<string, unknown>).unassignedBarrierReviewCount).toBeUndefined();
 
         // 1. Barrier allow-list was NOT widened (recipientId not added)
         const barrierAfter = await barrierRepo.getBarrierById(ctx, barrierId);

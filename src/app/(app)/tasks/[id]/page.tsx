@@ -30,6 +30,7 @@ export default async function TaskDetailPage({
         canTake={data.canTake}
         canReassign={data.canReassign}
         linkedHandover={data.linkedHandover}
+        leaverConfirmation={data.leaverConfirmation}
       />
     );
   }, `/tasks/${encodeURIComponent(id)}`);

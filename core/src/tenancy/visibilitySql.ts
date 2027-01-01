@@ -417,13 +417,47 @@ export function buildLinkedKeyDateInaccessibleSql(
   )`;
 }
 
+export const ASSIGNEE_ONLY_REVIEW_TASK_TRIGGERS = [
+  'barrier_leaver_reassignment',
+  'staff_matter_leaver_reassignment',
+  'flagged_register_leaver_reassignment',
+] as const;
+
+export type AssigneeOnlyReviewTaskTrigger =
+  (typeof ASSIGNEE_ONLY_REVIEW_TASK_TRIGGERS)[number];
+
+/**
+ * Returns TRUE (hidden) when `alias` is an assignee-only review task
+ * (`barrier_leaver_reassignment`, `staff_matter_leaver_reassignment`, or
+ * `flagged_register_leaver_reassignment`) and `$viewerParamIndex` is NOT assigned to it (`R1142`).
+ * Being the task creator is intentionally NOT sufficient.
+ */
+export function buildAssigneeOnlyReviewTaskHiddenSql(
+  alias = 't',
+  viewerParamIndex = 2,
+): string {
+  const v = `COALESCE($${viewerParamIndex}::text, '')`;
+  const triggersSql = ASSIGNEE_ONLY_REVIEW_TASK_TRIGGERS.map((k) => `'${k}'`).join(', ');
+  return `(
+    COALESCE(${alias}.auto_trigger, ${alias}.profile_json->>'autoTrigger', '') IN (${triggersSql})
+    AND NOT (
+      ${alias}.assigned_person_id = ${v}
+      OR (
+        jsonb_typeof(${alias}.assigned_person_ids_json) = 'array'
+        AND ${alias}.assigned_person_ids_json ? ${v}
+      )
+    )
+  )`;
+}
+
 export function buildTaskVisibleSqlPredicate(
   viewerParamIndex = 2,
   hasRestrictedAccessExpr: SqlBooleanExpr = 'FALSE',
   alias = 't',
 ): string {
   return `(
-    (
+    NOT ${buildAssigneeOnlyReviewTaskHiddenSql(alias, viewerParamIndex)}
+    AND (
       ${alias}.linked_key_date_id IS NULL
       OR NOT EXISTS (
         SELECT 1 FROM public.key_dates kd_t
@@ -896,7 +930,8 @@ export function buildVisibilityCteDefinitions(options: {
     FROM tasks t
    WHERE t.tenant_id = ${t}
      AND (
-       (t.linked_key_date_id IS NOT NULL AND EXISTS (
+       ${buildAssigneeOnlyReviewTaskHiddenSql('t', viewerIdx)}
+       OR (t.linked_key_date_id IS NOT NULL AND EXISTS (
          SELECT 1 FROM _vis_hidden_key_dates _vhkd WHERE _vhkd.id = t.linked_key_date_id
        ))
        OR EXISTS (

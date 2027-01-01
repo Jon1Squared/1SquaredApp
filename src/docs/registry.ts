@@ -36,6 +36,7 @@ import { keyDatesRemindersArticle } from './articles/key-dates-reminders';
 import { keyDatesTeamDiaryArticle } from './articles/key-dates-team-diary';
 import { keyDatesVerificationArticle } from './articles/key-dates-verification';
 import { leaversAndReassignmentArticle } from './articles/leavers-and-reassignment';
+import { matterHandoverArticle } from './articles/matter-handover';
 import { matterOpeningAndRiskArticle } from './articles/matter-opening-and-risk';
 import { mattersEnquiriesTasksNavigationArticle } from './articles/matters-enquiries-tasks-and-navigation';
 import { moneyOnAccountArticle } from './articles/money-on-account';
@@ -110,6 +111,7 @@ export const ARTICLES: DocArticle[] = [
   duplicateChecks,
   employeeRecordsArticle,
   leaversAndReassignmentArticle,
+  matterHandoverArticle,
 ];
 
 export function getDocArticle(slug: string): DocArticle | undefined {

@@ -1129,7 +1129,10 @@ export type TaskAutoTrigger =
   | 'work_type_auto_task'
   | 'communication_chase_escalation'
   | 'barrier_leaver_reassignment'
-  | 'handover_accept';
+  | 'staff_matter_leaver_reassignment'
+  | 'flagged_register_leaver_reassignment'
+  | 'handover_accept'
+  | 'handover_confirm';
 
 export interface Task {
   id: string; // TSK-000001
@@ -1156,6 +1159,7 @@ export interface Task {
   linkedKeyDateId?: string | null;
   idempotencyKey?: string | null;
   systemKey?: string | null;
+  excludedPersonIds?: string[];
 }
 
 // ------------------------------------------------------------------ Enquiries
@@ -1596,6 +1600,7 @@ export type AuditAction =
   | 'matter-handover-withdrawn'
   | 'matter-handover-cancelled'
   | 'matter-handover-refused'
+  | 'staff_matter_review'
   | 'data-reset'
   | 'data-cleared'
   | 'conflict-decision'

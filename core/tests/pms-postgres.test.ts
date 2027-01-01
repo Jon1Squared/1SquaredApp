@@ -1552,13 +1552,13 @@ describe('S0-18: PostgreSQL Per-Tenant PMS Data & PMS Links Repository, ADR 0029
       ).toBe(false);
     }
 
-    // Verify all 116 writeAudit occurrences (1 definition + 115 call sites; S0-19b moved enquiry anonymisation to appendTenantAuditEntries; S0-22 added work-type auto-task & retention audit sites; R648 moved Home approveSignOff & discussSignOff onto transitionRegisterRecordService; S2-06a added matter-empty-role-filled in saveMatterRecord) in src/server/services.ts
+    // Verify all 110 writeAudit occurrences (1 definition + 109 call sites; S0-19b moved enquiry anonymisation to appendTenantAuditEntries; S0-22 added work-type auto-task & retention audit sites; R648 moved Home approveSignOff & discussSignOff onto transitionRegisterRecordService; S2-06a added matter-empty-role-filled in saveMatterRecord; S2-06b extracted reassignLeaverOwnedRecords with 6 call sites to leaverHandoverServices.ts) in src/server/services.ts
     const servicesSrc = fs.readFileSync(
       path.join(REPO_ROOT, 'src/server/services.ts'),
       'utf8',
     );
     const writeAuditMatches = servicesSrc.match(/\bwriteAudit\s*\(/g) ?? [];
-    expect(writeAuditMatches.length).toBe(116);
+    expect(writeAuditMatches.length).toBe(110);
     const flushMatches = servicesSrc.match(/\bflushStagedAuditEntries\s*\(/g) ?? [];
     expect(flushMatches.length).toBeGreaterThanOrEqual(45);
   });

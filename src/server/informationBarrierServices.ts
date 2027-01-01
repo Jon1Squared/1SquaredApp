@@ -4499,11 +4499,16 @@ export async function listAuditEntriesForRecord(
       },
       openMatterBarrierCtx,
     );
+  const canViewStaffMatterReview =
+    hasRestrictedAccess || permSet.permissions.has('barrier:manage');
+  const visibleRows = canViewStaffMatterReview
+    ? rows
+    : rows.filter((row) => row.action !== 'staff_matter_review');
   const enquiryHiddenTargets =
-    await intakeRepo.loadHiddenConflictTargetsForAuditRows(ctx, viewer.id, rows, {
+    await intakeRepo.loadHiddenConflictTargetsForAuditRows(ctx, viewer.id, visibleRows, {
       hasRestrictedMatterAccess: hasRestrictedAccess,
     });
-  return rows.map((row) =>
+  return visibleRows.map((row) =>
     redactRestrictedAuditEntryForViewer(
       mapFirmAuditRecordToAuditEntry(row),
       referencedMatters,
@@ -4652,6 +4657,13 @@ export async function listFirmAuditEntriesPage(
       if (hiddenKeyDateIds.has(a.recordId)) return false;
       const prefix = a.recordId.split(':')[0];
       if (prefix && (hiddenMatterIds.has(prefix) || hiddenEnquiryIds.has(prefix))) return false;
+    }
+    if (
+      a.action === 'staff_matter_review' &&
+      !hasRestrictedAccess &&
+      !permSet.permissions.has('barrier:manage')
+    ) {
+      return false;
     }
     if (a.recordType === 'employee_payroll' && !canPayroll) {
       return false;
@@ -5323,6 +5335,9 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     readonly changedOrganisations: ReadonlyArray<{ org: Organisation }>;
     readonly changedTasks: ReadonlyArray<{ task: Task }>;
     readonly changedEnquiries: ReadonlyArray<{ enquiry: Enquiry }>;
+    readonly changedQuotes?: ReadonlyArray<{ id: string; matterId?: string | null; personId?: string | null; organisationId?: string | null }>;
+    readonly changedKeyDates?: ReadonlyArray<{ id: string; matterId?: string | null }>;
+    readonly changedRegisterRecords?: ReadonlyArray<{ id: string; matterId?: string | null; personId?: string | null; organisationId?: string | null }>;
     readonly knownMatters?: readonly Matter[];
     readonly knownEnquiries?: readonly Enquiry[];
     readonly people: readonly Person[];
@@ -5344,7 +5359,10 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     params.changedPeople.length === 0 &&
     params.changedOrganisations.length === 0 &&
     params.changedTasks.length === 0 &&
-    params.changedEnquiries.length === 0
+    params.changedEnquiries.length === 0 &&
+    (params.changedQuotes?.length ?? 0) === 0 &&
+    (params.changedKeyDates?.length ?? 0) === 0 &&
+    (params.changedRegisterRecords?.length ?? 0) === 0
   ) {
     return { unassignedReviewCount: 0, unassignedAffectedRecordCount: 0 };
   }
@@ -5388,18 +5406,15 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     enquiryIds: Set<string>;
     matterIds: Set<string>;
     clientKeys: Set<string>;
+    quoteIds: Set<string>;
+    keyDateIds: Set<string>;
+    registerIds: Set<string>;
   };
   const blockedByBarrierId = new Map<string, BlockedCounts>();
   const ensureEntry = (barrier: InformationBarrierRecord): BlockedCounts => {
     let existing = blockedByBarrierId.get(barrier.id);
     if (!existing) {
-      existing = {
-        barrier,
-        taskIds: new Set<string>(),
-        enquiryIds: new Set<string>(),
-        matterIds: new Set<string>(),
-        clientKeys: new Set<string>(),
-      };
+      existing = { barrier, taskIds: new Set(), enquiryIds: new Set(), matterIds: new Set(), clientKeys: new Set(), quoteIds: new Set(), keyDateIds: new Set(), registerIds: new Set() };
       blockedByBarrierId.set(barrier.id, existing);
     }
     return existing;
@@ -5440,6 +5455,16 @@ export async function createAllLeaverBarrierReviewTasksInTx(
     const keys = collectEffectiveTargetKeysForRecord(batch, { organisationId: o.id });
     recordHitsForTargets(keys, (entry) => entry.clientKeys.add(`organisation:${o.id}`));
   }
+  const collectRefKeys = (r: { matterId?: string | null; personId?: string | null; organisationId?: string | null }) => {
+    const keys = new Set<string>();
+    if (r.matterId) for (const k of collectEffectiveTargetKeysForRecord(batch, { matter: params.knownMatters?.find((m) => m.id === r.matterId) ?? ({ id: r.matterId } as Matter) })) keys.add(k);
+    if (r.personId) keys.add(toBarrierTargetKey('person', r.personId));
+    if (r.organisationId) keys.add(toBarrierTargetKey('organisation', r.organisationId));
+    return keys;
+  };
+  for (const q of params.changedQuotes ?? []) recordHitsForTargets(collectRefKeys(q), (e) => e.quoteIds.add(q.id));
+  for (const kd of params.changedKeyDates ?? []) recordHitsForTargets(collectRefKeys(kd), (e) => e.keyDateIds.add(kd.id));
+  for (const rr of params.changedRegisterRecords ?? []) recordHitsForTargets(collectRefKeys(rr), (e) => e.registerIds.add(rr.id));
 
   if (blockedByBarrierId.size === 0) {
     return { unassignedReviewCount: 0, unassignedAffectedRecordCount: 0 };
@@ -5476,6 +5501,9 @@ export async function createAllLeaverBarrierReviewTasksInTx(
       movedEnquiryCount: entry.enquiryIds.size,
       movedMatterCount: entry.matterIds.size,
       movedClientCount: entry.clientKeys.size,
+      movedQuoteCount: entry.quoteIds.size,
+      movedKeyDateCount: entry.keyDateIds.size,
+      movedRegisterRecordCount: entry.registerIds.size,
       existingIdempotencyKeys,
       people: params.people,
       teams: params.teams,
@@ -5493,6 +5521,9 @@ export async function createAllLeaverBarrierReviewTasksInTx(
       for (const id of entry.enquiryIds) unassignedAffectedRecordKeys.add(`enquiry:${id}`);
       for (const id of entry.matterIds) unassignedAffectedRecordKeys.add(`matter:${id}`);
       for (const ck of entry.clientKeys) unassignedAffectedRecordKeys.add(`client:${ck}`);
+      for (const id of entry.quoteIds) unassignedAffectedRecordKeys.add(`quote:${id}`);
+      for (const id of entry.keyDateIds) unassignedAffectedRecordKeys.add(`key_date:${id}`);
+      for (const id of entry.registerIds) unassignedAffectedRecordKeys.add(`register_record:${id}`);
     }
   }
 
@@ -5517,6 +5548,9 @@ export async function createLeaverBarrierReviewTaskInTx(
     readonly movedEnquiryCount: number;
     readonly movedMatterCount: number;
     readonly movedClientCount: number;
+    readonly movedQuoteCount?: number;
+    readonly movedKeyDateCount?: number;
+    readonly movedRegisterRecordCount?: number;
     readonly existingIdempotencyKeys?: ReadonlySet<string>;
     readonly people: readonly Person[];
     readonly teams: readonly Team[];
@@ -5533,7 +5567,10 @@ export async function createLeaverBarrierReviewTaskInTx(
     params.movedTaskCount +
     params.movedEnquiryCount +
     params.movedMatterCount +
-    params.movedClientCount;
+    params.movedClientCount +
+    (params.movedQuoteCount ?? 0) +
+    (params.movedKeyDateCount ?? 0) +
+    (params.movedRegisterRecordCount ?? 0);
   if (totalAffected === 0) return 'skipped';
 
   const barrier = params.barrier;
@@ -5592,11 +5629,17 @@ export async function createLeaverBarrierReviewTaskInTx(
     params.movedEnquiryCount === 1 ? 'open enquiry' : 'open enquiries';
   const matterLabel = params.movedMatterCount === 1 ? 'matter' : 'matters';
   const clientLabel = params.movedClientCount === 1 ? 'client' : 'clients';
+  const extraCounts = [
+    params.movedQuoteCount ? `${params.movedQuoteCount} quote${params.movedQuoteCount === 1 ? '' : 's'}` : '',
+    params.movedKeyDateCount ? `${params.movedKeyDateCount} key date${params.movedKeyDateCount === 1 ? '' : 's'}` : '',
+    params.movedRegisterRecordCount ? `${params.movedRegisterRecordCount} register record${params.movedRegisterRecordCount === 1 ? '' : 's'}` : '',
+  ].filter(Boolean);
+  const extraSuffix = extraCounts.length > 0 ? ` (plus ${extraCounts.join(', ')})` : '';
   const barrierReviewTask: Task = {
     id: reviewTaskId,
     reference: reviewTaskId,
     title: `Review information barrier (${barrier.id}) after leaver reassignment`,
-    description: `${params.movedTaskCount} ${taskLabel}, ${params.movedEnquiryCount} ${enquiryLabel}, ${params.movedMatterCount} ${matterLabel} and ${params.movedClientCount} ${clientLabel} were reassigned to a colleague who is not currently on the allow-list for information barrier ${barrier.id}. They remain hidden from the new owner until Risk & Compliance approves adding them to ${barrier.id}, adjusts the barrier, or reassigns ownership.`,
+    description: `${params.movedTaskCount} ${taskLabel}, ${params.movedEnquiryCount} ${enquiryLabel}, ${params.movedMatterCount} ${matterLabel} and ${params.movedClientCount} ${clientLabel}${extraSuffix} were reassigned to a colleague who is not currently on the allow-list for information barrier ${barrier.id}. They remain hidden from the new owner until Risk & Compliance approves adding them to ${barrier.id}, adjusts the barrier, or reassigns ownership.`,
     taskTypeId: params.reviewTaskTypeId,
     priorityId: params.normalPriorityId,
     dueAt: params.dueDateYmd,

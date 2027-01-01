@@ -38,22 +38,29 @@ import {
 import {
   filterEmployeesForMatterDepartment,
   isLeaverPerson,
+  isRegisterRecordTransferableByLeaver,
 } from '@/domain/employment';
 import {
   isClosedArchivedOrAbortedMatterStatus,
   isProspectiveMatterStatus,
 } from '@/domain/workTypeConfig';
-import type { ChoiceValue, Matter, NotificationItem, Person, Team } from '@/domain/types';
+import type { ChoiceValue, Matter, NotificationItem, Person, Task, Team } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
   getAuditRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getMatterHandoverRepository,
   getMatterRepository,
   getOutboxRepository,
   getRegisterRepository,
   getTaskWorkflowRepository,
 } from '@/platform/tenantRuntime';
+import {
+  computeReviewTaskAssigneesOnReviewerDeparture,
+  extractExcludedPersonIdsFromProfile,
+  isAssigneeOnlyReviewTaskTrigger,
+} from './reviewTaskAccess';
 import { buildBarrierLookupForMatter } from './handoverBarrierCancellation';
 import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
 import {
@@ -88,6 +95,9 @@ export const MATTER_OWNERSHIP_HANDOVER_REQUIRED_CODE =
 
 export const HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE =
   'This handover acceptance task can only be updated from the matter handover.';
+
+export const HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE =
+  'This handover confirmation task can only be confirmed from the handover confirmation screen.';
 
 export const HIDDEN_ITEMS_PREVIEW_NOTICE =
   "Open items you can't view may also move" as const;
@@ -156,6 +166,7 @@ export interface HandoverParticipantItemInput {
   readonly recordId: string;
   readonly fieldKey: string;
   readonly outcome: MatterHandoverItemOutcome;
+  readonly newOwnerId?: string;
 }
 
 export interface HandoverParticipantContext {
@@ -172,6 +183,46 @@ export interface HandoverParticipantContext {
   readonly allPeople: readonly Person[];
   readonly teams: readonly Team[];
   readonly rbacConfig: RbacConfiguration;
+}
+
+export interface HandoverPersonParticipantContext {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly fromPersonId: string;
+  readonly toPersonId: string;
+  readonly undertakingsToPersonId: string;
+  readonly recipientPerms: ReadonlySet<PermissionKey>;
+  readonly actorId: string;
+  readonly nowIso: string;
+  readonly heldBackMatterIds: ReadonlySet<string>;
+  readonly undertakingsHeldBackMatterIds: ReadonlySet<string>;
+  readonly heldBackEnquiryIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly heldBackQuoteIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly heldBackKeyDateIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly undertakingsHeldBackEnquiryIdToMatterIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
+  readonly allPeople?: readonly Person[];
+  readonly teams?: readonly Team[];
+  readonly rbacConfig?: RbacConfiguration;
+  readonly tenantConfig?: TenantConfiguration;
+}
+
+export interface HandoverPersonParticipantResult {
+  readonly items: readonly HandoverParticipantItemInput[];
+  readonly movedRecords: ReadonlyArray<{
+    readonly recordId: string;
+    readonly matterIds: readonly string[];
+    readonly linkedRecords?: Task['linkedRecords'];
+    readonly personId?: string | null;
+    readonly organisationId?: string | null;
+    readonly enquiryId?: string | null;
+    readonly fieldKey: string;
+    readonly outcome: MatterHandoverItemOutcome;
+    readonly newOwnerId?: string;
+  }>;
+  readonly cancelledConfirmTaskIds?: readonly string[];
+  readonly flaggedManualRegisterCount?: number;
+  readonly heldBackMatterIdsHit?: readonly string[];
 }
 
 export interface HandoverRecordParticipant {
@@ -200,6 +251,14 @@ export interface HandoverRecordParticipant {
     readonly items: readonly HandoverParticipantItemInput[];
     readonly movedIds: readonly string[];
   }>;
+  /**
+   * Bulk person-scoped transfer for leaver handovers (`S2-06b`, `R1133`).
+   * Moves every qualifying record owned by `fromPersonId` in sets (including records
+   * with `matter_id IS NULL` or open records on closed matters), skipping `heldBackMatterIds`.
+   */
+  readonly transferForPersonInTx: (
+    params: HandoverPersonParticipantContext,
+  ) => Promise<HandoverPersonParticipantResult>;
 }
 
 export function normalizeOptionalPersonId(
@@ -382,7 +441,7 @@ function toMatterAccessShape(locked: LockedMatterHandoverRow): Pick<
   };
 }
 
-function isRegisterStatusTerminal(
+export function isRegisterStatusTerminal(
   registerType: RegisterTypeDefinition | undefined,
   status: string,
 ): boolean {
@@ -391,7 +450,7 @@ function isRegisterStatusTerminal(
   return Boolean(state?.isTerminal);
 }
 
-function canPersonReceiveRegisterOwnership(
+export function canPersonReceiveRegisterOwnership(
   recipientPerms: ReadonlySet<PermissionKey>,
   registerType: RegisterTypeDefinition,
 ): boolean {
@@ -401,7 +460,7 @@ function canPersonReceiveRegisterOwnership(
   return true;
 }
 
-function canPersonBeAssignedRegisterApprover(params: {
+export function canPersonBeAssignedRegisterApprover(params: {
   readonly registerType: RegisterTypeDefinition;
   readonly recordStatus: string;
   readonly recordOwnerId: string | null;
@@ -451,7 +510,7 @@ function canPersonBeAssignedRegisterApprover(params: {
   });
 }
 
-async function loadMatterChoiceAndRegisterContextInTx(
+export async function loadMatterChoiceAndRegisterContextInTx(
   tx: TenantSqlClient,
   ctx: TenantContext,
   tenantCfg: TenantConfiguration,
@@ -698,6 +757,198 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
       }
       return { items, movedIds };
     },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const tasks = await handoverRepo.lockOpenTasksForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const updates: Array<{
+        id: string;
+        status?: string;
+        assignedPersonId: string | null;
+        assignedPersonIds: string[];
+        profileJson: Record<string, unknown>;
+        completedAt?: string | null;
+        completedById?: string | null;
+      }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        linkedRecords?: Task['linkedRecords'];
+        personId?: string | null;
+        organisationId?: string | null;
+        enquiryId?: string | null;
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+      const cancelledConfirmTaskIds: string[] = [];
+      const heldBackMatterIdsHit = new Set<string>();
+
+      for (const task of tasks) {
+        if (task.autoTrigger === 'handover_accept') continue;
+        const singleMatch = task.assignedPersonId === params.fromPersonId;
+        const multiMatch = task.assignedPersonIds.includes(params.fromPersonId);
+        if (!singleMatch && !multiMatch) continue;
+
+        const linkedMatterIds = task.linkedRecords
+          .filter((lr) => lr.recordType === 'matter')
+          .map((lr) => lr.recordId);
+        const indirectMatterHits: string[] = [];
+        for (const mid of linkedMatterIds) {
+          if (params.heldBackMatterIds.has(mid)) indirectMatterHits.push(mid);
+        }
+        for (const lr of task.linkedRecords) {
+          if (lr.recordType === 'quote') {
+            for (const mid of params.heldBackQuoteIdToMatterIds?.get(lr.recordId) ?? []) {
+              indirectMatterHits.push(mid);
+            }
+          } else if (lr.recordType === 'enquiry') {
+            for (const mid of params.heldBackEnquiryIdToMatterIds?.get(lr.recordId) ?? []) {
+              indirectMatterHits.push(mid);
+            }
+          } else if ((lr as { recordType: string }).recordType === 'key_date') {
+            for (const mid of params.heldBackKeyDateIdToMatterIds?.get(lr.recordId) ?? []) {
+              indirectMatterHits.push(mid);
+            }
+          }
+        }
+        if (task.linkedKeyDateId) {
+          for (const mid of params.heldBackKeyDateIdToMatterIds?.get(task.linkedKeyDateId) ?? []) {
+            indirectMatterHits.push(mid);
+          }
+        }
+        if (indirectMatterHits.length > 0) {
+          for (const mid of indirectMatterHits) heldBackMatterIdsHit.add(mid);
+          continue;
+        }
+
+        // R1138: If the replacement later leaves, close handover_confirm tasks rather than moving them.
+        if (task.autoTrigger === 'handover_confirm') {
+          updates.push({
+            id: task.id,
+            status: 'Cancelled',
+            assignedPersonId: task.assignedPersonId,
+            assignedPersonIds: [...task.assignedPersonIds],
+            profileJson: task.profileJson,
+            completedAt: params.nowIso,
+            completedById: params.actorId,
+          });
+          cancelledConfirmTaskIds.push(task.id);
+          continue;
+        }
+
+        // R1142: Review tasks must NOT move to a leaving reviewer's handover replacement.
+        if (isAssigneeOnlyReviewTaskTrigger(task.autoTrigger)) {
+          const excludedIds = extractExcludedPersonIdsFromProfile(task.profileJson);
+          let barrierDeniedIds: Set<string> | undefined;
+          if (task.autoTrigger === 'barrier_leaver_reassignment') {
+            barrierDeniedIds = new Set<string>();
+            const barrierRepo = getInformationBarrierRepository();
+            for (const lr of task.linkedRecords) {
+              if (lr.recordType === 'information_barrier') {
+                const b = await barrierRepo.getBarrierByIdInTx(
+                  params.tx,
+                  params.ctx,
+                  lr.recordId,
+                );
+                for (const p of b?.principals ?? []) {
+                  if (p.effect === 'deny') barrierDeniedIds.add(p.personId);
+                }
+              }
+            }
+          }
+          const nextReview =
+            params.allPeople && params.teams && params.rbacConfig
+              ? computeReviewTaskAssigneesOnReviewerDeparture({
+                  leavingPersonId: params.fromPersonId,
+                  currentAssignedPersonId: task.assignedPersonId,
+                  currentAssignedPersonIds: task.assignedPersonIds,
+                  trigger: task.autoTrigger,
+                  excludedPersonIds: excludedIds,
+                  barrierDeniedPersonIds: barrierDeniedIds,
+                  allPeople: params.allPeople,
+                  teams: params.teams,
+                  rbacConfig: params.rbacConfig,
+                  tenantConfig: params.tenantConfig,
+                })
+              : (() => {
+                  const kept = Array.from(
+                    new Set(
+                      [
+                        ...task.assignedPersonIds,
+                        ...(task.assignedPersonId ? [task.assignedPersonId] : []),
+                      ].filter((id) => id && id !== params.fromPersonId),
+                    ),
+                  );
+                  return {
+                    assignedPersonId: kept[0] ?? null,
+                    assignedPersonIds: kept,
+                  };
+                })();
+          updates.push({
+            id: task.id,
+            assignedPersonId: nextReview.assignedPersonId,
+            assignedPersonIds: nextReview.assignedPersonIds,
+            profileJson: task.profileJson,
+          });
+          continue;
+        }
+
+        const nextAssignedPersonId = singleMatch
+          ? params.toPersonId
+          : task.assignedPersonId;
+        const nextAssignedPersonIds = multiMatch
+          ? Array.from(
+              new Set(
+                task.assignedPersonIds.map((id) =>
+                  id === params.fromPersonId ? params.toPersonId : id,
+                ),
+              ),
+            )
+          : [...task.assignedPersonIds];
+        const fieldKey = singleMatch ? 'assignedPersonId' : 'assignedPersonIds';
+        updates.push({
+          id: task.id,
+          assignedPersonId: nextAssignedPersonId,
+          assignedPersonIds: nextAssignedPersonIds,
+          profileJson: task.profileJson,
+        });
+        items.push({
+          recordType: 'task',
+          recordId: task.id,
+          fieldKey,
+          outcome: 'moved',
+          newOwnerId: params.toPersonId,
+        });
+        const firstPersonLink = task.linkedRecords.find((lr) => lr.recordType === 'person')?.recordId ?? null;
+        const firstOrgLink = task.linkedRecords.find((lr) => lr.recordType === 'organisation')?.recordId ?? null;
+        const firstEnquiryLink = task.linkedRecords.find((lr) => lr.recordType === 'enquiry')?.recordId ?? null;
+        movedRecords.push({
+          recordId: task.id,
+          matterIds: linkedMatterIds,
+          linkedRecords: [...task.linkedRecords] as Task['linkedRecords'],
+          personId: firstPersonLink,
+          organisationId: firstOrgLink,
+          enquiryId: firstEnquiryLink,
+          fieldKey,
+          outcome: 'moved',
+        });
+      }
+
+      await handoverRepo.batchUpdateTasksForHandoverInTx(params.tx, params.ctx, updates, {
+        actorId: params.actorId,
+        nowIso: params.nowIso,
+      });
+      return {
+        items,
+        movedRecords,
+        cancelledConfirmTaskIds,
+        heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit),
+      };
+    },
   },
   {
     recordType: 'quote',
@@ -751,6 +1002,63 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         });
       }
       return { items, movedIds };
+    },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const quotes = await handoverRepo.lockOpenQuotesForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const updates: Array<{
+        id: string;
+        preparedById: string;
+        profileJson: Record<string, unknown>;
+      }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        linkedRecords?: Task['linkedRecords'];
+        personId?: string | null;
+        organisationId?: string | null;
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+
+      const heldBackMatterIdsHit = new Set<string>();
+      for (const quote of quotes) {
+        if (quote.preparedById !== params.fromPersonId) continue;
+        if (quote.convertedMatterId && params.heldBackMatterIds.has(quote.convertedMatterId)) {
+          heldBackMatterIdsHit.add(quote.convertedMatterId);
+          continue;
+        }
+        updates.push({
+          id: quote.id,
+          preparedById: params.toPersonId,
+          profileJson: quote.profileJson,
+        });
+        items.push({
+          recordType: 'quote',
+          recordId: quote.id,
+          fieldKey: 'preparedById',
+          outcome: 'moved',
+          newOwnerId: params.toPersonId,
+        });
+        movedRecords.push({
+          recordId: quote.id,
+          matterIds: quote.convertedMatterId ? [quote.convertedMatterId] : [],
+          personId: quote.clientPersonId,
+          organisationId: quote.clientOrganisationId,
+          fieldKey: 'preparedById',
+          outcome: 'moved',
+        });
+      }
+
+      await handoverRepo.batchUpdateQuotesForHandoverInTx(params.tx, params.ctx, updates, {
+        nowIso: params.nowIso,
+      });
+      return { items, movedRecords, heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit) };
     },
   },
   {
@@ -809,6 +1117,65 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         });
       }
       return { items, movedIds };
+    },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const keyDates = await handoverRepo.lockOpenKeyDatesForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const updates: Array<{ id: string; responsiblePersonIds: string[] }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+
+      const heldBackMatterIdsHit = new Set<string>();
+      for (const kd of keyDates) {
+        if (!kd.responsiblePersonIds.includes(params.fromPersonId)) continue;
+        const kdIndirectHits = kd.enquiryId
+          ? Array.from(params.heldBackEnquiryIdToMatterIds?.get(kd.enquiryId) ?? [])
+          : [];
+        if (kd.matterId && params.heldBackMatterIds.has(kd.matterId)) {
+          heldBackMatterIdsHit.add(kd.matterId);
+          continue;
+        }
+        if (kdIndirectHits.length > 0) {
+          for (const mid of kdIndirectHits) heldBackMatterIdsHit.add(mid);
+          continue;
+        }
+        const nextIds = Array.from(
+          new Set(
+            kd.responsiblePersonIds.map((id) =>
+              id === params.fromPersonId ? params.toPersonId : id,
+            ),
+          ),
+        );
+        updates.push({ id: kd.id, responsiblePersonIds: nextIds });
+        items.push({
+          recordType: 'key_date',
+          recordId: kd.id,
+          fieldKey: 'responsiblePersonIds',
+          outcome: 'moved',
+          newOwnerId: params.toPersonId,
+        });
+        movedRecords.push({
+          recordId: kd.id,
+          matterIds: kd.matterId ? [kd.matterId] : [],
+          fieldKey: 'responsiblePersonIds',
+          outcome: 'moved',
+        });
+      }
+
+      await handoverRepo.batchUpdateKeyDatesForHandoverInTx(params.tx, params.ctx, updates, {
+        actorId: params.actorId,
+        nowIso: params.nowIso,
+      });
+      return { items, movedRecords, heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit) };
     },
   },
   {
@@ -986,6 +1353,178 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         }
       }
       return { items, movedIds };
+    },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const records = await handoverRepo.lockRegisterRecordsForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const approvalRecordIds = records
+        .filter((rec) => {
+          const rt = params.registerTypeMap.get(rec.registerTypeKey);
+          return (
+            rt &&
+            !isRegisterStatusTerminal(rt, rec.status) &&
+            rt.approvalRules !== null &&
+            rec.assignedApproverId === params.fromPersonId
+          );
+        })
+        .map((r) => r.id);
+      const transitionsByRecId = await handoverRepo.listTransitionsForRecordsInTx(
+        params.tx,
+        params.ctx,
+        approvalRecordIds,
+      );
+
+      const ownerUpdates: Array<{ id: string; ownerId: string }> = [];
+      const approverUpdates: Array<{ id: string; assignedApproverId: string | null }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        linkedRecords?: Task['linkedRecords'];
+        personId?: string | null;
+        organisationId?: string | null;
+        enquiryId?: string | null;
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+      let flaggedManualRegisterCount = 0;
+      const heldBackMatterIdsHit = new Set<string>();
+
+      for (const rec of records) {
+        const regType = params.registerTypeMap.get(rec.registerTypeKey);
+        const transferCheck = isRegisterRecordTransferableByLeaver({
+          registerType: regType,
+          status: rec.status,
+          ownerId: rec.ownerId,
+          assignedApproverId: rec.assignedApproverId,
+          leaverPersonId: params.fromPersonId,
+        });
+        if (!regType || !transferCheck.transferable) continue;
+
+        const isUndertaking = rec.registerTypeKey === 'undertaking';
+        const heldBackSet = isUndertaking
+          ? params.undertakingsHeldBackMatterIds
+          : params.heldBackMatterIds;
+        const heldBackEnqMap = isUndertaking
+          ? params.undertakingsHeldBackEnquiryIdToMatterIds
+          : params.heldBackEnquiryIdToMatterIds;
+        if (rec.matterId && heldBackSet.has(rec.matterId)) {
+          heldBackMatterIdsHit.add(rec.matterId);
+          continue;
+        }
+        const indirectEnqHits = rec.enquiryId
+          ? Array.from(heldBackEnqMap?.get(rec.enquiryId) ?? [])
+          : [];
+        if (indirectEnqHits.length > 0) {
+          for (const mid of indirectEnqHits) heldBackMatterIdsHit.add(mid);
+          continue;
+        }
+
+        const meta = {
+          recordId: rec.id,
+          matterIds: rec.matterId ? [rec.matterId] : [],
+          personId: rec.personId,
+          organisationId: rec.organisationId,
+          enquiryId: rec.enquiryId,
+        };
+
+        // R1067 & R1137: Approval-gated registers keep owner_id untouched; only pending assigned_approver_id may move.
+        if (regType.approvalRules !== null) {
+          if (rec.assignedApproverId !== params.fromPersonId) continue;
+          const priorTransitions = (transitionsByRecId.get(rec.id) ?? []) as RegisterTransition[];
+          const canApprove = canPersonBeAssignedRegisterApprover({
+            registerType: regType,
+            recordStatus: rec.status,
+            recordOwnerId: rec.ownerId,
+            recipientId: params.toPersonId,
+            recipientPerms: params.recipientPerms,
+            priorTransitions,
+          });
+          if (canApprove) {
+            approverUpdates.push({ id: rec.id, assignedApproverId: params.toPersonId });
+            items.push({
+              recordType: 'register_record',
+              recordId: rec.id,
+              fieldKey: 'assignedApproverId',
+              outcome: 'moved',
+              newOwnerId: params.toPersonId,
+            });
+            movedRecords.push({ ...meta, fieldKey: 'assignedApproverId', outcome: 'moved' });
+          } else {
+            approverUpdates.push({ id: rec.id, assignedApproverId: null });
+            items.push({
+              recordType: 'register_record',
+              recordId: rec.id,
+              fieldKey: 'assignedApproverId',
+              outcome: 'flagged_manual',
+            });
+            movedRecords.push({ ...meta, fieldKey: 'assignedApproverId', outcome: 'flagged_manual' });
+            flaggedManualRegisterCount += 1;
+          }
+          continue;
+        }
+
+        if (rec.ownerId !== params.fromPersonId) continue;
+
+        if (isUndertaking) {
+          // givenByPersonId stays immutable; owner moves to undertakingsToPersonId (already checked for undertaking:manage).
+          ownerUpdates.push({ id: rec.id, ownerId: params.undertakingsToPersonId });
+          items.push({
+            recordType: 'register_record',
+            recordId: rec.id,
+            fieldKey: 'ownerId',
+            outcome: 'moved',
+            newOwnerId: params.undertakingsToPersonId,
+          });
+          movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'moved' });
+          continue;
+        }
+
+        // R1137: complaint, cdd, and custom non-approval registers check register-type permission (same as S2-06a R1113).
+        if (canPersonReceiveRegisterOwnership(params.recipientPerms, regType)) {
+          ownerUpdates.push({ id: rec.id, ownerId: params.toPersonId });
+          items.push({
+            recordType: 'register_record',
+            recordId: rec.id,
+            fieldKey: 'ownerId',
+            outcome: 'moved',
+            newOwnerId: params.toPersonId,
+          });
+          movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'moved' });
+        } else {
+          items.push({
+            recordType: 'register_record',
+            recordId: rec.id,
+            fieldKey: 'ownerId',
+            outcome: 'flagged_manual',
+          });
+          movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'flagged_manual' });
+          flaggedManualRegisterCount += 1;
+        }
+      }
+
+      await handoverRepo.batchUpdateRegisterOwnersForHandoverInTx(
+        params.tx,
+        params.ctx,
+        ownerUpdates,
+        { actorId: params.actorId, nowIso: params.nowIso },
+      );
+      await handoverRepo.batchUpdateRegisterApproversForHandoverInTx(
+        params.tx,
+        params.ctx,
+        approverUpdates,
+        { actorId: params.actorId, nowIso: params.nowIso },
+      );
+      return {
+        items,
+        movedRecords,
+        flaggedManualRegisterCount,
+        heldBackMatterIdsHit: Array.from(heldBackMatterIdsHit),
+      };
     },
   },
 ];
@@ -2190,12 +2729,13 @@ export async function acceptMatterHandoverRecord(
       items: visibleAcceptedItems,
       matterRowVersion: updatedMatterVer.rowVersion,
       previousMatter: previousMatterSnapshot,
+      recipientHasRestrictedAccess: recipientPerms.has('matter:restricted:access'),
     };
   });
 
   if (!txOutcome.ok) return txOutcome;
 
-  // Post-commit external syncs: reload full saved matter (`R1120`); failures never undo the handover
+  // Post-commit external syncs: reload full saved matter (`R1120`, `R1129`); failures never undo the handover
   const warnings: HandoverExternalSyncWarning[] = [];
   if (!hasActiveTenantTransaction(ctx)) {
     const matterId = txOutcome.handover.matterId!;
@@ -2203,7 +2743,10 @@ export async function acceptMatterHandoverRecord(
       const reloadedNextMatter = await getMatterRepository().getMatterById<Matter>(
         ctx,
         matterId,
-        { viewerUserId: actor.id },
+        {
+          viewerUserId: actor.id,
+          hasRestrictedMatterAccess: txOutcome.recipientHasRestrictedAccess,
+        },
       );
       if (reloadedNextMatter) {
         const spRes = await syncMatterLifecycleOnSaveSync({
@@ -2220,6 +2763,23 @@ export async function acceptMatterHandoverRecord(
             code: spRes.errorCode ?? 'sharepoint_sync_failed',
           });
         }
+      } else {
+        // R1129: Never silently skip SharePoint sync when post-commit reload returns null.
+        warnings.push({
+          kind: 'sharepoint',
+          code: 'sharepoint_sync_reload_failed',
+        });
+        emitTenantTelemetryEvent({
+          eventName: 'matter_handover.sharepoint_sync_reload_failed',
+          tenantId: ctx.tenantId,
+          correlationId: await resolveCurrentRequestCorrelationId(ctx.correlationId),
+          severity: 'warn',
+          properties: {
+            handoverId: txOutcome.handover.id,
+            matterId,
+            code: 'sharepoint_sync_reload_failed',
+          },
+        });
       }
     } catch (err) {
       warnings.push({
@@ -2465,9 +3025,13 @@ async function filterVisibleTaskIdsInTx(params: {
   const taskRes = await params.tx.query<{
     tenant_id: string;
     id: string;
+    auto_trigger: string | null;
+    assigned_person_id: string | null;
+    assigned_person_ids_json: unknown;
     linked_records_json: unknown;
+    profile_json: unknown;
   }>(
-    `SELECT tenant_id, id, linked_records_json
+    `SELECT tenant_id, id, auto_trigger, assigned_person_id, assigned_person_ids_json, linked_records_json, profile_json
        FROM public.tasks
       WHERE tenant_id = $1 AND id = ANY($2::text[])`,
     [params.ctx.tenantId, uniqueIds],
@@ -2507,11 +3071,30 @@ async function filterVisibleTaskIdsInTx(params: {
     else if (cleanRt === 'quote') quoteIds.add(cleanRid);
   };
 
+  const hiddenAssigneeOnlyReviewTaskIds = new Set<string>();
   for (const row of taskRes.rows) {
     if (row.tenant_id !== params.ctx.tenantId) {
       const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
       err.code = 'TENANCY_FORGERY_DETECTED';
       throw err;
+    }
+    const profileObj =
+      row.profile_json && typeof row.profile_json === 'object' && !Array.isArray(row.profile_json)
+        ? (row.profile_json as Record<string, unknown>)
+        : null;
+    const effectiveTrigger =
+      row.auto_trigger ??
+      (typeof profileObj?.autoTrigger === 'string' ? profileObj.autoTrigger : null);
+    if (isAssigneeOnlyReviewTaskTrigger(effectiveTrigger)) {
+      const assignedIds = Array.isArray(row.assigned_person_ids_json)
+        ? row.assigned_person_ids_json.filter((v): v is string => typeof v === 'string')
+        : [];
+      const isAssigned =
+        row.assigned_person_id === params.viewerId ||
+        assignedIds.includes(params.viewerId);
+      if (!isAssigned) {
+        hiddenAssigneeOnlyReviewTaskIds.add(row.id);
+      }
     }
     if (!linksByTask.has(row.id)) linksByTask.set(row.id, []);
     if (Array.isArray(row.linked_records_json)) {
@@ -2621,6 +3204,7 @@ async function filterVisibleTaskIdsInTx(params: {
   }
 
   for (const taskId of uniqueIds) {
+    if (hiddenAssigneeOnlyReviewTaskIds.has(taskId)) continue;
     const links = linksByTask.get(taskId) ?? [];
     let allowed = true;
     for (const lr of links) {
@@ -2697,23 +3281,36 @@ async function filterVisibleQuoteIdsInTx(params: {
   readonly ctx: TenantContext;
   readonly quoteIds: readonly string[];
   readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+  readonly allPeople?: readonly Person[];
+  readonly teams?: readonly Team[];
+  readonly rbacConfig?: RbacConfiguration | null;
 }): Promise<Set<string>> {
   const visible = new Set<string>();
   const uniqueIds = Array.from(new Set(params.quoteIds.filter(Boolean)));
   if (uniqueIds.length === 0) return visible;
   const quoteMetaById = new Map<
     string,
-    { personId: string | null; organisationId: string | null }
+    {
+      personId: string | null;
+      organisationId: string | null;
+      matterId: string | null;
+      enquiryId: string | null;
+    }
   >();
   const personIds = new Set<string>();
   const orgIds = new Set<string>();
+  const matterIds = new Set<string>();
+  const enquiryIds = new Set<string>();
   const res = await params.tx.query<{
     tenant_id: string;
     id: string;
     client_person_id: string | null;
     client_organisation_id: string | null;
+    converted_matter_id: string | null;
+    source_enquiry_id: string | null;
   }>(
-    `SELECT tenant_id, id, client_person_id, client_organisation_id
+    `SELECT tenant_id, id, client_person_id, client_organisation_id, converted_matter_id, source_enquiry_id
        FROM public.quotes
       WHERE tenant_id = $1 AND id = ANY($2::text[])`,
     [params.ctx.tenantId, uniqueIds],
@@ -2727,10 +3324,34 @@ async function filterVisibleQuoteIdsInTx(params: {
     quoteMetaById.set(row.id, {
       personId: row.client_person_id,
       organisationId: row.client_organisation_id,
+      matterId: row.converted_matter_id,
+      enquiryId: row.source_enquiry_id,
     });
     if (row.client_person_id) personIds.add(row.client_person_id);
     if (row.client_organisation_id) orgIds.add(row.client_organisation_id);
+    if (row.converted_matter_id) matterIds.add(row.converted_matter_id);
+    if (row.source_enquiry_id) enquiryIds.add(row.source_enquiry_id);
   }
+  const visibleMatterIds =
+    matterIds.size > 0
+      ? await filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  const visibleEnquiryIds =
+    enquiryIds.size > 0
+      ? await filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
   const barrierCtx =
     personIds.size > 0 || orgIds.size > 0
       ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
@@ -2740,21 +3361,385 @@ async function filterVisibleQuoteIdsInTx(params: {
       : null;
   for (const qId of uniqueIds) {
     const meta = quoteMetaById.get(qId);
+    if (!meta) continue;
+    if (meta.matterId && !visibleMatterIds.has(meta.matterId)) continue;
+    if (meta.enquiryId && !visibleEnquiryIds.has(meta.enquiryId)) continue;
     if (
       barrierCtx &&
-      meta?.personId &&
+      meta.personId &&
       !canPersonAccessBarrierTarget('person', meta.personId, params.viewerId, barrierCtx)
     ) {
       continue;
     }
     if (
       barrierCtx &&
-      meta?.organisationId &&
+      meta.organisationId &&
       !canPersonAccessBarrierTarget('organisation', meta.organisationId, params.viewerId, barrierCtx)
     ) {
       continue;
     }
     visible.add(qId);
+  }
+  return visible;
+}
+
+async function filterVisibleMatterIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly matterIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.matterIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const rows = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    client_id: string | null;
+    additional_client_ids_json: unknown;
+    practice_area_id: string | null;
+    is_staff_matter: boolean;
+    has_ethical_wall: boolean;
+    restricted_access_user_ids_json: unknown;
+    responsible_partner_id: string | null;
+    supervisor_id: string | null;
+    responsible_fee_earner_id: string | null;
+    opening_record_json: unknown;
+  }>(
+    `SELECT tenant_id, id, client_id, additional_client_ids_json, practice_area_id,
+            is_staff_matter, has_ethical_wall, restricted_access_user_ids_json,
+            responsible_partner_id, supervisor_id, responsible_fee_earner_id, opening_record_json
+       FROM public.matters
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const matterRows = new Map<string, (typeof rows.rows)[number]>();
+  const personClientIds = new Set<string>();
+  const orgClientIds = new Set<string>();
+  for (const r of rows.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    matterRows.set(r.id, r);
+    const addIds = Array.isArray(r.additional_client_ids_json)
+      ? (r.additional_client_ids_json as string[])
+      : [];
+    for (const cid of [r.client_id, ...addIds]) {
+      if (!cid) continue;
+      if (cid.startsWith('P-')) personClientIds.add(cid);
+      else orgClientIds.add(cid);
+    }
+  }
+  const barrierCtx = await hydrateViewerBarrierContextInTx(
+    params.tx,
+    params.ctx,
+    params.viewerId,
+    {
+      matterIds: uniqueIds,
+      ...(personClientIds.size > 0 ? { personIds: Array.from(personClientIds) } : {}),
+      ...(orgClientIds.size > 0 ? { organisationIds: Array.from(orgClientIds) } : {}),
+    },
+  );
+  const hasRestrictedPerm = Boolean(params.viewerPerms?.has('matter:restricted:access'));
+  for (const mId of uniqueIds) {
+    const r = matterRows.get(mId);
+    if (!r) continue;
+    const addIds = Array.isArray(r.additional_client_ids_json)
+      ? (r.additional_client_ids_json as string[])
+      : [];
+    const opening =
+      r.opening_record_json && typeof r.opening_record_json === 'object'
+        ? (r.opening_record_json as Record<string, unknown>)
+        : {};
+    const teamMemberIds = Array.isArray(opening.teamMemberIds)
+      ? (opening.teamMemberIds as string[])
+      : [];
+    const restrictedIds =
+      opening.hasRestrictedAccessUserIds === true &&
+      Array.isArray(opening.restrictedAccessUserIdsFallback)
+        ? (opening.restrictedAccessUserIdsFallback as string[])
+        : Array.isArray(r.restricted_access_user_ids_json)
+          ? (r.restricted_access_user_ids_json as string[])
+          : [];
+    if (
+      !canPersonAccessBarrierTarget('matter', mId, params.viewerId, barrierCtx)
+    ) {
+      continue;
+    }
+    let clientBlocked = false;
+    for (const cid of [r.client_id, ...addIds]) {
+      if (!cid) continue;
+      const tType = cid.startsWith('P-') ? 'person' : 'organisation';
+      if (!canPersonAccessBarrierTarget(tType, cid, params.viewerId, barrierCtx)) {
+        clientBlocked = true;
+        break;
+      }
+    }
+    if (clientBlocked) continue;
+    const isRestricted = Boolean(r.is_staff_matter) || restrictedIds.length > 0;
+    if (isRestricted && !hasRestrictedPerm) {
+      const allowed =
+        restrictedIds.length > 0
+          ? restrictedIds.includes(params.viewerId)
+          : r.responsible_partner_id === params.viewerId ||
+            r.supervisor_id === params.viewerId ||
+            r.responsible_fee_earner_id === params.viewerId ||
+            teamMemberIds.includes(params.viewerId);
+      if (!allowed) continue;
+    }
+    visible.add(mId);
+  }
+  return visible;
+}
+
+async function filterVisibleEnquiryIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly enquiryIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.enquiryIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    converted_matter_id: string | null;
+    linked_person_id: string | null;
+    linked_organisation_id: string | null;
+    referrer_person_id: string | null;
+    referred_to_organisation_id: string | null;
+  }>(
+    `SELECT tenant_id, id, converted_matter_id, linked_person_id, linked_organisation_id,
+            referrer_person_id, referred_to_organisation_id
+       FROM public.enquiries
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const enqById = new Map<string, (typeof res.rows)[number]>();
+  const matterIds = new Set<string>();
+  const personIds = new Set<string>();
+  const orgIds = new Set<string>();
+  for (const r of res.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    enqById.set(r.id, r);
+    if (r.converted_matter_id) matterIds.add(r.converted_matter_id);
+    if (r.linked_person_id) personIds.add(r.linked_person_id);
+    if (r.referrer_person_id) personIds.add(r.referrer_person_id);
+    if (r.linked_organisation_id) orgIds.add(r.linked_organisation_id);
+    if (r.referred_to_organisation_id) orgIds.add(r.referred_to_organisation_id);
+  }
+  const visibleMatters =
+    matterIds.size > 0
+      ? await filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  const barrierCtx =
+    personIds.size > 0 || orgIds.size > 0
+      ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          personIds: Array.from(personIds),
+          organisationIds: Array.from(orgIds),
+        })
+      : null;
+  for (const eId of uniqueIds) {
+    const r = enqById.get(eId);
+    if (!r) continue;
+    if (r.converted_matter_id && !visibleMatters.has(r.converted_matter_id)) continue;
+    if (barrierCtx) {
+      if (r.linked_person_id && !canPersonAccessBarrierTarget('person', r.linked_person_id, params.viewerId, barrierCtx)) continue;
+      if (r.referrer_person_id && !canPersonAccessBarrierTarget('person', r.referrer_person_id, params.viewerId, barrierCtx)) continue;
+      if (r.linked_organisation_id && !canPersonAccessBarrierTarget('organisation', r.linked_organisation_id, params.viewerId, barrierCtx)) continue;
+      if (r.referred_to_organisation_id && !canPersonAccessBarrierTarget('organisation', r.referred_to_organisation_id, params.viewerId, barrierCtx)) continue;
+    }
+    visible.add(eId);
+  }
+  return visible;
+}
+
+async function filterVisibleKeyDateIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly keyDateIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.keyDateIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    matter_id: string | null;
+    enquiry_id: string | null;
+  }>(
+    `SELECT tenant_id, id, matter_id, enquiry_id
+       FROM public.key_dates
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const kdById = new Map<string, (typeof res.rows)[number]>();
+  const matterIds = new Set<string>();
+  const enquiryIds = new Set<string>();
+  for (const r of res.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    kdById.set(r.id, r);
+    if (r.matter_id) matterIds.add(r.matter_id);
+    if (r.enquiry_id) enquiryIds.add(r.enquiry_id);
+  }
+  const visibleMatters =
+    matterIds.size > 0
+      ? await filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  const visibleEnquiries =
+    enquiryIds.size > 0
+      ? await filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  for (const kdId of uniqueIds) {
+    const r = kdById.get(kdId);
+    if (!r) continue;
+    if (r.matter_id && !visibleMatters.has(r.matter_id)) continue;
+    if (r.enquiry_id && !visibleEnquiries.has(r.enquiry_id)) continue;
+    visible.add(kdId);
+  }
+  return visible;
+}
+
+async function filterVisibleOutboxIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly table: 'email_outbox' | 'teams_activity_outbox';
+  readonly outboxIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.outboxIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    matter_id: string | null;
+    quote_id: string | null;
+    enquiry_id: string | null;
+    related_matter_ids_json: unknown;
+    target_person_id: string | null;
+    target_organisation_id: string | null;
+  }>(
+    `SELECT tenant_id, id, matter_id, quote_id, enquiry_id, related_matter_ids_json, target_person_id, target_organisation_id
+       FROM public.${params.table}
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const byId = new Map<string, (typeof res.rows)[number]>();
+  const matterIds = new Set<string>();
+  const quoteIds = new Set<string>();
+  const enquiryIds = new Set<string>();
+  const personIds = new Set<string>();
+  const orgIds = new Set<string>();
+  for (const r of res.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    byId.set(r.id, r);
+    if (r.matter_id) matterIds.add(r.matter_id);
+    if (Array.isArray(r.related_matter_ids_json)) {
+      for (const mid of r.related_matter_ids_json) {
+        if (typeof mid === 'string' && mid.trim()) matterIds.add(mid.trim());
+      }
+    }
+    if (r.quote_id) quoteIds.add(r.quote_id);
+    if (r.enquiry_id) enquiryIds.add(r.enquiry_id);
+    if (r.target_person_id) personIds.add(r.target_person_id);
+    if (r.target_organisation_id) orgIds.add(r.target_organisation_id);
+  }
+  const [visibleMatters, visibleQuotes, visibleEnquiries] = await Promise.all([
+    matterIds.size > 0
+      ? filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+    quoteIds.size > 0
+      ? filterVisibleQuoteIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          quoteIds: Array.from(quoteIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+    enquiryIds.size > 0
+      ? filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+  ]);
+  const barrierCtx =
+    personIds.size > 0 || orgIds.size > 0
+      ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          personIds: Array.from(personIds),
+          organisationIds: Array.from(orgIds),
+        })
+      : null;
+  for (const oid of uniqueIds) {
+    const r = byId.get(oid);
+    if (!r) continue;
+    if (r.matter_id && !visibleMatters.has(r.matter_id)) continue;
+    if (Array.isArray(r.related_matter_ids_json)) {
+      let hidden = false;
+      for (const mid of r.related_matter_ids_json) {
+        if (typeof mid === 'string' && mid.trim() && !visibleMatters.has(mid.trim())) {
+          hidden = true;
+          break;
+        }
+      }
+      if (hidden) continue;
+    }
+    if (r.quote_id && !visibleQuotes.has(r.quote_id)) continue;
+    if (r.enquiry_id && !visibleEnquiries.has(r.enquiry_id)) continue;
+    if (barrierCtx) {
+      if (r.target_person_id && !canPersonAccessBarrierTarget('person', r.target_person_id, params.viewerId, barrierCtx)) continue;
+      if (r.target_organisation_id && !canPersonAccessBarrierTarget('organisation', r.target_organisation_id, params.viewerId, barrierCtx)) continue;
+    }
+    visible.add(oid);
   }
   return visible;
 }
@@ -2772,18 +3757,28 @@ async function filterVisibleRegisterIdsInTx(params: {
   if (uniqueIds.length === 0) return visible;
   const regMetaById = new Map<
     string,
-    { typeKey: string; personId: string | null; organisationId: string | null }
+    {
+      typeKey: string;
+      matterId: string | null;
+      enquiryId: string | null;
+      personId: string | null;
+      organisationId: string | null;
+    }
   >();
   const personIds = new Set<string>();
   const orgIds = new Set<string>();
+  const matterIds = new Set<string>();
+  const enquiryIds = new Set<string>();
   const res = await params.tx.query<{
     tenant_id: string;
     id: string;
     register_type_key: string;
+    matter_id: string | null;
+    enquiry_id: string | null;
     person_id: string | null;
     organisation_id: string | null;
   }>(
-    `SELECT tenant_id, id, register_type_key, person_id, organisation_id
+    `SELECT tenant_id, id, register_type_key, matter_id, enquiry_id, person_id, organisation_id
        FROM public.register_records
       WHERE tenant_id = $1 AND id = ANY($2::text[])`,
     [params.ctx.tenantId, uniqueIds],
@@ -2796,12 +3791,36 @@ async function filterVisibleRegisterIdsInTx(params: {
     }
     regMetaById.set(row.id, {
       typeKey: row.register_type_key,
+      matterId: row.matter_id,
+      enquiryId: row.enquiry_id,
       personId: row.person_id,
       organisationId: row.organisation_id,
     });
+    if (row.matter_id) matterIds.add(row.matter_id);
+    if (row.enquiry_id) enquiryIds.add(row.enquiry_id);
     if (row.person_id) personIds.add(row.person_id);
     if (row.organisation_id) orgIds.add(row.organisation_id);
   }
+  const [visibleMatters, visibleEnquiries] = await Promise.all([
+    matterIds.size > 0
+      ? filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+    enquiryIds.size > 0
+      ? filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+  ]);
   const barrierCtx =
     personIds.size > 0 || orgIds.size > 0
       ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
@@ -2814,6 +3833,8 @@ async function filterVisibleRegisterIdsInTx(params: {
     const regType = meta ? params.registerTypeMap.get(meta.typeKey) : undefined;
     if (!regType || !meta) continue;
     if (!actorCanViewRegisterType(params.viewerPerms, regType)) continue;
+    if (meta.matterId && !visibleMatters.has(meta.matterId)) continue;
+    if (meta.enquiryId && !visibleEnquiries.has(meta.enquiryId)) continue;
     if (
       barrierCtx &&
       meta.personId &&
@@ -2833,7 +3854,7 @@ async function filterVisibleRegisterIdsInTx(params: {
   return visible;
 }
 
-async function filterVisibleHandoverItemsInTx(params: {
+export async function filterVisibleHandoverItemsInTx(params: {
   readonly tx: TenantSqlClient;
   readonly ctx: TenantContext;
   readonly items: readonly MatterHandoverItemRecord[];
@@ -2849,8 +3870,25 @@ async function filterVisibleHandoverItemsInTx(params: {
   const taskIds = params.items.filter((i) => i.recordType === 'task').map((i) => i.recordId);
   const regIds = params.items.filter((i) => i.recordType === 'register_record').map((i) => i.recordId);
   const quoteIds = params.items.filter((i) => i.recordType === 'quote').map((i) => i.recordId);
+  const matterIds = params.items.filter((i) => i.recordType === 'matter').map((i) => i.recordId);
+  const enquiryIds = params.items.filter((i) => i.recordType === 'enquiry').map((i) => i.recordId);
+  const keyDateIds = params.items.filter((i) => i.recordType === 'key_date').map((i) => i.recordId);
+  const personIds = params.items.filter((i) => i.recordType === 'person').map((i) => i.recordId);
+  const orgIds = params.items.filter((i) => i.recordType === 'organisation').map((i) => i.recordId);
+  const outboxEmailIds = params.items.filter((i) => i.recordType === 'outbox_email').map((i) => i.recordId);
+  const outboxTeamsIds = params.items.filter((i) => i.recordType === 'outbox_teams').map((i) => i.recordId);
 
-  const [visibleTaskIds, visibleRegIds, visibleQuoteIds] = await Promise.all([
+  const [
+    visibleTaskIds,
+    visibleRegIds,
+    visibleQuoteIds,
+    visibleMatterIds,
+    visibleEnquiryIds,
+    visibleKeyDateIds,
+    partyBarrierCtx,
+    visibleOutboxEmailIds,
+    visibleOutboxTeamsIds,
+  ] = await Promise.all([
     filterVisibleTaskIdsInTx({
       tx: params.tx,
       ctx: params.ctx,
@@ -2874,14 +3912,85 @@ async function filterVisibleHandoverItemsInTx(params: {
       ctx: params.ctx,
       quoteIds,
       viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleMatterIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      matterIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleEnquiryIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      enquiryIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleKeyDateIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      keyDateIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    personIds.length > 0 || orgIds.length > 0
+      ? hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          ...(personIds.length > 0 ? { personIds: Array.from(new Set(personIds)) } : {}),
+          ...(orgIds.length > 0 ? { organisationIds: Array.from(new Set(orgIds)) } : {}),
+        })
+      : Promise.resolve(null),
+    filterVisibleOutboxIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      table: 'email_outbox',
+      outboxIds: outboxEmailIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleOutboxIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      table: 'teams_activity_outbox',
+      outboxIds: outboxTeamsIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
     }),
   ]);
 
+  // R1136: Check every known record type explicitly; fail closed on any unrecognised type.
   return params.items.filter((item) => {
-    if (item.recordType === 'task') return visibleTaskIds.has(item.recordId);
-    if (item.recordType === 'register_record') return visibleRegIds.has(item.recordId);
-    if (item.recordType === 'quote') return visibleQuoteIds.has(item.recordId);
-    return true;
+    switch (item.recordType) {
+      case 'task':
+        return visibleTaskIds.has(item.recordId);
+      case 'register_record':
+        return visibleRegIds.has(item.recordId);
+      case 'quote':
+        return visibleQuoteIds.has(item.recordId);
+      case 'matter':
+        return visibleMatterIds.has(item.recordId);
+      case 'enquiry':
+        return visibleEnquiryIds.has(item.recordId);
+      case 'key_date':
+        return visibleKeyDateIds.has(item.recordId);
+      case 'person':
+        return Boolean(
+          partyBarrierCtx &&
+            canPersonAccessBarrierTarget('person', item.recordId, params.viewerId, partyBarrierCtx),
+        );
+      case 'organisation':
+        return Boolean(
+          partyBarrierCtx &&
+            canPersonAccessBarrierTarget('organisation', item.recordId, params.viewerId, partyBarrierCtx),
+        );
+      case 'outbox_email':
+        return visibleOutboxEmailIds.has(item.recordId);
+      case 'outbox_teams':
+        return visibleOutboxTeamsIds.has(item.recordId);
+      default:
+        return false;
+    }
   });
 }
 

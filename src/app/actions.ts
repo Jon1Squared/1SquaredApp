@@ -11,6 +11,7 @@ import {
   proposeMatterHandoverRecord,
   withdrawMatterHandoverRecord,
 } from '@/server/matterHandoverServices';
+import { confirmLeaverHandoverRecord } from '@/server/leaverHandoverServices';
 import {
   MATTER_CONCURRENCY_CONFLICT_CODE,
   MATTER_CONCURRENCY_CONFLICT_MESSAGE,
@@ -391,9 +392,10 @@ export async function revealEmployeeSensitiveRecordAction(personId: string) {
 export async function reassignLeaverOwnedRecordsAction(
   fromLeaverId: string,
   toEmployeeId: string,
+  options?: { readonly undertakingsToEmployeeId?: string | null },
 ) {
   return guardedAction('reassignLeaverOwnedRecordsAction', async ({ personId: byId }) => {
-    const res = await reassignLeaverOwnedRecords(fromLeaverId, toEmployeeId, byId);
+    const res = await reassignLeaverOwnedRecords(fromLeaverId, toEmployeeId, byId, options);
     revalidateAll();
     return res;
   });
@@ -2808,6 +2810,16 @@ export async function withdrawMatterHandoverAction(input: {
 }) {
   return guardedAction('withdrawMatterHandoverAction', async (actor) => {
     const res = await withdrawMatterHandoverRecord(actor.tenantContext, input);
+    if (res.ok) revalidateAll();
+    return res;
+  });
+}
+
+export async function confirmLeaverHandoverAction(input: {
+  readonly handoverId: string;
+}) {
+  return guardedAction('confirmLeaverHandoverAction', async (actor) => {
+    const res = await confirmLeaverHandoverRecord(actor.tenantContext, input);
     if (res.ok) revalidateAll();
     return res;
   });

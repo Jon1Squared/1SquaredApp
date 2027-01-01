@@ -154,8 +154,9 @@ export function resetDocumentStoreSingletonsForTesting(): void {
 export async function loadActiveDocumentTenantConfig(
   ctx: TenantContext,
   repo: TenantDocumentStoreRepository = getRepositorySingleton(),
+  baseConfig?: TenantConfiguration,
 ): Promise<TenantConfiguration> {
-  const activeConfig = getActiveTenantConfiguration();
+  const activeConfig = baseConfig ?? getActiveTenantConfiguration();
   const override = (await repo.getDocumentStoreTenantConfig(ctx)) ?? {};
 
   const hasOverride =
@@ -168,7 +169,9 @@ export async function loadActiveDocumentTenantConfig(
     return activeConfig;
   }
 
-  const rawBase = getActiveTenantRawBaseConfig();
+  const rawBase = baseConfig
+    ? (baseConfig as unknown as Record<string, unknown>)
+    : getActiveTenantRawBaseConfig();
   const overlay: Record<string, unknown> = {};
   if (override.documentStores) {
     overlay.documentStores = override.documentStores;
@@ -1191,8 +1194,14 @@ export async function flushDocumentLifecycleSyncForTesting(): Promise<void> {
       'SECURITY_ERROR: flushDocumentLifecycleSyncForTesting is only permitted when NODE_ENV === "test".',
     );
   }
-  while (pendingLifecycleSyncPromises.size > 0) {
-    const batch = Array.from(pendingLifecycleSyncPromises);
+  while (
+    pendingLifecycleSyncPromises.size > 0 ||
+    pendingLifecycleDrainPromises.size > 0
+  ) {
+    const batch = [
+      ...Array.from(pendingLifecycleSyncPromises),
+      ...Array.from(pendingLifecycleDrainPromises),
+    ];
     await Promise.allSettled(batch);
   }
 }
@@ -2103,6 +2112,30 @@ export async function mutateMatterStoreItem(params: {
 // Admin Operations (Stores, Connection Test, URL Resolution, Routing, Templates, Access Review)
 // ============================================================================
 
+export interface ExhaustedDocumentLifecycleJobView {
+  id: string;
+  jobType: DocumentLifecycleJobRecord['jobType'];
+  storeId: string;
+  matterId: string | null;
+  matterNumber: string | null;
+  matterName: string;
+  isRestricted: boolean;
+  attemptCount: number;
+  maxAttempts: number;
+  lastErrorCode: string | null;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface DocumentLifecycleDrainResult {
+  attemptedCount: number;
+  succeededCount: number;
+  supersededCount: number;
+  failedRetryableCount: number;
+  failedPermanentCount: number;
+  stoppedByBudget: boolean;
+}
+
 export interface DocumentStoresAdminDashboardData {
   config: {
     documentStores: DocumentStoreConfig[];
@@ -2124,6 +2157,7 @@ export interface DocumentStoresAdminDashboardData {
   libraryScaleStatuses: LibraryScopeScaleStatus[];
   reconciliationFindings: DocumentReconciliationFindingRecord[];
   recentJobs: DocumentLifecycleJobRecord[];
+  exhaustedJobs: ExhaustedDocumentLifecycleJobView[];
   recentAuditEvents: DocumentStoreAuditEventRecord[];
   hiddenRestrictedCount?: number;
   permissions: {
@@ -2225,6 +2259,7 @@ export async function getDocumentStoresAdminDashboard(
     libraryScaleStatuses,
     reconciliationFindings,
     allJobs,
+    exhaustedJobRows,
     recentAuditEvents,
   ] = await Promise.all([
     computeTenantLibraryScaleStatuses({
@@ -2235,19 +2270,42 @@ export async function getDocumentStoresAdminDashboard(
     }),
     repo.listReconciliationFindings(ctx),
     repo.listLifecycleJobs(ctx),
+    repo.listExhaustedLifecycleJobs(ctx, 100),
     repo.listAuditEvents(ctx, { limit: 40 }),
   ]);
+
+  const matterIdsForVisibility = [
+    ...reconciliationFindings.map((f) => f.matterId),
+    ...allJobs.map((j) => j.matterId),
+    ...exhaustedJobRows.map((j) => j.matterId),
+    ...recentAuditEvents.map((e) => e.matterId),
+  ];
+  const uniqueVisibleLookupIds = Array.from(
+    new Set(
+      exhaustedJobRows
+        .map((j) => j.matterId)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  );
+  const exhaustedMatters =
+    uniqueVisibleLookupIds.length > 0
+      ? await getMatterRepository().listMattersByIds<Matter>(
+          ctx,
+          uniqueVisibleLookupIds,
+          {
+            viewerId: user.id,
+            hasRestrictedMatterAccess: permSet.has('matter:restricted:access'),
+          },
+        )
+      : [];
+  const visibleMatterById = new Map(exhaustedMatters.map((m) => [m.id, m]));
 
   const canSeeMatter = await buildActorMatterVisibilityPredicate(
     ctx,
     user,
     people,
     teams,
-    [
-      ...reconciliationFindings.map((f) => f.matterId),
-      ...allJobs.map((j) => j.matterId),
-      ...recentAuditEvents.map((e) => e.matterId),
-    ],
+    matterIdsForVisibility,
   );
   const visibleFindings = reconciliationFindings.filter((f) =>
     canSeeMatter(f.matterId),
@@ -2256,6 +2314,27 @@ export async function getDocumentStoresAdminDashboard(
   const visibleAuditEvents = recentAuditEvents.filter((e) =>
     canSeeMatter(e.matterId),
   );
+  const exhaustedJobs: ExhaustedDocumentLifecycleJobView[] =
+    exhaustedJobRows.map((j) => {
+      const accessible = Boolean(!j.matterId || canSeeMatter(j.matterId));
+      const matter = j.matterId && accessible ? visibleMatterById.get(j.matterId) : undefined;
+      return {
+        id: j.id,
+        jobType: j.jobType,
+        storeId: j.storeId,
+        matterId: accessible ? j.matterId : null,
+        matterNumber: accessible ? (matter?.matterNumber ?? null) : null,
+        matterName: accessible
+          ? (matter?.title || matter?.shortDescription || j.matterId || 'Matter')
+          : 'Restricted matter',
+        isRestricted: !accessible,
+        attemptCount: j.attemptCount,
+        maxAttempts: j.maxAttempts,
+        lastErrorCode: j.lastErrorCode,
+        updatedAt: j.updatedAt,
+        createdAt: j.createdAt,
+      };
+    });
   const hiddenMatterIdsSet = new Set<string>();
   for (const f of reconciliationFindings) {
     if (f.matterId && !canSeeMatter(f.matterId)) hiddenMatterIdsSet.add(f.matterId);
@@ -2304,6 +2383,7 @@ export async function getDocumentStoresAdminDashboard(
     libraryScaleStatuses,
     reconciliationFindings: visibleFindings,
     recentJobs: visibleJobsAll.slice(0, 30),
+    exhaustedJobs,
     recentAuditEvents: visibleAuditEvents,
     hiddenRestrictedCount: hiddenMatterIdsSet.size,
     permissions: {
@@ -2801,6 +2881,493 @@ export async function remediateAdminReconciliationFinding(params: {
     },
     findingId: params.findingId,
   });
+}
+
+// ============================================================================
+// Persistent SharePoint Lifecycle Queue & Retry (`S2-06b`, `R1140`–`R1141`)
+// ============================================================================
+
+const pendingLifecycleDrainPromises = new Set<Promise<void>>();
+
+export async function awaitPendingDocumentLifecycleDrainsForTesting(): Promise<void> {
+  if (process.env.NODE_ENV !== 'test') return;
+  while (pendingLifecycleDrainPromises.size > 0) {
+    await Promise.allSettled(Array.from(pendingLifecycleDrainPromises));
+  }
+}
+
+function buildMatterLifecycleStateFingerprint(
+  matter: Matter,
+  activeBarriers: readonly InformationBarrierRecord[],
+  storeValues: readonly ChoiceValue[],
+): string {
+  const isClosed =
+    isClosedArchivedOrAbortedMatterStatus(matter.matterStatusId, [...storeValues]) ||
+    Boolean(matter.closedAt);
+  const barrierSig = activeBarriers
+    .filter((b) => b.status === 'active')
+    .map((b) => `${b.id}:${b.updatedAt}:${b.principals.map((p) => `${p.personId}:${p.effect}`).sort().join(',')}`)
+    .sort()
+    .join('|');
+  return JSON.stringify({
+    isClosed,
+    rp: matter.responsiblePartnerId ?? null,
+    sp: matter.supervisingPartnerId ?? null,
+    lfe: matter.leadFeeEarnerId ?? null,
+    team: [...(matter.teamMemberIds ?? [])].sort(),
+    staff: Boolean(matter.isStaffMatter),
+    restricted: [...(matter.restrictedAccessUserIds ?? [])].sort(),
+    dept: matter.owningDepartmentId ?? null,
+    owningTeam: matter.owningTeamId ?? null,
+    barrierSig,
+  });
+}
+
+function emitLifecyclePermanentFailureAlertOnce(params: {
+  ctx: TenantContext;
+  job: DocumentLifecycleJobRecord;
+  errorCode: string;
+}): boolean {
+  if (params.job.result && params.job.result.failureAlertEmittedAt) {
+    return false;
+  }
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      event: 'outbox.delivery.failed_permanent',
+      channel: 'document_lifecycle',
+      tenantId: params.ctx.tenantId,
+      correlationId: params.job.correlationId,
+      jobId: params.job.id,
+      jobType: params.job.jobType,
+      storeId: params.job.storeId,
+      errorCode: params.errorCode,
+    }),
+  );
+  return true;
+}
+
+export async function executeClaimedDocumentLifecycleJob(
+  ctx: TenantContext,
+  params: {
+    readonly job: DocumentLifecycleJobRecord;
+    readonly tenantConfig: TenantConfiguration;
+    readonly now?: Date;
+    readonly repository?: TenantDocumentStoreRepository;
+    readonly depsOverride?: DocumentLifecycleDependencies;
+  },
+): Promise<'succeeded' | 'superseded' | 'failed_retryable' | 'failed_permanent'> {
+  const repo = params.repository ?? getRepositorySingleton();
+  const { job } = params;
+  const nowIso = (params.now ?? new Date()).toISOString();
+
+  if (!job.matterId) {
+    await repo.markLifecycleJobResult(ctx, {
+      jobId: job.id,
+      status: 'succeeded',
+      result: { ...(job.result ?? {}), skippedNoMatter: true },
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      updatedAt: nowIso,
+    });
+    return 'succeeded';
+  }
+
+  // Superseded check: if a strictly newer job for this matter, store, and folder already succeeded, close out this row without calling SharePoint (R1150).
+  const superseded = await repo.hasNewerSucceededLifecycleJobForMatter(ctx, {
+    matterId: job.matterId,
+    storeId: job.storeId,
+    locationId:
+      typeof job.payload?.locationId === 'string' ? job.payload.locationId : null,
+    afterCreatedAt: job.createdAt,
+    excludeJobId: job.id,
+  });
+  if (superseded) {
+    await repo.markLifecycleJobResult(ctx, {
+      jobId: job.id,
+      status: 'succeeded',
+      result: { ...(job.result ?? {}), supersededByNewerJob: true },
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      updatedAt: nowIso,
+    });
+    return 'superseded';
+  }
+
+  const effectiveConfig = await loadActiveDocumentTenantConfig(
+    ctx,
+    repo,
+    params.tenantConfig,
+  );
+  const catalogueRepo = getCatalogueRepository();
+  const partyRepo = getPartyRepository();
+  const barrierRepo = getInformationBarrierRepository();
+
+  const loadSnapshot = async () => {
+    const [matter, orgStructureRow, values, staffPeople, activeBarrierMap] =
+      await Promise.all([
+        loadMatterByIdForAccessCheck(ctx, job.matterId!),
+        catalogueRepo.getOrgStructureConfig<OrgStructureCatalogue>(ctx),
+        catalogueRepo.listAllChoiceValues<ChoiceValue>(ctx),
+        partyRepo.listAllPeople<Person>(ctx, { employeesAndLeaversOnly: true }),
+        barrierRepo.listActiveBarriersForMatterIds(ctx, [job.matterId!]),
+      ]);
+    const orgIds = matter?.clientId ? [matter.clientId] : [];
+    const organisations =
+      orgIds.length > 0
+        ? await partyRepo.listOrganisationsByIds<Organisation>(ctx, orgIds)
+        : [];
+    const storeView: DocStoreCatalogueView = {
+      orgStructure:
+        orgStructureRow ??
+        buildDefaultOrgStructure({ legalName: effectiveConfig.displayName }),
+      values,
+    };
+    const activeBarriers = activeBarrierMap.get(job.matterId!) ?? [];
+    return { matter, storeView, staffPeople, organisations, activeBarriers };
+  };
+
+  try {
+    let lastFingerprint = '';
+    const maxPasses = 3;
+    for (let pass = 0; pass < maxPasses; pass += 1) {
+      const snap = await loadSnapshot();
+      if (!snap.matter) {
+        await repo.markLifecycleJobResult(ctx, {
+          jobId: job.id,
+          status: 'succeeded',
+          result: { ...(job.result ?? {}), skippedMissingMatter: true },
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          updatedAt: (params.now ?? new Date()).toISOString(),
+        });
+        return 'succeeded';
+      }
+
+      const subject = buildMatterRoutingSubject(
+        snap.matter,
+        snap.storeView,
+        snap.staffPeople,
+        snap.organisations,
+        snap.activeBarriers,
+      );
+      lastFingerprint = buildMatterLifecycleStateFingerprint(
+        snap.matter,
+        snap.activeBarriers,
+        snap.storeView.values,
+      );
+
+      const deps =
+        params.depsOverride ??
+        buildLifecycleDependencies(ctx, snap.storeView, effectiveConfig, snap.staffPeople);
+
+      // Always apply the matter's CURRENT state (e.g. closed wins even if originally queued as recalculate_permissions).
+      const jobRes = subject.isClosed
+        ? await closeMatterFolderJob({
+            ctx,
+            deps,
+            subject,
+            triggerEvent: job.triggerEvent,
+            existingJob: job,
+          })
+        : job.jobType === 'reopen_matter_folder'
+          ? await reopenMatterFolderJob({
+              ctx,
+              deps,
+              subject,
+              triggerEvent: job.triggerEvent,
+              existingJob: job,
+            })
+          : await recalculateMatterPermissionsJob({
+              ctx,
+              deps,
+              subject,
+              triggerEvent: job.triggerEvent,
+              existingJob: job,
+            });
+      if (jobRes.jobs.length === 0) {
+        await repo.markLifecycleJobResult(ctx, {
+          jobId: job.id,
+          status: 'succeeded',
+          result: { ...(job.result ?? {}), skippedNoProvisionedLocation: true },
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          updatedAt: (params.now ?? new Date()).toISOString(),
+        });
+        return 'succeeded';
+      }
+
+      // Mid-call state-change check: reload current matter & barriers; re-run if changed during SharePoint call.
+      const afterSnap = await loadSnapshot();
+      if (!afterSnap.matter) break;
+      const afterFingerprint = buildMatterLifecycleStateFingerprint(
+        afterSnap.matter,
+        afterSnap.activeBarriers,
+        afterSnap.storeView.values,
+      );
+      if (afterFingerprint === lastFingerprint) {
+        break;
+      }
+    }
+    return 'succeeded';
+  } catch (err) {
+    const normalised = normaliseDocumentStoreError(err);
+    const errorCode =
+      (err as { code?: DocumentStoreErrorCode })?.code ?? normalised.code ?? 'unavailable';
+    const failNowIso = (params.now ?? new Date()).toISOString();
+    const isExhausted = job.attemptCount >= job.maxAttempts;
+    let nextResult = job.result ?? null;
+    if (isExhausted) {
+      const emitted = emitLifecyclePermanentFailureAlertOnce({
+        ctx,
+        job,
+        errorCode,
+      });
+      if (emitted) {
+        nextResult = {
+          ...(job.result ?? {}),
+          failureAlertEmittedAt: failNowIso,
+        };
+      }
+    }
+    await repo.markLifecycleJobResult(ctx, {
+      jobId: job.id,
+      status: 'failed',
+      result: nextResult,
+      lastErrorCode: errorCode,
+      lastErrorMessage: errorCode,
+      updatedAt: failNowIso,
+    });
+    return isExhausted ? 'failed_permanent' : 'failed_retryable';
+  }
+}
+
+export async function drainDocumentLifecycleJobsForTenant(
+  ctx: TenantContext,
+  options: {
+    readonly tenantConfig: TenantConfiguration;
+    readonly maxConcurrency?: number;
+    readonly budgetMs?: number;
+    readonly signal?: AbortSignal;
+    readonly now?: Date;
+    readonly maxJobs?: number;
+    readonly staleLeaseMs?: number;
+    readonly baseBackoffMs?: number;
+    readonly repository?: TenantDocumentStoreRepository;
+    readonly depsOverride?: DocumentLifecycleDependencies;
+  },
+): Promise<DocumentLifecycleDrainResult> {
+  const repo = options.repository ?? getRepositorySingleton();
+  const maxConcurrency = Math.min(4, Math.max(1, Math.floor(options.maxConcurrency ?? 4)));
+  const maxJobs = Math.max(1, Math.floor(options.maxJobs ?? 100));
+  const deadlineMs =
+    options.budgetMs !== undefined ? Date.now() + Math.max(0, options.budgetMs) : null;
+
+  let attemptedCount = 0;
+  let succeededCount = 0;
+  let supersededCount = 0;
+  let failedRetryableCount = 0;
+  let failedPermanentCount = 0;
+  let stoppedByBudget = false;
+  const seenJobIds = new Set<string>();
+  let claimCount = 0;
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (options.signal?.aborted) {
+        stoppedByBudget = true;
+        return;
+      }
+      if (deadlineMs !== null && Date.now() >= deadlineMs) {
+        stoppedByBudget = true;
+        return;
+      }
+      if (claimCount >= maxJobs) return;
+
+      const { claimed, exhaustedStaleJobs } = await repo.claimNextDueLifecycleJob(ctx, {
+        now: options.now,
+        staleLeaseMs: options.staleLeaseMs,
+        baseBackoffMs: options.baseBackoffMs,
+        excludeJobIds: Array.from(seenJobIds),
+      });
+
+      for (const staleJob of exhaustedStaleJobs) {
+        const emitted = emitLifecyclePermanentFailureAlertOnce({
+          ctx,
+          job: staleJob,
+          errorCode: staleJob.lastErrorCode ?? 'stale_lease_exhausted',
+        });
+        if (emitted) {
+          failedPermanentCount += 1;
+          await repo.markLifecycleJobResult(ctx, {
+            jobId: staleJob.id,
+            status: 'failed',
+            result: {
+              ...(staleJob.result ?? {}),
+              failureAlertEmittedAt: (options.now ?? new Date()).toISOString(),
+            },
+            lastErrorCode: staleJob.lastErrorCode ?? 'stale_lease_exhausted',
+            lastErrorMessage: staleJob.lastErrorMessage ?? 'stale_lease_exhausted',
+            updatedAt: (options.now ?? new Date()).toISOString(),
+          });
+        }
+      }
+
+      if (!claimed) return;
+      seenJobIds.add(claimed.id);
+      claimCount += 1;
+      attemptedCount += 1;
+
+      const outcome = await executeClaimedDocumentLifecycleJob(ctx, {
+        job: claimed,
+        tenantConfig: options.tenantConfig,
+        now: options.now,
+        repository: repo,
+        depsOverride: options.depsOverride,
+      });
+      if (outcome === 'succeeded') succeededCount += 1;
+      else if (outcome === 'superseded') supersededCount += 1;
+      else if (outcome === 'failed_retryable') failedRetryableCount += 1;
+      else if (outcome === 'failed_permanent') failedPermanentCount += 1;
+    }
+  };
+
+  const workers: Promise<void>[] = [];
+  for (let i = 0; i < maxConcurrency; i += 1) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+
+  return {
+    attemptedCount,
+    succeededCount,
+    supersededCount,
+    failedRetryableCount,
+    failedPermanentCount,
+    stoppedByBudget,
+  };
+}
+
+export function scheduleDocumentLifecycleDrainInBackground(
+  ctx: TenantContext,
+  options: {
+    readonly tenantConfig: TenantConfiguration;
+    readonly maxConcurrency?: number;
+    readonly budgetMs?: number;
+    readonly depsOverride?: DocumentLifecycleDependencies;
+  },
+): void {
+  const sysCtx: TenantContext = {
+    ...ctx,
+    actorId: 'system:document-lifecycle-drain',
+    actorSub: 'system:document-lifecycle-drain',
+    actorRoles: [],
+    jobPermissions: ['notification:drain_outbox'],
+    mfaVerified: false,
+  };
+  const promise = drainDocumentLifecycleJobsForTenant(sysCtx, {
+    tenantConfig: options.tenantConfig,
+    maxConcurrency: Math.min(4, options.maxConcurrency ?? 4),
+    budgetMs: options.budgetMs ?? 60_000,
+    depsOverride: options.depsOverride,
+  })
+    .then(() => undefined)
+    .catch((err) => {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'document_lifecycle.background_drain_error',
+          tenantId: ctx.tenantId,
+          correlationId: ctx.correlationId,
+          code: (err as { code?: string })?.code ?? 'unavailable',
+        }),
+      );
+    })
+    .finally(() => {
+      pendingLifecycleDrainPromises.delete(promise);
+    });
+  pendingLifecycleDrainPromises.add(promise);
+}
+
+export async function retryAdminDocumentLifecycleJob(params: {
+  jobId: string;
+  userId?: string;
+  session?: VerifiedEntraSessionPayload;
+  mfaVerified?: boolean;
+  correlationId?: string;
+}): Promise<DocumentLifecycleJobRecord> {
+  const baseCfg = getActiveTenantConfiguration();
+  const { ctx, user, grantedPermissions, people, teams } =
+    await buildTenantContextForUser(
+      params.userId ?? '',
+      undefined,
+      baseCfg,
+      {
+        session: params.session,
+        mfaVerified: params.mfaVerified,
+        correlationId: params.correlationId,
+      },
+    );
+  assertAdminPermissionAndMfa(ctx, grantedPermissions, [
+    'document_access:review',
+  ]);
+
+  const repo = getRepositorySingleton();
+  const existing = await repo.getLifecycleJobById(ctx, params.jobId);
+  if (!existing) {
+    throw createAccessDeniedError(
+      'DOCUMENT_JOB_NOT_FOUND: Lifecycle job was not found.',
+    );
+  }
+  if (existing.matterId) {
+    const canSeeMatter = await buildActorMatterVisibilityPredicate(
+      ctx,
+      user,
+      people,
+      teams,
+      [existing.matterId],
+    );
+    if (!canSeeMatter(existing.matterId)) {
+      throw createAccessDeniedError(
+        'DOCUMENT_ACCESS_DENIED: You do not have permission to retry jobs for this matter.',
+      );
+    }
+  }
+  const nowIso = new Date().toISOString();
+  const requeued = await repo.requeueExhaustedLifecycleJob(ctx, {
+    jobId: existing.id,
+    nowIso,
+  });
+  if (!requeued) {
+    throw new Error('Only exhausted failed SharePoint update jobs can be retried.');
+  }
+
+  await repo.appendAuditEvent(
+    ctx,
+    buildDocumentStoreAuditEvent({
+      context: ctx,
+      identityUsed: 'user',
+      triggerEvent: 'admin.lifecycle_job.manual_retry',
+      action: 'lifecycle:matter:permissions_updated',
+      matterId: requeued.matterId,
+      storeId: requeued.storeId,
+      libraryId: 'default',
+      providerItemId: null,
+      outcome: 'succeeded',
+      metadata: {
+        jobId: requeued.id,
+        jobType: requeued.jobType,
+        action: 'manual_requeue',
+      },
+    }),
+  );
+
+  const effectiveCfg = await loadActiveDocumentTenantConfig(ctx, repo, baseCfg);
+  scheduleDocumentLifecycleDrainInBackground(ctx, {
+    tenantConfig: effectiveCfg,
+    maxConcurrency: 4,
+  });
+  return requeued;
 }
 
 export type UnusedHelperRef =

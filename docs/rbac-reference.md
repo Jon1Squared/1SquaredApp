@@ -58,7 +58,7 @@ Every permission uses the `resource:action` naming convention, carries a sensiti
 | `risk:view` | `risk` | `restricted` | No | Access Risk & Compliance workspace, CDD/AML oversight queues, and conflict overrides |
 | `matter:create` | `matter` | `standard` | No | Create and open new matters, including draft conflict checks and enquiry/quote conversions |
 | `matter:edit` | `matter` | `standard` | No | Edit matter details, participants, conflict check records, and commercial fields on accessible matters |
-| `matter:reassign_ownership` | `matter` | `restricted` | No | Change the owning department or owning team/practice group on an existing matter (re-permissioning linked document store folders) |
+| `matter:reassign_ownership` | `matter` | `restricted` | No | Change the owning department or owning team/practice group on an existing matter (re-permissioning linked document store folders), fill an empty role on an opened matter, propose and withdraw interactive matter handovers, and execute leaver handovers (together with `employee:edit_core`) |
 | `matter:restricted:access` | `matter` | `confidential` | No | Oversight access to restricted matters (`isStaffMatter`, `hasEthicalWall`, or non-empty `restrictedAccessUserIds`) and linked records |
 | `matter:restriction:lift` | `matter` | `restricted` | **Yes** | Lift a staff-matter or information-barrier restriction on a matter with a mandatory audited reason |
 | `barrier:view` | `matter` | `confidential` | No | View information barrier metadata, approver records, and principal rosters (granted strictly to `risk_compliance` and `managing_partner`; excluded from `admin`; Decision 7 & 8) |

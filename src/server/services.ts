@@ -2,7 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cookies } from 'next/headers';
 import { resolveRequestCorrelationId } from './correlationId';
 import { storeEvidenceBlobAndCreateArtifact } from './evidenceUploadStore';
-import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
+import {
+  drainDocumentLifecycleJobsForTenant,
+  syncMatterLifecycleOnSaveSync,
+  type DocumentLifecycleDrainResult,
+} from './documentStoreServices';
 import {
   assertRequiredKeyDatesForActiveSave,
   CALENDAR_SYNC_WARNING_MESSAGE,
@@ -55,6 +59,11 @@ import {
   type NotificationAccessContext,
 } from './notificationDeliveryServices';
 import { validateMatterStageChange } from './matterStageHelpers';
+import {
+  extractExcludedPersonIdsFromProfile,
+  isAssigneeOnlyReviewTaskTrigger,
+  isPersonEligibleForReviewTask,
+} from './reviewTaskAccess';
 export { enqueueNotificationEmailIfImmediate, enqueueNotificationTeamsActivityIfEnabled };
 import {
   loadTaskTargetBarrierLookup,
@@ -87,6 +96,7 @@ import {
 } from './matterClosureServices';
 import {
   HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+  HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
   cancelOpenHandoversAffectedByLeaverInTx,
   resolveMatterRoleFieldsForSave,
   validateOpenedMatterOwnershipEdit,
@@ -1655,440 +1665,15 @@ export async function logEmployeeRestrictedAccess(
 }
 
 /**
- * Reassigns records owned by a leaver to another active employee.
+ * Reassigns records owned by a leaver to another active employee (`src/server/leaverHandoverServices.ts`).
  */
-export async function reassignLeaverOwnedRecords(
-  fromLeaverId: string,
-  toEmployeeId: string,
-  byId: string,
-): Promise<
-  {
-    reassignedCount: number;
-    unassignedBarrierReviewCount?: number;
-    errors?: Record<string, string>;
-  } & Partial<ActionDenied>
-> {
-  const pendingLifecycleSyncs: Array<{
-    matter: Matter;
-    previousMatter: Matter;
-    store: FirmStore;
-  }> = [];
-  const reassignCtx = resolveDefaultServiceTenantContext(null, byId);
-  const store = await loadTenantCatalogueStoreView(reassignCtx);
-  const partyRepo = getPartyRepository();
-  const matterRepo = getMatterRepository();
-  const intakeRepo = getIntakeQuoteRepository();
-  const taskRepo = getTaskWorkflowRepository();
-  const hrRepo = getHrAndRbacRepository();
-  const [
-    staffPeople,
-    ownedParties,
-    matters,
-    tasks,
-    enquiries,
-    teams,
-    rbacConfig,
-  ] = await Promise.all([
-    loadStaffPeople(reassignCtx),
-    loadLeaverOwnedPartiesForHandover(reassignCtx, fromLeaverId),
-    matterRepo.listMattersUnfilteredByIdsOrSources<Matter>(reassignCtx, {
-      ownerPersonId: fromLeaverId,
-    }),
-    taskRepo.listTasksOwnedByPerson<Task>(reassignCtx, fromLeaverId),
-    intakeRepo.listEnquiriesForOwnerOrMatters<Enquiry>(reassignCtx, {
-      ownerPersonId: fromLeaverId,
-    }),
-    hrRepo.listAllTeams<Team>(reassignCtx),
-    loadEffectiveTenantRbacConfig(reassignCtx),
-  ]);
-  const { ownedExternalPeople, organisations } = ownedParties;
-  const people = dedupeById([...staffPeople, ...ownedExternalPeople]);
-  const now = new Date().toISOString();
-  const actor = people.find((p) => p.id === byId) ?? null;
-  const actorPerms = resolvePersonPermissionSet(actor, {
-    allPeople: people,
-    teams,
-    config: { rbac: rbacConfig },
-  });
-  if (
-    !actorPerms.permissions.has('employee:edit_core') ||
-    !actorPerms.permissions.has('matter:reassign_ownership')
-  ) {
-    const msg =
-      'You must hold both employee:edit_core and matter:reassign_ownership to reassign records owned by a leaver.';
-    return {
-      ...buildActionDenied('FORBIDDEN', msg),
-      reassignedCount: 0,
-      errors: { permission: msg },
-    };
-  }
-
-  const fromLeaver = people.find((p) => p.id === fromLeaverId);
-  if (!fromLeaver || !isLeaverPerson(fromLeaver)) {
-    const msg = 'Source person must be an existing leaver.';
-    return {
-      ...buildActionDenied('FORBIDDEN', msg),
-      reassignedCount: 0,
-      errors: { fromLeaverId: msg },
-    };
-  }
-
-  const targetEmp = people.find((p) => p.id === toEmployeeId);
-  if (!targetEmp || !isSelectableInEmployeeDropdown(targetEmp)) {
-    const msg = 'Replacement owner must be an active employee.';
-    return {
-      ...buildActionDenied('FORBIDDEN', msg),
-      reassignedCount: 0,
-      errors: { toEmployeeId: msg },
-    };
-  }
-
-  const fromName = personDisplayName(fromLeaver);
-  const toName = personDisplayName(targetEmp);
-  let count = 0;
-  let unassignedBarrierReviewCount = 0;
-  let unassignedAffectedRecordCount = 0;
-
-  await runWithAuditStagingScope(() =>
-    partyRepo.withTenantTransaction(reassignCtx, async (tx) => {
-      const barrierRepo = getInformationBarrierRepository();
-      const activeBarriersByMatterId =
-        matters.length > 0
-          ? await barrierRepo.listActiveBarriersForMatterIdsInTx(
-              tx,
-              reassignCtx,
-              matters.map((m) => m.id),
-            )
-          : new Map<string, InformationBarrierRecord[]>();
-      const changedPeople: Array<{ person: Person; prevPerson: Person }> = [];
-      const changedOrganisations: Array<{
-        org: Organisation;
-        prevOrg: Organisation;
-      }> = [];
-      const changedMatters: Array<{ matter: Matter; prevMatter: Matter | null }> = [];
-      const changedEnquiries: Array<{ enquiry: Enquiry; prevEnquiry: Enquiry }> = [];
-
-      for (const p of people) {
-        if (p.mergedIntoId) continue;
-        const prevPerson =
-          p.relationshipOwnerId === fromLeaverId ||
-          p.recordOwnerId === fromLeaverId ||
-          p.verificationReviewerId === fromLeaverId
-            ? structuredClone(p)
-            : null;
-        const movedRoles: string[] = [];
-        if (p.relationshipOwnerId === fromLeaverId) {
-          p.relationshipOwnerId = toEmployeeId;
-          count++;
-          movedRoles.push('Relationship owner');
-        }
-        if (p.recordOwnerId === fromLeaverId) {
-          p.recordOwnerId = toEmployeeId;
-          count++;
-          movedRoles.push('Record owner');
-        }
-        if (p.verificationReviewerId === fromLeaverId) {
-          p.verificationReviewerId = toEmployeeId;
-          count++;
-          movedRoles.push('Verification reviewer');
-        }
-        if (movedRoles.length > 0 && prevPerson) {
-          p.updatedAt = now;
-          p.updatedById = byId;
-          changedPeople.push({ person: p, prevPerson });
-          writeAudit(store, {
-            recordType: 'person',
-            recordId: p.id,
-            action: 'assign',
-            field: `Leaver reassignment (${movedRoles.join(', ')})`,
-            oldValue: `${fromName} (${fromLeaverId})`,
-            newValue: `${toName} (${toEmployeeId})`,
-            byId,
-            at: now,
-          });
-        }
-      }
-
-      for (const o of organisations) {
-        if (o.mergedIntoId) continue;
-        const prevOrg =
-          o.relationshipPartnerId === fromLeaverId ||
-          o.recordOwnerId === fromLeaverId ||
-          o.reviewerId === fromLeaverId
-            ? structuredClone(o)
-            : null;
-        const movedRoles: string[] = [];
-        if (o.relationshipPartnerId === fromLeaverId) {
-          o.relationshipPartnerId = toEmployeeId;
-          count++;
-          movedRoles.push('Relationship partner');
-        }
-        if (o.recordOwnerId === fromLeaverId) {
-          o.recordOwnerId = toEmployeeId;
-          count++;
-          movedRoles.push('Record owner');
-        }
-        if (o.reviewerId === fromLeaverId) {
-          o.reviewerId = toEmployeeId;
-          count++;
-          movedRoles.push('Reviewer');
-        }
-        if (movedRoles.length > 0 && prevOrg) {
-          o.updatedAt = now;
-          o.updatedById = byId;
-          changedOrganisations.push({ org: o, prevOrg });
-          writeAudit(store, {
-            recordType: 'organisation',
-            recordId: o.id,
-            action: 'assign',
-            field: `Leaver reassignment (${movedRoles.join(', ')})`,
-            oldValue: `${fromName} (${fromLeaverId})`,
-            newValue: `${toName} (${toEmployeeId})`,
-            byId,
-            at: now,
-          });
-        }
-      }
-
-      const movedRolesByMatterId = new Map<string, Set<MatterHandoverRoleKey>>();
-      for (const m of matters) {
-        const movedRoles: string[] = [];
-        const movedRoleKeys = new Set<MatterHandoverRoleKey>();
-        const prevMatter =
-          m.responsiblePartnerId === fromLeaverId ||
-          m.supervisingPartnerId === fromLeaverId ||
-          m.leadFeeEarnerId === fromLeaverId
-            ? structuredClone(m)
-            : null;
-
-        if (m.responsiblePartnerId === fromLeaverId) {
-          m.responsiblePartnerId = toEmployeeId;
-          count++;
-          movedRoles.push('Responsible partner');
-          movedRoleKeys.add('responsiblePartner');
-        }
-        if (m.supervisingPartnerId === fromLeaverId) {
-          m.supervisingPartnerId = toEmployeeId;
-          count++;
-          movedRoles.push('Supervising partner');
-          movedRoleKeys.add('supervisingPartner');
-        }
-        if (m.leadFeeEarnerId === fromLeaverId) {
-          m.leadFeeEarnerId = toEmployeeId;
-          count++;
-          movedRoles.push('Lead fee earner');
-          movedRoleKeys.add('leadFeeEarner');
-        }
-        if (movedRoleKeys.size > 0) {
-          movedRolesByMatterId.set(m.id, movedRoleKeys);
-        }
-        if (movedRoles.length > 0) {
-          const activeBarriersForMatter =
-            activeBarriersByMatterId.get(m.id) ?? [];
-          const isStaffOnlyRestricted =
-            activeBarriersForMatter.length === 0 &&
-            (Boolean(m.isStaffMatter) ||
-              (m.restrictedAccessUserIds?.length ?? 0) > 0);
-          if (isStaffOnlyRestricted) {
-            const nextRestricted = new Set(m.restrictedAccessUserIds ?? []);
-            nextRestricted.delete(fromLeaverId);
-            nextRestricted.add(toEmployeeId);
-            m.restrictedAccessUserIds = Array.from(nextRestricted);
-          }
-          touchMatter(m, byId);
-          changedMatters.push({ matter: m, prevMatter });
-          writeAudit(store, {
-            recordType: 'matter',
-            recordId: m.id,
-            action: 'assign',
-            field: `Leaver reassignment (${movedRoles.join(', ')})`,
-            oldValue: `${fromName} (${fromLeaverId})`,
-            newValue: `${toName} (${toEmployeeId})`,
-            byId,
-            at: now,
-          });
-        }
-      }
-
-      const leaverTaskOutcome = reassignLeaverOpenTasksForHandover({
-        fromLeaverId,
-        toEmployeeId,
-        fromName,
-        toName,
-        byId,
-        nowIso: now,
-        tasks,
-        writeAuditFn: (entry) => writeAudit(store, entry),
-      });
-      const changedTasks = leaverTaskOutcome.changedTasks;
-      count += leaverTaskOutcome.reassignedTaskCount;
-
-      for (const e of enquiries) {
-        if (!isEnquiryOpen(e)) continue;
-        if (e.assignedToId === fromLeaverId) {
-          const prevEnquiry = structuredClone(e);
-          e.assignedToId = toEmployeeId;
-          e.updatedAt = now;
-          e.updatedById = byId;
-          count++;
-          changedEnquiries.push({ enquiry: e, prevEnquiry });
-          writeAudit(store, {
-            recordType: 'enquiry',
-            recordId: e.id,
-            action: 'assign',
-            field: 'Leaver reassignment (Assigned to)',
-            oldValue: `${fromName} (${fromLeaverId})`,
-            newValue: `${toName} (${toEmployeeId})`,
-            byId,
-            at: now,
-          });
-        }
-      }
-
-      writeAudit(store, {
-        recordType: 'person',
-        recordId: fromLeaverId,
-        action: 'assign',
-        field: 'Leaver record reassignment',
-        oldValue: fromLeaverId,
-        newValue: `Reassigned ${count} record role(s) to ${toName} (${toEmployeeId})`,
-        byId,
-        at: now,
-      });
-
-      for (const { person: p } of changedPeople) {
-        await partyRepo.putPerson(reassignCtx, p);
-      }
-      for (const { org: o } of changedOrganisations) {
-        await partyRepo.putOrganisation(reassignCtx, o);
-      }
-      for (const { matter: m } of changedMatters) {
-        await putMatterWithInTxRestrictions(reassignCtx, m, {
-          expectedRowVersion: null,
-        });
-      }
-      for (const { task: t } of changedTasks) {
-        await taskRepo.putTask(reassignCtx, t);
-      }
-      for (const { enquiry: e } of changedEnquiries) {
-        await intakeRepo.putEnquiry(reassignCtx, e);
-      }
-      // R1106: Cancel open proposals where leaver is incoming person or where a selected role moved.
-      await cancelOpenHandoversAffectedByLeaverInTx(tx, reassignCtx, {
-        fromLeaverId,
-        movedRolesByMatterId,
-        actorId: byId,
-        nowIso: now,
-      });
-
-      // Decisions 13 & 15 (#27) & R935: For reassigned barriered matters and clients where
-      // new owner is blocked, raise count-only Risk & Compliance review tasks.
-      const tenantCfgForReassign = getActiveTenantConfiguration();
-      const reviewTaskTypeId =
-        store.values.find(
-          (v) =>
-            v.listKey === 'task_type' &&
-            v.active &&
-            v.systemKey === 'review',
-        )?.id ??
-        store.values.find(
-          (v) => v.listKey === 'task_type' && v.active && v.id === 'task_type.review',
-        )?.id ??
-        store.values.find((v) => v.listKey === 'task_type' && v.active)?.id ??
-        'task_type.review';
-      const normalPriorityId =
-        store.values.find(
-          (v) =>
-            v.listKey === 'task_priority' &&
-            v.active &&
-            v.systemKey === 'normal',
-        )?.id ??
-        store.values.find((v) => v.listKey === 'task_priority' && v.active)?.id ??
-        'task_priority.normal';
-      const dueDateYmd = resolveTenantLocalDateAndHour(
-        new Date(now),
-        tenantCfgForReassign.timeZone || 'Europe/London',
-      ).localDate;
-
-      const reviewOutcome = await createAllLeaverBarrierReviewTasksInTx(reassignCtx, tx, {
-        fromLeaverId,
-        toEmployeeId,
-        changedMatters,
-          changedPeople,
-          changedOrganisations,
-          changedTasks,
-          changedEnquiries,
-          knownMatters: matters,
-          knownEnquiries: enquiries,
-          people,
-          teams,
-          rbacConfig,
-          tenantConfig: tenantCfgForReassign,
-          reviewTaskTypeId,
-          normalPriorityId,
-          dueDateYmd,
-          byId,
-          nowIso: now,
-        },
-      );
-      unassignedBarrierReviewCount += reviewOutcome.unassignedReviewCount;
-      unassignedAffectedRecordCount += reviewOutcome.unassignedAffectedRecordCount;
-
-      await flushStagedAuditEntries(reassignCtx);
-
-      for (const { matter: m, prevMatter } of changedMatters) {
-        const hasActiveBarrier =
-          (activeBarriersByMatterId.get(m.id)?.length ?? 0) > 0;
-        const isRestricted =
-          hasActiveBarrier ||
-          m.isStaffMatter ||
-          m.hasEthicalWall ||
-          (m.restrictedAccessUserIds?.length ?? 0) > 0;
-        if (isRestricted && prevMatter) {
-          pendingLifecycleSyncs.push({
-            matter: m,
-            previousMatter: prevMatter,
-            store,
-          });
-        }
-      }
-    }),
-  );
-  for (const syncItem of pendingLifecycleSyncs) {
-    const syncCorrelationId = `corr-leaver-reassign-${syncItem.matter.id}-${Date.now()}`;
-    try {
-      void syncMatterLifecycleOnSaveSync({
-        matter: syncItem.matter,
-        previousMatter: syncItem.previousMatter,
-        userId: byId,
-        correlationId: syncCorrelationId,
-        store: syncItem.store,
-      }).catch((err) => {
-        logDocumentLifecycleSyncError(err, syncCorrelationId);
-      });
-    } catch (err) {
-      logDocumentLifecycleSyncError(err, syncCorrelationId);
-    }
-  }
-  if (unassignedBarrierReviewCount > 0) {
-    try {
-      await notifyUnassignedLeaverBarrierReviews({
-        ctx: reassignCtx,
-        people,
-        teams,
-        rbacConfig,
-        tenantConfig: getActiveTenantConfiguration(),
-        unassignedCount: unassignedBarrierReviewCount,
-        affectedRecordCount: unassignedAffectedRecordCount,
-        byId,
-        nowIso: now,
-      });
-    } catch {
-      // Operational admin alert failure must not fail committed leaver reassignment.
-    }
-  }
-  return { reassignedCount: count, unassignedBarrierReviewCount };
-}
+export {
+  reassignLeaverOwnedRecords,
+  LEAVER_HIDDEN_RECORDS_NOTICE,
+  type LeaverHrChecklistItem,
+  type ReassignLeaverOptions,
+  type ReassignLeaverResult,
+} from './leaverHandoverServices';
 
 export async function savePersonRecord(
   input: Partial<Person> & { firstName: string; surname: string },
@@ -13616,7 +13201,7 @@ export async function saveTaskRecord(
   const now = new Date().toISOString();
   const taskCtx = resolveDefaultServiceTenantContext(null, byId);
   const taskRepo = getTaskWorkflowRepository();
-  return taskRepo.withTenantTransaction(taskCtx, async () => {
+  return taskRepo.withTenantTransaction(taskCtx, async (tx) => {
   const [store, staffPeople, existing, teams, rbacConfig] = await Promise.all([
     loadTenantCatalogueStoreView(taskCtx),
     loadStaffPeople(taskCtx),
@@ -13647,7 +13232,7 @@ export async function saveTaskRecord(
     return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
   }
 
-  // R1107: Only the handover service may complete, cancel, or reassign handover_accept tasks.
+  // R1107 / R1138: Only the handover services may complete, cancel, or reassign handover_accept / handover_confirm tasks.
   if (
     !opts?.internalSystemStep &&
     (existing?.autoTrigger === 'handover_accept' || input.autoTrigger === 'handover_accept')
@@ -13656,6 +13241,29 @@ export async function saveTaskRecord(
       ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
       error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
     };
+  }
+  if (
+    !opts?.internalSystemStep &&
+    (existing?.autoTrigger === 'handover_confirm' || input.autoTrigger === 'handover_confirm')
+  ) {
+    return {
+      ...buildActionDenied('FORBIDDEN', HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE),
+      error: HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
+    };
+  }
+  // R1142: Review tasks cannot be forged, switched to/from another trigger, or assigned to ineligible people.
+  if (
+    !opts?.internalSystemStep &&
+    ((input.autoTrigger !== undefined &&
+      isAssigneeOnlyReviewTaskTrigger(input.autoTrigger) &&
+      input.autoTrigger !== existing?.autoTrigger) ||
+      (existing &&
+        isAssigneeOnlyReviewTaskTrigger(existing.autoTrigger) &&
+        input.autoTrigger !== undefined &&
+        input.autoTrigger !== existing.autoTrigger))
+  ) {
+    const msg = 'Review task trigger cannot be set or changed directly.';
+    return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
   }
 
   const candidateLinks = input.linkedRecords ?? existing?.linkedRecords ?? [];
@@ -13941,6 +13549,52 @@ export async function saveTaskRecord(
     internalSystemStep: Boolean(opts?.internalSystemStep),
   });
   if (assigneeOrTeamDenial) return assigneeOrTeamDenial;
+
+  // R1142: Existing review tasks may only be assigned to eligible non-excluded individuals (never teams).
+  if (
+    existing &&
+    !opts?.internalSystemStep &&
+    isAssigneeOnlyReviewTaskTrigger(existing.autoTrigger)
+  ) {
+    if (targetTeamId) {
+      const msg = 'Review tasks cannot be assigned to a team.';
+      return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+    }
+    const excludedIds = extractExcludedPersonIdsFromProfile(
+      existing as unknown as Record<string, unknown>,
+    );
+    const barrierDeniedIds = new Set<string>();
+    if (existing.autoTrigger === 'barrier_leaver_reassignment') {
+      const barrierRepo = getInformationBarrierRepository();
+      for (const lr of existing.linkedRecords ?? []) {
+        if (lr.recordType === 'information_barrier') {
+          const b = await barrierRepo.getBarrierByIdInTx(tx, taskCtx, lr.recordId);
+          for (const p of b?.principals ?? []) {
+            if (p.effect === 'deny') barrierDeniedIds.add(p.personId);
+          }
+        }
+      }
+    }
+    const tenantConfig = getActiveTenantConfiguration();
+    for (const pid of targetAssigneeIds) {
+      const person = staffPeople.find((p) => p.id === pid) ?? null;
+      if (
+        !isPersonEligibleForReviewTask({
+          person,
+          trigger: existing.autoTrigger,
+          excludedPersonIds: excludedIds,
+          barrierDeniedPersonIds: barrierDeniedIds,
+          allPeople: staffPeople,
+          teams,
+          rbacConfig,
+          tenantConfig,
+        })
+      ) {
+        const msg = 'This person is not eligible to be assigned this review task.';
+        return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+      }
+    }
+  }
 
   if (existing && !opts?.viaTakeTask && !opts?.internalSystemStep) {
     const nextTeamId =
@@ -14333,6 +13987,16 @@ export async function takeTaskRecord(
         ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
         error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
       };
+    }
+    if (existing.autoTrigger === 'handover_confirm') {
+      return {
+        ...buildActionDenied('FORBIDDEN', HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE),
+        error: HANDOVER_CONFIRM_TASK_PROTECTED_MESSAGE,
+      };
+    }
+    if (isAssigneeOnlyReviewTaskTrigger(existing.autoTrigger)) {
+      const msg = 'Review tasks cannot be claimed directly.';
+      return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
     }
     if (!canUserTakeTask(byId, existing, teams, people, store.values)) {
       const msg = 'You do not have permission to claim this task.';
@@ -34802,7 +34466,12 @@ export async function runScheduledQuoteExpiryJobSweep(options?: {
 }
 
 export interface OutboxDrainSweepSummary extends ScheduledTenantJobSweepSummary {
-  readonly resultsByTenant: Record<string, CombinedOutboxDrainResult>;
+  readonly resultsByTenant: Record<
+    string,
+    CombinedOutboxDrainResult & {
+      readonly documentLifecycle?: DocumentLifecycleDrainResult;
+    }
+  >;
 }
 
 /**
@@ -34839,22 +34508,29 @@ export async function runScheduledOutboxDrainJobSweep(options?: {
     readonly tenantId: string;
     readonly errorCode?: string;
   }> = [];
-  const resultsByTenant: Record<string, CombinedOutboxDrainResult> = {};
+  const resultsByTenant: Record<
+    string,
+    CombinedOutboxDrainResult & {
+      readonly documentLifecycle?: DocumentLifecycleDrainResult;
+    }
+  > = {};
 
   for (const entry of registry.tenants) {
     if (!entry.enabled) continue;
     try {
+      const totalTimeoutMs = options?.timeoutMs ?? 120_000;
       const outcome = await guardedJob(
         'outbox-drain',
         entry,
-        async ({ tenantContext, tenantEntry }) => {
+        async ({ tenantContext, tenantEntry, signal }) => {
+          const startedAtMs = Date.now();
           const tenantConfig =
             options?.tenantConfigOverrideByTenantId?.[tenantEntry.tenantId] ??
             getTenantConfigurationForRegistryEntry(
               tenantEntry,
               registry.hostingMode,
             );
-          return drainOutboxForTenant(tenantContext, {
+          const outboxOutcome = await drainOutboxForTenant(tenantContext, {
             tenantConfig,
             outboxRepository: outboxRepo,
             emailSender: options?.emailSender,
@@ -34868,6 +34544,41 @@ export async function runScheduledOutboxDrainJobSweep(options?: {
             baseBackoffSeconds: options?.baseBackoffSeconds,
             now: options?.now,
           });
+          // R1141: Send email & Teams FIRST; then use a fixed share of remaining time for SharePoint retries.
+          let documentLifecycle: DocumentLifecycleDrainResult | undefined;
+          const remainingMs = totalTimeoutMs - (Date.now() - startedAtMs);
+          if (!signal?.aborted && remainingMs > 1_000) {
+            const sharePointBudgetMs = Math.min(
+              Math.floor(remainingMs * 0.5),
+              40_000,
+            );
+            try {
+              documentLifecycle = await drainDocumentLifecycleJobsForTenant(
+                tenantContext,
+                {
+                  tenantConfig,
+                  maxConcurrency: 4,
+                  budgetMs: sharePointBudgetMs,
+                  signal,
+                  now: options?.now,
+                },
+              );
+            } catch (spErr) {
+              console.error(
+                JSON.stringify({
+                  level: 'error',
+                  event: 'document_lifecycle.outbox_drain_error',
+                  tenantId: tenantContext.tenantId,
+                  correlationId: tenantContext.correlationId,
+                  code: sanitizeJobErrorCode(spErr),
+                }),
+              );
+            }
+          }
+          return {
+            ...outboxOutcome,
+            ...(documentLifecycle ? { documentLifecycle } : {}),
+          };
         },
         {
           registry,
@@ -34880,7 +34591,9 @@ export async function runScheduledOutboxDrainJobSweep(options?: {
       if (
         outcome.skippedDisabled &&
         outcome.scrubbedCount === 0 &&
-        outcome.teams.scrubbedCount === 0
+        outcome.teams.scrubbedCount === 0 &&
+        (outcome.documentLifecycle?.attemptedCount ?? 0) === 0 &&
+        (outcome.documentLifecycle?.failedPermanentCount ?? 0) === 0
       ) {
         skippedTenants.push({
           tenantId: entry.tenantId,

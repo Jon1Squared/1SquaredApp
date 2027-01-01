@@ -1027,6 +1027,8 @@ export async function recalculateMatterPermissionsJob(params: {
   subject: MatterRoutingSubject;
   departmentChangeStrategy?: DepartmentChangeStrategy;
   triggerEvent?: string;
+  /** Optional existing queued/running job row to update in place (single-row retry, S2-06b R1140). */
+  existingJob?: DocumentLifecycleJobRecord;
 }): Promise<{
   jobs: DocumentLifecycleJobRecord[];
   locations: MatterDocumentLocationRecord[];
@@ -1037,16 +1039,21 @@ export async function recalculateMatterPermissionsJob(params: {
     subject,
     departmentChangeStrategy = 'repermission_in_place',
     triggerEvent = 'matter.permissions.recalculated',
+    existingJob,
   } = params;
 
   return runTenantBackgroundJob(
     {
-      jobId: `job-recalc-${randomUUID()}`,
+      jobId: existingJob?.id ?? `job-recalc-${randomUUID()}`,
       tenantId: ctx.tenantId,
-      correlationId: ctx.correlationId,
+      correlationId: existingJob?.correlationId ?? ctx.correlationId,
       payload: { matterId: subject.matterId },
     },
     async () => {
+      const targetLocationId =
+        existingJob && typeof existingJob.payload?.locationId === 'string'
+          ? existingJob.payload.locationId
+          : null;
       const existingLocations = await deps.repository.listMatterLocationsByMatterId(
         ctx,
         subject.matterId,
@@ -1057,6 +1064,7 @@ export async function recalculateMatterPermissionsJob(params: {
 
       for (const loc of existingLocations) {
         if (loc.provisioningStatus !== 'provisioned') continue;
+        if (targetLocationId && loc.id !== targetLocationId) continue;
 
         let expectedRoute: ReturnType<typeof resolveMatterDocumentRoute> | null =
           null;
@@ -1145,26 +1153,28 @@ export async function recalculateMatterPermissionsJob(params: {
             }),
           );
           await deps.repository.putLifecycleJob(ctx, {
-            id: `job-perm-${randomUUID()}`,
+            id: existingJob?.id ?? `job-perm-${randomUUID()}`,
             tenantId: ctx.tenantId,
-            correlationId: ctx.correlationId,
+            correlationId: existingJob?.correlationId ?? ctx.correlationId,
             storeId: loc.storeId,
             matterId: subject.matterId,
-            jobType: 'recalculate_permissions',
+            jobType: existingJob?.jobType ?? 'recalculate_permissions',
             status: 'failed',
-            attemptCount: 1,
-            maxAttempts: 3,
-            triggeredByUserId: ctx.actorId || null,
-            triggerEvent,
+            attemptCount: existingJob?.attemptCount ?? 1,
+            maxAttempts: existingJob?.maxAttempts ?? 3,
+            triggeredByUserId:
+              existingJob?.triggeredByUserId ?? (ctx.actorId || null),
+            triggerEvent: existingJob?.triggerEvent ?? triggerEvent,
             payload: {
+              ...(existingJob?.payload ?? {}),
               locationId: loc.id,
               inherit: effectiveInherit,
               reason: permPlan.reason,
             },
-            result: null,
+            result: existingJob?.result ?? null,
             lastErrorCode: errorCode,
             lastErrorMessage: errorCode,
-            createdAt: now,
+            createdAt: existingJob?.createdAt ?? now,
             updatedAt: now,
           });
           await deps.repository.putReconciliationFinding(ctx, {
@@ -1237,28 +1247,31 @@ export async function recalculateMatterPermissionsJob(params: {
         });
 
         const jobRecord = await deps.repository.putLifecycleJob(ctx, {
-          id: `job-perm-${randomUUID()}`,
+          id: existingJob?.id ?? `job-perm-${randomUUID()}`,
           tenantId: ctx.tenantId,
-          correlationId: ctx.correlationId,
+          correlationId: existingJob?.correlationId ?? ctx.correlationId,
           storeId: loc.storeId,
           matterId: subject.matterId,
-          jobType: 'recalculate_permissions',
+          jobType: existingJob?.jobType ?? 'recalculate_permissions',
           status: 'succeeded',
-          attemptCount: 1,
-          maxAttempts: 3,
-          triggeredByUserId: ctx.actorId || null,
-          triggerEvent,
+          attemptCount: existingJob?.attemptCount ?? 1,
+          maxAttempts: existingJob?.maxAttempts ?? 3,
+          triggeredByUserId:
+            existingJob?.triggeredByUserId ?? (ctx.actorId || null),
+          triggerEvent: existingJob?.triggerEvent ?? triggerEvent,
           payload: {
+            ...(existingJob?.payload ?? {}),
             locationId: loc.id,
             inherit: effectiveInherit,
             reason: permPlan.reason,
           },
           result: {
+            ...(existingJob?.result ?? {}),
             hasUniquePermissions: !effectiveInherit,
           },
           lastErrorCode: null,
           lastErrorMessage: null,
-          createdAt: now,
+          createdAt: existingJob?.createdAt ?? now,
           updatedAt: now,
         });
 
@@ -1456,6 +1469,7 @@ export async function closeMatterFolderJob(params: {
   deps: DocumentLifecycleDependencies;
   subject: MatterRoutingSubject;
   triggerEvent?: string;
+  existingJob?: DocumentLifecycleJobRecord;
 }): Promise<{
   jobs: DocumentLifecycleJobRecord[];
   locations: MatterDocumentLocationRecord[];
@@ -1490,6 +1504,7 @@ export async function closeMatterFolderJob(params: {
     deps: params.deps,
     subject: closedSubject,
     triggerEvent: params.triggerEvent ?? 'matter.closed',
+    existingJob: params.existingJob,
   });
 
   const updatedLocationsPromises = res.locations.map(async (loc) => {
@@ -1534,6 +1549,7 @@ export async function reopenMatterFolderJob(params: {
   deps: DocumentLifecycleDependencies;
   subject: MatterRoutingSubject;
   triggerEvent?: string;
+  existingJob?: DocumentLifecycleJobRecord;
 }): Promise<{
   jobs: DocumentLifecycleJobRecord[];
   locations: MatterDocumentLocationRecord[];
@@ -1548,6 +1564,7 @@ export async function reopenMatterFolderJob(params: {
     deps: params.deps,
     subject: openSubject,
     triggerEvent: params.triggerEvent ?? 'matter.reopened',
+    existingJob: params.existingJob,
   });
 
   for (const loc of res.locations) {

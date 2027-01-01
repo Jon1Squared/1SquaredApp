@@ -118,6 +118,7 @@ export interface LockedTaskForHandoverRow {
   readonly autoTrigger: string | null;
   readonly assignedPersonId: string | null;
   readonly assignedPersonIds: readonly string[];
+  readonly linkedKeyDateId?: string | null;
   readonly linkedRecords: readonly { readonly recordType: string; readonly recordId: string }[];
   readonly profileJson: Record<string, unknown>;
 }
@@ -137,6 +138,7 @@ export interface LockedKeyDateForHandoverRow {
   readonly tenantId: string;
   readonly id: string;
   readonly matterId: string | null;
+  readonly enquiryId?: string | null;
   readonly status: string;
   readonly responsiblePersonIds: readonly string[];
   readonly version: number;
@@ -148,11 +150,13 @@ export interface LockedRegisterRecordForHandoverRow {
   readonly registerTypeKey: string;
   readonly status: string;
   readonly matterId: string | null;
+  readonly enquiryId?: string | null;
   readonly personId: string | null;
   readonly organisationId: string | null;
   readonly ownerId: string | null;
   readonly assignedApproverId: string | null;
   readonly rowVersion: number;
+  readonly fieldValues?: Record<string, unknown>;
 }
 
 function toIsoString(val: Date | string): string {
@@ -476,6 +480,80 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
       this.assertRowTenant(ctx, row.tenant_id, 'MatterHandover');
       return mapHandoverRow(row);
     });
+  }
+
+  public async getHandoverByConfirmationTaskId(
+    ctx: TenantContext,
+    taskId: string,
+  ): Promise<MatterHandoverRecord | null> {
+    const list = await this.listHandoversByConfirmationTaskId(ctx, taskId);
+    return list[0] ?? null;
+  }
+
+  /**
+   * R1146: Lists all leaver handover rows sharing a single `confirmation_task_id`
+   * in ascending ID order so counts and confirmations cover every unconfirmed run together.
+   */
+  public async listHandoversByConfirmationTaskId(
+    ctx: TenantContext,
+    taskId: string,
+  ): Promise<MatterHandoverRecord[]> {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listHandoversByConfirmationTaskIdInTx(tx, ctx, taskId),
+    );
+  }
+
+  public async listHandoversByConfirmationTaskIdInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    taskId: string,
+    options?: { readonly forUpdate?: boolean },
+  ): Promise<MatterHandoverRecord[]> {
+    const res = await tx.query<DbHandoverRow>(
+      `SELECT *
+         FROM public.matter_handovers
+        WHERE tenant_id = $1
+          AND confirmation_task_id = $2
+        ORDER BY id ASC${options?.forUpdate ? '\n        FOR UPDATE' : ''}`,
+      [ctx.tenantId, taskId],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'MatterHandover');
+      return mapHandoverRow(row);
+    });
+  }
+
+  /**
+   * R1146: Finds an existing open `handover_confirm` task for `(fromPersonId, toPersonId)`
+   * so repeated leaver handovers reuse one open confirmation task per pair.
+   */
+  public async findOpenConfirmationTaskForPairInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    fromPersonId: string,
+    toPersonId: string,
+  ): Promise<string | null> {
+    const res = await tx.query<{ tenant_id: string; id: string }>(
+      `SELECT t.tenant_id, t.id
+         FROM public.tasks t
+         JOIN public.matter_handovers h
+           ON h.tenant_id = t.tenant_id
+          AND h.confirmation_task_id = t.id
+        WHERE t.tenant_id = $1
+          AND t.auto_trigger = 'handover_confirm'
+          AND t.status NOT IN ('Done', 'Cancelled')
+          AND h.kind = 'leaver'
+          AND h.from_person_id = $2
+          AND h.to_person_id = $3
+          AND h.confirmed_at IS NULL
+        ORDER BY t.created_at ASC, t.id ASC
+        LIMIT 1`,
+      [ctx.tenantId, fromPersonId, toPersonId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    this.assertRowTenant(ctx, row.tenant_id, 'Task');
+    return row.id;
   }
 
   public async updateHandoverInTx(
@@ -1322,6 +1400,1232 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     }
 
     return { repointedCount, cancelledSelfProposals };
+  }
+
+  // ============================================================================
+  // Leaver Handover Bulk Discovery, Ordered Locking & Set-Based Updates (S2-06b)
+  // ============================================================================
+
+  public async tryAcquireLeaverHandoverLockInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    fromLeaverId: string,
+  ): Promise<boolean> {
+    const res = await tx.query<{ acquired: boolean }>(
+      `SELECT pg_try_advisory_xact_lock(hashtext('leaver_handover:' || $1 || ':' || $2)) AS acquired`,
+      [ctx.tenantId, fromLeaverId],
+    );
+    return Boolean(res.rows[0]?.acquired);
+  }
+
+  public async discoverLeaverCandidateMatterIdsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    fromLeaverId: string,
+  ): Promise<string[]> {
+    const res = await tx.query<{ matter_id: string }>(
+      `SELECT DISTINCT matter_id
+         FROM (
+           SELECT m.id AS matter_id
+             FROM public.matters m
+            WHERE m.tenant_id = $1
+              AND (
+                m.responsible_partner_id = $2
+                OR m.responsible_fee_earner_id = $2
+                OR m.supervisor_id = $2
+                OR (
+                  jsonb_typeof(m.opening_record_json->'teamMemberIds') = 'array'
+                  AND (m.opening_record_json->'teamMemberIds') ? $2
+                )
+                OR m.opening_record_json->>'relationshipPartnerId' = $2
+                OR m.opening_record_json->>'recordOwnerId' = $2
+              )
+           UNION
+           SELECT h.matter_id AS matter_id
+             FROM public.matter_handovers h
+            WHERE h.tenant_id = $1
+              AND h.status = 'proposed'
+              AND h.matter_id IS NOT NULL
+              AND (h.from_person_id = $2 OR h.to_person_id = $2)
+           UNION
+           SELECT tlr.record_id AS matter_id
+             FROM public.tasks t
+             JOIN public.task_linked_records tlr
+               ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND tlr.record_type = 'matter'
+              AND (
+                t.assigned_person_id = $2
+                OR (
+                  jsonb_typeof(t.assigned_person_ids_json) = 'array'
+                  AND t.assigned_person_ids_json ? $2
+                )
+              )
+           UNION
+           SELECT (elem->>'recordId') AS matter_id
+             FROM public.tasks t,
+                  LATERAL jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(t.linked_records_json) = 'array'
+                         THEN t.linked_records_json ELSE '[]'::jsonb END
+                  ) AS elem
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND (elem->>'recordType') = 'matter'
+              AND NULLIF(elem->>'recordId', '') IS NOT NULL
+              AND (
+                t.assigned_person_id = $2
+                OR (
+                  jsonb_typeof(t.assigned_person_ids_json) = 'array'
+                  AND t.assigned_person_ids_json ? $2
+                )
+              )
+           UNION
+           SELECT q.converted_matter_id AS matter_id
+             FROM public.quotes q
+            WHERE q.tenant_id = $1
+              AND q.status = ANY($4::text[])
+              AND q.prepared_by_id = $2
+              AND q.converted_matter_id IS NOT NULL
+           UNION
+           SELECT kd.matter_id AS matter_id
+             FROM public.key_dates kd
+            WHERE kd.tenant_id = $1
+              AND kd.status = ANY($5::text[])
+              AND jsonb_typeof(kd.responsible_person_ids) = 'array'
+              AND kd.responsible_person_ids ? $2
+              AND kd.matter_id IS NOT NULL
+           UNION
+           SELECT rr.matter_id AS matter_id
+             FROM public.register_records rr
+            WHERE rr.tenant_id = $1
+              AND (rr.owner_id = $2 OR rr.assigned_approver_id = $2)
+              AND rr.matter_id IS NOT NULL
+           UNION
+           SELECT e.converted_matter_id AS matter_id
+             FROM public.enquiries e
+            WHERE e.tenant_id = $1
+              AND e.assigned_to_id = $2
+              AND e.converted_matter_id IS NOT NULL
+              AND e.status NOT IN ('Converted', 'Declined', 'Referred out', 'No response')
+           UNION
+           -- R1145 indirect: task -> quote -> matter (or quote -> enquiry -> matter, or matters.source_quote_id)
+           SELECT m_q.id AS matter_id
+             FROM public.tasks t
+             JOIN public.task_linked_records tlr
+               ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id AND tlr.record_type = 'quote'
+             JOIN public.quotes q
+               ON q.tenant_id = t.tenant_id AND q.id = tlr.record_id
+             JOIN public.matters m_q
+               ON m_q.tenant_id = t.tenant_id AND (m_q.id = q.converted_matter_id OR m_q.source_quote_id = q.id)
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: task -> enquiry -> matter (or matters.source_enquiry_id)
+           SELECT m_e.id AS matter_id
+             FROM public.tasks t
+             JOIN public.task_linked_records tlr
+               ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id AND tlr.record_type = 'enquiry'
+             JOIN public.enquiries e
+               ON e.tenant_id = t.tenant_id AND e.id = tlr.record_id
+             JOIN public.matters m_e
+               ON m_e.tenant_id = t.tenant_id AND (m_e.id = e.converted_matter_id OR m_e.source_enquiry_id = e.id)
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: task -> key_date (via linked_key_date_id column) -> matter (or enquiry -> matter)
+           SELECT COALESCE(kd.matter_id, e_kd.converted_matter_id) AS matter_id
+             FROM public.tasks t
+             JOIN public.key_dates kd
+               ON kd.tenant_id = t.tenant_id AND kd.id = t.linked_key_date_id
+             LEFT JOIN public.enquiries e_kd
+               ON e_kd.tenant_id = kd.tenant_id AND e_kd.id = kd.enquiry_id
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND t.linked_key_date_id IS NOT NULL
+              AND COALESCE(kd.matter_id, e_kd.converted_matter_id) IS NOT NULL
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: task -> key_date (via task_linked_records) -> matter (or enquiry -> matter)
+           SELECT COALESCE(kd.matter_id, e_kd.converted_matter_id) AS matter_id
+             FROM public.tasks t
+             JOIN public.task_linked_records tlr
+               ON tlr.tenant_id = t.tenant_id AND tlr.task_id = t.id AND tlr.record_type = 'key_date'
+             JOIN public.key_dates kd
+               ON kd.tenant_id = t.tenant_id AND kd.id = tlr.record_id
+             LEFT JOIN public.enquiries e_kd
+               ON e_kd.tenant_id = kd.tenant_id AND e_kd.id = kd.enquiry_id
+            WHERE t.tenant_id = $1
+              AND t.status = ANY($3::text[])
+              AND COALESCE(kd.matter_id, e_kd.converted_matter_id) IS NOT NULL
+              AND (t.assigned_person_id = $2 OR (jsonb_typeof(t.assigned_person_ids_json) = 'array' AND t.assigned_person_ids_json ? $2))
+           UNION
+           -- R1145 indirect: key_date -> enquiry -> matter
+           SELECT e_kd.converted_matter_id AS matter_id
+             FROM public.key_dates kd
+             JOIN public.enquiries e_kd
+               ON e_kd.tenant_id = kd.tenant_id AND e_kd.id = kd.enquiry_id
+            WHERE kd.tenant_id = $1
+              AND kd.status = ANY($5::text[])
+              AND jsonb_typeof(kd.responsible_person_ids) = 'array'
+              AND kd.responsible_person_ids ? $2
+              AND e_kd.converted_matter_id IS NOT NULL
+           UNION
+           -- R1145 indirect: register_record -> enquiry -> matter
+           SELECT e_rr.converted_matter_id AS matter_id
+             FROM public.register_records rr
+             JOIN public.enquiries e_rr
+               ON e_rr.tenant_id = rr.tenant_id AND e_rr.id = rr.enquiry_id
+            WHERE rr.tenant_id = $1
+              AND (rr.owner_id = $2 OR rr.assigned_approver_id = $2)
+              AND e_rr.converted_matter_id IS NOT NULL
+         ) AS candidates
+        WHERE matter_id IS NOT NULL AND matter_id <> ''
+        ORDER BY matter_id ASC`,
+      [
+        ctx.tenantId,
+        fromLeaverId,
+        [...OPEN_TASK_STATUSES_FOR_HANDOVER],
+        [...OPEN_QUOTE_STATUSES_FOR_HANDOVER],
+        [...OPEN_KEY_DATE_STATUSES_FOR_HANDOVER],
+      ],
+    );
+    return res.rows.map((r) => r.matter_id);
+  }
+
+  public async lockOpenProposalsForLeaverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly matterIds: readonly string[];
+      readonly leaverPersonId: string;
+    },
+  ): Promise<MatterHandoverRecord[]> {
+    const res = await tx.query<DbHandoverRow>(
+      `SELECT *
+         FROM public.matter_handovers
+        WHERE tenant_id = $1
+          AND status = 'proposed'
+          AND (
+            from_person_id = $2
+            OR to_person_id = $2
+            OR (array_length($3::text[], 1) IS NOT NULL AND matter_id = ANY($3::text[]))
+          )
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, params.leaverPersonId, [...params.matterIds]],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'MatterHandover');
+      return mapHandoverRow(row);
+    });
+  }
+
+  public async loadMatterPartyPersonIdsBatchInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Map<string, Set<string>>> {
+    const out = new Map<string, Set<string>>();
+    if (matterIds.length === 0) return out;
+    const res = await tx.query<{
+      tenant_id: string;
+      matter_id: string;
+      entity_type: string | null;
+      entity_id: string | null;
+      acting_solicitor_person_id: string | null;
+    }>(
+      `SELECT tenant_id, matter_id, entity_type, entity_id, acting_solicitor_person_id
+         FROM public.matter_parties
+        WHERE tenant_id = $1
+          AND matter_id = ANY($2::text[])`,
+      [ctx.tenantId, [...matterIds]],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'MatterParty');
+      const set = out.get(row.matter_id) ?? new Set<string>();
+      if (row.entity_type === 'person' && row.entity_id) {
+        set.add(row.entity_id);
+      }
+      if (row.acting_solicitor_person_id) {
+        set.add(row.acting_solicitor_person_id);
+      }
+      out.set(row.matter_id, set);
+    }
+    return out;
+  }
+
+  public async hasProvisionedFolderMatterIdsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    if (matterIds.length === 0) return map;
+    const res = await tx.query<{
+      tenant_id: string;
+      matter_id: string;
+      store_id: string;
+    }>(
+      `SELECT DISTINCT ON (matter_id) tenant_id, matter_id, store_id
+         FROM public.matter_document_locations
+        WHERE tenant_id = $1
+          AND matter_id = ANY($2::text[])
+          AND provisioning_status = 'provisioned'
+        ORDER BY matter_id ASC, id ASC`,
+      [ctx.tenantId, [...matterIds]],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'MatterDocumentLocation');
+      map.set(row.matter_id, row.store_id);
+    }
+    return map;
+  }
+
+  public async lockOpenTasksForPersonInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    personId: string,
+  ): Promise<LockedTaskForHandoverRow[]> {
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      status: string;
+      auto_trigger: string | null;
+      assigned_person_id: string | null;
+      assigned_person_ids_json: unknown;
+      linked_key_date_id: string | null;
+      linked_records_json: unknown;
+      profile_json: unknown;
+    }>(
+      `SELECT tenant_id, id, status, auto_trigger,
+              assigned_person_id, assigned_person_ids_json,
+              linked_key_date_id, linked_records_json, profile_json
+         FROM public.tasks
+        WHERE tenant_id = $1
+          AND status = ANY($3::text[])
+          AND (
+            assigned_person_id = $2
+            OR (
+              jsonb_typeof(assigned_person_ids_json) = 'array'
+              AND assigned_person_ids_json ? $2
+            )
+          )
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, personId, [...OPEN_TASK_STATUSES_FOR_HANDOVER]],
+    );
+    const taskIds = res.rows.map((r) => r.id);
+    const tlrByTask = new Map<string, Array<{ recordType: string; recordId: string }>>();
+    if (taskIds.length > 0) {
+      const tlrRes = await tx.query<{
+        tenant_id: string;
+        task_id: string;
+        record_type: string;
+        record_id: string;
+      }>(
+        `SELECT tenant_id, task_id, record_type, record_id
+           FROM public.task_linked_records
+          WHERE tenant_id = $1 AND task_id = ANY($2::text[])`,
+        [ctx.tenantId, taskIds],
+      );
+      for (const r of tlrRes.rows) {
+        this.assertRowTenant(ctx, r.tenant_id, 'TaskLinkedRecord');
+        const list = tlrByTask.get(r.task_id) ?? [];
+        list.push({ recordType: r.record_type, recordId: r.record_id });
+        tlrByTask.set(r.task_id, list);
+      }
+    }
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Task');
+      const profile = isObjectRecord(row.profile_json) ? { ...row.profile_json } : {};
+      const autoTrigger =
+        row.auto_trigger ??
+        (typeof profile.autoTrigger === 'string' ? profile.autoTrigger : null);
+      const linkedMap = new Map<string, { recordType: string; recordId: string }>();
+      if (Array.isArray(row.linked_records_json)) {
+        for (const lr of row.linked_records_json) {
+          if (lr && typeof lr === 'object' && !Array.isArray(lr)) {
+            const rt = (lr as { recordType?: unknown }).recordType;
+            const rid = (lr as { recordId?: unknown }).recordId;
+            if (typeof rt === 'string' && typeof rid === 'string' && rt.trim() && rid.trim()) {
+              linkedMap.set(`${rt.trim()}:${rid.trim()}`, {
+                recordType: rt.trim(),
+                recordId: rid.trim(),
+              });
+            }
+          }
+        }
+      }
+      for (const lr of tlrByTask.get(row.id) ?? []) {
+        linkedMap.set(`${lr.recordType}:${lr.recordId}`, lr);
+      }
+      return {
+        tenantId: row.tenant_id,
+        id: row.id,
+        status: row.status,
+        autoTrigger,
+        assignedPersonId: row.assigned_person_id,
+        assignedPersonIds: parseStringArray(row.assigned_person_ids_json),
+        linkedKeyDateId: row.linked_key_date_id ?? null,
+        linkedRecords: Array.from(linkedMap.values()),
+        profileJson: profile,
+      };
+    });
+  }
+
+  public async lockOpenEnquiriesForPersonInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    personId: string,
+  ): Promise<
+    Array<{
+      readonly tenantId: string;
+      readonly id: string;
+      readonly status: string;
+      readonly assignedToId: string | null;
+      readonly convertedMatterId: string | null;
+      readonly linkedPersonId: string | null;
+      readonly linkedOrganisationId: string | null;
+      readonly profileJson: Record<string, unknown>;
+    }>
+  > {
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      status: string;
+      assigned_to_id: string | null;
+      converted_matter_id: string | null;
+      linked_person_id: string | null;
+      linked_organisation_id: string | null;
+      profile_json: unknown;
+    }>(
+      `SELECT tenant_id, id, status, assigned_to_id,
+              converted_matter_id, linked_person_id, linked_organisation_id,
+              profile_json
+         FROM public.enquiries
+        WHERE tenant_id = $1
+          AND assigned_to_id = $2
+          AND status NOT IN ('Converted', 'Declined', 'Referred out', 'No response')
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, personId],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Enquiry');
+      return {
+        tenantId: row.tenant_id,
+        id: row.id,
+        status: row.status,
+        assignedToId: row.assigned_to_id,
+        convertedMatterId: row.converted_matter_id,
+        linkedPersonId: row.linked_person_id,
+        linkedOrganisationId: row.linked_organisation_id,
+        profileJson: isObjectRecord(row.profile_json) ? { ...row.profile_json } : {},
+      };
+    });
+  }
+
+  public async lockOpenQuotesForPersonInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    personId: string,
+  ): Promise<LockedQuoteForHandoverRow[]> {
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      status: string;
+      converted_matter_id: string | null;
+      prepared_by_id: string | null;
+      client_person_id: string | null;
+      client_organisation_id: string | null;
+      profile_json: unknown;
+    }>(
+      `SELECT tenant_id, id, status, converted_matter_id, prepared_by_id,
+              client_person_id, client_organisation_id, profile_json
+         FROM public.quotes
+        WHERE tenant_id = $1
+          AND prepared_by_id = $2
+          AND status = ANY($3::text[])
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, personId, [...OPEN_QUOTE_STATUSES_FOR_HANDOVER]],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Quote');
+      return {
+        tenantId: row.tenant_id,
+        id: row.id,
+        status: row.status,
+        convertedMatterId: row.converted_matter_id,
+        preparedById: row.prepared_by_id,
+        clientPersonId: row.client_person_id,
+        clientOrganisationId: row.client_organisation_id,
+        profileJson: isObjectRecord(row.profile_json) ? { ...row.profile_json } : {},
+      };
+    });
+  }
+
+  public async lockOpenKeyDatesForPersonInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    personId: string,
+  ): Promise<LockedKeyDateForHandoverRow[]> {
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      matter_id: string | null;
+      enquiry_id: string | null;
+      status: string;
+      responsible_person_ids: unknown;
+      version: number;
+    }>(
+      `SELECT tenant_id, id, matter_id, enquiry_id, status, responsible_person_ids, version
+         FROM public.key_dates
+        WHERE tenant_id = $1
+          AND status = ANY($3::text[])
+          AND jsonb_typeof(responsible_person_ids) = 'array'
+          AND responsible_person_ids ? $2
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, personId, [...OPEN_KEY_DATE_STATUSES_FOR_HANDOVER]],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'KeyDate');
+      return {
+        tenantId: row.tenant_id,
+        id: row.id,
+        matterId: row.matter_id,
+        enquiryId: row.enquiry_id ?? null,
+        status: row.status,
+        responsiblePersonIds: parseStringArray(row.responsible_person_ids),
+        version: Number(row.version ?? 1),
+      };
+    });
+  }
+
+  public async lockRegisterRecordsForPersonInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    personId: string,
+  ): Promise<LockedRegisterRecordForHandoverRow[]> {
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      register_type_key: string;
+      status: string;
+      matter_id: string | null;
+      enquiry_id: string | null;
+      person_id: string | null;
+      organisation_id: string | null;
+      owner_id: string | null;
+      assigned_approver_id: string | null;
+      row_version: number;
+      field_values_json: unknown;
+    }>(
+      `SELECT tenant_id, id, register_type_key, status,
+              matter_id, enquiry_id, person_id, organisation_id,
+              owner_id, assigned_approver_id, row_version, field_values_json
+         FROM public.register_records
+        WHERE tenant_id = $1
+          AND (owner_id = $2 OR assigned_approver_id = $2)
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, personId],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'RegisterRecord');
+      return {
+        tenantId: row.tenant_id,
+        id: row.id,
+        registerTypeKey: row.register_type_key,
+        status: row.status,
+        matterId: row.matter_id,
+        enquiryId: row.enquiry_id,
+        personId: row.person_id,
+        organisationId: row.organisation_id,
+        ownerId: row.owner_id,
+        assignedApproverId: row.assigned_approver_id,
+        rowVersion: Number(row.row_version ?? 1),
+        fieldValues: isObjectRecord(row.field_values_json)
+          ? { ...row.field_values_json }
+          : {},
+      };
+    });
+  }
+
+  public async listTransitionsForRecordsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    recordIds: readonly string[],
+  ): Promise<
+    Map<
+      string,
+      Array<{
+        readonly id: string;
+        readonly tenantId: string;
+        readonly registerRecordId: string;
+        readonly registerTypeKey: string;
+        readonly transitionKey: string;
+        readonly fromStatus: string;
+        readonly toStatus: string;
+        readonly actorId: string;
+        readonly comment: string | null;
+        readonly payload: Record<string, unknown>;
+        readonly correlationId: string;
+        readonly transitionedAt: string;
+      }>
+    >
+  > {
+    const map = new Map<
+      string,
+      Array<{
+        readonly id: string;
+        readonly tenantId: string;
+        readonly registerRecordId: string;
+        readonly registerTypeKey: string;
+        readonly transitionKey: string;
+        readonly fromStatus: string;
+        readonly toStatus: string;
+        readonly actorId: string;
+        readonly comment: string | null;
+        readonly payload: Record<string, unknown>;
+        readonly correlationId: string;
+        readonly transitionedAt: string;
+      }>
+    >();
+    if (recordIds.length === 0) return map;
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      register_record_id: string;
+      register_type_key: string;
+      transition_key: string;
+      from_status: string;
+      to_status: string;
+      actor_id: string;
+      comment: string | null;
+      payload_json: unknown;
+      correlation_id: string;
+      transitioned_at: Date | string;
+    }>(
+      `SELECT tenant_id, id, register_record_id, register_type_key, transition_key,
+              from_status, to_status, actor_id, comment, payload_json, correlation_id, transitioned_at
+         FROM public.register_transitions
+        WHERE tenant_id = $1 AND register_record_id = ANY($2::text[])
+        ORDER BY register_record_id ASC, transitioned_at ASC, id ASC`,
+      [ctx.tenantId, [...recordIds]],
+    );
+    for (const row of res.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'RegisterTransition');
+      const list = map.get(row.register_record_id) ?? [];
+      list.push({
+        id: row.id,
+        tenantId: row.tenant_id,
+        registerRecordId: row.register_record_id,
+        registerTypeKey: row.register_type_key,
+        transitionKey: row.transition_key,
+        fromStatus: row.from_status,
+        toStatus: row.to_status,
+        actorId: row.actor_id,
+        comment: row.comment,
+        payload: isObjectRecord(row.payload_json) ? { ...row.payload_json } : {},
+        correlationId: row.correlation_id,
+        transitionedAt:
+          row.transitioned_at instanceof Date
+            ? row.transitioned_at.toISOString()
+            : String(row.transitioned_at),
+      });
+      map.set(row.register_record_id, list);
+    }
+    return map;
+  }
+
+  public async batchUpdateMattersForLeaverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    updates: ReadonlyArray<{
+      readonly id: string;
+      readonly responsiblePartnerId: string | null;
+      readonly supervisingPartnerId: string | null;
+      readonly leadFeeEarnerId: string | null;
+      readonly isStaffMatter: boolean;
+      readonly hasEthicalWall: boolean;
+      readonly restrictedAccessUserIds: readonly string[];
+      readonly openingRecordJson: Record<string, unknown>;
+      readonly fieldsJson: Record<string, unknown>;
+    }>,
+    params: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    await tx.query(
+      `UPDATE public.matters AS m
+          SET responsible_partner_id = u.rp_id,
+              supervisor_id = u.sp_id,
+              responsible_fee_earner_id = u.lfe_id,
+              is_staff_matter = u.is_staff,
+              has_ethical_wall = u.has_wall,
+              restricted_access_user_ids_json = u.restricted_json::jsonb,
+              opening_record_json = COALESCE(m.opening_record_json, '{}'::jsonb) || u.opening_json::jsonb,
+              fields_json = COALESCE(m.fields_json, '{}'::jsonb) || u.fields_json::jsonb,
+              row_version = m.row_version + 1,
+              updated_at = $2::timestamptz
+         FROM unnest(
+           $3::text[],
+           $4::text[],
+           $5::text[],
+           $6::text[],
+           $7::boolean[],
+           $8::boolean[],
+           $9::text[],
+           $10::text[],
+           $11::text[]
+         ) AS u(id, rp_id, sp_id, lfe_id, is_staff, has_wall, restricted_json, opening_json, fields_json)
+        WHERE m.tenant_id = $1 AND m.id = u.id`,
+      [
+        ctx.tenantId,
+        params.nowIso,
+        updates.map((u) => u.id),
+        updates.map((u) => u.responsiblePartnerId),
+        updates.map((u) => u.supervisingPartnerId),
+        updates.map((u) => u.leadFeeEarnerId),
+        updates.map((u) => u.isStaffMatter),
+        updates.map((u) => u.hasEthicalWall),
+        updates.map((u) => JSON.stringify(u.restrictedAccessUserIds)),
+        updates.map((u) => JSON.stringify(u.openingRecordJson)),
+        updates.map((u) => JSON.stringify(u.fieldsJson)),
+      ],
+    );
+  }
+
+  public async batchUpdateTasksForHandoverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    updates: ReadonlyArray<{
+      readonly id: string;
+      readonly status?: string;
+      readonly assignedPersonId: string | null;
+      readonly assignedPersonIds: readonly string[];
+      readonly profileJson: Record<string, unknown>;
+      readonly completedAt?: string | null;
+      readonly completedById?: string | null;
+    }>,
+    params: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    await tx.query(
+      `UPDATE public.tasks AS t
+          SET status = COALESCE(u.next_status, t.status),
+              assigned_person_id = u.ap_id,
+              assigned_person_ids_json = u.ap_ids_json::jsonb,
+              profile_json = u.profile_json::jsonb,
+              completed_at = CASE WHEN u.next_status IN ('Done','Cancelled') THEN COALESCE(u.completed_at::timestamptz, $3::timestamptz) ELSE t.completed_at END,
+              completed_by_id = CASE WHEN u.next_status IN ('Done','Cancelled') THEN COALESCE(u.completed_by_id, $2) ELSE t.completed_by_id END,
+              updated_by_id = $2,
+              updated_at = $3::timestamptz
+         FROM unnest(
+           $4::text[],
+           $5::text[],
+           $6::text[],
+           $7::text[],
+           $8::text[],
+           $9::text[],
+           $10::text[]
+         ) AS u(id, next_status, ap_id, ap_ids_json, profile_json, completed_at, completed_by_id)
+        WHERE t.tenant_id = $1 AND t.id = u.id`,
+      [
+        ctx.tenantId,
+        params.actorId,
+        params.nowIso,
+        updates.map((u) => u.id),
+        updates.map((u) => u.status ?? null),
+        updates.map((u) => u.assignedPersonId),
+        updates.map((u) => JSON.stringify(u.assignedPersonIds)),
+        updates.map((u) =>
+          JSON.stringify({
+            ...u.profileJson,
+            ...(u.status ? { status: u.status } : {}),
+            assignedPersonId: u.assignedPersonId,
+            assignedPersonIds: [...u.assignedPersonIds],
+            updatedById: params.actorId,
+            updatedAt: params.nowIso,
+          }),
+        ),
+        updates.map((u) => u.completedAt ?? null),
+        updates.map((u) => u.completedById ?? null),
+      ],
+    );
+  }
+
+  public async batchUpdateEnquiriesForHandoverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    updates: ReadonlyArray<{
+      readonly id: string;
+      readonly assignedToId: string;
+      readonly profileJson: Record<string, unknown>;
+    }>,
+    params: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    await tx.query(
+      `UPDATE public.enquiries AS e
+          SET assigned_to_id = u.assigned_to_id,
+              profile_json = u.profile_json::jsonb,
+              updated_by_id = $2,
+              updated_at = $3::timestamptz
+         FROM unnest($4::text[], $5::text[], $6::text[])
+           AS u(id, assigned_to_id, profile_json)
+        WHERE e.tenant_id = $1 AND e.id = u.id`,
+      [
+        ctx.tenantId,
+        params.actorId,
+        params.nowIso,
+        updates.map((u) => u.id),
+        updates.map((u) => u.assignedToId),
+        updates.map((u) =>
+          JSON.stringify({
+            ...u.profileJson,
+            assignedToId: u.assignedToId,
+            updatedById: params.actorId,
+            updatedAt: params.nowIso,
+          }),
+        ),
+      ],
+    );
+  }
+
+  public async batchUpdateQuotesForHandoverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    updates: ReadonlyArray<{
+      readonly id: string;
+      readonly preparedById: string;
+      readonly profileJson: Record<string, unknown>;
+    }>,
+    params: { readonly nowIso: string },
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    await tx.query(
+      `UPDATE public.quotes AS q
+          SET prepared_by_id = u.prepared_by_id,
+              profile_json = u.profile_json::jsonb,
+              updated_at = $2::timestamptz
+         FROM unnest($3::text[], $4::text[], $5::text[])
+           AS u(id, prepared_by_id, profile_json)
+        WHERE q.tenant_id = $1 AND q.id = u.id`,
+      [
+        ctx.tenantId,
+        params.nowIso,
+        updates.map((u) => u.id),
+        updates.map((u) => u.preparedById),
+        updates.map((u) =>
+          JSON.stringify({
+            ...u.profileJson,
+            feeEarnerId: u.preparedById,
+            updatedAt: params.nowIso,
+          }),
+        ),
+      ],
+    );
+  }
+
+  public async batchUpdateKeyDatesForHandoverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    updates: ReadonlyArray<{
+      readonly id: string;
+      readonly responsiblePersonIds: readonly string[];
+    }>,
+    params: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    await tx.query(
+      `UPDATE public.key_dates AS kd
+          SET responsible_person_ids = u.resp_json::jsonb,
+              updated_by_id = $2,
+              updated_at = $3::timestamptz,
+              version = kd.version + 1
+         FROM unnest($4::text[], $5::text[]) AS u(id, resp_json)
+        WHERE kd.tenant_id = $1 AND kd.id = u.id`,
+      [
+        ctx.tenantId,
+        params.actorId,
+        params.nowIso,
+        updates.map((u) => u.id),
+        updates.map((u) => JSON.stringify(u.responsiblePersonIds)),
+      ],
+    );
+  }
+
+  public async batchUpdateRegisterOwnersForHandoverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    updates: ReadonlyArray<{
+      readonly id: string;
+      readonly ownerId: string;
+    }>,
+    params: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    await tx.query(
+      `UPDATE public.register_records AS rr
+          SET owner_id = u.owner_id,
+              row_version = rr.row_version + 1,
+              updated_by_id = $2,
+              updated_at = $3::timestamptz
+         FROM unnest($4::text[], $5::text[]) AS u(id, owner_id)
+        WHERE rr.tenant_id = $1 AND rr.id = u.id`,
+      [
+        ctx.tenantId,
+        params.actorId,
+        params.nowIso,
+        updates.map((u) => u.id),
+        updates.map((u) => u.ownerId),
+      ],
+    );
+  }
+
+  public async batchUpdateRegisterApproversForHandoverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    updates: ReadonlyArray<{
+      readonly id: string;
+      readonly assignedApproverId: string | null;
+    }>,
+    params: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    await tx.query(
+      `UPDATE public.register_records AS rr
+          SET assigned_approver_id = u.approver_id,
+              row_version = rr.row_version + 1,
+              updated_by_id = $2,
+              updated_at = $3::timestamptz
+         FROM unnest($4::text[], $5::text[]) AS u(id, approver_id)
+        WHERE rr.tenant_id = $1 AND rr.id = u.id`,
+      [
+        ctx.tenantId,
+        params.actorId,
+        params.nowIso,
+        updates.map((u) => u.id),
+        updates.map((u) => u.assignedApproverId),
+      ],
+    );
+  }
+
+  public async batchInsertHandoverItemsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    handoverId: string,
+    items: ReadonlyArray<{
+      readonly recordType: MatterHandoverItemRecordType;
+      readonly recordId: string;
+      readonly fieldKey: string;
+      readonly outcome: MatterHandoverItemOutcome;
+      readonly occurredAt?: string;
+    }>,
+  ): Promise<MatterHandoverItemRecord[]> {
+    if (items.length === 0) return [];
+    const nowIso = new Date().toISOString();
+    const ids = items.map(() => `HOI-${randomUUID()}`);
+    const res = await tx.query<DbHandoverItemRow>(
+      `INSERT INTO public.matter_handover_items (
+         tenant_id, id, handover_id, record_type, record_id, field_key, outcome, occurred_at
+       )
+       SELECT $1, u.id, $2, u.record_type, u.record_id, u.field_key, u.outcome, u.occurred_at::timestamptz
+         FROM unnest(
+           $3::text[],
+           $4::text[],
+           $5::text[],
+           $6::text[],
+           $7::text[],
+           $8::text[]
+         ) AS u(id, record_type, record_id, field_key, outcome, occurred_at)
+       RETURNING *`,
+      [
+        ctx.tenantId,
+        handoverId,
+        ids,
+        items.map((i) => i.recordType),
+        items.map((i) => i.recordId),
+        items.map((i) => i.fieldKey),
+        items.map((i) => i.outcome),
+        items.map((i) => i.occurredAt ?? nowIso),
+      ],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'MatterHandoverItem');
+      return mapHandoverItemRow(row);
+    });
+  }
+
+  /**
+   * R1143: Locks and re-reads all staff/required actors plus all leaver-owned people
+   * in ascending ID order (`FOR UPDATE`) so concurrent edits are never lost.
+   */
+  public async lockAndLoadPeopleForLeaverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly requiredPersonIds: readonly string[];
+      readonly fromLeaverId: string;
+    },
+  ): Promise<
+    Array<{
+      readonly id: string;
+      readonly mergedIntoId: string | null;
+      readonly profileJson: Record<string, unknown>;
+      readonly relationshipOwnerId: string | null;
+      readonly recordOwnerId: string | null;
+      readonly verificationReviewerId: string | null;
+    }>
+  > {
+    const reqIds = Array.from(new Set(params.requiredPersonIds.filter(Boolean)));
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      merged_into_id: string | null;
+      profile_json: unknown;
+    }>(
+      `SELECT tenant_id, id, merged_into_id, profile_json
+         FROM public.people
+        WHERE tenant_id = $1
+          AND (
+            id = ANY($2::text[])
+            OR profile_json->>'relationshipOwnerId' = $3
+            OR profile_json->>'recordOwnerId' = $3
+            OR profile_json->>'verificationReviewerId' = $3
+          )
+        ORDER BY id ASC
+        FOR NO KEY UPDATE`,
+      [ctx.tenantId, reqIds, params.fromLeaverId],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Person');
+      const profile = isObjectRecord(row.profile_json) ? { ...row.profile_json } : {};
+      return {
+        id: row.id,
+        mergedIntoId: row.merged_into_id,
+        profileJson: profile,
+        relationshipOwnerId:
+          typeof profile.relationshipOwnerId === 'string' ? profile.relationshipOwnerId : null,
+        recordOwnerId:
+          typeof profile.recordOwnerId === 'string' ? profile.recordOwnerId : null,
+        verificationReviewerId:
+          typeof profile.verificationReviewerId === 'string'
+            ? profile.verificationReviewerId
+            : null,
+      };
+    });
+  }
+
+  /**
+   * R1143: Locks and re-reads all organisations currently owned by `fromLeaverId`
+   * in ascending ID order (`FOR UPDATE`).
+   */
+  public async lockAndLoadOrganisationsForLeaverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    fromLeaverId: string,
+  ): Promise<
+    Array<{
+      readonly id: string;
+      readonly mergedIntoId: string | null;
+      readonly relationshipPartnerId: string | null;
+      readonly recordOwnerId: string | null;
+      readonly reviewerId: string | null;
+      readonly profileJson: Record<string, unknown>;
+    }>
+  > {
+    const res = await tx.query<{
+      tenant_id: string;
+      id: string;
+      merged_into_id: string | null;
+      relationship_partner_id: string | null;
+      profile_json: unknown;
+    }>(
+      `SELECT tenant_id, id, merged_into_id, relationship_partner_id, profile_json
+         FROM public.organisations
+        WHERE tenant_id = $1
+          AND (
+            relationship_partner_id = $2
+            OR profile_json->>'relationshipPartnerId' = $2
+            OR profile_json->>'recordOwnerId' = $2
+            OR profile_json->>'reviewerId' = $2
+          )
+        ORDER BY id ASC
+        FOR NO KEY UPDATE`,
+      [ctx.tenantId, fromLeaverId],
+    );
+    return res.rows.map((row) => {
+      this.assertRowTenant(ctx, row.tenant_id, 'Organisation');
+      const profile = isObjectRecord(row.profile_json) ? { ...row.profile_json } : {};
+      return {
+        id: row.id,
+        mergedIntoId: row.merged_into_id,
+        relationshipPartnerId:
+          row.relationship_partner_id ??
+          (typeof profile.relationshipPartnerId === 'string'
+            ? profile.relationshipPartnerId
+            : null),
+        recordOwnerId:
+          typeof profile.recordOwnerId === 'string' ? profile.recordOwnerId : null,
+        reviewerId:
+          typeof profile.reviewerId === 'string' ? profile.reviewerId : null,
+        profileJson: profile,
+      };
+    });
+  }
+
+  /**
+   * R1143: Merges ONLY owner keys into `people.profile_json` using JSONB `||`
+   * so unrelated concurrent edits (such as `jobTitle`) are never overwritten.
+   */
+  public async batchPatchPersonOwnersInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    patches: ReadonlyArray<{
+      readonly id: string;
+      readonly patch: Record<string, unknown>;
+    }>,
+    options: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (patches.length === 0) return;
+    await tx.query(
+      `UPDATE public.people p
+          SET profile_json = COALESCE(p.profile_json, '{}'::jsonb) || u.patch::jsonb,
+              updated_at = $4::timestamptz
+         FROM unnest($2::text[], $3::text[]) AS u(id, patch)
+        WHERE p.tenant_id = $1
+          AND p.id = u.id`,
+      [
+        ctx.tenantId,
+        patches.map((x) => x.id),
+        patches.map((x) =>
+          JSON.stringify({
+            ...x.patch,
+            updatedAt: options.nowIso,
+            updatedById: options.actorId,
+          }),
+        ),
+        options.nowIso,
+      ],
+    );
+  }
+
+  /**
+   * R1143: Merges ONLY owner keys into `organisations.profile_json` (and updates
+   * `relationship_partner_id` when included) so concurrent edits are never lost.
+   */
+  public async batchPatchOrganisationOwnersInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    patches: ReadonlyArray<{
+      readonly id: string;
+      readonly relationshipPartnerId?: string | null;
+      readonly updateRelationshipPartnerColumn: boolean;
+      readonly patch: Record<string, unknown>;
+    }>,
+    options: { readonly actorId: string; readonly nowIso: string },
+  ): Promise<void> {
+    if (patches.length === 0) return;
+    await tx.query(
+      `UPDATE public.organisations o
+          SET relationship_partner_id = CASE
+                WHEN u.update_rp THEN u.rp_id
+                ELSE o.relationship_partner_id
+              END,
+              profile_json = COALESCE(o.profile_json, '{}'::jsonb) || u.patch::jsonb,
+              updated_at = $6::timestamptz
+         FROM unnest($2::text[], $3::boolean[], $4::text[], $5::text[]) AS u(id, update_rp, rp_id, patch)
+        WHERE o.tenant_id = $1
+          AND o.id = u.id`,
+      [
+        ctx.tenantId,
+        patches.map((x) => x.id),
+        patches.map((x) => x.updateRelationshipPartnerColumn),
+        patches.map((x) => x.relationshipPartnerId ?? null),
+        patches.map((x) =>
+          JSON.stringify({
+            ...x.patch,
+            updatedAt: options.nowIso,
+            updatedById: options.actorId,
+          }),
+        ),
+        options.nowIso,
+      ],
+    );
+  }
+
+  /**
+   * R1145: Maps enquiries, quotes, and key dates linked to any matter in `matterIds`
+   * so child-record transfers can detect indirect staff-matter hold-backs.
+   */
+  public async loadIndirectHoldBackLinkMapsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<{
+    readonly enquiryIdToMatterIds: Map<string, Set<string>>;
+    readonly quoteIdToMatterIds: Map<string, Set<string>>;
+    readonly keyDateIdToMatterIds: Map<string, Set<string>>;
+  }> {
+    const enquiryIdToMatterIds = new Map<string, Set<string>>();
+    const quoteIdToMatterIds = new Map<string, Set<string>>();
+    const keyDateIdToMatterIds = new Map<string, Set<string>>();
+    if (matterIds.length === 0) {
+      return { enquiryIdToMatterIds, quoteIdToMatterIds, keyDateIdToMatterIds };
+    }
+    const add = (map: Map<string, Set<string>>, key: string | null | undefined, matterId: string) => {
+      if (!key) return;
+      const set = map.get(key) ?? new Set<string>();
+      set.add(matterId);
+      map.set(key, set);
+    };
+
+    const [enqRes, quoteRes, kdRes] = await Promise.all([
+      tx.query<{ id: string; matter_id: string }>(
+        `SELECT e.id, m.id AS matter_id
+           FROM public.enquiries e
+           JOIN public.matters m
+             ON m.tenant_id = e.tenant_id
+            AND (m.id = e.converted_matter_id OR m.source_enquiry_id = e.id)
+          WHERE e.tenant_id = $1 AND m.id = ANY($2::text[])`,
+        [ctx.tenantId, [...matterIds]],
+      ),
+      tx.query<{ id: string; matter_id: string }>(
+        `SELECT q.id, m.id AS matter_id
+           FROM public.quotes q
+           JOIN public.matters m
+             ON m.tenant_id = q.tenant_id
+            AND (m.id = q.converted_matter_id OR m.source_quote_id = q.id)
+          WHERE q.tenant_id = $1 AND m.id = ANY($2::text[])`,
+        [ctx.tenantId, [...matterIds]],
+      ),
+      tx.query<{ id: string; matter_id: string }>(
+        `SELECT kd.id, COALESCE(kd.matter_id, m_e.id) AS matter_id
+           FROM public.key_dates kd
+           LEFT JOIN public.enquiries e
+             ON e.tenant_id = kd.tenant_id AND e.id = kd.enquiry_id
+           LEFT JOIN public.matters m_e
+             ON m_e.tenant_id = e.tenant_id AND (m_e.id = e.converted_matter_id OR m_e.source_enquiry_id = e.id)
+          WHERE kd.tenant_id = $1
+            AND (
+              (kd.matter_id IS NOT NULL AND kd.matter_id = ANY($2::text[]))
+              OR (m_e.id IS NOT NULL AND m_e.id = ANY($2::text[]))
+            )`,
+        [ctx.tenantId, [...matterIds]],
+      ),
+    ]);
+
+    for (const r of enqRes.rows) add(enquiryIdToMatterIds, r.id, r.matter_id);
+    for (const r of quoteRes.rows) add(quoteIdToMatterIds, r.id, r.matter_id);
+    for (const r of kdRes.rows) add(keyDateIdToMatterIds, r.id, r.matter_id);
+
+    return { enquiryIdToMatterIds, quoteIdToMatterIds, keyDateIdToMatterIds };
   }
 
   public async clearTenantData(ctx: TenantContext): Promise<void> {

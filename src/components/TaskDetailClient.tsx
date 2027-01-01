@@ -5,12 +5,14 @@ import Link from 'next/link';
 import {
   acceptMatterHandoverAction,
   addTaskCommentAction,
+  confirmLeaverHandoverAction,
   declineMatterHandoverAction,
   saveTaskAction,
   takeTaskAction,
 } from '@/app/actions';
 import { isActionDenied } from '@/domain/actionResult';
 import type { MatterHandoverRecord } from '@platform/core-api';
+import type { LeaverHandoverConfirmationSummary } from '@/server/leaverHandoverServices';
 import { formatDate, formatDateTime } from '@/domain/dates';
 import { enquiryDisplayName } from '@/domain/enquiries';
 import { resolveLabel, valuesForList } from '@/domain/lists';
@@ -50,6 +52,7 @@ interface Props {
   canTake?: boolean;
   canReassign?: boolean;
   linkedHandover?: MatterHandoverRecord | null;
+  leaverConfirmation?: LeaverHandoverConfirmationSummary | null;
 }
 
 export function TaskDetailClient({
@@ -66,8 +69,11 @@ export function TaskDetailClient({
   canTake = false,
   canReassign = false,
   linkedHandover = null,
+  leaverConfirmation = null,
 }: Props) {
   const isHandoverAcceptTask = task.autoTrigger === 'handover_accept';
+  const isHandoverConfirmTask = task.autoTrigger === 'handover_confirm';
+  const isProtectedHandoverTask = isHandoverAcceptTask || isHandoverConfirmTask;
   const [handoverBusy, setHandoverBusy] = useState(false);
   const [handoverError, setHandoverError] = useState<string | null>(null);
   const { showToast } = useToast();
@@ -316,7 +322,35 @@ export function TaskDetailClient({
         </div>
 
         <div className="page-header__actions">
-          {isHandoverAcceptTask ? (
+          {isHandoverConfirmTask ? (
+            leaverConfirmation?.canConfirm ? (
+              <button
+                type="button"
+                className="btn btn--primary"
+                data-testid="task-handover-confirm-btn"
+                disabled={handoverBusy}
+                onClick={async () => {
+                  setHandoverBusy(true);
+                  setHandoverError(null);
+                  try {
+                    const res = await confirmLeaverHandoverAction({
+                      handoverId: leaverConfirmation.handover.id,
+                    });
+                    if (isActionDenied(res) || !res.ok) {
+                      setHandoverError(res.message ?? 'Could not confirm handover.');
+                      return;
+                    }
+                    showToast('Leaver handover confirmed.');
+                    window.location.reload();
+                  } finally {
+                    setHandoverBusy(false);
+                  }
+                }}
+              >
+                Confirm handover
+              </button>
+            ) : null
+          ) : isHandoverAcceptTask ? (
             linkedHandover &&
             linkedHandover.status === 'proposed' &&
             linkedHandover.toPersonId === currentUserId ? (
@@ -430,7 +464,59 @@ export function TaskDetailClient({
         </div>
       </div>
 
-      {isHandoverAcceptTask ? (
+      {isHandoverConfirmTask ? (
+        <div
+          role="note"
+          data-testid="handover-confirm-task-notice"
+          style={{
+            marginBottom: 16,
+            padding: '12px 14px',
+            borderRadius: 8,
+            background: '#f8fafc',
+            border: '1px solid var(--border-subtle)',
+            fontSize: 13.5,
+          }}
+        >
+          <div style={{ marginBottom: 8 }}>
+            This handover confirmation task can only be confirmed here. You can still add comments below.
+          </div>
+          {leaverConfirmation ? (
+            <>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
+                  gap: 6,
+                  marginBottom: 8,
+                  fontSize: 13,
+                }}
+              >
+                <div data-testid="confirm-count-matters">Matters: <strong>{leaverConfirmation.movedCounts.matters}</strong></div>
+                <div data-testid="confirm-count-tasks">Tasks: <strong>{leaverConfirmation.movedCounts.tasks}</strong></div>
+                <div data-testid="confirm-count-enquiries">Enquiries: <strong>{leaverConfirmation.movedCounts.enquiries}</strong></div>
+                <div data-testid="confirm-count-quotes">Quotes: <strong>{leaverConfirmation.movedCounts.quotes}</strong></div>
+                <div data-testid="confirm-count-key-dates">Key dates: <strong>{leaverConfirmation.movedCounts.keyDates}</strong></div>
+                <div data-testid="confirm-count-registers">Registers: <strong>{leaverConfirmation.movedCounts.registerRecords}</strong></div>
+                <div data-testid="confirm-count-people">People: <strong>{leaverConfirmation.movedCounts.people}</strong></div>
+                <div data-testid="confirm-count-organisations">Organisations: <strong>{leaverConfirmation.movedCounts.organisations}</strong></div>
+              </div>
+              {leaverConfirmation.flaggedManualCount > 0 ? (
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                  {leaverConfirmation.flaggedManualCount} register record(s) you can view were flagged for manual reassignment.
+                </div>
+              ) : null}
+              <div style={{ fontSize: 12.5, fontStyle: 'italic' }} data-testid="confirm-hidden-notice">
+                {leaverConfirmation.notice}
+              </div>
+            </>
+          ) : null}
+          {handoverError ? (
+            <div role="alert" style={{ color: 'var(--status-alert)', marginTop: 6 }}>
+              {handoverError}
+            </div>
+          ) : null}
+        </div>
+      ) : isHandoverAcceptTask ? (
         <div
           role="note"
           data-testid="handover-accept-task-notice"
@@ -453,7 +539,7 @@ export function TaskDetailClient({
       ) : null}
 
       {/* EDIT FORM */}
-      {editing && !isHandoverAcceptTask ? (
+      {editing && !isProtectedHandoverTask ? (
         <form onSubmit={handleSaveEdit} className="form-section" style={{ marginBottom: 24 }}>
           <div className="form-section__header">
             <h2>Edit task</h2>

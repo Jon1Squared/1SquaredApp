@@ -80,6 +80,7 @@ export async function getKeyDatesConfig(
 export async function runPostCommitKeyDateCalendarSync(params: {
   ctx: TenantContext;
   config?: KeyDatesConfig;
+  tenantConfig?: TenantConfiguration;
   nowIso: string;
   existingSyncs?: KeyDateCalendarSync[];
   items: Array<{
@@ -218,7 +219,10 @@ export async function runPostCommitKeyDateCalendarSync(params: {
                       { includeRestricted: true },
                     )
                   : Promise.resolve(null),
-                getKeyDatesConfig({ ctx: params.ctx }),
+                getKeyDatesConfig({
+                  ctx: params.ctx,
+                  tenantConfig: params.tenantConfig,
+                }),
                 latestKd.matterId
                   ? barrierRepo.listActiveBarriersForMatterIds(params.ctx, [
                       latestKd.matterId,
@@ -538,6 +542,7 @@ export async function syncKeyDateCalendarsForMatterIds(
   options?: {
     readonly adapter?: GraphCalendarAdapter;
     readonly nowIso?: string;
+    readonly tenantConfig?: TenantConfiguration;
   },
 ): Promise<{ calendarSyncWarning?: string }> {
   const cleanIds = Array.from(
@@ -574,6 +579,7 @@ export async function syncKeyDateCalendarsForMatterIds(
 
   return runPostCommitKeyDateCalendarSync({
     ctx: syncCtx,
+    ...(options?.tenantConfig ? { tenantConfig: options.tenantConfig } : {}),
     nowIso: options?.nowIso ?? new Date().toISOString(),
     existingSyncs,
     items: keyDates.map((kd) => ({

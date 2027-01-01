@@ -698,6 +698,96 @@ describe('Employee section, conversion paths, migration & permissions', () => {
         await resetAllDemoData('P-000001', testDataResetContext());
       });
     });
+
+    it('excludes closed/archived/aborted matters and includes team/relationship/recordOwner roles, quotes, key dates, and register records (R1139)', () => {
+      const store = loadCommittedSeedStore();
+      const leaver = {
+        ...store.people.find((p) => p.id === 'P-000002')!,
+        employment: {
+          ...store.people.find((p) => p.id === 'P-000002')!.employment!,
+          status: 'Leaver' as const,
+        },
+      };
+      const baseMatter = store.matters[0]!;
+      const openTeamMatter = {
+        ...baseMatter,
+        id: 'M-LH-OPEN-TEAM',
+        matterStatusId: 'matter_status.active',
+        closedAt: null,
+        responsiblePartnerId: 'P-000001',
+        supervisingPartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        teamMemberIds: [leaver.id],
+        relationshipPartnerId: leaver.id,
+        recordOwnerId: leaver.id,
+      };
+      const closedMatter = {
+        ...baseMatter,
+        id: 'M-LH-CLOSED',
+        matterStatusId: 'matter_status.closed',
+        closedAt: '2026-10-01',
+        leadFeeEarnerId: leaver.id,
+      };
+      const archivedMatter = {
+        ...baseMatter,
+        id: 'M-LH-ARCHIVED',
+        matterStatusId: 'matter_status.archived',
+        closedAt: '2026-10-01',
+        leadFeeEarnerId: leaver.id,
+      };
+      const abortedMatter = {
+        ...baseMatter,
+        id: 'M-LH-ABORTED',
+        matterStatusId: 'matter_status.aborted',
+        closedAt: '2026-10-01',
+        leadFeeEarnerId: leaver.id,
+      };
+      const items = findRecordsOwnedByLeavers(
+        [leaver],
+        [],
+        [openTeamMatter, closedMatter, archivedMatter, abortedMatter] as Matter[],
+        [],
+        [],
+        leaver.id,
+        {
+          choiceValues: store.values,
+          quotes: [
+            { id: 'Q-OPEN', reference: 'QUO-1', status: 'Sent', feeEarnerId: leaver.id } as never,
+            { id: 'Q-WON', reference: 'QUO-2', status: 'Accepted', feeEarnerId: leaver.id } as never,
+          ],
+          keyDates: [
+            { id: 'KD-OPEN', title: 'Limitation', status: 'Active', responsiblePersonIds: [leaver.id] } as never,
+            { id: 'KD-DONE', title: 'Done', status: 'Completed', responsiblePersonIds: [leaver.id] } as never,
+          ],
+          registerRecords: [
+            { id: 'RR-OPEN', reference: 'UND-1', registerTypeKey: 'undertaking', title: 'Open', status: 'open', ownerId: leaver.id } as never,
+            { id: 'RR-DONE', reference: 'UND-2', registerTypeKey: 'undertaking', title: 'Closed', status: 'discharged', ownerId: leaver.id } as never,
+          ],
+          registerTypes: [
+            {
+              key: 'undertaking',
+              states: [
+                { key: 'open', isTerminal: false },
+                { key: 'discharged', isTerminal: true },
+              ],
+            } as never,
+          ],
+        },
+      );
+      const ids = items.map((i) => `${i.recordType}:${i.recordId}:${i.roleField}`);
+      expect(ids).toContain('matter:M-LH-OPEN-TEAM:teamMemberIds');
+      expect(ids).toContain('matter:M-LH-OPEN-TEAM:relationshipPartnerId');
+      expect(ids).toContain('matter:M-LH-OPEN-TEAM:recordOwnerId');
+      expect(ids.some((s) => s.includes('M-LH-CLOSED'))).toBe(false);
+      expect(ids.some((s) => s.includes('M-LH-ARCHIVED'))).toBe(false);
+      expect(ids.some((s) => s.includes('M-LH-ABORTED'))).toBe(false);
+      expect(ids).toContain('quote:Q-OPEN:preparedById');
+      expect(ids.some((s) => s.includes('Q-WON'))).toBe(false);
+      expect(ids).toContain('key_date:KD-OPEN:responsiblePersonIds');
+      expect(ids.some((s) => s.includes('KD-DONE'))).toBe(false);
+      expect(ids).toContain('register_record:RR-OPEN:ownerId');
+      expect(ids.some((s) => s.includes('RR-DONE'))).toBe(false);
+    });
   });
 
   describe('5. API & UI permissions and audit logging', () => {

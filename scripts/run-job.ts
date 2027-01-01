@@ -1051,7 +1051,8 @@ export async function executeCliJobRunner(
         (acc, res) =>
           acc +
           (res.failedPermanentCount ?? 0) +
-          (res.teams?.failedPermanentCount ?? 0),
+          (res.teams?.failedPermanentCount ?? 0) +
+          (res.documentLifecycle?.failedPermanentCount ?? 0),
         0,
       );
       writeOut(
