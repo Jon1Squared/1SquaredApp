@@ -402,3 +402,9 @@ Section 3.3 (Decisions 13 & 15) currently covers `matters`, `people`, `organisat
 ### Consequences
 
 - Two-tenant isolation tests in `S2-06a` and `S2-06b` must cover: (a) leaver handover of a staff matter where `toEmployeeId` (including when `runner === toEmployeeId`) is `client_id`, in `additional_client_ids_json`, or in `matter_parties` (verifying no transfer, no allow-list edit, zero leakage to runner/replacement in results, `matter_handover_items`, audit, or confirmation task, and restricted count-only review task created); (b) interactive handover refusal with uniform `HANDOVER_RECIPIENT_INELIGIBLE`; and (c) leaver handover of a barriered matter moving key dates, undertakings, and quotes without widening the barrier or leaking names/titles.
+
+### Corrections (`S2-06b`, 1 January 2027 — `R1134`, `R1135`, `R1137`)
+
+- **`R1134`:** Staff-matter hold-back also applies to open child records on a staff matter about `toEmployeeId` when the leaver does **not** own that matter, and applies identically to a separate `undertakingsToEmployeeId`. Held-back undertakings are excluded from the `undertaking:manage` check before refusal. No `matter_handover_items` row is written for anything linked to a held-back matter (including cancelled outbox messages). Open interactive handover proposals on a held-back matter are left alone unless the leaver is `to_person_id`.
+- **`R1135`:** Leaver handover responses return only the count of moved items visible to the runner, omit `unassignedBarrierReviewCount`, and omit record counts from the leaver's audit entry. Screens always show `"Records you can't view may also have moved"`.
+- **`R1137`:** Non-approval registers other than undertakings (`complaint`, `cdd`, custom types) move `owner_id` only when the replacement holds that register type's permission; otherwise `owner_id` stays unchanged, `flagged_manual` is recorded, and a count-only line is added to a Risk & Compliance review task.
