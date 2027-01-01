@@ -174,6 +174,35 @@ export interface HandoverParticipantContext {
   readonly rbacConfig: RbacConfiguration;
 }
 
+export interface HandoverPersonParticipantContext {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly fromPersonId: string;
+  readonly toPersonId: string;
+  readonly undertakingsToPersonId: string;
+  readonly recipientPerms: ReadonlySet<PermissionKey>;
+  readonly actorId: string;
+  readonly nowIso: string;
+  readonly heldBackMatterIds: ReadonlySet<string>;
+  readonly undertakingsHeldBackMatterIds: ReadonlySet<string>;
+  readonly registerTypeMap: ReadonlyMap<string, RegisterTypeDefinition>;
+}
+
+export interface HandoverPersonParticipantResult {
+  readonly items: readonly HandoverParticipantItemInput[];
+  readonly movedRecords: ReadonlyArray<{
+    readonly recordId: string;
+    readonly matterIds: readonly string[];
+    readonly personId?: string | null;
+    readonly organisationId?: string | null;
+    readonly enquiryId?: string | null;
+    readonly fieldKey: string;
+    readonly outcome: MatterHandoverItemOutcome;
+  }>;
+  readonly cancelledConfirmTaskIds?: readonly string[];
+  readonly flaggedManualRegisterCount?: number;
+}
+
 export interface HandoverRecordParticipant {
   readonly recordType: 'task' | 'quote' | 'key_date' | 'register_record';
   readonly barrierCheckKey: 'matter' | 'quote' | 'key_date' | 'register_record';
@@ -200,6 +229,14 @@ export interface HandoverRecordParticipant {
     readonly items: readonly HandoverParticipantItemInput[];
     readonly movedIds: readonly string[];
   }>;
+  /**
+   * Bulk person-scoped transfer for leaver handovers (`S2-06b`, `R1133`).
+   * Moves every qualifying record owned by `fromPersonId` in sets (including records
+   * with `matter_id IS NULL` or open records on closed matters), skipping `heldBackMatterIds`.
+   */
+  readonly transferForPersonInTx: (
+    params: HandoverPersonParticipantContext,
+  ) => Promise<HandoverPersonParticipantResult>;
 }
 
 export function normalizeOptionalPersonId(
@@ -382,7 +419,7 @@ function toMatterAccessShape(locked: LockedMatterHandoverRow): Pick<
   };
 }
 
-function isRegisterStatusTerminal(
+export function isRegisterStatusTerminal(
   registerType: RegisterTypeDefinition | undefined,
   status: string,
 ): boolean {
@@ -391,7 +428,7 @@ function isRegisterStatusTerminal(
   return Boolean(state?.isTerminal);
 }
 
-function canPersonReceiveRegisterOwnership(
+export function canPersonReceiveRegisterOwnership(
   recipientPerms: ReadonlySet<PermissionKey>,
   registerType: RegisterTypeDefinition,
 ): boolean {
@@ -401,7 +438,7 @@ function canPersonReceiveRegisterOwnership(
   return true;
 }
 
-function canPersonBeAssignedRegisterApprover(params: {
+export function canPersonBeAssignedRegisterApprover(params: {
   readonly registerType: RegisterTypeDefinition;
   readonly recordStatus: string;
   readonly recordOwnerId: string | null;
@@ -451,7 +488,7 @@ function canPersonBeAssignedRegisterApprover(params: {
   });
 }
 
-async function loadMatterChoiceAndRegisterContextInTx(
+export async function loadMatterChoiceAndRegisterContextInTx(
   tx: TenantSqlClient,
   ctx: TenantContext,
   tenantCfg: TenantConfiguration,
@@ -698,6 +735,106 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
       }
       return { items, movedIds };
     },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const tasks = await handoverRepo.lockOpenTasksForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const updates: Array<{
+        id: string;
+        status?: string;
+        assignedPersonId: string | null;
+        assignedPersonIds: string[];
+        profileJson: Record<string, unknown>;
+        completedAt?: string | null;
+        completedById?: string | null;
+      }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        personId?: string | null;
+        organisationId?: string | null;
+        enquiryId?: string | null;
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+      const cancelledConfirmTaskIds: string[] = [];
+
+      for (const task of tasks) {
+        if (task.autoTrigger === 'handover_accept') continue;
+        const linkedMatterIds = task.linkedRecords
+          .filter((lr) => lr.recordType === 'matter')
+          .map((lr) => lr.recordId);
+        if (linkedMatterIds.some((mid) => params.heldBackMatterIds.has(mid))) {
+          continue;
+        }
+        const singleMatch = task.assignedPersonId === params.fromPersonId;
+        const multiMatch = task.assignedPersonIds.includes(params.fromPersonId);
+        if (!singleMatch && !multiMatch) continue;
+
+        // R1138: If the replacement later leaves, close handover_confirm tasks rather than moving them.
+        if (task.autoTrigger === 'handover_confirm') {
+          updates.push({
+            id: task.id,
+            status: 'Cancelled',
+            assignedPersonId: task.assignedPersonId,
+            assignedPersonIds: [...task.assignedPersonIds],
+            profileJson: task.profileJson,
+            completedAt: params.nowIso,
+            completedById: params.actorId,
+          });
+          cancelledConfirmTaskIds.push(task.id);
+          continue;
+        }
+
+        const nextAssignedPersonId = singleMatch
+          ? params.toPersonId
+          : task.assignedPersonId;
+        const nextAssignedPersonIds = multiMatch
+          ? Array.from(
+              new Set(
+                task.assignedPersonIds.map((id) =>
+                  id === params.fromPersonId ? params.toPersonId : id,
+                ),
+              ),
+            )
+          : [...task.assignedPersonIds];
+        const fieldKey = singleMatch ? 'assignedPersonId' : 'assignedPersonIds';
+        updates.push({
+          id: task.id,
+          assignedPersonId: nextAssignedPersonId,
+          assignedPersonIds: nextAssignedPersonIds,
+          profileJson: task.profileJson,
+        });
+        items.push({
+          recordType: 'task',
+          recordId: task.id,
+          fieldKey,
+          outcome: 'moved',
+        });
+        const firstPersonLink = task.linkedRecords.find((lr) => lr.recordType === 'person')?.recordId ?? null;
+        const firstOrgLink = task.linkedRecords.find((lr) => lr.recordType === 'organisation')?.recordId ?? null;
+        const firstEnquiryLink = task.linkedRecords.find((lr) => lr.recordType === 'enquiry')?.recordId ?? null;
+        movedRecords.push({
+          recordId: task.id,
+          matterIds: linkedMatterIds,
+          personId: firstPersonLink,
+          organisationId: firstOrgLink,
+          enquiryId: firstEnquiryLink,
+          fieldKey,
+          outcome: 'moved',
+        });
+      }
+
+      await handoverRepo.batchUpdateTasksForHandoverInTx(params.tx, params.ctx, updates, {
+        actorId: params.actorId,
+        nowIso: params.nowIso,
+      });
+      return { items, movedRecords, cancelledConfirmTaskIds };
+    },
   },
   {
     recordType: 'quote',
@@ -751,6 +888,59 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         });
       }
       return { items, movedIds };
+    },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const quotes = await handoverRepo.lockOpenQuotesForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const updates: Array<{
+        id: string;
+        preparedById: string;
+        profileJson: Record<string, unknown>;
+      }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        personId?: string | null;
+        organisationId?: string | null;
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+
+      for (const quote of quotes) {
+        if (quote.preparedById !== params.fromPersonId) continue;
+        if (quote.convertedMatterId && params.heldBackMatterIds.has(quote.convertedMatterId)) {
+          continue;
+        }
+        updates.push({
+          id: quote.id,
+          preparedById: params.toPersonId,
+          profileJson: quote.profileJson,
+        });
+        items.push({
+          recordType: 'quote',
+          recordId: quote.id,
+          fieldKey: 'preparedById',
+          outcome: 'moved',
+        });
+        movedRecords.push({
+          recordId: quote.id,
+          matterIds: quote.convertedMatterId ? [quote.convertedMatterId] : [],
+          personId: quote.clientPersonId,
+          organisationId: quote.clientOrganisationId,
+          fieldKey: 'preparedById',
+          outcome: 'moved',
+        });
+      }
+
+      await handoverRepo.batchUpdateQuotesForHandoverInTx(params.tx, params.ctx, updates, {
+        nowIso: params.nowIso,
+      });
+      return { items, movedRecords };
     },
   },
   {
@@ -809,6 +999,53 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         });
       }
       return { items, movedIds };
+    },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const keyDates = await handoverRepo.lockOpenKeyDatesForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const updates: Array<{ id: string; responsiblePersonIds: string[] }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+
+      for (const kd of keyDates) {
+        if (!kd.responsiblePersonIds.includes(params.fromPersonId)) continue;
+        if (kd.matterId && params.heldBackMatterIds.has(kd.matterId)) continue;
+        const nextIds = Array.from(
+          new Set(
+            kd.responsiblePersonIds.map((id) =>
+              id === params.fromPersonId ? params.toPersonId : id,
+            ),
+          ),
+        );
+        updates.push({ id: kd.id, responsiblePersonIds: nextIds });
+        items.push({
+          recordType: 'key_date',
+          recordId: kd.id,
+          fieldKey: 'responsiblePersonIds',
+          outcome: 'moved',
+        });
+        movedRecords.push({
+          recordId: kd.id,
+          matterIds: kd.matterId ? [kd.matterId] : [],
+          fieldKey: 'responsiblePersonIds',
+          outcome: 'moved',
+        });
+      }
+
+      await handoverRepo.batchUpdateKeyDatesForHandoverInTx(params.tx, params.ctx, updates, {
+        actorId: params.actorId,
+        nowIso: params.nowIso,
+      });
+      return { items, movedRecords };
     },
   },
   {
@@ -986,6 +1223,148 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         }
       }
       return { items, movedIds };
+    },
+    async transferForPersonInTx(params) {
+      const handoverRepo = getMatterHandoverRepository();
+      const records = await handoverRepo.lockRegisterRecordsForPersonInTx(
+        params.tx,
+        params.ctx,
+        params.fromPersonId,
+      );
+      const approvalRecordIds = records
+        .filter((rec) => {
+          const rt = params.registerTypeMap.get(rec.registerTypeKey);
+          return (
+            rt &&
+            !isRegisterStatusTerminal(rt, rec.status) &&
+            rt.approvalRules !== null &&
+            rec.assignedApproverId === params.fromPersonId
+          );
+        })
+        .map((r) => r.id);
+      const transitionsByRecId = await handoverRepo.listTransitionsForRecordsInTx(
+        params.tx,
+        params.ctx,
+        approvalRecordIds,
+      );
+
+      const ownerUpdates: Array<{ id: string; ownerId: string }> = [];
+      const approverUpdates: Array<{ id: string; assignedApproverId: string | null }> = [];
+      const items: HandoverParticipantItemInput[] = [];
+      const movedRecords: Array<{
+        recordId: string;
+        matterIds: string[];
+        personId?: string | null;
+        organisationId?: string | null;
+        enquiryId?: string | null;
+        fieldKey: string;
+        outcome: MatterHandoverItemOutcome;
+      }> = [];
+      let flaggedManualRegisterCount = 0;
+
+      for (const rec of records) {
+        const regType = params.registerTypeMap.get(rec.registerTypeKey);
+        if (!regType || isRegisterStatusTerminal(regType, rec.status)) continue;
+
+        const isUndertaking = rec.registerTypeKey === 'undertaking';
+        const heldBackSet = isUndertaking
+          ? params.undertakingsHeldBackMatterIds
+          : params.heldBackMatterIds;
+        if (rec.matterId && heldBackSet.has(rec.matterId)) continue;
+
+        const meta = {
+          recordId: rec.id,
+          matterIds: rec.matterId ? [rec.matterId] : [],
+          personId: rec.personId,
+          organisationId: rec.organisationId,
+          enquiryId: rec.enquiryId,
+        };
+
+        // R1067 & R1137: Approval-gated registers keep owner_id untouched; only pending assigned_approver_id may move.
+        if (regType.approvalRules !== null) {
+          if (rec.assignedApproverId !== params.fromPersonId) continue;
+          const priorTransitions = (transitionsByRecId.get(rec.id) ?? []) as RegisterTransition[];
+          const canApprove = canPersonBeAssignedRegisterApprover({
+            registerType: regType,
+            recordStatus: rec.status,
+            recordOwnerId: rec.ownerId,
+            recipientId: params.toPersonId,
+            recipientPerms: params.recipientPerms,
+            priorTransitions,
+          });
+          if (canApprove) {
+            approverUpdates.push({ id: rec.id, assignedApproverId: params.toPersonId });
+            items.push({
+              recordType: 'register_record',
+              recordId: rec.id,
+              fieldKey: 'assignedApproverId',
+              outcome: 'moved',
+            });
+            movedRecords.push({ ...meta, fieldKey: 'assignedApproverId', outcome: 'moved' });
+          } else {
+            approverUpdates.push({ id: rec.id, assignedApproverId: null });
+            items.push({
+              recordType: 'register_record',
+              recordId: rec.id,
+              fieldKey: 'assignedApproverId',
+              outcome: 'flagged_manual',
+            });
+            movedRecords.push({ ...meta, fieldKey: 'assignedApproverId', outcome: 'flagged_manual' });
+            flaggedManualRegisterCount += 1;
+          }
+          continue;
+        }
+
+        if (rec.ownerId !== params.fromPersonId) continue;
+
+        if (isUndertaking) {
+          // givenByPersonId stays immutable; owner moves to undertakingsToPersonId (already checked for undertaking:manage).
+          ownerUpdates.push({ id: rec.id, ownerId: params.undertakingsToPersonId });
+          items.push({
+            recordType: 'register_record',
+            recordId: rec.id,
+            fieldKey: 'ownerId',
+            outcome: 'moved',
+          });
+          movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'moved' });
+          continue;
+        }
+
+        // R1137: complaint, cdd, and custom non-approval registers check register-type permission (same as S2-06a R1113).
+        if (canPersonReceiveRegisterOwnership(params.recipientPerms, regType)) {
+          ownerUpdates.push({ id: rec.id, ownerId: params.toPersonId });
+          items.push({
+            recordType: 'register_record',
+            recordId: rec.id,
+            fieldKey: 'ownerId',
+            outcome: 'moved',
+          });
+          movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'moved' });
+        } else {
+          items.push({
+            recordType: 'register_record',
+            recordId: rec.id,
+            fieldKey: 'ownerId',
+            outcome: 'flagged_manual',
+          });
+          movedRecords.push({ ...meta, fieldKey: 'ownerId', outcome: 'flagged_manual' });
+          flaggedManualRegisterCount += 1;
+        }
+      }
+
+      await handoverRepo.batchUpdateRegisterOwnersForHandoverInTx(
+        params.tx,
+        params.ctx,
+        ownerUpdates,
+        { actorId: params.actorId, nowIso: params.nowIso },
+      );
+      await handoverRepo.batchUpdateRegisterApproversForHandoverInTx(
+        params.tx,
+        params.ctx,
+        approverUpdates,
+        { actorId: params.actorId, nowIso: params.nowIso },
+      );
+      return { items, movedRecords, flaggedManualRegisterCount };
     },
   },
 ];
@@ -2854,7 +3233,7 @@ async function filterVisibleRegisterIdsInTx(params: {
   return visible;
 }
 
-async function filterVisibleHandoverItemsInTx(params: {
+export async function filterVisibleHandoverItemsInTx(params: {
   readonly tx: TenantSqlClient;
   readonly ctx: TenantContext;
   readonly items: readonly MatterHandoverItemRecord[];

@@ -3226,6 +3226,153 @@ export class TenantOutboxRepository extends TenantScopedRepository {
     return { cancelledEmailIds, cancelledTeamsIds };
   }
 
+  /**
+   * Cancels ALL `pending` internal email and Teams outbox messages addressed to a leaver
+   * (including daily/weekly digests), leaving client-facing templates and `'sending'`/terminal
+   * rows untouched (`S2-06b`, `R1133`). Returns attribution columns so callers can omit ledger
+   * rows for held-back staff matters (`R1134`).
+   */
+  public async cancelAllPendingInternalOutboxItemsForLeaverInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly leaverPersonId: string;
+      readonly nowIso?: string;
+    },
+  ): Promise<{
+    readonly cancelledEmails: ReadonlyArray<{
+      readonly id: string;
+      readonly matterId: string | null;
+      readonly quoteId: string | null;
+      readonly enquiryId: string | null;
+      readonly relatedMatterIds: readonly string[];
+      readonly targetPersonId: string | null;
+      readonly targetOrganisationId: string | null;
+    }>;
+    readonly cancelledTeams: ReadonlyArray<{
+      readonly id: string;
+      readonly matterId: string | null;
+      readonly quoteId: string | null;
+      readonly enquiryId: string | null;
+      readonly relatedMatterIds: readonly string[];
+      readonly targetPersonId: string | null;
+      readonly targetOrganisationId: string | null;
+    }>;
+  }> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const emailRowsRes = await tx.query<{
+      tenant_id: string;
+      id: string;
+      template_key: string;
+      matter_id: string | null;
+      quote_id: string | null;
+      enquiry_id: string | null;
+      related_matter_ids_json: unknown;
+      target_person_id: string | null;
+      target_organisation_id: string | null;
+    }>(
+      `SELECT tenant_id, id, template_key,
+              matter_id, quote_id, enquiry_id,
+              related_matter_ids_json, target_person_id, target_organisation_id
+         FROM public.email_outbox
+        WHERE tenant_id = $1
+          AND status = 'pending'
+          AND recipient_person_id = $2
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, params.leaverPersonId],
+    );
+    const cancelledEmails: Array<{
+      id: string;
+      matterId: string | null;
+      quoteId: string | null;
+      enquiryId: string | null;
+      relatedMatterIds: string[];
+      targetPersonId: string | null;
+      targetOrganisationId: string | null;
+    }> = [];
+    for (const row of emailRowsRes.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'EmailOutbox');
+      if (!isInternalOutboxTemplateKey(row.template_key)) continue;
+      cancelledEmails.push({
+        id: row.id,
+        matterId: row.matter_id,
+        quoteId: row.quote_id,
+        enquiryId: row.enquiry_id,
+        relatedMatterIds: normalizeDistinctStringArray(row.related_matter_ids_json),
+        targetPersonId: row.target_person_id,
+        targetOrganisationId: row.target_organisation_id,
+      });
+    }
+    if (cancelledEmails.length > 0) {
+      await tx.query(
+        `UPDATE public.email_outbox
+            SET status = 'cancelled_handover',
+                last_error_code = 'cancelled_handover',
+                updated_at = $3::timestamptz
+          WHERE tenant_id = $1
+            AND id = ANY($2::text[])`,
+        [ctx.tenantId, cancelledEmails.map((r) => r.id), nowIso],
+      );
+    }
+
+    const teamsRowsRes = await tx.query<{
+      tenant_id: string;
+      id: string;
+      matter_id: string | null;
+      quote_id: string | null;
+      enquiry_id: string | null;
+      related_matter_ids_json: unknown;
+      target_person_id: string | null;
+      target_organisation_id: string | null;
+    }>(
+      `SELECT tenant_id, id,
+              matter_id, quote_id, enquiry_id,
+              related_matter_ids_json, target_person_id, target_organisation_id
+         FROM public.teams_activity_outbox
+        WHERE tenant_id = $1
+          AND status = 'pending'
+          AND recipient_person_id = $2
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, params.leaverPersonId],
+    );
+    const cancelledTeams: Array<{
+      id: string;
+      matterId: string | null;
+      quoteId: string | null;
+      enquiryId: string | null;
+      relatedMatterIds: string[];
+      targetPersonId: string | null;
+      targetOrganisationId: string | null;
+    }> = [];
+    for (const row of teamsRowsRes.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
+      cancelledTeams.push({
+        id: row.id,
+        matterId: row.matter_id,
+        quoteId: row.quote_id,
+        enquiryId: row.enquiry_id,
+        relatedMatterIds: normalizeDistinctStringArray(row.related_matter_ids_json),
+        targetPersonId: row.target_person_id,
+        targetOrganisationId: row.target_organisation_id,
+      });
+    }
+    if (cancelledTeams.length > 0) {
+      await tx.query(
+        `UPDATE public.teams_activity_outbox
+            SET status = 'cancelled_handover',
+                last_error_code = 'cancelled_handover',
+                updated_at = $3::timestamptz
+          WHERE tenant_id = $1
+            AND id = ANY($2::text[])`,
+        [ctx.tenantId, cancelledTeams.map((r) => r.id), nowIso],
+      );
+    }
+
+    return { cancelledEmails, cancelledTeams };
+  }
+
   public async clearTenantData(ctx: TenantContext): Promise<void> {
     await this.withTenantTransaction(ctx, async (tx) => {
       await tx.query(
