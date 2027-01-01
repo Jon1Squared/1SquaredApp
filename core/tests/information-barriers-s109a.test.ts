@@ -2241,7 +2241,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
   });
 
   it('9. R887/R888/R899 Migration 0031 zero-drift with seeded relationshipPartnerId, Migrated label, job telemetry, idempotency, and down-rollback', async () => {
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0034');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0035');
     const tenantId = 's109a-mig-drift';
     await provisionPostgresClusterRolesAndDatabases({
       tenants: [{ tenantId, environment: 'test' }],
@@ -2253,6 +2253,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
 
     // Ensure clean 0030 baseline
     await runner.applyUp(ctx);
+    await runner.rollbackVersion(ctx, '0035');
     await runner.rollbackVersion(ctx, '0034');
     await runner.rollbackVersion(ctx, '0033');
     await runner.rollbackVersion(ctx, '0032');
@@ -2389,6 +2390,7 @@ describe('S1-09a (ADR 0044): Information Barriers Core, Visibility Convergence, 
     expect((await barrierRepo.listBarriers(ctx)).length).toBe(3);
 
     // Roll back 0034, 0033, 0032 & 0031 cleanly -> 0030, then re-apply cleanly via pre+full
+    expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);

@@ -292,6 +292,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       ]),
     );
     expect(activeAt0017).not.toContain('matter_restriction_metadata');
+    expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1164,6 +1165,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       await expect(runner.rollbackVersion(ctx, '0015')).rejects.toThrow(
         /MIGRATION_ROLLBACK_ORDER_ERROR/,
       );
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1247,6 +1249,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         '0032',
         '0033',
         '0034',
+        '0035',
       ]);
 
       const tableAfterReapply = await client.query(
@@ -1291,6 +1294,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
       expect(privsUp.rows[0]).toEqual({ cro_ins: true, mro_del: true });
 
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1334,6 +1338,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         '0032',
         '0033',
         '0034',
+        '0035',
       ]);
 
       const tablesReapplied = await client.query<{ table_name: string }>(
@@ -1359,6 +1364,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     const runner = new TenantMigrationRunner();
     const pre0017 = CORE_TENANT_MIGRATIONS.filter((m) => m.version < '0017');
     await runner.applyUp(ctx, pre0017);
+    await runner.rollbackVersion(ctx, '0035');
     await runner.rollbackVersion(ctx, '0034');
     await runner.rollbackVersion(ctx, '0033');
     await runner.rollbackVersion(ctx, '0032');
@@ -1470,6 +1476,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
          WHERE tenant_id = 'mig-registers-0017' AND id = 'SO-000001'`,
       );
 
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1526,6 +1533,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         '0032',
         '0033',
         '0034',
+        '0035',
       ]);
       const rebackfilled = await client.query<{ status: string }>(
         `SELECT status FROM public.register_records WHERE tenant_id = 'mig-registers-0017' AND id = 'SO-000001'`,
@@ -1587,6 +1595,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         [...expectedIndexes].sort(),
       );
 
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1629,6 +1638,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         '0032',
         '0033',
         '0034',
+        '0035',
       ]);
 
       const idxReapplied = await client.query<{ indexname: string }>(
@@ -1677,6 +1687,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
       expect(privs.rows[0]).toEqual({ out_ins: true, pref_upd: true });
 
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1714,6 +1725,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         '0032',
         '0033',
         '0034',
+        '0035',
       ]);
 
       const tablesReapplied = await client.query<{ table_name: string }>(
@@ -1784,6 +1796,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
       expect(privs.rows[0]).toEqual({ teams_ins: true, ntf_upd: true });
 
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1856,6 +1869,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     const taskRepo = new TenantTaskWorkflowRepository();
 
     await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
+    expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -1995,6 +2009,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
 
       // Reversal removes ONLY values that still match what 0021 wrote (leaving admin override & pre-existing keys untouched)
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -2048,9 +2063,11 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     await runner.applyUp(ctxAlpha, CORE_TENANT_MIGRATIONS);
     await runner.applyUp(ctxBravo, CORE_TENANT_MIGRATIONS);
+    expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
+    expect(await runner.rollbackVersion(ctxBravo, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctxBravo, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctxBravo, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctxBravo, '0032')).toBe(true);
@@ -2156,9 +2173,11 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       expect(bravoDone?.autoTrigger).toBeUndefined();
 
       // Reversal clears only what 0021 wrote in each tenant independently
+      expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
+      expect(await runner.rollbackVersion(ctxBravo, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxBravo, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxBravo, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxBravo, '0032')).toBe(true);
@@ -2250,6 +2269,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     expect(activeUp).toContain('intake_check_records');
     expect(activeUp).toContain('email_outbox_attachments');
 
+    expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -2689,6 +2709,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         m.version !== '0033' && m.version !== '0034',
     );
     await runner.applyUp(ctxAlpha, pre0025);
+    await runner.rollbackVersion(ctxAlpha, '0035');
     await runner.rollbackVersion(ctxAlpha, '0034');
     await runner.rollbackVersion(ctxAlpha, '0033');
     await runner.rollbackVersion(ctxAlpha, '0032');
@@ -2750,6 +2771,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     // Apply 0025..0026 onto Alpha & Bravo (on Bravo insert all 13 without collisions first)
     await runner.applyUp(ctxBravo, pre0025);
+    await runner.rollbackVersion(ctxBravo, '0035');
     await runner.rollbackVersion(ctxBravo, '0034');
     await runner.rollbackVersion(ctxBravo, '0033');
     await runner.rollbackVersion(ctxBravo, '0032');
@@ -3005,6 +3027,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         [tenantAlpha],
       );
 
+      expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
@@ -3261,6 +3284,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     const pre0027 = CORE_TENANT_MIGRATIONS.filter((m) => Number(m.version) < 27);
     await runner.applyUp(ctxAlpha, pre0027);
+    await runner.rollbackVersion(ctxAlpha, '0035');
     await runner.rollbackVersion(ctxAlpha, '0034');
     await runner.rollbackVersion(ctxAlpha, '0033');
     await runner.rollbackVersion(ctxAlpha, '0032');
@@ -3270,6 +3294,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     await runner.rollbackVersion(ctxAlpha, '0028');
     await runner.rollbackVersion(ctxAlpha, '0027');
     await runner.applyUp(ctxBravo, pre0027);
+    await runner.rollbackVersion(ctxBravo, '0035');
     await runner.rollbackVersion(ctxBravo, '0034');
     await runner.rollbackVersion(ctxBravo, '0033');
     await runner.rollbackVersion(ctxBravo, '0032');
@@ -3597,6 +3622,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     const pre0027 = CORE_TENANT_MIGRATIONS.filter((m) => Number(m.version) < 27);
     await runner.applyUp(ctx, pre0027);
+    await runner.rollbackVersion(ctx, '0035');
     await runner.rollbackVersion(ctx, '0034');
     await runner.rollbackVersion(ctx, '0033');
     await runner.rollbackVersion(ctx, '0032');
@@ -3685,6 +3711,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     const pre0027 = CORE_TENANT_MIGRATIONS.filter((m) => Number(m.version) < 27);
     await runner.applyUp(ctx, pre0027);
+    await runner.rollbackVersion(ctx, '0035');
     await runner.rollbackVersion(ctx, '0034');
     await runner.rollbackVersion(ctx, '0033');
     await runner.rollbackVersion(ctx, '0032');
@@ -3963,6 +3990,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         '--down',
         '--target',
         '0034',
+        '0035',
         '--confirm-rollback',
       ],
       { stdout: (l) => down0034Out.push(l), env: {}, registry, runner },
@@ -4423,6 +4451,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       // Roll back 0028 on Alpha ONLY -> drops tables/columns/sequences cleanly while Bravo stays completely intact
       await chasingRepo.clearTenantData(ctxAlpha);
       await engagementRepo.clearTenantData(ctxAlpha);
+      expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
@@ -4482,6 +4511,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     const pre0029 = CORE_TENANT_MIGRATIONS.filter((m) => Number(m.version) < 29);
     await runner.applyUp(ctxAlpha, pre0029);
+    await runner.rollbackVersion(ctxAlpha, '0035');
     await runner.rollbackVersion(ctxAlpha, '0034');
     await runner.rollbackVersion(ctxAlpha, '0033');
     await runner.rollbackVersion(ctxAlpha, '0032');
@@ -4666,6 +4696,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
       // Roll back 0029 on Alpha ONLY -> drops 6 columns while Bravo stays intact
       await intakeRepo.clearTenantData(ctxAlpha);
+      expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
@@ -4926,7 +4957,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
   }, 45_000);
 
   it('S1-09a (ADR 0044): 0031_information_barriers_expand backfills legacy ethical walls without relationshipPartnerId (R887, R888, R899), enforces R885/R898, preserves dropped_barrier on rollback (R902), and reverses cleanly (up -> down -> up)', async () => {
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0034');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0035');
     const mig0031 = CORE_TENANT_MIGRATIONS.find((m) => m.version === '0031');
     expect(mig0031).toEqual(INFORMATION_BARRIERS_MIGRATION_0031);
     expect(mig0031!.upSql).not.toMatch(/\bGRANT\b/i);
@@ -5003,6 +5034,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     // Clear any barrier rows and roll back 0032 & 0031 on Alpha so we test 0030 -> 0031 backfill cleanly
     await barrierRepo.clearTenantData(ctxAlpha);
+    expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
@@ -5233,6 +5265,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         [tenantAlpha],
       );
 
+      expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
@@ -5380,6 +5413,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
     });
 
     // Roll back to 0030 so we seed pre-0031 email_outbox and matters rows, then upgrade 0030 -> 0031
+    expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
     expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
@@ -5534,6 +5568,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       );
       expect(teamsColUp.rowCount).toBe(1);
 
+      expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);
@@ -5577,6 +5612,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
 
     try {
       await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -5616,6 +5652,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
       // 2. Restore real emitter and re-test malformed correlationId triggering TELEMETRY_CORRELATION_REQUIRED -> 0031 STILL commits!
       registerTenancyTelemetryEmitter(emitTenantTelemetryEvent);
       registerTenancyTelemetrySanitizer(sanitizeTelemetryProperties);
+      expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0032')).toBe(true);
@@ -5638,7 +5675,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
   }, 45_000);
 
   it('R970: 0032_email_outbox_chase_stopped_status accepts dropped_chase_stopped, folds it to dropped_allowlist on down, maintains two-tenant isolation, and round-trips (up -> down -> up)', async () => {
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0034');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0035');
     const mig0032 = CORE_TENANT_MIGRATIONS.find((m) => m.version === '0032');
     expect(mig0032).toEqual(EMAIL_OUTBOX_CHASE_STOPPED_MIGRATION_0032);
     expect(mig0032!.upSql).not.toMatch(/\bGRANT\b/i);
@@ -5691,6 +5728,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         [tenantBravo],
       );
 
+      expect(await runner.rollbackVersion(ctxAlpha, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0033')).toBe(true);
       expect(await runner.rollbackVersion(ctxAlpha, '0032')).toBe(true);

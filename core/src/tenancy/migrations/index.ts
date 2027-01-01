@@ -5165,6 +5165,254 @@ ALTER TABLE public.evidence_artifacts
 `.trim(),
 };
 
+export const MATTER_HANDOVERS_MIGRATION_0035: TenantMigrationDefinition = {
+  version: '0035',
+  name: '0035_matter_handovers_expand',
+  description:
+    'Creates matter_handovers and matter_handover_items tables, seeds HO sequence counter, and separately extends email_outbox and teams_activity_outbox status CHECK constraints and scrub retention indexes with cancelled_handover.',
+  dependsOn: ['0009', '0010', '0019', '0020', '0031', '0032'],
+  tablesChanged: [
+    'matter_handovers',
+    'matter_handover_items',
+    'tenant_record_sequences',
+    'email_outbox',
+    'teams_activity_outbox',
+  ],
+  upSql: `
+CREATE TABLE IF NOT EXISTS public.matter_handovers (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('interactive', 'leaver')),
+  matter_id TEXT NULL,
+  from_person_id TEXT NOT NULL,
+  to_person_id TEXT NOT NULL,
+  undertakings_to_person_id TEXT NULL,
+  roles_to_transfer_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  move_team_membership BOOLEAN NOT NULL DEFAULT FALSE,
+  handover_note TEXT NULL,
+  status TEXT NOT NULL CHECK (status IN ('proposed', 'accepted', 'declined', 'withdrawn', 'completed', 'cancelled')),
+  proposed_by_id TEXT NOT NULL,
+  proposed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  decided_by_id TEXT NULL,
+  decided_at TIMESTAMPTZ NULL,
+  decision_note TEXT NULL,
+  acceptance_task_id TEXT NULL,
+  confirmation_task_id TEXT NULL,
+  confirmed_at TIMESTAMPTZ NULL,
+  confirmed_by_id TEXT NULL,
+  row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, matter_id)
+    REFERENCES public.matters (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, from_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, to_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, undertakings_to_person_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, proposed_by_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, decided_by_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, confirmed_by_id)
+    REFERENCES public.people (tenant_id, id)
+    ON DELETE RESTRICT,
+  CONSTRAINT chk_matter_handovers_note_interactive_only
+    CHECK (kind = 'interactive' OR handover_note IS NULL),
+  CONSTRAINT chk_matter_handovers_matter_required_interactive
+    CHECK (kind <> 'interactive' OR matter_id IS NOT NULL)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_matter_handovers_one_open_per_matter
+  ON public.matter_handovers (tenant_id, matter_id)
+  WHERE status = 'proposed' AND matter_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_matter_handovers_matter_proposed
+  ON public.matter_handovers (tenant_id, matter_id, proposed_at DESC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_matter_handovers_to_person_status
+  ON public.matter_handovers (tenant_id, to_person_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_matter_handovers_from_person_status
+  ON public.matter_handovers (tenant_id, from_person_id, status);
+
+CREATE TABLE IF NOT EXISTS public.matter_handover_items (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  handover_id TEXT NOT NULL,
+  record_type TEXT NOT NULL CHECK (record_type IN ('matter', 'task', 'enquiry', 'quote', 'key_date', 'register_record', 'person', 'organisation', 'outbox_email', 'outbox_teams')),
+  record_id TEXT NOT NULL,
+  field_key TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('moved', 'skipped_closed', 'deferred_barrier', 'cancelled_outbox', 'flagged_manual')),
+  occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, handover_id)
+    REFERENCES public.matter_handovers (tenant_id, id)
+    ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_matter_handover_items_handover
+  ON public.matter_handover_items (tenant_id, handover_id, occurred_at ASC, id ASC);
+
+DO $$
+DECLARE
+  v_tenant_id TEXT;
+  v_max_val BIGINT;
+BEGIN
+  FOR v_tenant_id IN
+    SELECT DISTINCT tenant_id FROM public.matter_handovers
+    UNION
+    SELECT DISTINCT tenant_id FROM public.tenant_record_sequences
+  LOOP
+    SELECT COALESCE(MAX(substring(id FROM '^HO-([0-9]+)$')::bigint), 0)
+      INTO v_max_val
+      FROM public.matter_handovers
+     WHERE tenant_id = v_tenant_id
+       AND id ~ '^HO-[0-9]+$';
+
+    INSERT INTO public.tenant_record_sequences (tenant_id, counter_key, last_value)
+    VALUES (v_tenant_id, 'HO', v_max_val)
+    ON CONFLICT (tenant_id, counter_key) DO UPDATE SET
+      last_value = GREATEST(public.tenant_record_sequences.last_value, EXCLUDED.last_value);
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE
+  v_constraint RECORD;
+BEGIN
+  FOR v_constraint IN
+    SELECT c.conname
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = 'public'
+       AND t.relname = 'email_outbox'
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_allowlist%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.email_outbox DROP CONSTRAINT %I', v_constraint.conname);
+  END LOOP;
+END $$;
+
+ALTER TABLE public.email_outbox
+  ADD CONSTRAINT chk_email_outbox_status_0035
+  CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'cancelled_handover', 'failed_permanent'));
+
+DROP INDEX IF EXISTS public.idx_email_outbox_scrub;
+CREATE INDEX idx_email_outbox_scrub
+  ON public.email_outbox (tenant_id, updated_at)
+  WHERE content_scrubbed_at IS NULL
+    AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'cancelled_handover', 'failed_permanent');
+
+DO $$
+DECLARE
+  v_constraint RECORD;
+BEGIN
+  FOR v_constraint IN
+    SELECT c.conname
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = 'public'
+       AND t.relname = 'teams_activity_outbox'
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%status%'
+       AND pg_get_constraintdef(c.oid) LIKE '%dropped_unbound%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.teams_activity_outbox DROP CONSTRAINT %I', v_constraint.conname);
+  END LOOP;
+END $$;
+
+ALTER TABLE public.teams_activity_outbox
+  ADD CONSTRAINT chk_teams_activity_outbox_status_0035
+  CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_unbound', 'cancelled_handover', 'failed_permanent'));
+
+DROP INDEX IF EXISTS public.idx_teams_activity_outbox_scrub;
+CREATE INDEX idx_teams_activity_outbox_scrub
+  ON public.teams_activity_outbox (tenant_id, updated_at)
+  WHERE content_scrubbed_at IS NULL
+    AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_unbound', 'cancelled_handover', 'failed_permanent');
+`.trim(),
+  downSql: `
+UPDATE public.email_outbox
+   SET status = 'dropped_allowlist',
+       updated_at = NOW()
+ WHERE status = 'cancelled_handover';
+
+UPDATE public.teams_activity_outbox
+   SET status = 'dropped_allowlist',
+       updated_at = NOW()
+ WHERE status = 'cancelled_handover';
+
+DO $$
+DECLARE
+  v_constraint RECORD;
+BEGIN
+  FOR v_constraint IN
+    SELECT c.conname
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = 'public'
+       AND t.relname = 'email_outbox'
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%cancelled_handover%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.email_outbox DROP CONSTRAINT %I', v_constraint.conname);
+  END LOOP;
+END $$;
+
+ALTER TABLE public.email_outbox
+  ADD CONSTRAINT chk_email_outbox_status_0032
+  CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent'));
+
+DROP INDEX IF EXISTS public.idx_email_outbox_scrub;
+CREATE INDEX idx_email_outbox_scrub
+  ON public.email_outbox (tenant_id, updated_at)
+  WHERE content_scrubbed_at IS NULL
+    AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent');
+
+DO $$
+DECLARE
+  v_constraint RECORD;
+BEGIN
+  FOR v_constraint IN
+    SELECT c.conname
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = 'public'
+       AND t.relname = 'teams_activity_outbox'
+       AND c.contype = 'c'
+       AND pg_get_constraintdef(c.oid) LIKE '%cancelled_handover%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.teams_activity_outbox DROP CONSTRAINT %I', v_constraint.conname);
+  END LOOP;
+END $$;
+
+ALTER TABLE public.teams_activity_outbox
+  ADD CONSTRAINT chk_teams_activity_outbox_status_0031
+  CHECK (status IN ('pending', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_unbound', 'failed_permanent'));
+
+DROP INDEX IF EXISTS public.idx_teams_activity_outbox_scrub;
+CREATE INDEX idx_teams_activity_outbox_scrub
+  ON public.teams_activity_outbox (tenant_id, updated_at);
+
+DROP TABLE IF EXISTS public.matter_handover_items;
+DROP TABLE IF EXISTS public.matter_handovers;
+DELETE FROM public.tenant_record_sequences WHERE counter_key = 'HO';
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -5200,6 +5448,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   EMAIL_OUTBOX_CHASE_STOPPED_MIGRATION_0032,
   TASK_REMINDERS_AND_ROLLOUT_MIGRATION_0033,
   UNDERTAKING_EVIDENCE_AND_ROLLOUT_MIGRATION_0034,
+  MATTER_HANDOVERS_MIGRATION_0035,
 ];
 
 export function validateMigrationCatalogueOrder(

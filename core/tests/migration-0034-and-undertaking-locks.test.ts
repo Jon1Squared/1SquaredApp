@@ -58,8 +58,8 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
   });
 
   it('bumps CORE_API_VERSION to 2.10.0, CORE_REQUIRED_SCHEMA_VERSION to 0034, and adds undertaking_discharge', () => {
-    expect(CORE_API_VERSION).toBe('2.10.0');
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0034');
+    expect(CORE_API_VERSION).toBe('2.11.0');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0035');
     expect(EVIDENCE_PURPOSES).toContain('undertaking_discharge');
   });
 
@@ -109,6 +109,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
     }
 
     // Rollback MUST refuse while undertaking_discharge evidence exists (sanitized SQLSTATE P0001)
+    await runner.rollbackVersion(ctx, '0035');
     await expect(runner.rollbackVersion(ctx, '0034')).rejects.toThrow(
       /SQLSTATE P0001/,
     );
@@ -126,7 +127,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
 
     expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
     const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-    expect(reapplied.map((m) => m.version)).toEqual(['0034']);
+    expect(reapplied.map((m) => m.version)).toEqual(['0034', '0035']);
 
     // Verify EvidenceArtifactRepository can insert undertaking_discharge after re-apply
     const evRepo = new TenantEvidenceArtifactRepository();
@@ -169,6 +170,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
     // (b) Saved layout without panel
     const ctxWithout = makeIsolatedCtx(tWithout);
     await runner.applyUp(ctxWithout, CORE_TENANT_MIGRATIONS);
+    await runner.rollbackVersion(ctxWithout, '0035');
     await runner.rollbackVersion(ctxWithout, '0034');
     const seedWithoutClient = await createDirectMigrationClient({ ctx: ctxWithout });
     try {
@@ -243,6 +245,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
     // (c) Saved layout already containing panel (primaryPanels on partner, summaryPanels on fee_earner)
     const ctxWith = makeIsolatedCtx(tWith);
     await runner.applyUp(ctxWith, CORE_TENANT_MIGRATIONS);
+    await runner.rollbackVersion(ctxWith, '0035');
     await runner.rollbackVersion(ctxWith, '0034');
     const seedWithClient = await createDirectMigrationClient({ ctx: ctxWith });
     try {

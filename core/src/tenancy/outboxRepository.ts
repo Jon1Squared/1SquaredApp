@@ -1449,7 +1449,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 updated_at = $2::timestamptz
           WHERE tenant_id = $1
             AND content_scrubbed_at IS NULL
-            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent')
+            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'cancelled_handover', 'failed_permanent')
             AND COALESCE(sent_at, updated_at, created_at) <= $3::timestamptz
          RETURNING tenant_id, id`,
         [ctx.tenantId, nowIso, cutoffIso],
@@ -2539,7 +2539,7 @@ export class TenantOutboxRepository extends TenantScopedRepository {
                 updated_at = $2::timestamptz
           WHERE tenant_id = $1
             AND content_scrubbed_at IS NULL
-            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_unbound', 'failed_permanent')
+            AND status IN ('sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_unbound', 'cancelled_handover', 'failed_permanent')
             AND COALESCE(sent_at, updated_at, created_at) <= $3::timestamptz
          RETURNING tenant_id, id`,
         [ctx.tenantId, nowIso, cutoffIso],
@@ -2982,6 +2982,248 @@ export class TenantOutboxRepository extends TenantScopedRepository {
         preferences: Number(prefRes.rows[0]?.count ?? 0),
       };
     });
+  }
+
+  /**
+   * Cancels only `pending` internal email and Teams activity outbox rows addressed to
+   * `fromPersonId` about records whose owner just moved during an interactive handover (`R1115`).
+   *
+   * Never touches:
+   * - rows already `'sending'` or any non-pending status;
+   * - rows addressed to any other recipient;
+   * - client-facing email templates;
+   * - multi-matter digests;
+   * - matter-level messages when `fromPersonStillOnMatter` is `true`.
+   */
+  public async cancelPendingHandoverOutboxItemsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    params: {
+      readonly fromPersonId: string;
+      readonly matterId: string;
+      readonly fromPersonStillOnMatter: boolean;
+      readonly movedTaskIds: readonly string[];
+      readonly movedQuoteIds: readonly string[];
+      readonly movedKeyDateIds: readonly string[];
+      readonly movedRegisterRecordIds: readonly string[];
+      readonly nowIso?: string;
+    },
+  ): Promise<{
+    readonly cancelledEmailIds: readonly string[];
+    readonly cancelledTeamsIds: readonly string[];
+  }> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const movedTasks = new Set(params.movedTaskIds.map((s) => s.trim()).filter(Boolean));
+    const movedQuotes = new Set(params.movedQuoteIds.map((s) => s.trim()).filter(Boolean));
+    const movedKeyDates = new Set(params.movedKeyDateIds.map((s) => s.trim()).filter(Boolean));
+    const movedRegisters = new Set(
+      params.movedRegisterRecordIds.map((s) => s.trim()).filter(Boolean),
+    );
+
+    const emailRowsRes = await tx.query<{
+      tenant_id: string;
+      id: string;
+      idempotency_key: string;
+      template_key: string;
+      matter_id: string | null;
+      quote_id: string | null;
+      related_matter_ids_json: unknown;
+      text_body: string | null;
+    }>(
+      `SELECT tenant_id, id, idempotency_key, template_key,
+              matter_id, quote_id, related_matter_ids_json, text_body
+         FROM public.email_outbox
+        WHERE tenant_id = $1
+          AND status = 'pending'
+          AND recipient_person_id = $2
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, params.fromPersonId],
+    );
+
+    const teamsRowsRes = await tx.query<{
+      tenant_id: string;
+      id: string;
+      idempotency_key: string;
+      activity_type: string;
+      deep_link_path: string;
+      matter_id: string | null;
+      quote_id: string | null;
+      related_matter_ids_json: unknown;
+    }>(
+      `SELECT tenant_id, id, idempotency_key, activity_type,
+              deep_link_path, matter_id, quote_id, related_matter_ids_json
+         FROM public.teams_activity_outbox
+        WHERE tenant_id = $1
+          AND status = 'pending'
+          AND recipient_person_id = $2
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [ctx.tenantId, params.fromPersonId],
+    );
+
+    const extractNotifId = (idempotencyKey: string, prefix: string): string | null => {
+      const fullPrefix = `${prefix}:${ctx.tenantId}:`;
+      if (!idempotencyKey.startsWith(fullPrefix)) return null;
+      const rest = idempotencyKey.slice(fullPrefix.length).trim();
+      return rest || null;
+    };
+
+    const notifIds = new Set<string>();
+    for (const row of emailRowsRes.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'EmailOutbox');
+      const nid = extractNotifId(row.idempotency_key, 'notification');
+      if (nid) notifIds.add(nid);
+    }
+    for (const row of teamsRowsRes.rows) {
+      this.assertRowTenant(ctx, row.tenant_id, 'TeamsActivityOutbox');
+      const nid = extractNotifId(row.idempotency_key, 'teams');
+      if (nid) notifIds.add(nid);
+    }
+
+    const notifById = new Map<
+      string,
+      { id: string; recordId: string; href: string; kind: string; matterId: string | null }
+    >();
+    if (notifIds.size > 0) {
+      const notifRes = await tx.query<{
+        tenant_id: string;
+        id: string;
+        record_id: string;
+        href: string;
+        kind: string;
+        metadata_json: Record<string, unknown> | null;
+      }>(
+        `SELECT tenant_id, id, record_id, href, kind, metadata_json
+           FROM public.notifications
+          WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+        [ctx.tenantId, Array.from(notifIds)],
+      );
+      for (const n of notifRes.rows) {
+        this.assertRowTenant(ctx, n.tenant_id, 'Notification');
+        const metaMatterId =
+          n.metadata_json && typeof n.metadata_json.matterId === 'string'
+            ? n.metadata_json.matterId
+            : null;
+        notifById.set(n.id, {
+          id: n.id,
+          recordId: n.record_id ?? '',
+          href: n.href ?? '',
+          kind: n.kind ?? '',
+          matterId: metaMatterId,
+        });
+      }
+    }
+
+    const classifyShouldCancel = (entry: {
+      readonly notifId: string | null;
+      readonly quoteId: string | null;
+      readonly matterId: string | null;
+      readonly relatedMatterIds: readonly string[];
+      readonly hrefHint: string;
+    }): boolean => {
+      const notif = entry.notifId ? notifById.get(entry.notifId) : undefined;
+      const texts = [notif?.href ?? '', entry.hrefHint, notif?.recordId ?? ''].filter(Boolean);
+      const taskRefs = new Set<string>();
+      const quoteRefs = new Set<string>();
+      const keyDateRefs = new Set<string>();
+      const regRefs = new Set<string>();
+
+      if (entry.quoteId?.trim()) quoteRefs.add(entry.quoteId.trim());
+
+      for (const text of texts) {
+        for (const m of text.matchAll(/\b(TSK-[0-9A-Za-z-]+)\b/g)) taskRefs.add(m[1]!);
+        for (const m of text.matchAll(/\b(QUO-[0-9A-Za-z-]+)\b/g)) quoteRefs.add(m[1]!);
+        for (const m of text.matchAll(/\b(KD-[0-9A-Za-z-]+)\b/g)) keyDateRefs.add(m[1]!);
+        for (const m of text.matchAll(/\b(REG-[0-9A-Za-z-]+|UND-[0-9A-Za-z-]+|SIG-[0-9A-Za-z-]+|CMP-[0-9A-Za-z-]+|BR-[0-9A-Za-z-]+|HRO-[0-9A-Za-z-]+)\b/g)) {
+          regRefs.add(m[1]!);
+        }
+        const regQueryMatch = text.match(/[?&](?:recordId|record)=([^&#]+)/i);
+        if (regQueryMatch?.[1]) regRefs.add(decodeURIComponent(regQueryMatch[1]));
+      }
+
+      const hasSpecificSubRecord =
+        taskRefs.size > 0 || quoteRefs.size > 0 || keyDateRefs.size > 0 || regRefs.size > 0;
+      if (hasSpecificSubRecord) {
+        for (const id of taskRefs) if (movedTasks.has(id)) return true;
+        for (const id of quoteRefs) if (movedQuotes.has(id)) return true;
+        for (const id of keyDateRefs) if (movedKeyDates.has(id)) return true;
+        for (const id of regRefs) if (movedRegisters.has(id)) return true;
+        return false;
+      }
+
+      const targetsMatter =
+        entry.matterId === params.matterId ||
+        notif?.matterId === params.matterId ||
+        entry.relatedMatterIds.includes(params.matterId) ||
+        texts.some((t) => t.includes(`/matters/${params.matterId}`));
+
+      if (targetsMatter) {
+        return !params.fromPersonStillOnMatter;
+      }
+      return false;
+    };
+
+    const cancelledEmailIds: string[] = [];
+    for (const row of emailRowsRes.rows) {
+      const normalizedTpl = row.template_key.trim().toLowerCase();
+      if (
+        normalizedTpl === 'notification-digest-daily' ||
+        normalizedTpl === 'notification-digest-weekly'
+      ) {
+        continue;
+      }
+      if (!isInternalOutboxTemplateKey(row.template_key)) {
+        continue;
+      }
+      const hrefMatch = row.text_body?.match(/Open record:\s*(\S+)/i);
+      const shouldCancel = classifyShouldCancel({
+        notifId: extractNotifId(row.idempotency_key, 'notification'),
+        quoteId: row.quote_id,
+        matterId: row.matter_id,
+        relatedMatterIds: normalizeDistinctStringArray(row.related_matter_ids_json),
+        hrefHint: hrefMatch?.[1] ?? '',
+      });
+      if (shouldCancel) {
+        await tx.query(
+          `UPDATE public.email_outbox
+              SET status = 'cancelled_handover',
+                  last_error_code = 'cancelled_handover',
+                  updated_at = $3::timestamptz
+            WHERE tenant_id = $1 AND id = $2`,
+          [ctx.tenantId, row.id, nowIso],
+        );
+        cancelledEmailIds.push(row.id);
+      }
+    }
+
+    const cancelledTeamsIds: string[] = [];
+    for (const row of teamsRowsRes.rows) {
+      const normalizedAct = row.activity_type.trim().toLowerCase();
+      if (normalizedAct.includes('digest')) {
+        continue;
+      }
+      const shouldCancel = classifyShouldCancel({
+        notifId: extractNotifId(row.idempotency_key, 'teams'),
+        quoteId: row.quote_id,
+        matterId: row.matter_id,
+        relatedMatterIds: normalizeDistinctStringArray(row.related_matter_ids_json),
+        hrefHint: row.deep_link_path ?? '',
+      });
+      if (shouldCancel) {
+        await tx.query(
+          `UPDATE public.teams_activity_outbox
+              SET status = 'cancelled_handover',
+                  last_error_code = 'cancelled_handover',
+                  updated_at = $3::timestamptz
+            WHERE tenant_id = $1 AND id = $2`,
+          [ctx.tenantId, row.id, nowIso],
+        );
+        cancelledTeamsIds.push(row.id);
+      }
+    }
+
+    return { cancelledEmailIds, cancelledTeamsIds };
   }
 
   public async clearTenantData(ctx: TenantContext): Promise<void> {

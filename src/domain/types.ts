@@ -1128,7 +1128,8 @@ export type TaskAutoTrigger =
   | 'conflict_check_review'
   | 'work_type_auto_task'
   | 'communication_chase_escalation'
-  | 'barrier_leaver_reassignment';
+  | 'barrier_leaver_reassignment'
+  | 'handover_accept';
 
 export interface Task {
   id: string; // TSK-000001

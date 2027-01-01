@@ -1660,6 +1660,28 @@ export class TenantPartyRepository extends TenantScopedRepository {
     id: string,
   ): Promise<boolean> {
     return this.withTenantTransaction(ctx, async (tx) => {
+      const handoverCheck = await tx.query<{ exists_flag: number }>(
+        `SELECT 1 AS exists_flag
+           FROM public.matter_handovers
+          WHERE tenant_id = $1
+            AND (
+              from_person_id = $2
+              OR to_person_id = $2
+              OR undertakings_to_person_id = $2
+              OR proposed_by_id = $2
+              OR decided_by_id = $2
+              OR confirmed_by_id = $2
+            )
+          LIMIT 1`,
+        [ctx.tenantId, id],
+      );
+      if (handoverCheck.rows.length > 0) {
+        const err = new Error(
+          'This person is referenced by matter handover records and cannot be deleted.',
+        ) as Error & { code: string };
+        err.code = 'PERSON_HAS_HANDOVER_RECORDS';
+        throw err;
+      }
       await tx.query(
         'DELETE FROM public.person_emails WHERE tenant_id = $1 AND person_id = $2',
         [ctx.tenantId, id],
@@ -4003,6 +4025,76 @@ export class TenantPartyRepository extends TenantScopedRepository {
             AND ${outboxTargetCol} = $3`,
         [ctx.tenantId, survivorId, mergedId],
       );
+
+      // 12f. Repoint matter_handovers person FK columns on person merge (`R1116`)
+      if (recordType === 'person') {
+        const nowMergeIso = new Date().toISOString();
+        for (const col of [
+          'from_person_id',
+          'to_person_id',
+          'undertakings_to_person_id',
+          'proposed_by_id',
+          'decided_by_id',
+          'confirmed_by_id',
+        ] as const) {
+          await tx.query(
+            `UPDATE public.matter_handovers
+                SET ${col} = $2,
+                    updated_at = $4::timestamptz
+              WHERE tenant_id = $1 AND ${col} = $3`,
+            [ctx.tenantId, survivorId, mergedId, nowMergeIso],
+          );
+        }
+        const selfOpenProposals = await tx.query<{
+          tenant_id: string;
+          id: string;
+          acceptance_task_id: string | null;
+        }>(
+          `SELECT tenant_id, id, acceptance_task_id
+             FROM public.matter_handovers
+            WHERE tenant_id = $1
+              AND status = 'proposed'
+              AND from_person_id = to_person_id
+            ORDER BY id ASC
+            FOR UPDATE`,
+          [ctx.tenantId],
+        );
+        for (const sp of selfOpenProposals.rows) {
+          this.assertRowTenant(ctx, sp.tenant_id, 'matter_handovers.executeMergeInTransaction');
+          await tx.query(
+            `UPDATE public.matter_handovers
+                SET status = 'cancelled',
+                    decided_by_id = $3,
+                    decided_at = $4::timestamptz,
+                    decision_note = 'Cancelled because outgoing and incoming person records were merged.',
+                    row_version = row_version + 1,
+                    updated_at = $4::timestamptz
+              WHERE tenant_id = $1 AND id = $2`,
+            [ctx.tenantId, sp.id, ctx.actorId || survivorId, nowMergeIso],
+          );
+          if (sp.acceptance_task_id) {
+            await tx.query(
+              `UPDATE public.tasks
+                  SET status = 'Cancelled',
+                      completed_by_id = $3,
+                      completed_at = $4::timestamptz,
+                      updated_by_id = $3,
+                      updated_at = $4::timestamptz,
+                      profile_json = COALESCE(profile_json, '{}'::jsonb) || jsonb_build_object(
+                        'status', 'Cancelled',
+                        'completedById', $3::text,
+                        'completedAt', $4::text,
+                        'updatedById', $3::text,
+                        'updatedAt', $4::text
+                      )
+                WHERE tenant_id = $1
+                  AND id = $2
+                  AND status NOT IN ('Done', 'Cancelled')`,
+              [ctx.tenantId, sp.acceptance_task_id, ctx.actorId || survivorId, nowMergeIso],
+            );
+          }
+        }
+      }
 
       // 13. Record merge_history & audit_entries in the same transaction
       if (params.mergeHistory) {

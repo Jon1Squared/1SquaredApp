@@ -23,6 +23,7 @@ import {
   TenantIntakeCheckRepository,
   TenantIntakeQuoteRepository,
   TenantKeyDateRepository,
+  TenantMatterHandoverRepository,
   TenantMatterRepository,
   TenantMoneyOnAccountRepository,
   TenantOutboxRepository,
@@ -282,6 +283,7 @@ export async function clearMigratedPostgresModulesForTenant(options: {
     });
   }
   if (modules.includes('matters') || modules.includes('parties')) {
+    await new TenantMatterHandoverRepository().clearTenantData(ctx);
     await new TenantInformationBarrierRepository().clearTenantData(ctx);
   }
   if (modules.includes('matters')) {

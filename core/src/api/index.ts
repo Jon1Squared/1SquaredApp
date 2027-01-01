@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.10.0';
+export const CORE_API_VERSION = '2.11.0';
 
 import type {
   FeeArrangementCapEntry,
@@ -2199,6 +2199,7 @@ export type EmailOutboxStatus =
   | 'dropped_allowlist'
   | 'dropped_barrier'
   | 'dropped_chase_stopped'
+  | 'cancelled_handover'
   | 'failed_permanent';
 
 export interface EmailOutboxRecord {
@@ -2437,7 +2438,78 @@ export type TeamsActivityOutboxStatus =
   | 'dropped_allowlist'
   | 'dropped_barrier'
   | 'dropped_unbound'
+  | 'cancelled_handover'
   | 'failed_permanent';
+
+export type MatterHandoverKind = 'interactive' | 'leaver';
+
+export type MatterHandoverStatus =
+  | 'proposed'
+  | 'accepted'
+  | 'declined'
+  | 'withdrawn'
+  | 'completed'
+  | 'cancelled';
+
+export type MatterHandoverRoleKey =
+  | 'leadFeeEarner'
+  | 'responsiblePartner'
+  | 'supervisingPartner';
+
+export type MatterHandoverItemRecordType =
+  | 'matter'
+  | 'task'
+  | 'enquiry'
+  | 'quote'
+  | 'key_date'
+  | 'register_record'
+  | 'person'
+  | 'organisation'
+  | 'outbox_email'
+  | 'outbox_teams';
+
+export type MatterHandoverItemOutcome =
+  | 'moved'
+  | 'skipped_closed'
+  | 'deferred_barrier'
+  | 'cancelled_outbox'
+  | 'flagged_manual';
+
+export interface MatterHandoverRecord {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly kind: MatterHandoverKind;
+  readonly matterId: string | null;
+  readonly fromPersonId: string;
+  readonly toPersonId: string;
+  readonly undertakingsToPersonId: string | null;
+  readonly rolesToTransfer: readonly MatterHandoverRoleKey[];
+  readonly moveTeamMembership: boolean;
+  readonly handoverNote: string | null;
+  readonly status: MatterHandoverStatus;
+  readonly proposedById: string;
+  readonly proposedAt: string;
+  readonly decidedById: string | null;
+  readonly decidedAt: string | null;
+  readonly decisionNote: string | null;
+  readonly acceptanceTaskId: string | null;
+  readonly confirmationTaskId: string | null;
+  readonly confirmedAt: string | null;
+  readonly confirmedById: string | null;
+  readonly rowVersion: number;
+  readonly updatedAt: string;
+}
+
+export interface MatterHandoverItemRecord {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly handoverId: string;
+  readonly recordType: MatterHandoverItemRecordType;
+  readonly recordId: string;
+  readonly fieldKey: string;
+  readonly outcome: MatterHandoverItemOutcome;
+  readonly occurredAt: string;
+}
 
 export interface TeamsActivityOutboxRecord {
   readonly tenantId: string;
