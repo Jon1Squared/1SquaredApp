@@ -115,6 +115,7 @@ import { getEntraEnvStatus, getEntraSession } from './entraAuth';
 import {
   redactMatterCddForUnpermittedViewer,
   redactMatterCddInBrowserPayload,
+  stripExcludedPersonIdsInBrowserPayload,
 } from './matterCddBoundary';
 import {
   getFirmFinance,
@@ -1097,7 +1098,9 @@ async function withPageShell<T>(
 ): Promise<T> {
   const shell = await loadShellContext(actorId, options);
   const data = await build(shell);
-  return redactMatterCddInBrowserPayload(data, shell.canViewCdd);
+  return stripExcludedPersonIdsInBrowserPayload(
+    redactMatterCddInBrowserPayload(data, shell.canViewCdd),
+  );
 }
 
 // ============================================================================

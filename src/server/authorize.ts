@@ -50,7 +50,10 @@ import {
 } from './actionPermissions';
 import { createVerifiedSessionActorFromEntraSession } from './entraAuth';
 import { resolveRequestCorrelationId } from './correlationId';
-import { redactMatterCddInBrowserPayload } from './matterCddBoundary';
+import {
+  redactMatterCddInBrowserPayload,
+  stripExcludedPersonIdsInBrowserPayload,
+} from './matterCddBoundary';
 import {
   emitTenantTelemetryEvent,
   emitTenantTelemetryException,
@@ -400,7 +403,9 @@ export async function guardedAction<R>(
             name,
           );
           const result = await fn(guardedActor);
-          return redactMatterCddInBrowserPayload(result, canViewCdd);
+          return stripExcludedPersonIdsInBrowserPayload(
+            redactMatterCddInBrowserPayload(result, canViewCdd),
+          );
         } catch (err) {
           if (err instanceof AuthorisationError) {
             logAuthorisationDenial({
@@ -448,7 +453,9 @@ export async function guardedAction<R>(
       }
 
       const result = await fn(guardedActor);
-      return redactMatterCddInBrowserPayload(result, canViewCdd);
+      return stripExcludedPersonIdsInBrowserPayload(
+        redactMatterCddInBrowserPayload(result, canViewCdd),
+      );
     },
   );
 }

@@ -148,3 +148,79 @@ export function redactMatterCddInBrowserPayload<T>(
 
   return visit(payload) as T;
 }
+
+/**
+ * Separate, unconditional browser-boundary choke point (`R1176`): strips
+ * server-only `excludedPersonIds` from every task-like plain object returned
+ * by page loaders or server actions, regardless of `cdd:view` or any other
+ * permission. Never returns early based on permissions.
+ */
+export function stripExcludedPersonIdsInBrowserPayload<T>(payload: T): T {
+  if (payload === null || typeof payload !== 'object') {
+    return payload;
+  }
+
+  const visited = new WeakMap<object, unknown>();
+
+  const visit = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object') {
+      return value;
+    }
+    if (visited.has(value)) {
+      return visited.get(value);
+    }
+    if (
+      value instanceof Date ||
+      value instanceof RegExp ||
+      value instanceof Error ||
+      ArrayBuffer.isView(value) ||
+      value instanceof Map ||
+      value instanceof Set
+    ) {
+      return value;
+    }
+
+    if (Array.isArray(value)) {
+      let changed = false;
+      const mapped = new Array<unknown>(value.length);
+      visited.set(value, mapped);
+      for (let i = 0; i < value.length; i += 1) {
+        const prevItem = value[i];
+        const nextItem = visit(prevItem);
+        mapped[i] = nextItem;
+        if (nextItem !== prevItem) {
+          changed = true;
+        }
+      }
+      const resolved = changed ? mapped : value;
+      visited.set(value, resolved);
+      return resolved;
+    }
+
+    if (!isPlainObject(value)) {
+      return value;
+    }
+
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    visited.set(value, out);
+    for (const [k, prevChild] of Object.entries(value)) {
+      if (k === 'excludedPersonIds') {
+        changed = true;
+        continue;
+      }
+      const nextChild = isShellSubtree(k, prevChild)
+        ? prevChild
+        : visit(prevChild);
+      out[k] = nextChild;
+      if (nextChild !== prevChild) {
+        changed = true;
+      }
+    }
+    const resolved = changed ? out : value;
+    visited.set(value, resolved);
+    return resolved;
+  };
+
+  return visit(payload) as T;
+}

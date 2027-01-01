@@ -108,10 +108,16 @@ export interface LeaverHandoverCountsByType {
   readonly total: number;
 }
 
+export interface LeaverFlaggedManualItem {
+  readonly recordType: MatterHandoverItemRecordType;
+  readonly recordId: string;
+}
+
 export interface LeaverHandoverPreviewSummary {
   readonly leaverId: string;
   readonly counts: LeaverHandoverCountsByType;
   readonly flaggedManualCount?: number;
+  readonly flaggedManualItems?: readonly LeaverFlaggedManualItem[];
   readonly hasVisibleOpenUndertakings: boolean;
   readonly notice: string;
   readonly hrChecklist: readonly LeaverHrChecklistItem[] | null;
@@ -2160,13 +2166,12 @@ export async function loadLeaverHandoverPreviewForViewer(
       });
       for (const item of visChunk) {
         visibleItems.push(item);
-        if (item.recordType === 'register_record' && openUndertakingIdSet.has(item.recordId)) {
-          hasVisibleOpenUndertakings = true;
-        }
       }
     }
 
-    // R1147: Surface viewer-filtered records previously flagged for manual follow-up separately.
+    // R1147 & R1152: Surface viewer-filtered records previously flagged for manual
+    // follow-up separately, intersected with still-open leaver-owned visible items so
+    // each record is counted strictly once and reassigned/closed records drop out.
     const flaggedRes = await tx.query<{
       id: string;
       handover_id: string;
@@ -2189,35 +2194,33 @@ export async function loadLeaverHandoverPreviewForViewer(
         ORDER BY hi.record_type, hi.record_id, hi.occurred_at DESC`,
       [ctx.tenantId, params.leaverPersonId],
     );
-    const visibleFlaggedIds = new Set<string>();
-    const flaggedItems = flaggedRes.rows.map((r) => ({
-      id: r.id,
-      tenantId: ctx.tenantId,
-      handoverId: r.handover_id,
-      recordType: r.record_type,
-      recordId: r.record_id,
-      fieldKey: r.field_key,
-      outcome: r.outcome,
-      occurredAt:
-        r.occurred_at instanceof Date
-          ? r.occurred_at.toISOString()
-          : new Date(r.occurred_at).toISOString(),
-    }));
-    for (let i = 0; i < flaggedItems.length; i += LEAVER_HANDOVER_PREVIEW_LIMIT) {
-      const chunk = flaggedItems.slice(i, i + LEAVER_HANDOVER_PREVIEW_LIMIT);
-      const visChunk = await filterVisibleHandoverItemsInTx({
-        tx,
-        ctx,
-        items: chunk,
-        viewerId: params.viewer?.id ?? ctx.actorId,
-        viewer: params.viewer,
-        viewerPerms: params.viewerPerms,
-        registerTypeMap: choiceCtx.registerTypeMap,
-        allPeople: params.allPeople,
-        teams: params.teams,
-        rbacConfig: params.rbacConfig,
-      });
-      for (const vf of visChunk) visibleFlaggedIds.add(`${vf.recordType}:${vf.recordId}`);
+    const visibleOpenKeys = new Set<string>(
+      visibleItems.map((it) => `${it.recordType}:${it.recordId}`),
+    );
+    const activeFlaggedIds = new Set<string>();
+    const activeFlaggedItems: LeaverFlaggedManualItem[] = [];
+    for (const r of flaggedRes.rows) {
+      const key = `${r.record_type}:${r.record_id}`;
+      // Only keep flagged items that are STILL open, owned by this leaver, and visible to the viewer.
+      if (visibleOpenKeys.has(key) && !activeFlaggedIds.has(key)) {
+        activeFlaggedIds.add(key);
+        activeFlaggedItems.push({
+          recordType: r.record_type,
+          recordId: r.record_id,
+        });
+      }
+    }
+
+    const transferableVisibleItems: typeof visibleItems = [];
+    for (const item of visibleItems) {
+      const key = `${item.recordType}:${item.recordId}`;
+      if (activeFlaggedIds.has(key)) {
+        continue;
+      }
+      transferableVisibleItems.push(item);
+      if (item.recordType === 'register_record' && openUndertakingIdSet.has(item.recordId)) {
+        hasVisibleOpenUndertakings = true;
+      }
     }
 
     const hrChecklist = params.canViewEmployment
@@ -2234,8 +2237,12 @@ export async function loadLeaverHandoverPreviewForViewer(
 
     return {
       leaverId: params.leaverPersonId,
-      counts: visibleItems.length > 0 ? tallyItemsByRecordType(visibleItems) : emptyCounts(),
-      flaggedManualCount: visibleFlaggedIds.size,
+      counts:
+        transferableVisibleItems.length > 0
+          ? tallyItemsByRecordType(transferableVisibleItems)
+          : emptyCounts(),
+      flaggedManualCount: activeFlaggedIds.size,
+      flaggedManualItems: activeFlaggedItems,
       hasVisibleOpenUndertakings,
       notice: LEAVER_HIDDEN_RECORDS_NOTICE,
       hrChecklist,

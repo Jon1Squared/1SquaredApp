@@ -3560,6 +3560,26 @@ export class TenantPartyRepository extends TenantScopedRepository {
               profChanged = true;
             }
           }
+          if (recordType === 'person' && Array.isArray(clonedProf.excludedPersonIds)) {
+            const seenExcl = new Set<string>();
+            const nextExcl: string[] = [];
+            let exclChanged = false;
+            for (const rawId of clonedProf.excludedPersonIds) {
+              if (typeof rawId !== 'string') continue;
+              const mappedId = rawId === mergedId ? survivorId : rawId;
+              if (mappedId !== rawId) exclChanged = true;
+              if (seenExcl.has(mappedId)) {
+                exclChanged = true;
+                continue;
+              }
+              seenExcl.add(mappedId);
+              nextExcl.push(mappedId);
+            }
+            if (exclChanged) {
+              clonedProf.excludedPersonIds = nextExcl;
+              profChanged = true;
+            }
+          }
           if (profChanged) {
             nextProfile = clonedProf;
             taskChanged = true;

@@ -13744,6 +13744,9 @@ export async function saveTaskRecord(
         : {}),
     ...(existing?.idempotencyKey ? { idempotencyKey: existing.idempotencyKey } : {}),
     ...(existing?.systemKey ? { systemKey: existing.systemKey } : {}),
+    ...(Array.isArray(existing?.excludedPersonIds) && existing.excludedPersonIds.length > 0
+      ? { excludedPersonIds: [...existing.excludedPersonIds] }
+      : {}),
     createdById: existing?.createdById ?? byId,
     createdAt: existing?.createdAt ?? now,
     updatedById: byId,
