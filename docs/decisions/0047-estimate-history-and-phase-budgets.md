@@ -49,7 +49,7 @@ Constraints and indexes:
 - `0037` adds nullable `fee_estimate_pence BIGINT NULL` and `agreed_fee_cap_pence BIGINT NULL` on `public.matters`, kept strictly synced in-TX with `costs_json`, `opening_record_json`, and `fields_json.matterCosts` from the `'active'` revision using `core/src/domain/money/index.ts`.
 - `reconcilePmsInboundMatterCommercials` (`src/domain/pms.ts:514`) enforces `feeEstimateGbp` and `agreedFeeCapGbp` as `onesquared_master` only (`S2-D5`).
 - **`importMatters` backfill (`R1162`):** Demo and test data are loaded via `storePostgresImport.ts:488` *after* migrations run. `importMatters` creates `v1` (`source_kind = 'migrated'`) for every imported non-draft matter carrying an estimate or cap (plus matching `partnerCostSignOff` when present).
-- **Rolling-deploy / post-rollback drift (`R1162`):** If an older build writes JSON figures directly, the next save or load detects `matters` JSON differing from the `'active'` revision and records a `source_kind = 'reconciled_from_matter'` revision preserving the JSON figure rather than silently overwriting it.
+- **Rolling-deploy / post-rollback drift (`R1162`, `R1180`):** If an older build writes JSON figures directly, the next **save** detects `matters` JSON differing from the `'active'` revision and records a `source_kind = 'reconciled_from_matter'` revision preserving the JSON figure rather than silently overwriting it. A page load **never** writes — it displays the matter's current figure with a notice that it is not in the revision history yet.
 
 #### 2.3 Comparable ex-VAT fee basis & zero/missing budgets (`R1154`)
 
@@ -71,9 +71,18 @@ Constraints and indexes:
   - A higher **agreed cap** or higher **fixed fee** (once approved if required) waits as `status = 'pending_client_agreement'` until client agreement is recorded (`client_acceptance_status = 'accepted'`). Until then, spend continues measuring against the previous `'active'` figure.
 - **Migrated sign-off (`R1154`):** If a migrated matter has `partnerCostSignOffCompleted === true` and `partnerCostSignOff.signedOffEstimateGbp` matches the migrated `v1` figure, carry `approval_status = 'approved'`, `approved_by_id`, `approved_at`, and `approval_note` onto `v1`.
 
-#### 2.5 Server-enforced immutability, non-live reset & concurrency (`R1162`)
+#### 2.5 Server-enforced immutability, non-live reset & concurrency (`R1162`, `R1181`)
 
-- Trigger `trg_matter_estimate_revisions_immutable` (`BEFORE UPDATE OR DELETE`) rejects all deletes and blocks edits to monetary, author, timestamp, version, and reason columns, locking `'superseded'`, `'withdrawn'`, and `'rejected'` rows permanently.
+- Trigger `trg_matter_estimate_revisions_immutable` (`BEFORE UPDATE OR DELETE`) rejects all deletes and blocks edits to monetary, author, timestamp, version, and reason columns, locking `'superseded'`, `'withdrawn'`, and `'rejected'` rows permanently. Allowed updates (`R1181`):
+
+| From state | Allowed update |
+|---|---|
+| `migrated` (`v1`) | One-time fill of `NULL` `work_basis` or `vat_rate_bps` to a value, plus derived `fee_vat_pence`, `disbursements_vat_pence`, and `total_inc_vat_pence` |
+| `pending_approval` | Transition to `active`, `pending_client_agreement`, `withdrawn`, or `rejected` (recording approver/timestamp/note when decided) |
+| `pending_client_agreement` | Transition to `active`, `withdrawn`, or `rejected` (recording client response metadata) |
+| `active` | Transition to `superseded` (setting `superseded_by_revision_id`) or update client-acceptance metadata (`client_acceptance_status`, `client_communicated_at`, `client_responded_at`, `client_response_note`) |
+
+  If another estimate/cap change is submitted while a row sits in `pending_client_agreement`, mark the waiting row `status = 'withdrawn'` before inserting the new revision (never leaving two waiting rows or triggering a unique-index error).
 - **Non-live reset (`R1162`):** Following `reset_non_live_audit_log` in `0008` (`migrations/index.ts:712-731`), `0037` defines `SECURITY DEFINER` `public.reset_non_live_estimate_revisions(TEXT)` only in non-live databases (raising `42501` in `_live`). No session variable bypass (no `app.allow_tenant_reset`).
 - **Concurrency:** Every writer locks `public.matters FOR UPDATE`, validates `expectedRowVersion === matters.row_version` (`MATTER_CONCURRENCY_CONFLICT`), computes `MAX(version_number) + 1`, writes the revision, and increments `matters.row_version`.
 
@@ -88,9 +97,9 @@ Constraints and indexes:
 | **Group 1: Fee terms** | `feeEstimateGbp`/`Pence`, `agreedFeeCapGbp`/`Pence`, `workBasis`, `disbursementsTotalGbp`/estimate, `vatRatePercent`, `totalIncVatGbp`, `retainerMoniesOnAccount*`/POA, `matter_estimate_revisions` history & reason, `partnerCostSignOff*`, `matterOpeningSnapshot.billingAndFinancials` & PDF, Client Care letters, quotes, quote conversion, AI extraction | Matter access + `matter:create` / `matter:edit` (or `finance:view_matter`) | `admin`, `managing_partner`, `partner`, `risk_compliance`, `fee_earner`, `supervisor`, `legal_secretary`, `enquiries_coordinator` *(create/edit scope)*, `finance` *(view)* — **not** `intake` |
 | **Group 2: Financial performance** | Unbilled WIP, billed totals, write-offs, `%` used, client/office balances, aged debt, PMS figures & comparison warning, phase budgets/actuals/variance, costs updates | Matter access + `finance:view_matter` | `admin`, `managing_partner`, `partner`, `risk_compliance`, `finance`, `fee_earner`, `supervisor` — **not** `legal_secretary`, `enquiries_coordinator`, `intake` |
 
-- **Single-point redaction (`R1160`):** Group 2 fields are stripped at the same single browser boundary as `redactMatterCddInBrowserPayload` (`src/server/authorize.ts:403, 451` and `src/server/pageLoaders.ts:1100`), covering every page loader (`loadMatterDetailPageData`, `loadMattersListPageData`, `loadMatterFormPageData`, person, organisation, enquiry, quote, task, and key-date pages) and server action.
+- **Single-point redaction (`R1160`, `R1182`):** Enforced as a separate unconditional step at the same single browser boundary as `redactMatterCddInBrowserPayload` (`src/server/authorize.ts:403, 451` and `src/server/pageLoaders.ts:1100`), covering every page loader (`loadMatterDetailPageData`, `loadMattersListPageData`, `loadMatterFormPageData`, person, organisation, enquiry, quote, task, and key-date pages) and server action. Group 2 fields are stripped whenever `!finance:view_matter`; Group 1 fee terms are also stripped whenever the actor holds **none** of `matter:create`, `matter:edit`, or `finance:view_matter` (such as `intake`).
 - **Audit entries:** Fee-term audit entries remain visible to Group 1 roles (without WIP, billed, or `%` used figures).
-- **Document generation (`R1163`):** In `core/src/domain/document-generation/fieldCatalogue.ts:470-575`, only fee-term fields (`financial.feeEstimate`, `financial.agreedFeeCap`, `financial.retainerAmount`) move to `document:generate` (letting legal secretaries generate Client Care letters). Every other `financial.*` field (`hourlyRate`, `wipBalance`, `unbilledDisbursements`, `billedTotal`, `unpaidInvoiceBalance`, `clientAccountBalance`, `officeAccountBalance`) stays on `finance:view`.
+- **Document generation (`R1163`, `R1182`):** In `core/src/domain/document-generation/fieldCatalogue.ts:470-575`, only fee-term fields (`financial.feeEstimate`, `financial.agreedFeeCap`, `financial.retainerAmount`) move to `document:generate`, **and `generationService.ts` is updated to allow those three `financial.*` fields without `finance:view`**. Every other `financial.*` field (`hourlyRate`, `wipBalance`, `unbilledDisbursements`, `billedTotal`, `unpaidInvoiceBalance`, `clientAccountBalance`, `officeAccountBalance`) keeps `finance:view` in both `fieldCatalogue.ts` and `generationService.ts`.
 - Saved quotes, frozen `matterOpeningSnapshot`, and already-generated Client Care PDFs keep the exact figures they were created with.
 
 ---
