@@ -1,7 +1,7 @@
 # ADR 0047: Estimate History and Phase Budgets (`S2-07`, `S2-08`)
 
 - **Date:** 2027-01-01
-- **Status:** Proposed
+- **Status:** Accepted (1 January 2027; incorporates `R1153`, `R1154`, `R1160`–`R1163`, and `R1165`)
 - **Roadmap:** Stage 2 Work Package 3, slices `S2-07` ([docs/roadmap/slices/s2-07-estimate-history.md](../roadmap/slices/s2-07-estimate-history.md)) and `S2-08` ([docs/roadmap/slices/s2-08-phase-plan-and-budget.md](../roadmap/slices/s2-08-phase-plan-and-budget.md)); Stage 2 decisions `S2-D5` and `S2-D6`; backlog items `7` (*Matter planning and budget*) and `14` (*Costs updates*)
 - **Builds on:** [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0029](./0029-finance-data-delivery.md) (finance data delivery and `finance:view_matter`), [ADR 0034](./0034-fee-arrangements-and-caps.md) (fee arrangements, caps and integer-pence money handling), [ADR 0041](./0041-pms-money-as-integer-pence.md) (PMS money as integer pence), [ADR 0044](./0044-information-barriers.md) (information barriers and staff matters)
 
@@ -9,14 +9,14 @@
 
 ## 1. Context
 
-Verified against `develop` (`0e062f9`), matter estimates and budgets have seven defects that prevent reliable tracking of costs and plans:
+Verified against `develop` (`0e062f9`), matter estimates and budgets have seven defects:
 
-1. **Dual pound-denominated estimate storage:** `public.matters` has no dedicated estimate or cap columns (`core/src/tenancy/migrations/index.ts:956-1002`). `Matter.feeEstimateGbp` and `agreedFeeCapGbp` live in both `costs_json` and `opening_record_json` (`core/src/tenancy/matterRepository.ts:957-962, 1016-1017`), while `fieldValues.matterCosts.totalEstimateGbp` and `agreedCapGbp` live separately in `fields_json` (`matterRepository.ts:1084`). All are floating-point pounds, not integer pence. `saveMatterRecord` (`src/server/services.ts:7592-7593, 7825`) does not force equality between them, and consumers disagree on precedence: `documentGeneration.ts:909-915` prefers `matterCosts.totalEstimateGbp`, `services.ts:4364-4370` (`resolveMatterSignOffEstimateGbp`) prefers `matter.feeEstimateGbp`, and `MatterProfileClient.tsx:923, 943-949` ignores `matterCosts.totalEstimateGbp`.
-2. **Snapshots overwritten instead of versioned:** Editing `matterCosts` overwrites the stored JSON in place with no immutable revision history, reason, or revision audit entry.
-3. **Screens favour the PMS figure over 1Squared (`S2-D5` violation):** `MatterProfileClient.tsx:942-950` takes `pmsFin.fee_estimate`, then `matter.agreedFeeCapGbp`, then `matter.feeEstimateGbp` (with no PMS link at line `923`, it takes cap before estimate). `MatterFinanceTab.tsx:287` shows only the PMS figure. `computeDerivedMatterFinancials` (`core/src/tenancy/pmsRepository.ts:1001-1004`) always measures `estimate_used_pct` against the PMS estimate, feeding `attention.ts:191-212`, `MattersListClient.tsx:558-560`, `ClientFinanceSection.tsx:438-441`, `HomeClient.tsx:2226-2229, 3829, 4872-4874`, and `homeQueryServices.ts:938, 1012-1015`.
-4. **Unaccepted PMS estimates treated as current:** `pmsRepository.ts:890-904` picks the latest `pms_fee_estimates` row by `date_given DESC, estimate_id DESC` regardless of `accepted_by_client` (`'Yes' | 'No' | 'Pending'`).
-5. **Three inconsistent alert thresholds:** `75%` (`pmsImport` / `pmsRepository.ts:1020, 2338` / `HomeClient.tsx:2228, 4915`), `80%` (`attention.ts:193` / `MatterFinanceTab.tsx:289`), and `85%` (`HomeClient.tsx:3849` / `homeQueryServices.ts:1013`). Unlinked matters never alert.
-6. **Financial fields sent without `finance:view_matter`:** `loadMattersListPageData`, `loadMatterProfilePageData`, and `loadMatterFormPageData` (`src/server/pageLoaders.ts:2771-2790, 3195-3299, 3742-3766`) send unredacted `feeEstimateGbp`, `agreedFeeCapGbp`, `fieldValues.matterCosts`, and `matterOpeningSnapshot.billingAndFinancials` to the browser. Although `MattersListClient.tsx:535` hides its column without `canViewFinance`, `HomeClient.tsx:2328-2329`, `MatterProfileClient.tsx:5965-6068, 2097` (audit entries containing `£` amounts from `services.ts:10783`), and `MatterFormClient.tsx` (zero `canViewFinance` checks) display or allow editing financial fields without `finance:view_matter`.
+1. **Dual pound-denominated estimate storage:** `public.matters` has no dedicated estimate or cap columns (`core/src/tenancy/migrations/index.ts:956-1002`). `Matter.feeEstimateGbp` and `agreedFeeCapGbp` live in both `costs_json` and `opening_record_json` (`core/src/tenancy/matterRepository.ts:957-962, 1016-1017`), while `fieldValues.matterCosts.totalEstimateGbp` and `agreedCapGbp` live separately in `fields_json` (`matterRepository.ts:1084`). All are floating-point pounds. `saveMatterRecord` (`src/server/services.ts:7592-7593, 7825`) does not force equality, and consumers disagree on precedence: `documentGeneration.ts:909-915` prefers `matterCosts.totalEstimateGbp`, `services.ts:4364-4370` prefers `matter.feeEstimateGbp`, and `MatterProfileClient.tsx:923, 943-949` ignores `matterCosts.totalEstimateGbp`. **All 16 matters in `data/seed-not-a-law-firm.json` carry a pound figure with no `matterCosts` / `workBasis`.**
+2. **Snapshots overwritten instead of versioned:** Editing `matterCosts` overwrites JSON in place with no revision history, reason, or revision audit entry.
+3. **Screens favour the PMS figure over 1Squared (`S2-D5` violation):** `MatterProfileClient.tsx:942-950` takes `pmsFin.fee_estimate`, then `agreedFeeCapGbp`, then `feeEstimateGbp` (without a PMS link at `:923`, cap before estimate). `MatterFinanceTab.tsx:287` shows only the PMS figure. `computeDerivedMatterFinancials` (`core/src/tenancy/pmsRepository.ts:1001-1004`) always measures `estimate_used_pct` against the PMS estimate.
+4. **Unaccepted PMS estimates treated as current:** `pmsRepository.ts:890-904` picks the latest `pms_fee_estimates` row by `date_given DESC, estimate_id DESC` ignoring `accepted_by_client` (`'Yes' | 'No' | 'Pending'`).
+5. **Three inconsistent alert thresholds:** `75%`, `80%`, and `85%` are hardcoded in different files. Unlinked matters never alert.
+6. **Financial performance fields reach browsers without `finance:view_matter`:** Page loaders and server actions return full `Matter` payloads across 10+ screens (`loadMatterDetailPageData` at `pageLoaders.ts:2865`, `loadMattersListPageData`, `loadMatterFormPageData`, person, organisation, enquiry, quote, task, and key-date loaders). **Fee terms** (estimate, cap, fee basis, disbursements estimate, VAT, retainer/POA) must stay accessible to `matter:create` / `matter:edit` roles such as legal secretaries and enquiries coordinators who already write quotes and client care letters (`R1153`), while **financial performance** (WIP, billed, write-offs, `%` used, balances, PMS figures, phase budgets, costs updates) must remain strictly gated on `finance:view_matter`.
 7. **Free-text PMS time activity:** `public.pms_time_entries` (`migrations/index.ts:1765-1786`, 740 demo rows) holds free-text `activity` inside `payload_json` with no phase code or functional index.
 
 ---
@@ -27,115 +27,114 @@ Verified against `develop` (`0e062f9`), matter estimates and budgets have seven 
 
 #### 2.1 Authoritative table: `public.matter_estimate_revisions` (`0037_matter_estimate_revisions_expand`)
 
-A monotonic sequence `'EST'` in `public.tenant_record_sequences` allocates IDs formatted `EST-000001`.
+Sequence `'EST'` allocates IDs formatted `EST-000001`. Monetary columns use `BIGINT` integer pence (ADRs 0034 and 0041). Nullable columns allow existing matters whose work basis, VAT rate, or estimate is unknown to migrate cleanly without inventing values (`R1154`):
 
-Columns of `public.matter_estimate_revisions`:
-- Identity and link: `tenant_id TEXT NOT NULL`, `id TEXT NOT NULL` (`PRIMARY KEY (tenant_id, id)`), `matter_id TEXT NOT NULL` (FK `(tenant_id, matter_id)` → `public.matters (tenant_id, id) ON DELETE RESTRICT`).
-- Versioning and lifecycle: `version_number INTEGER NOT NULL CHECK (version_number >= 1)`, `status TEXT NOT NULL CHECK (status IN ('active', 'pending_approval', 'superseded', 'rejected'))`, `source_kind TEXT NOT NULL CHECK (source_kind IN ('initial', 'revision', 'migrated'))`, `work_basis TEXT NOT NULL`.
-- Money in integer pence (`BIGINT`, matching ADR 0034 and ADR 0041): `fee_estimate_ex_vat_pence BIGINT NOT NULL CHECK (fee_estimate_ex_vat_pence >= 0)`, `agreed_cap_ex_vat_pence BIGINT NULL CHECK (agreed_cap_ex_vat_pence IS NULL OR agreed_cap_ex_vat_pence >= 0)`, `disbursements_ex_vat_pence BIGINT NOT NULL DEFAULT 0`, `vat_rate_bps INTEGER NOT NULL CHECK (vat_rate_bps >= 0 AND vat_rate_bps <= 10000)`, `fee_vat_pence BIGINT NOT NULL DEFAULT 0`, `disbursements_vat_pence BIGINT NOT NULL DEFAULT 0`, `total_inc_vat_pence BIGINT NOT NULL DEFAULT 0`, `disbursements_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb`.
-- Attribution and rationale: `reason TEXT NULL`, `reason_category TEXT NULL`, `migration_note TEXT NULL`, `recorded_by_id TEXT NULL` (nullable solely for legacy `'migrated'` rows without reliable author metadata), `recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
-- Approval and superseding: `approval_status TEXT NOT NULL CHECK (approval_status IN ('not_required', 'pending', 'approved', 'rejected'))`, `approved_by_id TEXT NULL`, `approved_at TIMESTAMPTZ NULL`, `approval_note TEXT NULL`, `superseded_by_revision_id TEXT NULL`.
-- Client acceptance tracking: `client_acceptance_status TEXT NOT NULL DEFAULT 'not_sent' CHECK (client_acceptance_status IN ('not_sent', 'pending', 'accepted', 'declined'))`, `client_communicated_at TIMESTAMPTZ NULL`, `client_responded_at TIMESTAMPTZ NULL`, `client_response_note TEXT NULL`.
+- Identity: `tenant_id TEXT NOT NULL`, `id TEXT NOT NULL` (`PRIMARY KEY (tenant_id, id)`), `matter_id TEXT NOT NULL` (FK `ON DELETE RESTRICT`).
+- Lifecycle: `version_number INTEGER NOT NULL CHECK (version_number >= 1)`, `status TEXT NOT NULL CHECK (status IN ('active', 'pending_approval', 'pending_client_agreement', 'superseded', 'withdrawn', 'rejected'))`, `source_kind TEXT NOT NULL CHECK (source_kind IN ('initial', 'revision', 'migrated', 'reconciled_from_matter'))`, `work_basis TEXT NULL`.
+- Money (nullable where unknown — **never** invent `0`, basis, or VAT): `fee_estimate_ex_vat_pence BIGINT NULL CHECK (fee_estimate_ex_vat_pence IS NULL OR fee_estimate_ex_vat_pence >= 0)`, `agreed_cap_ex_vat_pence BIGINT NULL CHECK (agreed_cap_ex_vat_pence IS NULL OR agreed_cap_ex_vat_pence >= 0)`, `disbursements_ex_vat_pence BIGINT NULL CHECK (disbursements_ex_vat_pence IS NULL OR disbursements_ex_vat_pence >= 0)`, `vat_rate_bps INTEGER NULL CHECK (vat_rate_bps IS NULL OR (vat_rate_bps >= 0 AND vat_rate_bps <= 10000))`, `fee_vat_pence BIGINT NULL`, `disbursements_vat_pence BIGINT NULL`, `total_inc_vat_pence BIGINT NULL`, `disbursements_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb`.
+- Presence check (`R1154`): `CHECK (fee_estimate_ex_vat_pence IS NOT NULL OR agreed_cap_ex_vat_pence IS NOT NULL)`.
+- Attribution: `reason TEXT NULL`, `reason_category TEXT NULL`, `migration_note TEXT NULL`, `recorded_by_id TEXT NULL` (nullable solely for legacy `'migrated'`/`'reconciled_from_matter'` rows), `recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+- Approval: `approval_status TEXT NOT NULL CHECK (approval_status IN ('not_required', 'pending', 'approved', 'rejected'))`, `approved_by_id TEXT NULL`, `approved_at TIMESTAMPTZ NULL`, `approval_note TEXT NULL`, `superseded_by_revision_id TEXT NULL`.
+- Client acceptance: `client_acceptance_status TEXT NOT NULL DEFAULT 'not_sent' CHECK (client_acceptance_status IN ('not_sent', 'pending', 'accepted', 'declined'))`, `client_communicated_at TIMESTAMPTZ NULL`, `client_responded_at TIMESTAMPTZ NULL`, `client_response_note TEXT NULL`.
 
 Constraints and indexes:
 - `UNIQUE (tenant_id, matter_id, version_number)`.
 - Partial unique index: at most one `'active'` revision per `(tenant_id, matter_id)`.
 - Partial unique index: at most one `'pending_approval'` revision per `(tenant_id, matter_id)`.
+- Partial unique index: at most one `'pending_client_agreement'` revision per `(tenant_id, matter_id)`.
 - Composite index: `(tenant_id, matter_id, status, version_number DESC)`.
 
-#### 2.2 Single-source synchronisation on `public.matters`
+#### 2.2 Single-source synchronisation, demo import & rolling deploys (`R1162`)
 
-`0037` adds two nullable columns on `public.matters`: `fee_estimate_pence BIGINT NULL` and `agreed_fee_cap_pence BIGINT NULL`. Inside every write transaction, the server updates these columns and synchronises `costs_json`, `opening_record_json`, and `fields_json.matterCosts` from the active revision using the pure integer-pence helpers in `core/src/domain/money/index.ts`. Existing pound fields remain populated as exact derived mirrors for backward compatibility.
+- `0037` adds nullable `fee_estimate_pence BIGINT NULL` and `agreed_fee_cap_pence BIGINT NULL` on `public.matters`, kept strictly synced in-TX with `costs_json`, `opening_record_json`, and `fields_json.matterCosts` from the `'active'` revision using `core/src/domain/money/index.ts`.
+- `reconcilePmsInboundMatterCommercials` (`src/domain/pms.ts:514`) enforces `feeEstimateGbp` and `agreedFeeCapGbp` as `onesquared_master` only (`S2-D5`).
+- **`importMatters` backfill (`R1162`):** Demo and test data are loaded via `storePostgresImport.ts:488` *after* migrations run. `importMatters` creates `v1` (`source_kind = 'migrated'`) for every imported non-draft matter carrying an estimate or cap (plus matching `partnerCostSignOff` when present).
+- **Rolling-deploy / post-rollback drift (`R1162`):** If an older build writes JSON figures directly, the next save or load detects `matters` JSON differing from the `'active'` revision and records a `source_kind = 'reconciled_from_matter'` revision preserving the JSON figure rather than silently overwriting it.
 
-`reconcilePmsInboundMatterCommercials` (`src/domain/pms.ts:514`, currently zero production callers) treats `feeEstimateGbp` and `agreedFeeCapGbp` strictly as `onesquared_master` (`S2-D5`), never overwriting them from PMS data.
+#### 2.3 Comparable ex-VAT fee basis & zero/missing budgets (`R1154`)
 
-#### 2.3 Comparable ex-VAT fee basis
+- **Authoritative budget:** `agreed_cap_ex_vat_pence` when `work_basis === 'capped'` (or when `fee_estimate_ex_vat_pence IS NULL`), else `fee_estimate_ex_vat_pence` (legal fees ex-VAT).
+- **Actual fee spend:** `fees_billed_pence + unbilled_wip_pence` (legal fees ex-VAT), fixing `MatterProfileClient.tsx:951-965` (which mixed inc-VAT `outstanding_debt` into spend). Disbursements and VAT stay separate.
+- **Missing or zero budget (`R1154`):** `"Estimate used"` is `null` (displayed as `"—"`) whenever budget is `NULL` or `<= 0` — never `Infinity`, `NaN`, or `0%`.
 
-- **Authoritative budget:** When `work_basis === 'capped'` and `agreed_cap_ex_vat_pence` is set, the budget is `agreed_cap_ex_vat_pence`; otherwise `fee_estimate_ex_vat_pence` (legal fees ex-VAT).
-- **Actual fee spend:** `fees_billed_pence + unbilled_wip_pence` (legal fees ex-VAT). This fixes `MatterProfileClient.tsx:951-965`, which previously summed `outstanding_debt` (inc-VAT) into `usedTotalPence`.
-- **Separate totals:** Disbursements (ex-VAT) and VAT are stored and displayed separately from fee budget and fee spend.
+#### 2.4 Drafts, creation, reason, single approval & client agreement (`R1154`, `R1161`, Decision 3)
 
-#### 2.4 Drafts, version creation, reason and approval
+- **`Draft` matters:** Hold working figures on `public.matters` only (`0` revisions). Leaving `Draft` creates immutable `v1` (`source_kind = 'initial'`).
+- **No-op saves & metadata completion (`R1154`):** Saving without changing monetary fields never creates a revision. Filling in a missing `work_basis` or `vat_rate_bps` on a `'migrated'` `v1` without changing price updates cleanly without demanding a price-change reason.
+- **Reason requirement:** Price-changing revisions `v2+` require `reason_category` and a trimmed `reason` of at least 5 characters.
+- **Single partner approval (`R1161`):** When `enableMatterCostsGovernance` is on and the proposed figure meets or exceeds `matterCosts.partnerSignOffThresholdGbp`:
+  - If the actor holds `matter:costs:sign_off`, record the revision immediately with `approval_status = 'approved'`, `approved_by_id = actor`, `approved_at = NOW()`, and update `partnerCostSignOff` in-TX (never asked twice).
+  - Otherwise, insert as `status = 'pending_approval'` without displacing `'active'`. If an earlier `'pending_approval'` revision already exists, mark the earlier row `status = 'withdrawn'` before inserting the new one (never raising a raw unique-index error). When other matter fields save alongside a pending estimate, return a clear banner stating the estimate is awaiting approval.
+  - Approving a pending revision atomically promotes it and updates `partnerCostSignOff` in the same transaction; rejecting marks it `'rejected'` and leaves `'active'` unchanged.
+- **Client agreement rule (Decision 3, `R1161`):**
+  - A new **estimate** (once approved if required) becomes `'active'` straight away with an `"Awaiting client confirmation"` badge until client acceptance or decline is recorded.
+  - A higher **agreed cap** or higher **fixed fee** (once approved if required) waits as `status = 'pending_client_agreement'` until client agreement is recorded (`client_acceptance_status = 'accepted'`). Until then, spend continues measuring against the previous `'active'` figure.
+- **Migrated sign-off (`R1154`):** If a migrated matter has `partnerCostSignOffCompleted === true` and `partnerCostSignOff.signedOffEstimateGbp` matches the migrated `v1` figure, carry `approval_status = 'approved'`, `approved_by_id`, `approved_at`, and `approval_note` onto `v1`.
 
-- **`Draft` matters:** Hold working figures on `public.matters` only with zero rows in `matter_estimate_revisions`.
-- **First immutable version (`v1`):** Created automatically (`source_kind = 'initial'`) when a matter leaves `Draft` (`Prospective`, `Referred`, or `Active`), or backfilled on deployment for existing non-draft matters (`source_kind = 'migrated'`).
-- **No-op saves:** Saving a matter without changing any monetary field (`fee_estimate_ex_vat_pence`, `agreed_cap_ex_vat_pence`, `disbursements_ex_vat_pence`, `vat_rate_bps`, or `work_basis`) never creates a revision.
-- **Reason requirement:** Revisions `v2+` require `reason_category` and `reason` with at least 5 trimmed characters.
-- **Approval workflow:** When `featureFlags.enableMatterCostsGovernance` is enabled, the proposed fee estimate meets or exceeds `matterCosts.partnerSignOffThresholdGbp`, and the actor lacks `matter:costs:sign_off`, the revision is inserted as `status = 'pending_approval'` (`approval_status = 'pending'`) without displacing the current `'active'` revision. Approving it (by a `matter:costs:sign_off` holder) atomically supersedes the prior `'active'` revision and promotes the new one. Rejecting it leaves `'active'` unchanged.
-- **Client acceptance:** Once `'active'`, a revision takes effect internally immediately and displays an `"Awaiting client confirmation"` badge until client acceptance or decline is recorded.
+#### 2.5 Server-enforced immutability, non-live reset & concurrency (`R1162`)
 
-#### 2.5 Server-enforced immutability and concurrency
-
-A `BEFORE UPDATE OR DELETE` PostgreSQL trigger `trg_matter_estimate_revisions_immutable` enforces permanence:
-- Rejects all `DELETE` statements unless the transaction sets `app.allow_tenant_reset = 'on'` (used solely by `storePostgresImport.ts` during non-live resets).
-- Rejects any modification to monetary columns, `version_number`, `source_kind`, `reason`, `reason_category`, `recorded_by_id`, or `recorded_at`.
-- Locks `'superseded'` and `'rejected'` rows completely against further updates.
-- Permits only controlled transitions: `pending_approval` → `active` or `rejected` (recording approver/timestamp/note), `active` → `superseded` (setting `superseded_by_revision_id`), and client-acceptance metadata updates on `'active'` revisions.
-
-Every writer locks `public.matters FOR UPDATE`, validates `expectedRowVersion === matters.row_version` (`MATTER_CONCURRENCY_CONFLICT`), computes `MAX(version_number) + 1`, writes the revision, and increments `matters.row_version`.
+- Trigger `trg_matter_estimate_revisions_immutable` (`BEFORE UPDATE OR DELETE`) rejects all deletes and blocks edits to monetary, author, timestamp, version, and reason columns, locking `'superseded'`, `'withdrawn'`, and `'rejected'` rows permanently.
+- **Non-live reset (`R1162`):** Following `reset_non_live_audit_log` in `0008` (`migrations/index.ts:712-731`), `0037` defines `SECURITY DEFINER` `public.reset_non_live_estimate_revisions(TEXT)` only in non-live databases (raising `42501` in `_live`). No session variable bypass (no `app.allow_tenant_reset`).
+- **Concurrency:** Every writer locks `public.matters FOR UPDATE`, validates `expectedRowVersion === matters.row_version` (`MATTER_CONCURRENCY_CONFLICT`), computes `MAX(version_number) + 1`, writes the revision, and increments `matters.row_version`.
 
 #### 2.6 PMS comparison rules
 
-`core/src/domain/costs/estimateComparison.ts` compares 1Squared's active `fee_estimate_ex_vat_pence` (or `agreed_cap_ex_vat_pence` for capped matters) in exact integer pence against the latest **accepted** PMS estimate (`accepted_by_client = 'Yes'`, falling back to `pms_matters.fee_estimate_pence` when no accepted estimate row exists):
-- Zero tolerance for differences (`deltaPence !== 0` is reported as differing, showing exact pounds and pence).
-- Latest `'Pending'` or `'No'` rows in `pms_fee_estimates` do not override the accepted baseline; they appear as a separate amber notice.
-- Unlinked matters return `status = 'no_pms_link'`. `public.pms_links` enforces strict 1-to-1 linking via two unique indexes (`migrations/index.ts:1611-1615`), so multiple PMS matters cannot link to a single 1Squared matter today.
-- Shows `pms_extract_metadata.as_at_date` and marks data stale if older than `matterCosts.pmsStaleWarningDays` (optional schema field, default `7`) or if the active 1Squared revision is newer than `pms_extract_metadata.imported_at`.
+`core/src/domain/costs/estimateComparison.ts` compares 1Squared's `'active'` figure in exact integer pence against the latest **accepted** PMS estimate (`accepted_by_client = 'Yes'`, fallback `pms_matters.fee_estimate_pence`). Any `deltaPence !== 0` shows a difference warning. `'Pending'`/`'No'` rows trigger an amber notice. `pms_links` enforces 1-to-1 linking (`migrations/index.ts:1611-1615`). Shows `pms_extract_metadata.as_at_date` with a stale warning past `matterCosts.pmsStaleWarningDays` (default `7`) or when the active revision is newer than the last import.
 
-#### 2.7 Finance permission redaction (Finding 6)
+#### 2.7 Fee terms vs financial performance (`R1153`, `R1160`, `R1163`, Decision 2)
 
-`redactMatterFinancialsForViewer` runs server-side in page loaders whenever `!canViewMatterFinance` (`finance:view_matter`): strips `feeEstimateGbp`, `agreedFeeCapGbp`, `feeEstimatePence`, `agreedFeeCapPence`, `retainerMoniesOnAccountGbp`, `retainerMoniesOnAccountPence`, `fieldValues.matterCosts`, `fieldValues.partnerCostSignOff`, `fieldValues.partnerCostSignOffCompleted`, and `fieldValues.matterOpeningSnapshot.billingAndFinancials`.
-- Audit entry summaries written by `estimateRevisionServices.ts` and `signOffMatterCostsRecord` contain no literal `£` amounts.
-- `saveMatterRecord` preserves existing financial fields untouched when the editor lacks `finance:view_matter`.
-- Document generation gates matter estimate and cap fields on `finance:view_matter` (tightening `generationService.ts:143-148`, which currently checks `finance:view`).
-- Saved quotes (`public.quotes`), frozen `matterOpeningSnapshot`, and already-generated Client Care PDFs (`public.documents`) retain the exact figures they were created with.
+| Group | Fields | Required Permission | Built-in Roles With Access |
+|---|---|---|---|
+| **Group 1: Fee terms** | `feeEstimateGbp`/`Pence`, `agreedFeeCapGbp`/`Pence`, `workBasis`, `disbursementsTotalGbp`/estimate, `vatRatePercent`, `totalIncVatGbp`, `retainerMoniesOnAccount*`/POA, `matter_estimate_revisions` history & reason, `partnerCostSignOff*`, `matterOpeningSnapshot.billingAndFinancials` & PDF, Client Care letters, quotes, quote conversion, AI extraction | Matter access + `matter:create` / `matter:edit` (or `finance:view_matter`) | `admin`, `managing_partner`, `partner`, `risk_compliance`, `fee_earner`, `supervisor`, `legal_secretary`, `enquiries_coordinator` *(create/edit scope)*, `finance` *(view)* — **not** `intake` |
+| **Group 2: Financial performance** | Unbilled WIP, billed totals, write-offs, `%` used, client/office balances, aged debt, PMS figures & comparison warning, phase budgets/actuals/variance, costs updates | Matter access + `finance:view_matter` | `admin`, `managing_partner`, `partner`, `risk_compliance`, `finance`, `fee_earner`, `supervisor` — **not** `legal_secretary`, `enquiries_coordinator`, `intake` |
+
+- **Single-point redaction (`R1160`):** Group 2 fields are stripped at the same single browser boundary as `redactMatterCddInBrowserPayload` (`src/server/authorize.ts:403, 451` and `src/server/pageLoaders.ts:1100`), covering every page loader (`loadMatterDetailPageData`, `loadMattersListPageData`, `loadMatterFormPageData`, person, organisation, enquiry, quote, task, and key-date pages) and server action.
+- **Audit entries:** Fee-term audit entries remain visible to Group 1 roles (without WIP, billed, or `%` used figures).
+- **Document generation (`R1163`):** In `core/src/domain/document-generation/fieldCatalogue.ts:470-575`, only fee-term fields (`financial.feeEstimate`, `financial.agreedFeeCap`, `financial.retainerAmount`) move to `document:generate` (letting legal secretaries generate Client Care letters). Every other `financial.*` field (`hourlyRate`, `wipBalance`, `unbilledDisbursements`, `billedTotal`, `unpaidInvoiceBalance`, `clientAccountBalance`, `officeAccountBalance`) stays on `finance:view`.
+- Saved quotes, frozen `matterOpeningSnapshot`, and already-generated Client Care PDFs keep the exact figures they were created with.
 
 ---
 
 ### Part B — Phase Plan and Budget (`S2-08`, `S2-D6`)
 
-#### 2.8 Configuration templates
+#### 2.8 Configuration templates & on-demand creation (Decision 4)
 
-`workTypes.defaults.phasePlanTemplate` and `workTypes.items[].phasePlanTemplate` are added additively to `core/schemas/tenant-config.schema.json` and `WorkTypesConfigSchema` (with runtime overrides in `tenant_module_configs` `'work_types'`, edited by `admin:access` with MFA). Each template holds `templateVersion` (`>= 1`), `autoCreateOnOpen` (default `false`), and ordered phases (`phaseKey`, `name`, `linkedStageId`, `defaultBudgetShareBps`). When a work type defines no custom template, default phases derive automatically from its resolved `matter_stage_group` (`src/domain/matterStages.ts`). Updating a template increments `templateVersion` and never alters existing matters.
+`workTypes.defaults.phasePlanTemplate` and `workTypes.items[].phasePlanTemplate` live in `tenant-config.schema.json` and `WorkTypesConfigSchema` (overrides in `tenant_module_configs` `'work_types'`, edited by `admin:access` + MFA). Each template holds `templateVersion` (`>= 1`), `autoCreateOnOpen` (default `false`), and ordered phases (`phaseKey`, `name`, `linkedStageId`, `defaultBudgetShareBps`). Missing custom templates derive from `matter_stage_group` (`src/domain/matterStages.ts`). Template updates increment `templateVersion` and never alter existing matters.
 
 #### 2.9 Tables (`0038_matter_phase_plans_and_budgets_expand`)
 
-1. **`public.matter_phases`** (sequence `'PH'`, ID `PH-000001`): `tenant_id`, `id` (`PRIMARY KEY (tenant_id, id)`), `matter_id` (FK `ON DELETE RESTRICT`), `phase_key TEXT NOT NULL`, `name TEXT NOT NULL`, `sort_order INTEGER NOT NULL`, `linked_stage_id TEXT NULL`, `planned_start_date DATE NULL`, `planned_end_date DATE NULL`, `budget_ex_vat_pence BIGINT NULL CHECK (budget_ex_vat_pence IS NULL OR budget_ex_vat_pence >= 0)`, `notes TEXT NULL`, `template_version_applied INTEGER NULL`, `created_by_id TEXT NOT NULL`, `updated_by_id TEXT NOT NULL`, `created_at TIMESTAMPTZ NOT NULL`, `updated_at TIMESTAMPTZ NOT NULL`, `row_version INTEGER NOT NULL DEFAULT 1`. Unique on `(tenant_id, matter_id, phase_key)`. **No `owner_id` column** — phases share the matter's ownership, avoiding duplicate assignment and leaving handover code untouched.
-2. **`public.pms_activity_phase_mappings`**: `tenant_id`, `id`, `work_type_id TEXT NULL`, `activity_normalized TEXT NOT NULL`, `activity_display TEXT NOT NULL`, `phase_key TEXT NOT NULL`, `created_by_id TEXT NOT NULL`, `updated_by_id TEXT NOT NULL`, `updated_at TIMESTAMPTZ NOT NULL`. Unique index on `(tenant_id, COALESCE(work_type_id, ''), activity_normalized)`.
+1. **`public.matter_phases`** (sequence `'PH'`, ID `PH-000001`): `tenant_id`, `id`, `matter_id` (FK `ON DELETE RESTRICT`), `phase_key`, `name`, `sort_order`, `linked_stage_id`, `planned_start_date`, `planned_end_date`, `budget_ex_vat_pence`, `notes`, `template_version_applied`, `created_by_id`, `updated_by_id`, `created_at`, `updated_at`, `row_version`. Unique on `(tenant_id, matter_id, phase_key)`. No `owner_id` column.
+2. **`public.pms_activity_phase_mappings`**: `tenant_id`, `id`, `work_type_id`, `activity_normalized`, `activity_display`, `phase_key`, `created_by_id`, `updated_by_id`, `updated_at`. Unique on `(tenant_id, COALESCE(work_type_id, ''), activity_normalized)`.
 3. **Functional index on `public.pms_time_entries`**: `(tenant_id, matter_code, lower(btrim(regexp_replace(COALESCE(payload_json->>'activity', ''), '\s+', ' ', 'g'))))`.
 
-#### 2.10 Soft reconciliation, actuals and `Unallocated`
+#### 2.10 Soft reconciliation, actuals & legacy pound values (`R1165`)
 
-- Phase budgets reconcile softly against the active `S2-07` ex-VAT fee estimate: any difference displays a variance banner without blocking save. Revising the estimate never silently rescales phase budgets.
-- Actual fee spend per phase is aggregated strictly in PostgreSQL `GROUP BY` (joining mappings via `LEFT JOIN LATERAL`, preferring a `work_type_id` match over firm-wide `work_type_id IS NULL`): `SUM(billed_value_pence)` for `billing_status = 'Billed'` plus `SUM(value_pence)` for `billing_status = 'Unbilled'`. `hours`, `written_off_pence`, and `non_chargeable_pence` appear as secondary details.
-- Every time entry whose normalised `activity` has no matching mapping (or matches a `phase_key` absent from the matter's plan) falls into a mandatory **`Unallocated`** row. Invariant: `SUM(phase actuals) + Unallocated === matter total time actuals`.
-- Invoice/fixed-fee billing adjustments and disbursements appear as their own separate summary lines, never folded into phase time actuals.
-
-#### 2.11 Relation to stages, key dates and permissions
-
-`linked_stage_id` references existing `matter_stage` IDs (no second stage list). `planned_start_date` and `planned_end_date` are lightweight planning dates with no reminders or two-step verification (critical dates stay in `public.key_dates`). Matter viewers without `finance:view_matter` see phase names, linked stages, and planning dates only; budgets, actuals, variance, and unmapped monetary totals are stripped server-side.
+- Phase budgets reconcile softly against the `'active'` `S2-07` budget (variance banner, no hard save block; never silently rescaled).
+- Actual fee spend per phase is aggregated strictly in PostgreSQL `GROUP BY` (`LEFT JOIN LATERAL`, work-type mapping over firm-wide). **Legacy pound-only rows (`R1165`):** reads `billed_value_pence` when present, otherwise converts `payload_json->>'billed_value'` (and `write_off_value`) using the same decimal-pound-to-pence conversion as `pmsRepository.ts:159, 103, 2491`. If any row has an unreadable money value, it is **never** silently treated as `0` — the query returns `isIncomplete: true` and the UI displays an incomplete-total warning.
+- Unmapped or unrecognised activity falls into a mandatory **`Unallocated`** row so `SUM(phases) + Unallocated === matter total time actuals`. Billing adjustments and disbursements appear on separate summary lines.
+- `linked_stage_id` references existing `matter_stage` IDs; planning dates carry no reminders or verification. Phase names, stages, and dates follow matter access; budgets, actuals, hours, and variance are Group 2 (`finance:view_matter`).
 
 ---
 
 ## 3. Both Hosting Models (Rule 6)
 
-Identical in `single_tenant` and `multi_tenant` modes. Tables, triggers, sequences, and functional indexes live inside the authenticated tenant's PostgreSQL database under `SET LOCAL ROLE`. No new environment variables or Azure resources are introduced.
+Identical in `single_tenant` and `multi_tenant` modes. Tables, triggers, sequences, non-live reset function, and functional index live inside the tenant database under `SET LOCAL ROLE`. Zero new env vars or Azure resources.
 
 ---
 
 ## 4. Migration and Rollback (Rule 8)
 
-- **`0037_matter_estimate_revisions_expand` (`S2-07`):** Additive tables, trigger, sequence `'EST'`, and nullable `matters.fee_estimate_pence` / `agreed_fee_cap_pence`. Backfills `v1` (`source_kind = 'migrated'`) for existing non-draft matters (`migration_note` records any `feeEstimateGbp` vs `matterCosts.totalEstimateGbp` mismatch). `downSql` drops the trigger, table, sequence row, and two nullable columns (destructive for revision history only; `matters` JSON remains intact).
-- **`0038_matter_phase_plans_and_budgets_expand` (`S2-08`):** Additive tables, sequence `'PH'`, and functional index. Existing matters receive zero automatic rows. `downSql` drops the index, both tables, and sequence row.
+- **`0037_matter_estimate_revisions_expand` (`S2-07`):** Additive table, trigger, sequence `'EST'`, nullable `matters.fee_estimate_pence` / `agreed_fee_cap_pence`, and non-live `public.reset_non_live_estimate_revisions(TEXT)`. Backfills `v1` for existing non-draft matters (leaving unknown basis/VAT `NULL`). `downSql` drops function, trigger, table, sequence row, and two columns (`matters` JSON mirrors stay intact).
+- **`0038_matter_phase_plans_and_budgets_expand` (`S2-08`):** Additive tables, sequence `'PH'`, and functional index. `downSql` drops index, both tables, and sequence row.
+- **Demo reset order (`storePostgresImport.ts`):** Clears `matter_phases`, `pms_activity_phase_mappings`, and calls `reset_non_live_estimate_revisions(tenantId)` before clearing `matters`.
 
 ---
 
 ## 5. Alternatives Considered
 
-- **Keep estimates inside `fields_json` and snapshot on save:** Rejected; JSON arrays cannot enforce DB-level immutability triggers, unique active-revision constraints, or exact `BIGINT` pence comparisons.
-- **Add a `phase_code` column to `pms_time_entries`:** Rejected; PMS extracts supply free-text `activity` only and are wiped/replaced on import (`pmsRepository.ts:1679-1697`).
-- **Auto-rescale phase budgets when the estimate changes:** Rejected; silently altering agreed phase budgets masks variance and hides deliberate reallocations.
-- **Add `owner_id` to `matter_phases`:** Rejected; duplicates matter ownership and would needlessly expand handover locking.
+- **Block legal secretaries from seeing fee terms:** Rejected (`R1153`, Decision 2); they already create matters, quotes, and client care letters.
+- **Use a session variable (`app.allow_tenant_reset`) to bypass immutability:** Rejected (`R1162`); matches `0008`'s non-live-only `SECURITY DEFINER` function.
+- **Coerce missing `billed_value_pence` to `0`:** Rejected (`R1165`); hides real spend on legacy pound-only rows.
 
 ---
 
@@ -143,4 +142,4 @@ Identical in `single_tenant` and `multi_tenant` modes. Tables, triggers, sequenc
 
 - Zero new user or job permissions in `PERMISSION_REGISTRY`.
 - `@platform/core-api` bumps additively: `2.12.0 → 2.13.0` (`S2-07`) and `2.13.0 → 2.14.0` (`S2-08`).
-- Existing ADRs `0034`, `0041`, `0044`, and `0046` remain unchanged; this record implements `S2-07` and `S2-08` within their rules.
+- Existing ADRs `0034`, `0041`, `0044`, and `0046` require no amendment.

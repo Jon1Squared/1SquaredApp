@@ -1,9 +1,9 @@
-# ADR 0048: Permanent Correspondence Log and Costs Update Record (`S2-09`, `S2-10`)
+# ADR 0048: Permanent Correspondence Log and Costs Update Record (`S2-09a`, `S2-09b`, `S2-10`)
 
 - **Date:** 2027-01-01
-- **Status:** Proposed
-- **Roadmap:** Stage 2 Work Package 3, slices `S2-09` ([docs/roadmap/slices/s2-09-correspondence-log.md](../roadmap/slices/s2-09-correspondence-log.md)) and `S2-10` ([docs/roadmap/slices/s2-10-costs-updates.md](../roadmap/slices/s2-10-costs-updates.md)); Stage 2 decisions `S2-D3`, `S2-D4`, `S2-D5`, and `S2-D11`; backlog items `10` (*Document and correspondence management*) and `14` (*Costs updates*)
-- **Builds on:** [ADR 0008](./0008-document-storage-provider-abstraction.md) (document storage providers; amended for `'correspondence'` category), [ADR 0027](./0027-email-sender-interface.md) (transactional email outbox), [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0030](./0030-tenant-aware-scheduler.md) (tenant-aware scheduler), [ADR 0041](./0041-pms-money-as-integer-pence.md) (integer pence), [ADR 0044](./0044-information-barriers.md) (information barriers), [ADR 0047](./0047-estimate-history-and-phase-budgets.md) (estimate history)
+- **Status:** Accepted (1 January 2027; incorporates `R1155`–`R1159`, `R1162`, `R1164`, and `R1166`–`R1171`)
+- **Roadmap:** Stage 2 Work Package 3, slices `S2-09a` ([docs/roadmap/slices/s2-09a-correspondence-log.md](../roadmap/slices/s2-09a-correspondence-log.md)), `S2-09b` ([docs/roadmap/slices/s2-09b-manual-correspondence.md](../roadmap/slices/s2-09b-manual-correspondence.md)), and `S2-10` ([docs/roadmap/slices/s2-10-costs-updates.md](../roadmap/slices/s2-10-costs-updates.md)); Stage 2 decisions `S2-D3`, `S2-D4`, `S2-D5`, and `S2-D11`; backlog items `10` (*Document and correspondence management*) and `14` (*Costs updates*)
+- **Builds on:** [ADR 0008](./0008-document-storage-provider-abstraction.md) (amended for `'correspondence'` category), [ADR 0027](./0027-email-sender-interface.md) (transactional email outbox), [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0030](./0030-tenant-aware-scheduler.md) (tenant-aware scheduler), [ADR 0041](./0041-pms-money-as-integer-pence.md) (integer pence), [ADR 0044](./0044-information-barriers.md) (information barriers), [ADR 0047](./0047-estimate-history-and-phase-budgets.md) (estimate history)
 
 ---
 
@@ -11,112 +11,114 @@
 
 Verified against `develop` (`0e062f9`), outbound client communication cannot serve as a permanent record today:
 
-1. **Outbox retention scrubs content and attachments:** `scrubExpiredOutboxContent` (`core/src/tenancy/outboxRepository.ts:1407-1485`, default `30` days) clears `recipients_json`, `subject`, `html_body`, `text_body`, and `attachments_json`, and deletes all rows from `public.email_outbox_attachments` on terminal rows.
-2. **Six client-facing email routes write independently:** Enquiry (`src/server/services.ts:15519`), quote (`services.ts:20296`, called from 4 paths), client care (`services.ts:39094`), communication chases (`services.ts:39758`), non-engagement (`src/server/engagementServices.ts:598`), and money on account (`src/server/moneyOnAccountServices.ts:835`). Internal notification routes (`notificationDeliveryServices.ts:658`, `services.ts:35050`) are excluded.
-3. **Missing enquiry linkage:** `sendEnquiryEmailRecord` (`services.ts:15519-15528`) omits `enquiryId`, unlike the other five client routes.
-4. **Queued is not sent:** Domain tables mark quotes, engagement dispatches, money on account requests, and chases as sent inside the enqueue transaction before `drainEmailOutboxForTenant` runs. Later outcomes can still be `dropped_allowlist`, `dropped_barrier`, `dropped_chase_stopped`, or `failed_permanent` (`core/src/api/index.ts:2195-2203`).
-5. **Fail-closed template allow-list:** `CLIENT_FACING_OUTBOX_TEMPLATE_KEYS` (`outboxRepository.ts:279-291`) governs client emails. Unregistered client template keys are dropped as `UNRECOGNISED_OUTBOX_TEMPLATE` (`outboxRepository.ts:2828-2845`).
-6. **Saved role override trap:** `mergeRbacConfigOverlay` (`src/domain/rbac.ts:83-102`) replaces a role's permissions wholesale when a tenant has a saved `rbac_config_overrides` row, rather than unioning newly added core permissions.
-7. **Locked Stage 2 decisions:** `S2-D3` limits Stage 2 to outbound auto-logging plus manual entries (no mailbox reading or Outlook add-in). `S2-D4` defers Azure Blob storage until after Stage 2. `S2-D11` prohibits automatic costs-update emails; a human always reviews and sends.
+1. **Outbox retention scrubs content and attachments:** `scrubExpiredOutboxContent` (`core/src/tenancy/outboxRepository.ts:1407-1485`, default 30 days) clears content and deletes `public.email_outbox_attachments` bytes on terminal rows.
+2. **Six client-facing email routes write independently:** Enquiry (`src/server/services.ts:15519`), quote (`services.ts:20296`, 4 callers), client care (`services.ts:39094`), chases (`services.ts:39758`), non-engagement (`src/server/engagementServices.ts:598`), and money on account (`src/server/moneyOnAccountServices.ts:835`). Internal notification routes (`notificationDeliveryServices.ts:658`, `services.ts:35050`) are excluded.
+3. **Missing enquiry linkage:** `sendEnquiryEmailRecord` (`services.ts:15519-15528`) omits `enquiryId`.
+4. **Queued is not sent:** Domain tables mark emails sent inside the enqueue transaction before `outboxDrain.ts` runs. Outcomes may still be `dropped_allowlist`, `dropped_barrier`, `dropped_chase_stopped`, or `failed_permanent`.
+5. **Fail-closed template allow-list:** Unregistered client template keys are blocked as `UNRECOGNISED_OUTBOX_TEMPLATE` (`outboxRepository.ts:279-291, 2828-2845`).
+6. **Saved role override trap:** `mergeRbacConfigOverlay` (`src/domain/rbac.ts:83-102`) replaces a role's permissions wholesale when a tenant has a saved `rbac_config_overrides` row.
+7. **Storage and container boundaries (`R1155`):** `DocumentStorageProvider` has no listing method. On the demo (`local-fs`), scheduled job containers do not share the web app's disk volume, and `deleteObject` silently succeeds when a file is absent.
+8. **Locked decisions:** `S2-D3` (auto-log outbound + manual entries only), `S2-D4` (no Azure Blob in Stage 2), `S2-D11` (never auto-send costs updates), plus WP3 split `R1164` (`S2-09a` and `S2-09b`).
 
 ---
 
 ## 2. Decision
 
-### Part A — Permanent Correspondence Log (`S2-09`, `S2-D3`, `S2-D4`)
+### Part A — Permanent Correspondence Log (`S2-09a` and `S2-09b`)
 
-#### 2.1 Tables (`0036_correspondence_log_expand`)
+#### 2.1 Delivery split (`R1164`)
+
+- **`S2-09a` (migration `0036`, `@platform/core-api` `2.12.0`):** `R1151` and `R1152`, all three `0036` tables, triggers on entries and attachments, non-live reset function, shared client email writer across all 6 routes, real delivery-status sync, existing PDF `document_ref` links, per-category visibility, conversion, merge, anonymisation, and read-only list with safe download of auto-logged attachments.
+- **`S2-09b` (no migration, no API bump):** manual entry form (including closed matters), scanned uploads and downloads, misfiled and refiled entries, and global search.
+
+#### 2.2 Tables (`0036_correspondence_log_expand`)
 
 Sequence `'COR'` allocates IDs formatted `COR-000001`.
 
-1. **`public.correspondence_entries`:** `tenant_id`, `id` (`PRIMARY KEY (tenant_id, id)`), `entry_source` (`'auto_outbox' | 'manual'`), `channel` (`'email' | 'letter' | 'phone' | 'meeting' | 'portal' | 'other'`), `direction` (`'outbound' | 'inbound' | 'internal_note'`), `category` (`'general' | 'enquiry' | 'quote' | 'client_care' | 'non_engagement' | 'money_on_account' | 'chase' | 'costs_update' | 'third_party'`), `matter_id`, `enquiry_id`, `quote_id` (composite tenant FKs, nullable, at least one non-null), `subject TEXT NOT NULL`, `summary TEXT NULL`, `body_text TEXT NULL` (plain text only — **never raw HTML**), `sender_display TEXT NOT NULL`, `recipients_json JSONB NOT NULL DEFAULT '[]'::jsonb`, `linked_person_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb`, `linked_organisation_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb`, `occurred_at TIMESTAMPTZ NOT NULL`, `logged_by_id TEXT NOT NULL`, `logged_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `outbox_id TEXT NULL` (partial unique index where `outbox_id IS NOT NULL`), `outbox_template_key TEXT NULL`, `delivery_status TEXT NOT NULL CHECK (delivery_status IN ('logged', 'queued', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent'))`, `delivery_updated_at TIMESTAMPTZ NULL`, `delivery_failure_code TEXT NULL`, `is_financial_sensitive BOOLEAN NOT NULL DEFAULT FALSE`, `is_misfiled BOOLEAN NOT NULL DEFAULT FALSE`, `misfiled_reason TEXT NULL`, `misfiled_by_id TEXT NULL`, `misfiled_at TIMESTAMPTZ NULL`, `refiled_to_entry_id TEXT NULL`, `anonymised_at TIMESTAMPTZ NULL`.
-2. **`public.correspondence_attachments`:** `tenant_id`, `id` (`PRIMARY KEY`), `entry_id` (FK `ON DELETE RESTRICT`), `storage_mode` (`'document_ref' | 'correspondence_blob'`), `document_id TEXT NULL` (FK to `public.documents`), `storage_provider TEXT NULL`, `storage_key TEXT NULL`, `file_name TEXT NOT NULL`, `mime_type TEXT NOT NULL`, `size_bytes BIGINT NOT NULL`, `sha256 TEXT NOT NULL`, `scan_status TEXT NOT NULL CHECK (scan_status = 'clean')`, `created_at TIMESTAMPTZ NOT NULL`, `anonymised_at TIMESTAMPTZ NULL`.
+1. **`public.correspondence_entries`:** `tenant_id`, `id`, `entry_source` (`'auto_outbox' | 'manual'`), `channel` (`'email' | 'letter' | 'phone' | 'meeting' | 'portal' | 'other'`), `direction` (`'outbound' | 'inbound' | 'internal_note'`), `category` (`'general' | 'enquiry' | 'quote' | 'quote_chase' | 'client_care' | 'non_engagement' | 'money_on_account' | 'money_on_account_chase' | 'chase' | 'costs_update' | 'third_party'`), `matter_id`, `enquiry_id`, `quote_id` (composite tenant FKs, at least one non-null), `subject`, `summary`, plain-text `body_text` (**never raw HTML**), `sender_display`, `recipients_json`, `linked_person_ids_json`, `linked_organisation_ids_json`, `occurred_at`, `logged_by_id`, `logged_at`, `outbox_id` (partial unique index where not null), `outbox_template_key`, `delivery_status` (`'logged' | 'queued' | 'sending' | 'sent' | 'dropped_allowlist' | 'dropped_barrier' | 'dropped_chase_stopped' | 'failed_permanent'`), `delivery_updated_at`, `delivery_failure_code`, `is_misfiled`, `misfiled_reason`, `misfiled_by_id`, `misfiled_at`, `refiled_to_entry_id`, `anonymised_at`. *(No `is_financial_sensitive` boolean — visibility is driven directly by `category`, `R1157`.)*
+2. **`public.correspondence_attachments`:** `tenant_id`, `id`, `entry_id` (FK `ON DELETE RESTRICT`), `storage_mode` (`'document_ref' | 'correspondence_blob'`), `document_id`, `storage_provider`, `storage_key`, `file_name`, `mime_type`, `size_bytes`, `sha256`, `scan_status` (`CHECK (scan_status = 'clean')`), `created_at`, `anonymised_at`.
+3. **`public.correspondence_pending_blob_deletions` (`R1155`):** `tenant_id`, `id`, `entry_id`, `attachment_id`, `storage_provider`, `storage_key`, `reason` (`'enquiry_anonymisation'`), `status` (`'pending' | 'deleted' | 'unavailable_local_fs'`), `attempts`, `last_error_code`, `created_at`, `deleted_at`.
 
-#### 2.2 Server-enforced permanence
+#### 2.3 Server-enforced permanence on both tables (`R1156`, `R1162`)
 
-A `BEFORE UPDATE OR DELETE` trigger `trg_correspondence_entries_permanent` rejects all `DELETE` statements (unless `app.allow_tenant_reset = 'on'`) and rejects edits to historical content columns. Only five narrow updates are permitted:
-1. Outbox delivery-status sync (`delivery_status`, `delivery_updated_at`, `delivery_failure_code`).
-2. One-time `matter_id` backfill when an enquiry or quote converts to a matter.
-3. Party-merge ID repointing on `linked_person_ids_json` and `linked_organisation_ids_json`.
-4. One-time misfiled flag (`is_misfiled`, `misfiled_reason`, `misfiled_by_id`, `misfiled_at`, optional `refiled_to_entry_id`).
-5. Enquiry retention anonymisation scrub (setting `anonymised_at` and scrubbing personal data).
+- `trg_correspondence_entries_permanent` rejects deletes and historical edits, allowing only: (1) outbox delivery-status sync, (2) one-time `matter_id` backfill on conversion, (3) party-merge ID repointing, (4) one-time misfiled flag + optional `refiled_to_entry_id`, and (5) enquiry retention anonymisation scrub.
+- **`trg_correspondence_attachments_permanent` (`R1156`):** rejects all deletes and edits on `public.correspondence_attachments`, allowing only enquiry retention anonymisation (`file_name` scrub and `anonymised_at`).
+- **Non-live reset (`R1162`):** Following `reset_non_live_audit_log` in `0008`, `0036` creates `SECURITY DEFINER` `public.reset_non_live_correspondence_log(TEXT)` only in non-live databases (raising `42501` in `_live`). No session variable bypass.
 
-Mistakes such as filing on the wrong matter are corrected by flagging the original entry misfiled and creating a new entry linked via `refiled_to_entry_id`, preserving history.
+#### 2.4 Shared transactional writer, real delivery status & attachments (`R1155`)
 
-#### 2.3 Shared transactional writer and AST guard
+- All six client-facing email routes (plus `S2-10` and `S2-11`) call `enqueueClientEmailWithCorrespondenceInTx` inside `withTenantTransaction` (fixing `enquiry.email` missing `enquiryId`, deduplicating idempotent replays via `created === false` + unique `outbox_id`, writing `delivery_status = 'queued'`). `clientEmailCorrespondenceGuard.test.ts` fails CI on direct `enqueueEmail*` calls from non-internal callers.
+- Every outbox status transition (`outboxRepository.ts`, `informationBarrierRepository.ts:2659-2680`, `chasingRepository.ts:135-183`) updates `correspondence_entries.delivery_status` in the same transaction.
+- **Attachments (`R1155`):** Client care and non-engagement PDFs use `storage_mode = 'document_ref'` (zero duplication). Manual uploads and Quote/MOA/Costs-Update PDFs use category `'correspondence'`. There is **no** orphan file sweep (no listing method on `DocumentStorageProvider`). Manual uploads use the `evidenceUploadStore.ts` delete-on-DB-failure pattern (noting plainly that a crash between write and DB commit can leave an orphan). Allowed MIME types: 11 `ALLOWED_EVIDENCE_MIMES` plus `.txt`, `.eml`, `.msg` (10 MiB default / 25 MiB max / 10 per entry; magic-byte + malware scan pre-write; `.eml`/`.msg` opaque download-only with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`; zero HTML rendering).
 
-All six existing client-facing email routes (and `S2-10` / `S2-11` later) call one shared helper, **`enqueueClientEmailWithCorrespondenceInTx`**, inside their existing `withTenantTransaction`:
-- Fixes `sendEnquiryEmailRecord` (`services.ts:15519`) to pass `enquiryId: enq.id`.
-- Checks whether `enqueueEmailInTx` returned `created === false` (idempotent replay) and relies on the partial unique index on `outbox_id` so replays never double-log.
-- Inserts the correspondence entry with `delivery_status = 'queued'` (never `'sent'`).
-- Enforced by **`src/server/__tests__/clientEmailCorrespondenceGuard.test.ts`**, which fails CI if any non-test caller invokes `enqueueEmail*` directly without going through the shared helper (except the two registered internal notification routes).
+#### 2.5 Per-category visibility (`R1157`, Decision 5)
 
-#### 2.4 Real delivery status sync
+Zero new user permissions (`mergeRbacConfigOverlay` safety). `buildCorrespondenceVisibleSql` (`core/src/tenancy/visibilitySql.ts`) enforces:
+- Parent visibility on matter, enquiry, or quote (including barriers and staff matters) plus direct `person`/`organisation` barrier checks on `linked_person_ids_json` and `linked_organisation_ids_json`.
+- **Category-specific permission (`R1157`):**
+  - `quote`, `quote_chase` → `quote:view` (legal secretaries and enquiries staff see quotes they send).
+  - `money_on_account`, `money_on_account_chase` → `money_on_account:view`.
+  - `costs_update` → `finance:view_matter`.
+  - All other categories (`general`, `enquiry`, `client_care`, `non_engagement`, `chase`, `third_party`) → parent visibility only.
+  - Manual entries follow the exact same permission rule for their chosen category.
+- `document_ref` attachments also check per-document barriers; downloads require `document:download` or `document:view` (uniform `404 NOT_FOUND`).
 
-Every status update in `core/src/tenancy/outboxRepository.ts`, `informationBarrierRepository.ts:2659-2680`, and `chasingRepository.ts:135-183` updates the linked `correspondence_entries` row in the same transaction (`queued` → `sending` → `sent` | `dropped_allowlist` | `dropped_barrier` | `dropped_chase_stopped` | `failed_permanent`). A blocked, dropped, or failed email never displays as sent.
+#### 2.6 Exact enquiry anonymisation scope (`R1158`, `R1155`)
 
-#### 2.5 Attachment storage, scanning and safe downloads
-
-- **Zero duplicate bytes for existing documents:** Client care (`services.ts:39066`) and non-engagement (`engagementServices.ts:575-596`) PDFs already exist in `public.documents`; their correspondence attachments use `storage_mode = 'document_ref'`.
-- **`'correspondence'` storage category (`ADR 0008` amendment):** Manual uploads and inline-only Quote/MOA/Costs-Update PDFs store bytes via `DocumentStorageProvider` under category `'correspondence'`. Under `S2-D4`, the demo continues using `local-fs` on a single replica (noting files may not survive redeployment until `azure-blob` arrives before the first hosted live client).
-- **Orphan cleanup:** Uploads follow scan → `putObject` → DB transaction; any DB failure deletes the written blob in a `catch` block. A daily 24-hour orphan sweep runs inside the existing `usage-retention-purge` job to remove any unreferenced `'correspondence'` blobs left by crashes.
-- **File rules and XSS safety:** Allowed types are the 11 evidence MIME types (`src/server/services.ts:32721-32741`) plus `.txt`, `.eml`, and `.msg`. Macro-enabled files, HTML, SVG, scripts, and executables are refused. Default cap is 10 MiB (`correspondence.maxAttachmentSizeBytes`, max 25 MiB) and max 10 attachments per entry. `scanBytesForMalwareAndMacros` and magic-byte checks run before storage. `.eml` and `.msg` are treated strictly as opaque downloadable files (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`). Outside HTML is never rendered in the page.
-
-#### 2.6 Visibility, lifecycle, permissions and boundaries
-
-- **Unified SQL predicate (`buildCorrespondenceVisibleSql` in `core/src/tenancy/visibilitySql.ts`):** Requires visibility on the parent matter, enquiry, or quote; applies direct `person` and `organisation` information barrier checks to `linked_person_ids_json` and `linked_organisation_ids_json`; requires `finance:view_matter` when `is_financial_sensitive = TRUE` (`quote`, `money_on_account`, `costs_update`, and quote/MOA chases); and checks per-document barriers for `document_ref` attachments. Enforced identically across lists, counts, global search (`'correspondence'`), attachment downloads (uniform `404 NOT_FOUND`), and audit filtering (`src/server/informationBarrierServices.ts`).
-- **Conversion, merge and retention:** `finalizeEnquiryConversionToMatter` and `finalizeQuoteConversionToMatter` backfill `matter_id` onto linked entries. `executeMergeInTransaction` (`core/src/tenancy/partyRepository.ts:4030`) repoints person and organisation IDs. `runEnquiryRetentionAnonymisationForTenant` (`services.ts:16657-16845`) scrubs subject/summary/body/recipients/sender/file names on enquiry-only entries (never converted matters) and deletes their `'correspondence'` blobs post-commit.
-- **Historical rows:** Partially scrubbed pre-deployment `email_outbox` rows are not backfilled; the UI shows an honest note stating the log records correspondence from deployment onwards.
-- **Permissions:** Zero new user permissions. Reuses parent record visibility plus `matter:edit` / `enquiry:edit` / `quote:edit` for manual logging, `finance:view_matter` for financial entries, and `document:download` / `document:view` for attachments. This avoids locking out tenants with saved `rbac_config_overrides` rows (`mergeRbacConfigOverlay` trap).
-- **Closed matters:** Manual entries (such as post-closure calls or letters) remain allowed on closed matters; automatic emails remain governed by their sending workflow.
-- **Clear separation from existing stores:** The **Correspondence log** holds the permanent timeline of client communications and delivery outcomes; the **Documents list** holds generated 1Squared documents; the **SharePoint correspondence folder** holds collaborative matter files in Microsoft 365.
+When `runEnquiryRetentionAnonymisationForTenant` (`services.ts:16657-16845`) anonymises an **unconverted** enquiry (converted matters are never touched):
+- **Enquiry emails & manual enquiry entries:** scrubbed (`subject`, `summary`, `body_text`, `sender_display`, `recipients_json`, `linked_*_ids_json`, `anonymised_at`).
+- **Unconverted quotes & quote chases linked to that enquiry:** scrubbed the same way if the quote is unconverted; converted quotes keep their record under the matter.
+- **Non-engagement letters (`storage_mode = 'document_ref'`):** the correspondence entry and attachment `file_name` are scrubbed, and the linked enquiry-only `public.documents` row is marked for anonymisation/deletion (no personal data retained on the enquiry).
+- **Blob deletion tracking (`R1155`):** each `'correspondence'` blob needing removal inserts a row in `correspondence_pending_blob_deletions` inside the same transaction. Deletion is recorded `'deleted'` **only** when actually deleted. On the demo (`local-fs`), scheduled jobs cannot reach the web app's disk, so rows remain `'unavailable_local_fs'` until cleared from a container with disk access or after moving to `azure-blob`.
+- Pre-deployment scrubbed `email_outbox` rows are **not** imported (Decision 6); the UI says so plainly. Closed matters still accept manual entries.
 
 ---
 
 ### Part B — Permanent Record of Costs Updates (`S2-10`, `S2-D5`, `S2-D11`)
 
-#### 2.7 Zero triple storage
+#### 2.7 Zero triple storage & non-live reset (`0039_costs_updates_expand`, `R1162`)
 
-Each record keeps one distinct job:
-1. **`matter_estimate_revisions` (`S2-07`):** Stores versioned 1Squared estimates.
-2. **`matter_costs_update_prompts` (`CUP-000001`) and `matter_costs_updates` (`CU-000001`, `0039_costs_updates_expand`):** Store threshold prompt deduplication (`UNIQUE (tenant_id, matter_id, estimate_revision_id, threshold_pct)`), draft review state, and a frozen numeric figure snapshot (`estimate_ex_vat_pence`, `spend_ex_vat_pence`, `fees_billed_pence`, `unbilled_wip_pence`, `used_pct_bps`, `pms_as_at_date`).
-3. **`correspondence_entries` (`S2-09`, `category = 'costs_update'`, `is_financial_sensitive = TRUE`):** Holds the sole permanent record of the sent email/letter/phone call, PDF attachment (`storage_mode = 'correspondence_blob'`), and live email delivery status.
+1. `matter_estimate_revisions` (`S2-07`) holds versioned estimates.
+2. `public.matter_costs_update_prompts` (`CUP-000001`) and `public.matter_costs_updates` (`CU-000001`) hold prompt state, draft review state, and frozen numeric snapshot (`estimate_ex_vat_pence`, `spend_ex_vat_pence`, `fees_billed_pence`, `unbilled_wip_pence`, `used_pct_bps`, `pms_as_at_date`). `0039` defines non-live `SECURITY DEFINER` `public.reset_non_live_costs_updates(TEXT)` (`0008` pattern) so sent rows are protected in live.
+3. `correspondence_entries` (`S2-09a`/`S2-09b`, `category = 'costs_update'`) holds the sole permanent record, PDF attachment, and live delivery status.
 
-#### 2.8 Prompts, review and never auto-sent (`S2-D11`)
+#### 2.8 Prompts, daily job, delivery lifecycle & recipients (Decisions 7–10, `R1166`–`R1171`)
 
-- A dedicated scheduled job **`costs-update-prompts`** (`caj-costs-upd-${environment}`, `costs_update:run_prompts` `jobOnly` permission, ADR 0030, `08:00` local time) plus a post-PMS-import sweep evaluate 1Squared ex-VAT fee estimates against `fees_billed_pence + unbilled_wip_pence`.
-- Firm thresholds live in `matterCosts.costsUpdates.thresholdPercentages` (default `[75, 90, 100]`, optional per-matter override), unifying the previous `75%`/`80%`/`85%` defaults and relegating PMS `estimate_alert_pct` to read-only reference.
-- Prompts create a non-financial `costs_update_prompt` task and `'task_assigned'` notification (no ADR 0035 change) for the first active, barrier-permitted `finance:view_matter` holder in order: `leadFeeEarnerId` → `responsiblePartnerId` → `supervisingPartnerId`. Because it uses a standard `public.tasks` record, handovers move it automatically through the existing `task` participant in `HANDOVER_RECORD_PARTICIPANTS`.
-- **Template registration:** `'costs_update.send'` is added to `CLIENT_FACING_OUTBOX_TEMPLATE_KEYS` (`outboxRepository.ts:279-291`) so `outbox-drain` never blocks it as `UNRECOGNISED_OUTBOX_TEMPLATE`.
-- **Send-time safety:** Re-checks figures inside the send transaction and rejects stale drafts with `COSTS_UPDATE_FIGURES_CHANGED` if the estimate, spend, or `pms_as_at_date` changed since drafting. Drafts exclude internal time narratives, unagreed rates, write-offs, and other matters.
-- **Recipients and offline updates:** Resolves `billingContactId` → `instructingContactId` → `clientId`, supports selectable `additionalClientIds`, warns on third-party payer consent, enforces barriers, flags off-client addresses in audit, and allows logging phone/letter/meeting updates without sending email.
-- **Fee bases and closure:** `promptOnFixedFeeMatters` defaults to `false`; capped matters compare against `agreed_cap_ex_vat_pence`; retainer matters skip auto-prompts unless custom thresholds are set; CFA/DBA matters track against the active estimate if set. Closing a matter closes open prompts, drafts, and prompt tasks non-blockingly.
+- **One daily job only (Decision 7):** `costs-update-prompts` (`caj-costs-upd-${environment}`, `costs_update:run_prompts` `jobOnly` permission, ADR 0030, `08:00` local time). No second trigger after a PMS import.
+- **Thresholds (Decision 8):** `matterCosts.costsUpdates.thresholdPercentages` defaults to `[75, 90, 100]` (optional per-matter override); fixed-fee and retainer matters are skipped unless enabled.
+- **One prompt for the highest crossed threshold (`R1166`):** When spend jumps across multiple thresholds (e.g. 50% → 95%), raise **one** `'open'` prompt for the highest (`90%`) and record lower crossed thresholds as `'covered_by_higher'`.
+- **Falling below and rising again (`R1169`):** Partial unique index covers active/sent/covered rows while **excluding `'resolved_below_threshold'`**, so a threshold crossed again after dropping (with no update sent) raises a new prompt.
+- **Estimate revision without client notification (`R1167`):** When an estimate revision takes effect and the client has not been told, keep or raise a `"client not notified"` prompt. Sending a costs update stamps `client_communicated_at` and `client_acceptance_status = 'pending'` on that revision.
+- **Delivery-linked prompt completion (`R1168`):** Queueing moves the prompt to `'awaiting_delivery'`. It completes **only** when the email reaches `'sent'` (or an offline update is recorded). If it hits `dropped_allowlist`, `dropped_barrier`, `dropped_chase_stopped`, or `failed_permanent`, reopen the prompt and its task with the failure reason.
+- **Default recipients & joint clients (Decision 9, `R1170`):** Defaults to `instructingContactId`, then `clientId` (**never** `billingContactId`, which may be a third party). On joint-client matters, select `clientId` and all `additionalClientIds` by default and let the sender untick any. Keep barrier checks and off-client warnings.
+- **Template registration & send safety:** Register `'costs_update.send'` in `CLIENT_FACING_OUTBOX_TEMPLATE_KEYS`; re-verify figures in-TX (`COSTS_UPDATE_FIGURES_CHANGED`); build with neutral placeholder wording pending owner approval before the Stage 2 demo check (Decision 10); exclude internal narratives, unagreed rates, write-offs, and other matters. Prompts use standard `public.tasks` rows (`'task_assigned'`, no ADR 0035 change), moving automatically in handovers.
 
 ---
 
 ## 3. Both Hosting Models (Rule 6)
 
-Identical in `single_tenant` and `multi_tenant` modes. Tables, triggers, sequences, and outbox sync run in the tenant's PostgreSQL database under `SET LOCAL ROLE`. `S2-10` adds one Bicep Container Apps Job (`caj-costs-upd-${environment}`), automatically matched by the existing `alrt-jobs-${resourceSuffix}` KQL rule.
+Identical in `single_tenant` and `multi_tenant` modes. `S2-10` adds one Bicep Container Apps Job (`caj-costs-upd-${environment}`), automatically matched by `alrt-jobs-${resourceSuffix}`. On `local-fs` demo, `correspondence_pending_blob_deletions` handles container separation honestly (`R1155`).
 
 ---
 
 ## 4. Migration and Rollback (Rule 8)
 
-- **`0036_correspondence_log_expand` (`S2-09`):** Purely additive tables, trigger, and sequence `'COR'`. No backfill of scrubbed outbox rows. `downSql` drops the trigger, tables, and sequence row (destructive for logged correspondence).
-- **`0039_costs_updates_expand` (`S2-10`):** Purely additive prompt/update tables and sequences `'CUP'`/`'CU'`. `downSql` drops both tables and sequence rows; correspondence entries already logged remain intact.
+- **`0036_correspondence_log_expand` (`S2-09a`):** Additive tables, both permanence triggers, sequence `'COR'`, and non-live `public.reset_non_live_correspondence_log(TEXT)`. `downSql` drops function, triggers, tables, and sequence row. (`S2-09b` adds no migration.)
+- **`0039_costs_updates_expand` (`S2-10`):** Additive tables, sequences `'CUP'`/`'CU'`, nullable `matters.costs_update_thresholds_json`, and non-live `public.reset_non_live_costs_updates(TEXT)`. `downSql` drops function, tables, sequences, and column.
+- **Demo reset order (`storePostgresImport.ts`):** Calls `reset_non_live_costs_updates(tenantId)` and `reset_non_live_correspondence_log(tenantId)` (clearing attachments, pending deletions, entries, updates, and prompts) before clearing `quotes`, `enquiries`, and `matters`.
 
 ---
 
 ## 5. Alternatives Considered
 
-- **Disable 30-day outbox scrubbing:** Rejected; outbox is a transient delivery queue carrying raw HTML and inline bytes, not a permanent record.
-- **Add `correspondence:view` and `correspondence:log` permissions:** Rejected; `mergeRbacConfigOverlay` replaces saved role permissions wholesale, risking lockouts on existing tenants.
-- **Add a new `NotificationKind` for costs prompts:** Rejected; reusing `'task_assigned'` avoids amending ADR 0035 and keeps user preferences consistent.
+- **Disable 30-day outbox scrubbing:** Rejected; outbox is a transient delivery queue.
+- **Add `correspondence:view` / `correspondence:log`:** Rejected; `mergeRbacConfigOverlay` replaces saved roles wholesale.
+- **Add `listObjects` to `DocumentStorageProvider` for orphan sweeps:** Rejected (`R1155`); unnecessary scope for Stage 2.
 
 ---
 
 ## 6. Consequences
 
-- Zero new user permissions (`S2-09` and `S2-10`); one new `jobOnly` permission (`costs_update:run_prompts` in `S2-10`).
-- `@platform/core-api` bumps additively: `2.11.0 → 2.12.0` (`S2-09`) and `2.14.0 → 2.15.0` (`S2-10`, after `S2-07`/`S2-08`).
-- `ADR 0008` receives a short amendment for `'correspondence'` (and `'evidence'`). `ADR 0027`, `ADR 0035`, `ADR 0042`, `ADR 0044`, and `ADR 0046` require no amendment.
+- Zero new user permissions (`S2-09a`, `S2-09b`, `S2-10`); one new `jobOnly` permission (`costs_update:run_prompts` in `S2-10`).
+- `@platform/core-api`: `2.11.0 → 2.12.0` (`S2-09a`), unchanged in `S2-09b`, `2.14.0 → 2.15.0` (`S2-10`).
+- `ADR 0008` amended and Accepted. `ADR 0027`, `ADR 0035`, `ADR 0042`, `ADR 0044`, and `ADR 0046` require no amendment.
