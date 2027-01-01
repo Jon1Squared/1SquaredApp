@@ -23,6 +23,7 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
+import { TenantMatterHandoverRepository } from './matterHandoverRepository';
 import {
   syncPersonFirmWorkEmailInTx,
   upsertPersonEmploymentAndPayrollInTx,
@@ -4029,71 +4030,12 @@ export class TenantPartyRepository extends TenantScopedRepository {
       // 12f. Repoint matter_handovers person FK columns on person merge (`R1116`)
       if (recordType === 'person') {
         const nowMergeIso = new Date().toISOString();
-        for (const col of [
-          'from_person_id',
-          'to_person_id',
-          'undertakings_to_person_id',
-          'proposed_by_id',
-          'decided_by_id',
-          'confirmed_by_id',
-        ] as const) {
-          await tx.query(
-            `UPDATE public.matter_handovers
-                SET ${col} = $2,
-                    updated_at = $4::timestamptz
-              WHERE tenant_id = $1 AND ${col} = $3`,
-            [ctx.tenantId, survivorId, mergedId, nowMergeIso],
-          );
-        }
-        const selfOpenProposals = await tx.query<{
-          tenant_id: string;
-          id: string;
-          acceptance_task_id: string | null;
-        }>(
-          `SELECT tenant_id, id, acceptance_task_id
-             FROM public.matter_handovers
-            WHERE tenant_id = $1
-              AND status = 'proposed'
-              AND from_person_id = to_person_id
-            ORDER BY id ASC
-            FOR UPDATE`,
-          [ctx.tenantId],
-        );
-        for (const sp of selfOpenProposals.rows) {
-          this.assertRowTenant(ctx, sp.tenant_id, 'matter_handovers.executeMergeInTransaction');
-          await tx.query(
-            `UPDATE public.matter_handovers
-                SET status = 'cancelled',
-                    decided_by_id = $3,
-                    decided_at = $4::timestamptz,
-                    decision_note = 'Cancelled because outgoing and incoming person records were merged.',
-                    row_version = row_version + 1,
-                    updated_at = $4::timestamptz
-              WHERE tenant_id = $1 AND id = $2`,
-            [ctx.tenantId, sp.id, ctx.actorId || survivorId, nowMergeIso],
-          );
-          if (sp.acceptance_task_id) {
-            await tx.query(
-              `UPDATE public.tasks
-                  SET status = 'Cancelled',
-                      completed_by_id = $3,
-                      completed_at = $4::timestamptz,
-                      updated_by_id = $3,
-                      updated_at = $4::timestamptz,
-                      profile_json = COALESCE(profile_json, '{}'::jsonb) || jsonb_build_object(
-                        'status', 'Cancelled',
-                        'completedById', $3::text,
-                        'completedAt', $4::text,
-                        'updatedById', $3::text,
-                        'updatedAt', $4::text
-                      )
-                WHERE tenant_id = $1
-                  AND id = $2
-                  AND status NOT IN ('Done', 'Cancelled')`,
-              [ctx.tenantId, sp.acceptance_task_id, ctx.actorId || survivorId, nowMergeIso],
-            );
-          }
-        }
+        await new TenantMatterHandoverRepository().repointMergedPersonInTx(tx, ctx, {
+          mergedId,
+          survivorId,
+          actorId: ctx.actorId || survivorId,
+          nowIso: nowMergeIso,
+        });
       }
 
       // 13. Record merge_history & audit_entries in the same transaction

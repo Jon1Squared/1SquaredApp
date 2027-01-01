@@ -120,6 +120,7 @@ export default async function MatterProfilePage({
         canReassignOwnership={shell.currentUserPermissions.includes(
           'matter:reassign_ownership',
         )}
+        supervisingPartnerByEmployeeId={shell.supervisingPartnerByEmployeeId}
         matterHandovers={data.matterHandovers}
         pmsView={data.pmsView}
         engagementDispatches={data.engagementDispatches}

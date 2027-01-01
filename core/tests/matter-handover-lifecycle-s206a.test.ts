@@ -57,6 +57,7 @@ import {
 } from '@/server/services';
 import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
 import { transferUndertakingOwnerService } from '@/server/undertakingServices';
+import { loadTaskDetailPageData } from '@/server/pageLoaders';
 import * as docStoreServices from '@/server/documentStoreServices';
 import * as calSyncServices from '@/server/keyDateCalendarSyncService';
 import type { ChoiceValue, Matter, Person } from '@/domain/types';
@@ -927,46 +928,7 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
       withdrawMatterHandoverRecord(proposerCtx, { handoverId: pConc2.handover.id }),
     ]);
     expect([rAcc, rWd].filter((r) => r.ok).length).toBe(1);
-
-    // R1111: Accept vs undertaking transfer concurrently — zero deadlocks, deterministic outcome
-    const d2 = await createDirectMigrationClient({ ctx });
-    try {
-      await d2.query(
-        `INSERT INTO public.register_records (
-           tenant_id, id, reference, register_type_key, title, status, matter_id, owner_id, field_values_json, created_by_id, updated_by_id
-         ) VALUES ($1, 'UND-CONC-1', 'UND-CONC-1', 'undertaking', 'Conc UND', 'open', $2, $3, $4::jsonb, $3, $3)`,
-        [tenantId, openedMatter.id, proposer.id, JSON.stringify({ givenByPersonId: proposer.id })],
-      );
-    } finally {
-      await d2.end();
-    }
-    const pConc3 = await proposeMatterHandoverRecord(proposerCtx, {
-      matterId: openedMatter.id,
-      roles: ['responsiblePartner'],
-      toPersonId: incoming.id,
-    });
-    if (pConc3.ok) {
-      const [uAcc, uTr] = await Promise.all([
-        acceptMatterHandoverRecord(incomingCtx, { handoverId: pConc3.handover.id }),
-        runAsTestActor(
-          proposer.id,
-          () =>
-            Promise.resolve(
-              transferUndertakingOwnerService(
-                {
-                  recordId: 'UND-CONC-1',
-                  newOwnerId: incoming.id,
-                  reason: 'Concurrent transfer test',
-                },
-                proposer.id,
-              ),
-            ).catch(() => ({ ok: false })),
-          proposerCtx,
-        ),
-      ]);
-      expect(uAcc).toBeDefined();
-      expect(uTr).toBeDefined();
-    }
+    // Deterministic both-order accept vs undertaking transfer (and edit/close/withdraw/double-accept/barrier) are verified in Test 12 (R1126).
   }, 90_000);
 
   it('4. R1106 incoming-leaver cancel, R1112 blocked linked record & uniform refusal logs/audit, R1115 keeps matter-level message when outgoing retains another role, R1111 accept vs save/close', async () => {
@@ -2256,5 +2218,600 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
       openedMatter.id,
     );
     expect(mAfterLast?.recordOwnerId).toBe(incoming.id);
+  }, 90_000);
+
+  it('12. R1126: deterministic BOTH-order race tests for accept vs edit, close, withdraw, undertaking transfer, second accept, and client barrier', async () => {
+    const tenantId = 's206a-lc-r1126-race';
+    const { ctx } = await seedTenant(tenantId);
+    const { openedMatter, proposer, outgoing, incoming, thirdPartyColleague } =
+      await findFixtureActors(ctx);
+    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
+    const incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
+    const riskCtx = makeCtx(tenantId, 'P-000003', ['risk_compliance', 'partner', 'fee_earner'], true);
+
+    const deptKey = incoming.employment?.departmentId || incoming.departmentId || 'DEPT-HO-TEST';
+    await getHrAndRbacRepository().putRbacConfigOverride(
+      ctx,
+      {
+        departmentGrants: {
+          [deptKey]: ['matter:edit', 'undertaking:manage'],
+        },
+      } as unknown as Record<string, unknown>,
+      proposer.id,
+    );
+
+    // Deterministic FIFO row-lock runner: holds FOR UPDATE on public.matters until `first`
+    // is actually queued on a Lock wait event, then starts `second`, waits until 2 are waiting
+    // (or falls back after timeout when `second` waits on another step), and releases the lock.
+    const waitForLockWaiters = async (
+      observer: Awaited<ReturnType<typeof createDirectMigrationClient>>,
+      minCount: number,
+    ) => {
+      for (let i = 0; i < 60; i += 1) {
+        const res = await observer.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+             FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
+              AND wait_event_type = 'Lock'`,
+        );
+        if (Number(res.rows[0]?.cnt ?? 0) >= minCount) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    };
+
+    const runOrderedPair = async <A, B>(
+      firstFn: () => A | Promise<A>,
+      secondFn: () => B | Promise<B>,
+    ): Promise<readonly [Awaited<A>, Awaited<B>]> => {
+      const blocker = await createDirectMigrationClient({ ctx });
+      const observer = await createDirectMigrationClient({ ctx });
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT id FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, openedMatter.id],
+        );
+        const p1 = firstFn();
+        await waitForLockWaiters(observer, 1);
+        const p2 = secondFn();
+        await waitForLockWaiters(observer, 2);
+        await blocker.query('COMMIT');
+        const [r1, r2] = await Promise.all([p1, p2]);
+        return [r1, r2] as const;
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => {});
+        await blocker.end();
+        await observer.end();
+      }
+    };
+
+    const resetMatter = async (opts?: { includeUndertaking?: boolean; statusId?: string }) => {
+      const direct = await createDirectMigrationClient({ ctx });
+      try {
+        await direct.query(
+          `UPDATE public.matter_handovers SET status = 'cancelled' WHERE tenant_id = $1 AND matter_id = $2 AND status = 'proposed'`,
+          [tenantId, openedMatter.id],
+        );
+        await direct.query(
+          `DELETE FROM public.information_barriers WHERE tenant_id = $1`,
+          [tenantId],
+        );
+        await direct.query(
+          `UPDATE public.matters
+              SET status_id = $3,
+                  responsible_fee_earner_id = $4,
+                  responsible_partner_id = $5,
+                  supervisor_id = $5,
+                  is_staff_matter = false,
+                  restricted_access_user_ids_json = '[]'::jsonb
+            WHERE tenant_id = $1 AND id = $2`,
+          [
+            tenantId,
+            openedMatter.id,
+            opts?.statusId ?? 'matter_status.active',
+            outgoing.id,
+            proposer.id,
+          ],
+        );
+        await direct.query(
+          `UPDATE public.key_dates SET status = 'met' WHERE tenant_id = $1 AND matter_id = $2`,
+          [tenantId, openedMatter.id],
+        );
+        await direct.query(
+          `UPDATE public.register_records SET status = 'discharged' WHERE tenant_id = $1 AND matter_id = $2 AND register_type_key = 'undertaking'`,
+          [tenantId, openedMatter.id],
+        );
+        if (opts?.includeUndertaking) {
+          await direct.query(
+            `INSERT INTO public.register_records (
+               tenant_id, id, reference, register_type_key, title, status, matter_id, owner_id, field_values_json, created_by_id, updated_by_id
+             ) VALUES ($1, $2, $2, 'undertaking', 'Race undertaking', 'open', $3, $4, $5::jsonb, $4, $4)
+             ON CONFLICT (tenant_id, id) DO UPDATE SET status = 'open', owner_id = EXCLUDED.owner_id`,
+            [
+              tenantId,
+              'UND-RACE-DET',
+              openedMatter.id,
+              outgoing.id,
+              JSON.stringify({ givenByPersonId: outgoing.id }),
+            ],
+          );
+        }
+      } finally {
+        await direct.end();
+      }
+      return (await getMatterRepository().getMatterById<Matter>(proposerCtx, openedMatter.id))!;
+    };
+
+    const hoRepo = new TenantMatterHandoverRepository();
+    const taskRepo = getTaskWorkflowRepository();
+
+    // 1. Accept vs saveMatterRecord (both orders)
+    for (const order of ['accept-first', 'edit-first'] as const) {
+      const m0 = await resetMatter();
+      const prop = await proposeMatterHandoverRecord(proposerCtx, {
+        matterId: m0.id,
+        roles: ['leadFeeEarner'],
+        toPersonId: incoming.id,
+      });
+      if (!prop.ok) throw new Error(prop.message);
+      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+      const doEdit = () =>
+        runAsTestActor(
+          proposer.id,
+          () =>
+            saveMatterRecord(
+              {
+                title: `${m0.title} ${order}`,
+                clientId: m0.clientId,
+                practiceAreaId: m0.practiceAreaId,
+                workTypeSubcategoryId: m0.workTypeSubcategoryId,
+              },
+              { id: m0.id, byId: proposer.id, expectedRowVersion: m0.rowVersion },
+            ),
+          proposerCtx,
+        );
+      if (order === 'accept-first') {
+        const [acc, edit] = await runOrderedPair(doAcc, doEdit);
+        expect(acc.ok).toBe(true);
+        expect(edit.matter).toBeNull();
+        expect(edit.code).toBe('MATTER_CONCURRENCY_CONFLICT');
+      } else {
+        const [edit, acc] = await runOrderedPair(doEdit, doAcc);
+        expect(edit.matter).not.toBeNull();
+        expect(acc.ok).toBe(true);
+      }
+      const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+      const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+      const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+      expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+      expect(hEnd?.status).toBe('accepted');
+      expect(tEnd?.status).toBe('Done');
+    }
+
+    // 2. Accept vs close (both orders)
+    for (const order of ['accept-first', 'close-first'] as const) {
+      const m0 = await resetMatter();
+      const prop = await proposeMatterHandoverRecord(proposerCtx, {
+        matterId: m0.id,
+        roles: ['leadFeeEarner'],
+        toPersonId: incoming.id,
+      });
+      if (!prop.ok) throw new Error(prop.message);
+      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+      const doClose = () =>
+        runAsTestActor(
+          proposer.id,
+          () =>
+            updateMatterLifecycleStatusRecord(
+              m0.id,
+              'close',
+              { closedAt: new Date().toISOString().slice(0, 10) },
+              proposer.id,
+            ),
+          proposerCtx,
+        );
+      if (order === 'accept-first') {
+        const [acc, close] = await runOrderedPair(doAcc, doClose);
+        expect(acc.ok).toBe(true);
+        expect(close.matter).not.toBeNull();
+        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+        expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+        expect(hEnd?.status).toBe('accepted');
+        expect(tEnd?.status).toBe('Done');
+      } else {
+        const [close, acc] = await runOrderedPair(doClose, doAcc);
+        expect(close.matter).not.toBeNull();
+        expect(acc.ok).toBe(false);
+        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+        expect(mEnd?.leadFeeEarnerId).toBe(outgoing.id);
+        expect(hEnd?.status).toBe('cancelled');
+        expect(tEnd?.status).toBe('Cancelled');
+      }
+    }
+
+    // 3. Accept vs withdraw (both orders)
+    for (const order of ['accept-first', 'withdraw-first'] as const) {
+      const m0 = await resetMatter();
+      const prop = await proposeMatterHandoverRecord(proposerCtx, {
+        matterId: m0.id,
+        roles: ['leadFeeEarner'],
+        toPersonId: incoming.id,
+      });
+      if (!prop.ok) throw new Error(prop.message);
+      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+      const doWd = () => withdrawMatterHandoverRecord(proposerCtx, { handoverId: prop.handover.id });
+      if (order === 'accept-first') {
+        const [acc, wd] = await runOrderedPair(doAcc, doWd);
+        expect(acc.ok).toBe(true);
+        expect(wd.ok).toBe(false);
+        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+        expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+        expect(hEnd?.status).toBe('accepted');
+        expect(tEnd?.status).toBe('Done');
+      } else {
+        const [wd, acc] = await runOrderedPair(doWd, doAcc);
+        expect(wd.ok).toBe(true);
+        expect(acc.ok).toBe(false);
+        const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+        expect(mEnd?.leadFeeEarnerId).toBe(outgoing.id);
+        expect(hEnd?.status).toBe('withdrawn');
+        expect(tEnd?.status).toBe('Cancelled');
+      }
+    }
+
+    // 4. Accept vs undertaking transfer (both orders — NO .catch()!)
+    for (const order of ['accept-first', 'transfer-first'] as const) {
+      const m0 = await resetMatter({ includeUndertaking: true });
+      const prop = await proposeMatterHandoverRecord(proposerCtx, {
+        matterId: m0.id,
+        roles: ['leadFeeEarner'],
+        toPersonId: incoming.id,
+      });
+      if (!prop.ok) throw new Error(prop.message);
+      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+      const doTransfer = () =>
+        runAsTestActor(
+          proposer.id,
+          () =>
+            transferUndertakingOwnerService(
+              {
+                recordId: 'UND-RACE-DET',
+                newOwnerId: thirdPartyColleague.id,
+                reason: `Deterministic race ${order}`,
+              },
+              proposer.id,
+            ),
+          proposerCtx,
+        );
+      if (order === 'accept-first') {
+        const [acc, tr] = await runOrderedPair(doAcc, doTransfer);
+        expect(acc.ok).toBe(true);
+        expect(tr.ok).toBe(true);
+        const undEnd = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'UND-RACE-DET');
+        expect(undEnd?.ownerId).toBe(thirdPartyColleague.id);
+      } else {
+        const [tr, acc] = await runOrderedPair(doTransfer, doAcc);
+        expect(tr.ok).toBe(true);
+        expect(acc.ok).toBe(true);
+        // Undertaking had already moved away from outgoing, so accept left it with thirdPartyColleague!
+        const undEnd = await getRegisterRepository().getRegisterRecordById(proposerCtx, 'UND-RACE-DET');
+        expect(undEnd?.ownerId).toBe(thirdPartyColleague.id);
+      }
+      const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+      const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+      const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+      expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+      expect(hEnd?.status).toBe('accepted');
+      expect(tEnd?.status).toBe('Done');
+    }
+
+    // 5. Second accept (both directions)
+    {
+      const m0 = await resetMatter();
+      const prop = await proposeMatterHandoverRecord(proposerCtx, {
+        matterId: m0.id,
+        roles: ['leadFeeEarner'],
+        toPersonId: incoming.id,
+      });
+      if (!prop.ok) throw new Error(prop.message);
+      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+      const [first, second] = await runOrderedPair(doAcc, doAcc);
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(false);
+      if (!second.ok) expect(second.code).toBe('HANDOVER_NOT_OPEN');
+      const mEnd = await getMatterRepository().getMatterById<Matter>(proposerCtx, m0.id);
+      const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+      expect(mEnd?.leadFeeEarnerId).toBe(incoming.id);
+      expect(hEnd?.status).toBe('accepted');
+    }
+
+    // 6. Accept vs client barrier (both orders — zero deadlock!)
+    for (const order of ['accept-first', 'barrier-first'] as const) {
+      const m0 = await resetMatter();
+      const prop = await proposeMatterHandoverRecord(proposerCtx, {
+        matterId: m0.id,
+        roles: ['leadFeeEarner'],
+        toPersonId: incoming.id,
+      });
+      if (!prop.ok) throw new Error(prop.message);
+      const clientTarget = m0.clientId.startsWith('P-')
+        ? { targetType: 'person' as const, targetId: m0.clientId }
+        : { targetType: 'organisation' as const, targetId: m0.clientId };
+      const doAcc = () => acceptMatterHandoverRecord(incomingCtx, { handoverId: prop.handover.id });
+      const doBar = () =>
+        runAsTestActor(
+          'P-000003',
+          () =>
+            createInformationBarrierRecord(
+              {
+                name: `Race barrier ${order}`,
+                reason: 'Deterministic lock-order check',
+                approvedByPersonId: 'P-000038',
+                targets: [clientTarget],
+                principals: [
+                  { personId: proposer.id, effect: 'allow' },
+                  { personId: 'P-000003', effect: 'allow' },
+                  { personId: incoming.id, effect: 'deny' },
+                ],
+              },
+              'P-000003',
+            ),
+          riskCtx,
+        );
+      if (order === 'accept-first') {
+        const [acc, bar] = await runOrderedPair(doAcc, doBar);
+        expect(acc.ok).toBe(true);
+        expect(bar.ok).toBe(true);
+        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+        expect(hEnd?.status).toBe('accepted');
+      } else {
+        const [bar, acc] = await runOrderedPair(doBar, doAcc);
+        expect(bar.ok).toBe(true);
+        expect(acc.ok).toBe(false);
+        const hEnd = await hoRepo.getHandoverById(proposerCtx, prop.handover.id);
+        expect(hEnd?.status).toBe('cancelled');
+        const tEnd = await taskRepo.getTaskById(proposerCtx, prop.handover.acceptanceTaskId!);
+        expect(tEnd?.status).toBe('Cancelled');
+      }
+    }
+  }, 120_000);
+
+  it('13. R1126 task page hides handoverNote on barred and staff matters; R1127 uniform NOT_FOUND; R1123 saveMatterRecord closure & cancelStale single audit', async () => {
+    const tenantId = 's206a-lc-r1126-r1127';
+    const { ctx } = await seedTenant(tenantId);
+    const { openedMatter, proposer, outgoing, incoming, thirdPartyColleague } =
+      await findFixtureActors(ctx);
+    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
+    const incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
+    const outsiderCtx = makeCtx(tenantId, thirdPartyColleague.id, ['partner'], true);
+    const riskCtx = makeCtx(tenantId, 'P-000003', ['risk_compliance', 'partner'], true);
+
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `UPDATE public.matters
+            SET responsible_fee_earner_id = $3,
+                responsible_partner_id = $4,
+                supervisor_id = $4,
+                is_staff_matter = true,
+                restricted_access_user_ids_json = $5::jsonb
+          WHERE tenant_id = $1 AND id = $2`,
+        [
+          tenantId,
+          openedMatter.id,
+          outgoing.id,
+          proposer.id,
+          JSON.stringify([proposer.id, outgoing.id, incoming.id]),
+        ],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    // Staff matter (no barrier) proposal with secret handoverNote
+    const staffProp = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+      toPersonId: incoming.id,
+      handoverNote: 'TOP-SECRET-STAFF-NOTE',
+    });
+    expect(staffProp.ok).toBe(true);
+    if (!staffProp.ok) return;
+
+    // Allowed viewer (incoming) DOES see linkedHandover.handoverNote
+    const allowedStaffLoad = await runAsTestActor(
+      incoming.id,
+      () => loadTaskDetailPageData(incoming.id, staffProp.handover.acceptanceTaskId!),
+      incomingCtx,
+    );
+    expect(allowedStaffLoad?.linkedHandover?.handoverNote).toBe('TOP-SECRET-STAFF-NOTE');
+
+    // Disallowed viewer on staff matter (no barrier) gets NO linkedHandover / handoverNote
+    const deniedStaffLoad = await runAsTestActor(
+      thirdPartyColleague.id,
+      () => loadTaskDetailPageData(thirdPartyColleague.id, staffProp.handover.acceptanceTaskId!),
+      outsiderCtx,
+    );
+    expect(deniedStaffLoad?.linkedHandover ?? null).toBeNull();
+    expect(JSON.stringify(deniedStaffLoad ?? {})).not.toContain('TOP-SECRET-STAFF-NOTE');
+
+    // R1127: uniform NOT_FOUND across accept, decline, withdraw for non-existent vs existing IDs
+    const missingId = 'HO-DOES-NOT-EXIST';
+    const [accMissing, accOther] = await Promise.all([
+      acceptMatterHandoverRecord(outsiderCtx, { handoverId: missingId }),
+      acceptMatterHandoverRecord(outsiderCtx, { handoverId: staffProp.handover.id }),
+    ]);
+    expect(accMissing).toEqual({
+      ok: false,
+      code: 'NOT_FOUND',
+      message: 'Handover proposal not found.',
+    });
+    expect(accOther).toEqual(accMissing);
+
+    const [decMissing, decOther] = await Promise.all([
+      declineMatterHandoverRecord(outsiderCtx, { handoverId: missingId }),
+      declineMatterHandoverRecord(outsiderCtx, { handoverId: staffProp.handover.id }),
+    ]);
+    expect(decMissing).toEqual(accMissing);
+    expect(decOther).toEqual(decMissing);
+
+    // Withdraw: non-permitted actor gets uniform FORBIDDEN for both missing and existing;
+    // permitted partner without access to the staff matter gets uniform NOT_FOUND for both!
+    const [wdNoPermMissing, wdNoPermOther] = await Promise.all([
+      withdrawMatterHandoverRecord(outsiderCtx, { handoverId: missingId }),
+      withdrawMatterHandoverRecord(outsiderCtx, { handoverId: staffProp.handover.id }),
+    ]);
+    expect(wdNoPermMissing.ok).toBe(false);
+    expect(wdNoPermOther).toEqual(wdNoPermMissing);
+
+    const otherPartnerCtx = makeCtx(tenantId, 'P-000005', ['partner'], true);
+    const [wdMissing, wdOther] = await Promise.all([
+      withdrawMatterHandoverRecord(otherPartnerCtx, { handoverId: missingId }),
+      withdrawMatterHandoverRecord(otherPartnerCtx, { handoverId: staffProp.handover.id }),
+    ]);
+    expect(wdMissing).toEqual(accMissing);
+    expect(wdOther).toEqual(wdMissing);
+
+    // Barred matter (no staff flag): disallowed viewer gets NO linkedHandover / handoverNote
+    const direct2 = await createDirectMigrationClient({ ctx });
+    try {
+      await direct2.query(
+        `UPDATE public.matters SET is_staff_matter = false, restricted_access_user_ids_json = '[]'::jsonb WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, openedMatter.id],
+      );
+    } finally {
+      await direct2.end();
+    }
+    const barRes = await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'Task page barrier check',
+            reason: 'Hide handover note from barred viewer',
+            approvedByPersonId: 'P-000038',
+            targets: [{ targetType: 'matter', targetId: openedMatter.id }],
+            principals: [
+              { personId: proposer.id, effect: 'allow' },
+              { personId: incoming.id, effect: 'allow' },
+              { personId: 'P-000003', effect: 'allow' },
+              { personId: thirdPartyColleague.id, effect: 'deny' },
+            ],
+          },
+          'P-000003',
+        ),
+      riskCtx,
+    );
+    expect(barRes.ok).toBe(true);
+    const deniedBarredLoad = await runAsTestActor(
+      thirdPartyColleague.id,
+      () => loadTaskDetailPageData(thirdPartyColleague.id, staffProp.handover.acceptanceTaskId!),
+      outsiderCtx,
+    );
+    expect(deniedBarredLoad?.linkedHandover ?? null).toBeNull();
+    expect(JSON.stringify(deniedBarredLoad ?? {})).not.toContain('TOP-SECRET-STAFF-NOTE');
+
+    // R1123: saveMatterRecord closure writes EXACTLY 1 matter-handover-cancelled entry
+    const direct3 = await createDirectMigrationClient({ ctx });
+    try {
+      await direct3.query(
+        `UPDATE public.matter_handovers SET status = 'cancelled' WHERE tenant_id = $1 AND matter_id = $2 AND status = 'proposed'`,
+        [tenantId, openedMatter.id],
+      );
+      await direct3.query(
+        `DELETE FROM public.information_barriers WHERE tenant_id = $1`,
+        [tenantId],
+      );
+      await direct3.query(
+        `UPDATE public.key_dates SET status = 'met' WHERE tenant_id = $1 AND matter_id = $2`,
+        [tenantId, openedMatter.id],
+      );
+      await direct3.query(
+        `UPDATE public.register_records SET status = 'discharged' WHERE tenant_id = $1 AND matter_id = $2 AND register_type_key = 'undertaking'`,
+        [tenantId, openedMatter.id],
+      );
+    } finally {
+      await direct3.end();
+    }
+    const closeViaSaveProp = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+      toPersonId: incoming.id,
+    });
+    expect(closeViaSaveProp.ok).toBe(true);
+    if (!closeViaSaveProp.ok) return;
+    const freshM = (await getMatterRepository().getMatterById<Matter>(proposerCtx, openedMatter.id))!;
+    const closeSaveRes = await runAsTestActor(
+      proposer.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: freshM.title,
+            clientId: freshM.clientId,
+            practiceAreaId: freshM.practiceAreaId,
+            workTypeSubcategoryId: freshM.workTypeSubcategoryId,
+            matterStatusId: 'matter_status.closed',
+            closedAt: new Date().toISOString().slice(0, 10),
+          },
+          { id: freshM.id, byId: proposer.id, expectedRowVersion: freshM.rowVersion },
+        ),
+      proposerCtx,
+    );
+    expect(closeSaveRes.matter).not.toBeNull();
+    const saveCloseAudits = await getAuditRepository().listAuditEntriesForRecord(
+      proposerCtx,
+      'matter_handover',
+      closeViaSaveProp.handover.id,
+    );
+    expect(saveCloseAudits.filter((a) => a.action === 'matter-handover-cancelled')).toHaveLength(1);
+
+    // R1123: cancelStale on accept writes EXACTLY 1 matter-handover-cancelled entry (no duplicate)
+    const direct4 = await createDirectMigrationClient({ ctx });
+    try {
+      await direct4.query(
+        `UPDATE public.matters SET status_id = 'matter_status.active' WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, openedMatter.id],
+      );
+    } finally {
+      await direct4.end();
+    }
+    const staleProp = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+      toPersonId: incoming.id,
+    });
+    expect(staleProp.ok).toBe(true);
+    if (!staleProp.ok) return;
+    // Flip leadFeeEarnerId directly so accept triggers cancelStale()
+    const direct5 = await createDirectMigrationClient({ ctx });
+    try {
+      await direct5.query(
+        `UPDATE public.matters SET responsible_fee_earner_id = $3 WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, openedMatter.id, proposer.id],
+      );
+    } finally {
+      await direct5.end();
+    }
+    const staleAcc = await acceptMatterHandoverRecord(incomingCtx, {
+      handoverId: staleProp.handover.id,
+    });
+    expect(staleAcc.ok).toBe(false);
+    if (!staleAcc.ok) expect(staleAcc.code).toBe('HANDOVER_CANCELLED');
+    const staleAudits = await getAuditRepository().listAuditEntriesForRecord(
+      proposerCtx,
+      'matter_handover',
+      staleProp.handover.id,
+    );
+    expect(staleAudits.filter((a) => a.action === 'matter-handover-cancelled')).toHaveLength(1);
   }, 90_000);
 });

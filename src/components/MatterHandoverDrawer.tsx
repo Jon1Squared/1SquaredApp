@@ -9,13 +9,8 @@ import {
 import { isActionDenied } from '@/domain/actionResult';
 import { filterEmployeesForMatterDepartment, isLeaverPerson } from '@/domain/employment';
 import { personDisplayName } from '@/domain/names';
+import { MATTER_HANDOVER_ROLE_LABELS } from '@/domain/matterHandoverLabels';
 import type { ChoiceValue, Matter, Person } from '@/domain/types';
-
-const ROLE_LABELS: Record<MatterHandoverRoleKey, string> = {
-  leadFeeEarner: 'Fee earner',
-  responsiblePartner: 'Responsible partner',
-  supervisingPartner: 'Supervising partner',
-};
 
 const HIDDEN_ITEMS_NOTICE = "Open items you can't view may also move";
 
@@ -23,6 +18,7 @@ interface MatterHandoverDrawerProps {
   readonly matter: Matter;
   readonly employees: readonly Person[];
   readonly values: readonly ChoiceValue[];
+  readonly supervisingPartnerByEmployeeId?: Readonly<Record<string, string>>;
   readonly onClose: () => void;
   readonly onProposed: () => void;
 }
@@ -31,6 +27,7 @@ export function MatterHandoverDrawer({
   matter,
   employees,
   values,
+  supervisingPartnerByEmployeeId,
   onClose,
   onProposed,
 }: MatterHandoverDrawerProps) {
@@ -97,8 +94,16 @@ export function MatterHandoverDrawer({
       practiceAreaId: matter.practiceAreaId,
       practiceAreas,
       includeSupervisingPartners: includeSupervising,
+      supervisingPartnerByEmployeeId,
     });
-  }, [employees, matter.practiceAreaId, practiceAreas, selectedFromPersonId, selectedRoles]);
+  }, [
+    employees,
+    matter.practiceAreaId,
+    practiceAreas,
+    selectedFromPersonId,
+    selectedRoles,
+    supervisingPartnerByEmployeeId,
+  ]);
 
   useEffect(() => {
     if (selectedRoles.length === 0 || !selectedFromPersonId) {
@@ -209,7 +214,7 @@ export function MatterHandoverDrawer({
                   onChange={() => toggleRole(r.key)}
                 />
                 <span>
-                  <strong>{ROLE_LABELS[r.key]}</strong> — currently {nameOf(r.personId)}
+                  <strong>{MATTER_HANDOVER_ROLE_LABELS[r.key]}</strong> — currently {nameOf(r.personId)}
                 </span>
               </label>
             ))}

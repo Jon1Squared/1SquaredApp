@@ -113,3 +113,10 @@
 ### 9. Owner spot check (after Stage 2 demo update)
 
 As a legal secretary, confirm you can change a partner on a draft but not on an opened matter; as a fee earner, confirm you can still add a team member; as a partner, fill an empty role, then propose a handover with a note and accept it as the incoming colleague via their task.
+
+### 10. PR review fixes applied (`R1117`–`R1127`, carried forward `R1128`)
+
+- **`R1117`–`R1119`:** Accept response, preview counts, and history task/quote/register items all filter by live visibility (barriers, linked records, staff matters, register permissions); accept audit text omits item counts.
+- **`R1120`–`R1125`:** Full reloaded matters passed to post-commit SharePoint sync; `hasActorAlreadyApprovedInActiveCycle` shared for `mustDifferFromPreviousApprover`; `handoverBarrierCancellation.ts` locks matters ascending before proposals and covers additional clients; single generic `matter-handover-cancelled` audit in `cancelOpenHandoverProposalAndCloseTaskInTx` plus `matter-handover-refused` on `matter`; five non-handover saves in `services.ts` lock and re-read matters in-TX; `recordOwnerId` restored on draft/prospective role edits and moved on handover only on the outgoing person's last role.
+- **`R1126`–`R1127`:** Deterministic both-order race tests, unified person merge tested through `executeMerge`, task page `linkedHandover` visibility guard for barred and staff matters, shared plain-English labels, drawer `supervisingPartnerByEmployeeId`, and uniform `NOT_FOUND` replies on accept/decline/withdraw.
+- **`R1128`:** Carried forward to [s2-06b-leaver-handover.md](s2-06b-leaver-handover.md) (leaver lock order and transactional matter re-reading).

@@ -1932,15 +1932,8 @@ export async function acceptMatterHandoverRecord(
 
   const handoverRepo = getMatterHandoverRepository();
   const preHandover = await handoverRepo.getHandoverById(ctx, input.handoverId);
-  if (!preHandover || !preHandover.matterId) {
+  if (!preHandover || !preHandover.matterId || preHandover.toPersonId !== actor.id) {
     return { ok: false, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
-  }
-  if (preHandover.toPersonId !== actor.id) {
-    return {
-      ok: false,
-      code: 'FORBIDDEN',
-      message: 'Only the named incoming person can accept this handover.',
-    };
   }
 
   const nowIso = new Date().toISOString();
@@ -1959,24 +1952,20 @@ export async function acceptMatterHandoverRecord(
       preHandover.matterId!,
     );
     if (!matter) {
-      return { ok: false as const, code: 'NOT_FOUND', message: 'Matter not found or restricted.' };
+      return { ok: false as const, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
     }
     // 2. Lock handover SECOND (`R1111`)
     const handover = await handoverRepo.getHandoverByIdInTx(tx, ctx, input.handoverId, {
       forUpdate: true,
     });
-    if (!handover || handover.status !== 'proposed') {
+    if (!handover || handover.toPersonId !== actor.id) {
+      return { ok: false as const, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
+    }
+    if (handover.status !== 'proposed') {
       return {
         ok: false as const,
         code: 'HANDOVER_NOT_OPEN',
         message: 'This handover proposal is no longer open.',
-      };
-    }
-    if (handover.toPersonId !== actor.id) {
-      return {
-        ok: false as const,
-        code: 'FORBIDDEN',
-        message: 'Only the named incoming person can accept this handover.',
       };
     }
 
@@ -2298,22 +2287,19 @@ export async function declineMatterHandoverRecord(
   const actor = people.find((p) => p.id === ctx.actorId) ?? null;
   const handoverRepo = getMatterHandoverRepository();
   const pre = await handoverRepo.getHandoverById(ctx, input.handoverId);
-  if (!pre || !pre.matterId) {
+  if (!pre || !pre.matterId || pre.toPersonId !== ctx.actorId) {
     return { ok: false, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
-  }
-  if (pre.toPersonId !== ctx.actorId) {
-    return { ok: false, code: 'FORBIDDEN', message: 'Only the named incoming person can decline this handover.' };
   }
   const nowIso = new Date().toISOString();
   return handoverRepo.withTenantTransaction(ctx, async (tx) => {
     const matter = await handoverRepo.lockMatterRowForHandoverInTx(tx, ctx, pre.matterId!);
-    if (!matter) return { ok: false as const, code: 'NOT_FOUND', message: 'Matter not found.' };
+    if (!matter) return { ok: false as const, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
     const locked = await handoverRepo.getHandoverByIdInTx(tx, ctx, input.handoverId, { forUpdate: true });
-    if (!locked || locked.status !== 'proposed') {
-      return { ok: false as const, code: 'HANDOVER_NOT_OPEN', message: 'This handover proposal is no longer open.' };
+    if (!locked || locked.toPersonId !== ctx.actorId) {
+      return { ok: false as const, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
     }
-    if (locked.toPersonId !== ctx.actorId) {
-      return { ok: false as const, code: 'FORBIDDEN', message: 'Only the named incoming person can decline this handover.' };
+    if (locked.status !== 'proposed') {
+      return { ok: false as const, code: 'HANDOVER_NOT_OPEN', message: 'This handover proposal is no longer open.' };
     }
     const matterShape = toMatterAccessShape(matter);
     const barrierCtx = await hydrateViewerBarrierContextInTx(
@@ -2408,7 +2394,7 @@ export async function withdrawMatterHandoverRecord(
   const nowIso = new Date().toISOString();
   return handoverRepo.withTenantTransaction(ctx, async (tx) => {
     const matter = await handoverRepo.lockMatterRowForHandoverInTx(tx, ctx, pre.matterId!);
-    if (!matter) return { ok: false as const, code: 'NOT_FOUND', message: 'Matter not found or restricted.' };
+    if (!matter) return { ok: false as const, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
     const matterShape = toMatterAccessShape(matter);
     const barrierCtx = await hydrateViewerBarrierContextInTx(
       tx,
@@ -2425,7 +2411,7 @@ export async function withdrawMatterHandoverRecord(
         barrierCtx,
       )
     ) {
-      return { ok: false as const, code: 'NOT_FOUND', message: 'Matter not found or restricted.' };
+      return { ok: false as const, code: 'NOT_FOUND', message: 'Handover proposal not found.' };
     }
     const locked = await handoverRepo.getHandoverByIdInTx(tx, ctx, input.handoverId, { forUpdate: true });
     if (!locked || locked.status !== 'proposed') {

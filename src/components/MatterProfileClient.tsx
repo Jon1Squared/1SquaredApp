@@ -6,6 +6,10 @@ import { useRouter } from 'next/navigation';
 import { createSendIdempotencyController } from './sendIdempotency';
 import { MatterHandoverDrawer } from './MatterHandoverDrawer';
 import {
+  MATTER_HANDOVER_ROLE_LABELS,
+  MATTER_HANDOVER_STATUS_LABELS,
+} from '@/domain/matterHandoverLabels';
+import {
   acceptMatterHandoverAction,
   declineMatterHandoverAction,
   withdrawMatterHandoverAction,
@@ -182,6 +186,7 @@ interface MatterProfileClientProps {
   canLiftRestriction?: boolean;
   canEditMatter?: boolean;
   canReassignOwnership?: boolean;
+  supervisingPartnerByEmployeeId?: Readonly<Record<string, string>>;
   matterHandovers?: readonly (MatterHandoverRecord & {
     readonly items: readonly MatterHandoverItemRecord[];
   })[];
@@ -435,6 +440,7 @@ export function MatterProfileClient({
   canLiftRestriction = false,
   canEditMatter = false,
   canReassignOwnership = false,
+  supervisingPartnerByEmployeeId,
   matterHandovers = [],
   pmsView,
   engagementDispatches = [],
@@ -1614,6 +1620,7 @@ export function MatterProfileClient({
           matter={matter}
           employees={employees ?? []}
           values={values}
+          supervisingPartnerByEmployeeId={supervisingPartnerByEmployeeId}
           onClose={() => setHandoverDrawerOpen(false)}
           onProposed={() => {
             setHandoverDrawerOpen(false);
@@ -1638,7 +1645,10 @@ export function MatterProfileClient({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div>
               <strong>Handover proposal pending ({activeHandoverProposal.id})</strong> — roles:{' '}
-              {activeHandoverProposal.rolesToTransfer.join(', ')} · from{' '}
+              {activeHandoverProposal.rolesToTransfer
+                .map((r) => MATTER_HANDOVER_ROLE_LABELS[r] ?? r)
+                .join(', ')}{' '}
+              · from{' '}
               {(employees ?? []).find((e) => e.id === activeHandoverProposal.fromPersonId)
                 ? personDisplayName((employees ?? []).find((e) => e.id === activeHandoverProposal.fromPersonId)!)
                 : activeHandoverProposal.fromPersonId}{' '}
@@ -1762,7 +1772,10 @@ export function MatterProfileClient({
                 const flaggedItems = h.items.filter((i) => i.outcome === 'flagged_manual');
                 return (
                   <li key={h.id} style={{ marginBottom: 4 }}>
-                    <strong>{h.id}</strong> ({h.status}) — {h.rolesToTransfer.join(', ')}
+                    <strong>{h.id}</strong> ({MATTER_HANDOVER_STATUS_LABELS[h.status] ?? h.status}) —{' '}
+                    {h.rolesToTransfer
+                      .map((r) => MATTER_HANDOVER_ROLE_LABELS[r] ?? r)
+                      .join(', ')}
                     {h.handoverNote ? ` · Note: ${h.handoverNote}` : ''}
                     {flaggedItems.length > 0
                       ? ` · Flagged for manual review: ${flaggedItems.map((i) => i.recordId).join(', ')}`

@@ -21,6 +21,7 @@ import {
   getMatterRepository,
   getPartyRepository,
   getTaskWorkflowRepository,
+  setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { runAsTestActor, setTestActorSession } from '@/server/testSupport/auditTestSupport';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
@@ -29,6 +30,7 @@ import {
   importFirmStoreModulesToPostgres,
 } from '@/server/storePostgresImport';
 import {
+  executeMerge,
   reassignLeaverOwnedRecords,
   saveMatterRecord,
 } from '@/server/services';
@@ -433,8 +435,17 @@ describe('S2-06a Commit 2: Migration 0035, @platform/core-api 2.11.0, outbox can
       /handover records/i,
     );
 
-    // Person merge repoints from_person_id / to_person_id cleanly and cancels self-proposals
+    // Person merge via real executeMerge service repoints handover columns, cancels self-proposal,
+    // closes acceptance task, and writes exactly 1 matter-handover-cancelled audit entry (R1126, R1123).
+    // executeMerge forbids merging employee/leaver records (services.ts:11583), so test with two non-employee contacts.
+    const allPeopleA = await partyRepo.listAllPeople<Person>(ctxA);
+    const nonEmpPeople = allPeopleA.filter((p) => !p.isEmployee && !p.mergedIntoId && !p.employment);
+    expect(nonEmpPeople.length).toBeGreaterThanOrEqual(2);
+    const extSurvivor = nonEmpPeople[0]!;
+    const extMerged = nonEmpPeople[1]!;
+
     const mergeTask = await getTaskWorkflowRepository().allocateNextTaskId(ctxA);
+    let mergeHoId = '';
     await handoverRepo.withTenantTransaction(ctxA, async (tx) => {
       await getTaskWorkflowRepository().upsertTaskInTx(tx, ctxA, {
         id: mergeTask,
@@ -446,8 +457,8 @@ describe('S2-06a Commit 2: Migration 0035, @platform/core-api 2.11.0, outbox can
         dueAt: '',
         status: 'To do',
         assignedTeamId: null,
-        assignedPersonId: 'P-000002',
-        assignedPersonIds: ['P-000002'],
+        assignedPersonId: extMerged.id,
+        assignedPersonIds: [extMerged.id],
         linkedRecords: [{ recordType: 'matter', recordId: matterA1.id }],
         autoTrigger: 'handover_accept',
         createdById: 'P-000001',
@@ -458,21 +469,53 @@ describe('S2-06a Commit 2: Migration 0035, @platform/core-api 2.11.0, outbox can
         updatedAt: new Date().toISOString(),
         comments: [],
       });
-      await handoverRepo.updateHandoverInTx(tx, ctxA, {
+      await handoverRepo.cancelOpenHandoverProposalAndCloseTaskInTx(tx, ctxA, {
         handoverId: created.proposed.id,
+        actorId: 'P-000001',
+        decisionNote: 'Clearing prior proposal before merge test.',
+      });
+      const mergeHo = await handoverRepo.createHandoverInTx(tx, ctxA, {
+        kind: 'interactive',
+        matterId: matterA1.id,
+        fromPersonId: extSurvivor.id,
+        toPersonId: extMerged.id,
+        rolesToTransfer: ['leadFeeEarner'],
+        moveTeamMembership: false,
+        status: 'proposed',
+        proposedById: 'P-000001',
         acceptanceTaskId: mergeTask,
       });
-      await handoverRepo.repointMergedPersonInTx(tx, ctxA, {
-        mergedId: 'P-000002',
-        survivorId: 'P-000001',
-        actorId: 'P-000001',
-      });
+      mergeHoId = mergeHo.id;
     });
-    const afterMerge = await handoverRepo.getHandoverById(ctxA, created.proposed.id);
-    expect(afterMerge?.toPersonId).toBe('P-000001');
+    setActiveTenantConfigForTesting({
+      ...getActiveTenantConfiguration(),
+      tenantId: ctxA.tenantId,
+    });
+    try {
+      const mergeAdminCtx = makeCtx(ctxA.tenantId, 'P-000004', ['admin'], true);
+      const mergeRes = await runAsTestActor(
+        'P-000004',
+        () =>
+          executeMerge('person', extSurvivor.id, extMerged.id, 'P-000004', {
+            mfaVerified: true,
+          }),
+        mergeAdminCtx,
+      );
+      expect(mergeRes.id).toBeTruthy();
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+    const afterMerge = await handoverRepo.getHandoverById(ctxA, mergeHoId);
+    expect(afterMerge?.toPersonId).toBe(extSurvivor.id);
     expect(afterMerge?.status).toBe('cancelled');
     const mergedTaskAfter = await getTaskWorkflowRepository().getTaskById(ctxA, mergeTask);
     expect(mergedTaskAfter?.status).toBe('Cancelled');
+    const mergeAudits = await getAuditRepository().listAuditEntriesForRecord(
+      ctxA,
+      'matter_handover',
+      mergeHoId,
+    );
+    expect(mergeAudits.filter((a) => a.action === 'matter-handover-cancelled')).toHaveLength(1);
 
     // Full demo reset succeeds with proposed + accepted handovers in place (`R1116`)
     await handoverRepo.withTenantTransaction(ctxA, (tx) =>

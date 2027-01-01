@@ -4723,9 +4723,16 @@ export async function loadTaskDetailPageData(
     shell.currentUserPermissions,
   );
 
-  const linkedHandover =
+  // R1126: Never return linkedHandover (or its handoverNote) when the viewer cannot see the matter.
+  const rawLinkedHandover =
     task.autoTrigger === 'handover_accept'
       ? await getMatterHandoverRepository().getHandoverByAcceptanceTaskId(shell.ctx, task.id)
+      : null;
+  const linkedHandover =
+    rawLinkedHandover &&
+    rawLinkedHandover.matterId &&
+    hydrated.matters.some((m) => m.id === rawLinkedHandover.matterId)
+      ? rawLinkedHandover
       : null;
 
   return {
