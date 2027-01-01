@@ -591,16 +591,17 @@ function buildHandoverMatterUpdatedFields(params: {
     }
   }
 
-  // Update recordOwnerId if it pointed at fromPersonId
-  if (openingRecordJson.recordOwnerId === params.fromPersonId) {
+  // R1125: Move recordOwnerId only when outgoing no longer holds any of the three roles.
+  const fromPersonStillHoldsRole =
+    responsiblePartnerId === params.fromPersonId ||
+    supervisingPartnerId === params.fromPersonId ||
+    leadFeeEarnerId === params.fromPersonId;
+  if (openingRecordJson.recordOwnerId === params.fromPersonId && !fromPersonStillHoldsRole) {
     openingRecordJson.recordOwnerId = params.toPersonId;
   }
 
   const fromPersonStillOnMatter =
-    responsiblePartnerId === params.fromPersonId ||
-    supervisingPartnerId === params.fromPersonId ||
-    leadFeeEarnerId === params.fromPersonId ||
-    nextTeamIds.includes(params.fromPersonId);
+    fromPersonStillHoldsRole || nextTeamIds.includes(params.fromPersonId);
 
   return {
     responsiblePartnerId,

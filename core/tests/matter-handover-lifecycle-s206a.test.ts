@@ -43,9 +43,14 @@ import {
   withdrawMatterHandoverRecord,
 } from '@/server/matterHandoverServices';
 import {
+  addNoteToRecord,
   addTaskCommentRecord,
+  liftMatterRestriction,
+  markEngagementLetterDrafted,
   reassignLeaverOwnedRecords,
+  runMatterConflictSearchRecord,
   saveMatterRecord,
+  savePersonRecord,
   saveTaskRecord,
   takeTaskRecord,
   updateMatterLifecycleStatusRecord,
@@ -1918,5 +1923,338 @@ describe('S2-06a Commit 4: Interactive handover lifecycle, concurrency, R1106-R1
     expect(auditAfter.filter((a) => a.action === 'matter-handover-cancelled')).toHaveLength(
       countBefore,
     );
+  }, 90_000);
+
+  it('10. R1124: addNoteToRecord, markEngagementLetterDrafted, liftMatterRestriction, runMatterConflictSearchRecord and savePersonRecord new-starter update preserve concurrent accepted handovers', async () => {
+    const tenantId = 's206a-lc-r1124';
+    const { ctx } = await seedTenant(tenantId);
+    const { openedMatter, proposer, outgoing, incoming, thirdPartyColleague } =
+      await findFixtureActors(ctx);
+    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin', 'risk_compliance'], true);
+    const incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
+    const matterRepo = getMatterRepository();
+    const origGetMatterById = matterRepo.getMatterById.bind(matterRepo);
+    const origListByIdsOrSources = matterRepo.listMattersUnfilteredByIdsOrSources.bind(matterRepo);
+
+    const resetMatterAndPropose = async (opts: {
+      role: 'leadFeeEarner' | 'supervisingPartner' | 'responsiblePartner';
+      isStaff?: boolean;
+      engStatus?: string;
+      extraClientId?: string | null;
+    }) => {
+      const direct = await createDirectMigrationClient({ ctx });
+      try {
+        await direct.query(
+          `UPDATE public.matters
+              SET responsible_fee_earner_id = $3,
+                  responsible_partner_id = $4,
+                  supervisor_id = $4,
+                  is_staff_matter = $5,
+                  restricted_access_user_ids_json = $6::jsonb,
+                  engagement_letter_status = $7,
+                  client_id = COALESCE($8, client_id),
+                  opening_record_json = COALESCE(opening_record_json, '{}'::jsonb) || jsonb_build_object('teamMemberIds', $9::jsonb, 'engagementLetterSentAt', NULL::jsonb, 'engagementLetterSignedAt', NULL::jsonb)
+            WHERE tenant_id = $1 AND id = $2`,
+          [
+            tenantId,
+            openedMatter.id,
+            outgoing.id,
+            proposer.id,
+            Boolean(opts.isStaff),
+            JSON.stringify(opts.isStaff ? [proposer.id, outgoing.id, incoming.id, 'P-000003'] : []),
+            opts.engStatus ?? 'Not drafted',
+            opts.extraClientId ?? null,
+            JSON.stringify([outgoing.id, thirdPartyColleague.id]),
+          ],
+        );
+      } finally {
+        await direct.end();
+      }
+      const prop = await proposeMatterHandoverRecord(proposerCtx, {
+        matterId: openedMatter.id,
+        roles: [opts.role],
+        toPersonId: incoming.id,
+        moveTeamMembership: true,
+      });
+      if (!prop.ok) throw new Error(`Propose failed: ${prop.code} ${prop.message}`);
+      return prop.handover.id;
+    };
+
+    // 1. addNoteToRecord
+    const ho1 = await resetMatterAndPropose({ role: 'leadFeeEarner' });
+    let fired1 = false;
+    const spy1 = vi.spyOn(matterRepo, 'getMatterById').mockImplementation(async (c, id, o) => {
+      const res = await origGetMatterById(c, id, o);
+      if (!fired1 && id === openedMatter.id) {
+        fired1 = true;
+        const acc = await acceptMatterHandoverRecord(incomingCtx, { handoverId: ho1 });
+        expect(acc.ok).toBe(true);
+      }
+      return res;
+    });
+    const noteRes = await runAsTestActor(
+      proposer.id,
+      () => addNoteToRecord('matter', openedMatter.id, 'Concurrent note', proposer.id),
+      proposerCtx,
+    );
+    spy1.mockRestore();
+    expect(fired1).toBe(true);
+    expect(noteRes.id).toBeTruthy();
+    const mAfter1 = await origGetMatterById<Matter>(proposerCtx, openedMatter.id);
+    expect(mAfter1?.leadFeeEarnerId).toBe(incoming.id);
+    expect(mAfter1?.teamMemberIds).toContain(incoming.id);
+    expect(mAfter1?.teamMemberIds).not.toContain(outgoing.id);
+
+    // 2. markEngagementLetterDrafted
+    const ho2 = await resetMatterAndPropose({ role: 'leadFeeEarner', engStatus: 'Not drafted' });
+    let fired2 = false;
+    const spy2 = vi.spyOn(matterRepo, 'getMatterById').mockImplementation(async (c, id, o) => {
+      const res = await origGetMatterById(c, id, o);
+      if (!fired2 && id === openedMatter.id) {
+        fired2 = true;
+        const acc = await acceptMatterHandoverRecord(incomingCtx, { handoverId: ho2 });
+        expect(acc.ok).toBe(true);
+      }
+      return res;
+    });
+    const engRes = await runAsTestActor(
+      proposer.id,
+      () => markEngagementLetterDrafted(openedMatter.id, proposer.id),
+      proposerCtx,
+    );
+    spy2.mockRestore();
+    expect(fired2).toBe(true);
+    expect(engRes.matter?.engagementLetterStatus).toBe('Drafted');
+    const mAfter2 = await origGetMatterById<Matter>(proposerCtx, openedMatter.id);
+    expect(mAfter2?.leadFeeEarnerId).toBe(incoming.id);
+    expect(mAfter2?.engagementLetterStatus).toBe('Drafted');
+
+    // 3. liftMatterRestriction (staff_matter)
+    const ho3 = await resetMatterAndPropose({ role: 'leadFeeEarner', isStaff: true });
+    let fired3 = false;
+    const spy3 = vi.spyOn(matterRepo, 'getMatterById').mockImplementation(async (c, id, o) => {
+      const res = await origGetMatterById(c, id, o);
+      if (!fired3 && id === openedMatter.id) {
+        fired3 = true;
+        const acc = await acceptMatterHandoverRecord(incomingCtx, { handoverId: ho3 });
+        expect(acc.ok).toBe(true);
+      }
+      return res;
+    });
+    const riskLiftCtx = makeCtx(tenantId, 'P-000003', ['risk_compliance', 'partner'], true);
+    const liftRes = await runAsTestActor(
+      'P-000003',
+      () => liftMatterRestriction(openedMatter.id, 'staff_matter', 'No longer staff client', 'P-000003'),
+      riskLiftCtx,
+    );
+    spy3.mockRestore();
+    expect(fired3).toBe(true);
+    expect(liftRes.matter?.isStaffMatter).toBe(false);
+    const mAfter3 = await origGetMatterById<Matter>(proposerCtx, openedMatter.id);
+    expect(mAfter3?.leadFeeEarnerId).toBe(incoming.id);
+    expect(mAfter3?.isStaffMatter).toBe(false);
+
+    // 4. runMatterConflictSearchRecord
+    const ho4 = await resetMatterAndPropose({ role: 'leadFeeEarner' });
+    let fired4 = false;
+    const spy4 = vi.spyOn(matterRepo, 'getMatterById').mockImplementation(async (c, id, o) => {
+      const res = await origGetMatterById(c, id, o);
+      if (!fired4 && id === openedMatter.id) {
+        fired4 = true;
+        const acc = await acceptMatterHandoverRecord(incomingCtx, { handoverId: ho4 });
+        expect(acc.ok).toBe(true);
+      }
+      return res;
+    });
+    const searchRes = await runAsTestActor(
+      proposer.id,
+      () =>
+        runMatterConflictSearchRecord(
+          {
+            currentMatterId: openedMatter.id,
+            parties: [
+              {
+                id: 'cp-r1124-1',
+                role: 'Client',
+                entityType: 'organisation',
+                linkedRecordId: null,
+                name: 'Concurrent Test Party',
+              },
+            ],
+          },
+          proposer.id,
+        ),
+      proposerCtx,
+    );
+    spy4.mockRestore();
+    expect(fired4).toBe(true);
+    expect(searchRes.run).toBeDefined();
+    const mAfter4 = await origGetMatterById<Matter>(proposerCtx, openedMatter.id);
+    expect(mAfter4?.leadFeeEarnerId).toBe(incoming.id);
+
+    // 5. savePersonRecord new-starter update
+    const allPeople = await getPartyRepository().listAllPeople<Person>(ctx);
+    const clientPerson = allPeople.find((p) => !p.isEmployee && !p.mergedIntoId)!;
+    const ho5 = await resetMatterAndPropose({
+      role: 'leadFeeEarner',
+      extraClientId: clientPerson.id,
+    });
+    let fired5 = false;
+    const spy5 = vi
+      .spyOn(matterRepo, 'listMattersUnfilteredByIdsOrSources')
+      .mockImplementation(async (c, o) => {
+        const res = await origListByIdsOrSources(c, o);
+        if (!fired5) {
+          fired5 = true;
+          const acc = await acceptMatterHandoverRecord(incomingCtx, { handoverId: ho5 });
+          expect(acc.ok).toBe(true);
+        }
+        return res;
+      });
+    const hireRes = await runAsTestActor(
+      proposer.id,
+      () =>
+        savePersonRecord(
+          {
+            ...clientPerson,
+            dateOfBirth: clientPerson.dateOfBirth ?? '1990-05-15',
+            isEmployee: true,
+          },
+          {
+            id: clientPerson.id,
+            byId: proposer.id,
+            worksAtFirm: true,
+            employmentSubmitted: {
+              personId: clientPerson.id,
+              status: 'Active',
+              roleType: 'Fee Earner',
+              jobTitle: 'Solicitor',
+              departmentId: 'DEPT-RE',
+              startDate: '2026-11-01',
+              effectiveFrom: '2026-11-01',
+              effectiveTo: null,
+            } as unknown as Person['employment'],
+          },
+        ),
+      proposerCtx,
+    );
+    spy5.mockRestore();
+    expect(fired5).toBe(true);
+    expect(hireRes.errors).toBeUndefined();
+    const mAfter5 = await origGetMatterById<Matter>(proposerCtx, openedMatter.id);
+    expect(mAfter5?.leadFeeEarnerId).toBe(incoming.id);
+    expect(mAfter5?.isStaffMatter).toBe(true);
+    expect(mAfter5?.restrictedAccessUserIds).toContain(incoming.id);
+  }, 90_000);
+
+  it('11. R1125: draft/prospective role change updates recordOwnerId, omitted role leaves it unchanged, and handover moves it only on last role', async () => {
+    const tenantId = 's206a-lc-r1125';
+    const { ctx } = await seedTenant(tenantId);
+    const { openedMatter, proposer, outgoing, incoming } = await findFixtureActors(ctx);
+    const proposerCtx = makeCtx(tenantId, proposer.id, ['partner', 'admin'], true);
+    const incomingCtx = makeCtx(tenantId, incoming.id, ['fee_earner', 'partner'], true);
+
+    const matters = await getMatterRepository().listAllMattersUnfiltered<Matter>(ctx);
+    const draftMatter = matters.find(
+      (m) =>
+        m.matterNumber?.startsWith('DRAFT') ||
+        m.matterStatusId === 'matter_status.prospective_enquiry',
+    );
+    expect(draftMatter).toBeDefined();
+
+    // (a) Changing leadFeeEarnerId on draft/prospective matter updates recordOwnerId
+    const changeLead = await runAsTestActor(
+      proposer.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: draftMatter!.title,
+            clientId: draftMatter!.clientId,
+            practiceAreaId: draftMatter!.practiceAreaId,
+            workTypeSubcategoryId: draftMatter!.workTypeSubcategoryId,
+            leadFeeEarnerId: incoming.id,
+          },
+          {
+            id: draftMatter!.id,
+            byId: proposer.id,
+            expectedRowVersion: draftMatter!.rowVersion,
+          },
+        ),
+      proposerCtx,
+    );
+    expect(changeLead.matter?.recordOwnerId).toBe(incoming.id);
+
+    // (b) Omitting role fields leaves recordOwnerId untouched
+    const omitRoles = await runAsTestActor(
+      proposer.id,
+      () =>
+        saveMatterRecord(
+          {
+            title: `${draftMatter!.title} edited`,
+            clientId: draftMatter!.clientId,
+            practiceAreaId: draftMatter!.practiceAreaId,
+            workTypeSubcategoryId: draftMatter!.workTypeSubcategoryId,
+          },
+          {
+            id: draftMatter!.id,
+            byId: proposer.id,
+            expectedRowVersion: changeLead.matter!.rowVersion,
+          },
+        ),
+      proposerCtx,
+    );
+    expect(omitRoles.matter?.recordOwnerId).toBe(incoming.id);
+
+    // (c) Handover moves recordOwnerId ONLY when outgoing holds NO remaining role of the three
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `UPDATE public.matters
+            SET responsible_fee_earner_id = $3,
+                responsible_partner_id = $3,
+                supervisor_id = $4,
+                opening_record_json = COALESCE(opening_record_json, '{}'::jsonb) || jsonb_build_object('recordOwnerId', $3::text)
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, openedMatter.id, outgoing.id, proposer.id],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    // Move only leadFeeEarner; outgoing STILL holds responsiblePartner -> recordOwnerId stays outgoing!
+    const pPartial = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['leadFeeEarner'],
+      toPersonId: incoming.id,
+    });
+    expect(pPartial.ok).toBe(true);
+    if (!pPartial.ok) return;
+    const accPartial = await acceptMatterHandoverRecord(incomingCtx, {
+      handoverId: pPartial.handover.id,
+    });
+    expect(accPartial.ok).toBe(true);
+    const mAfterPartial = await getMatterRepository().getMatterById<Matter>(
+      proposerCtx,
+      openedMatter.id,
+    );
+    expect(mAfterPartial?.recordOwnerId).toBe(outgoing.id);
+
+    // Move last remaining role (responsiblePartner) -> recordOwnerId moves to incoming!
+    const pLast = await proposeMatterHandoverRecord(proposerCtx, {
+      matterId: openedMatter.id,
+      roles: ['responsiblePartner'],
+      toPersonId: incoming.id,
+    });
+    expect(pLast.ok).toBe(true);
+    if (!pLast.ok) return;
+    const accLast = await acceptMatterHandoverRecord(incomingCtx, {
+      handoverId: pLast.handover.id,
+    });
+    expect(accLast.ok).toBe(true);
+    const mAfterLast = await getMatterRepository().getMatterById<Matter>(
+      proposerCtx,
+      openedMatter.id,
+    );
+    expect(mAfterLast?.recordOwnerId).toBe(incoming.id);
   }, 90_000);
 });

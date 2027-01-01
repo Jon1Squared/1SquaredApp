@@ -2937,27 +2937,39 @@ export async function savePersonRecord(
         }
       }
 
+      // R1124: Lock and re-read open matters BEFORE mutating so concurrent accepted handovers are never overwritten.
       if (openMattersOnHire.length > 0 && person.employment?.conflictCheckOnHire) {
-        for (const m of openMattersOnHire) {
-          if (m.clientId === person.id || m.additionalClientIds?.includes(person.id)) {
-            const prevMatter = structuredClone(m);
-            m.isStaffMatter = true;
-            const allowed = new Set<string>([
-              ...(m.restrictedAccessUserIds ?? []),
-              ...(m.responsiblePartnerId ? [m.responsiblePartnerId] : []),
-              ...(m.supervisingPartnerId ? [m.supervisingPartnerId] : []),
-              ...(m.leadFeeEarnerId ? [m.leadFeeEarnerId] : []),
-              ...(m.teamMemberIds ?? []),
-            ]);
-            m.restrictedAccessUserIds = Array.from(allowed);
-            touchMatter(m, opts.byId);
-            changedMattersOnHire.push({ matter: m, prevMatter });
+        const candidateMatterIds = openMattersOnHire
+          .filter(
+            (m) =>
+              m.clientId === person.id ||
+              Boolean(m.additionalClientIds?.includes(person.id)),
+          )
+          .map((m) => m.id);
+        if (candidateMatterIds.length > 0) {
+          const freshLockedMatters =
+            await matterRepo.lockMattersForRestrictionRecompute<Matter>(personCtx, {
+              matterIds: candidateMatterIds,
+            });
+          for (const m of freshLockedMatters) {
+            if (
+              m.clientId === person.id ||
+              Boolean(m.additionalClientIds?.includes(person.id))
+            ) {
+              const prevMatter = structuredClone(m);
+              m.isStaffMatter = true;
+              const allowed = new Set<string>([
+                ...(m.restrictedAccessUserIds ?? []),
+                ...(m.responsiblePartnerId ? [m.responsiblePartnerId] : []),
+                ...(m.supervisingPartnerId ? [m.supervisingPartnerId] : []),
+                ...(m.leadFeeEarnerId ? [m.leadFeeEarnerId] : []),
+                ...(m.teamMemberIds ?? []),
+              ]);
+              m.restrictedAccessUserIds = Array.from(allowed);
+              touchMatter(m, opts.byId);
+              changedMattersOnHire.push({ matter: m, prevMatter });
+            }
           }
-        }
-        if (changedMattersOnHire.length > 0) {
-          await matterRepo.lockMattersForRestrictionRecompute<Matter>(personCtx, {
-            matterIds: changedMattersOnHire.map((x) => x.matter.id),
-          });
         }
 
         const riskOfficers = people.filter(
@@ -4254,11 +4266,9 @@ export async function addNoteToRecord(
     new Date(),
     getActiveTenantConfiguration().timeZone || 'Europe/London',
   ).localDate;
-  const oldInteraction = target.lastInteractionAt;
-  target.lastInteractionAt = today;
-  if (recordType === 'matter') {
-    touchMatter(target as Matter, byId);
-  } else {
+  let oldInteraction = target.lastInteractionAt;
+  if (recordType !== 'matter') {
+    target.lastInteractionAt = today;
     target.updatedAt = now;
     target.updatedById = byId;
   }
@@ -4281,9 +4291,19 @@ export async function addNoteToRecord(
     } else if (recordType === 'organisation') {
       await partyRepo.putOrganisation(noteCtx, target as Organisation);
     } else {
-      await putMatterWithInTxRestrictions(noteCtx, target as Matter, {
-        expectedRowVersion: null,
-      });
+      // R1124: Lock and re-read matter inside tx so concurrent accepted handovers stay intact.
+      const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+        noteCtx,
+        { matterIds: [recordId] },
+      );
+      if (freshMatter) {
+        oldInteraction = freshMatter.lastInteractionAt;
+        freshMatter.lastInteractionAt = today;
+        touchMatter(freshMatter, byId);
+        await putMatterWithInTxRestrictions(noteCtx, freshMatter, {
+          expectedRowVersion: null,
+        });
+      }
     }
     writeAudit(null, {
       recordType,
@@ -7862,13 +7882,19 @@ export async function saveMatterRecord(
       ? [...existing!.restrictedAccessUserIds!]
       : [];
 
+  const suppliedLeadForOwner =
+    input.leadFeeEarnerId !== undefined ? resolvedSaveRoles.leadFeeEarnerId : null;
+  const suppliedPartnerForOwner =
+    input.responsiblePartnerId !== undefined ? resolvedSaveRoles.responsiblePartnerId : null;
   const candidateMatterId = existing?.id ?? 'M-PENDING';
   let matter: Matter = {
     id: candidateMatterId,
     recordType: 'matter',
     rowVersion: existing?.rowVersion ?? 1,
     recordOwnerId: existing
-      ? existing.recordOwnerId ||
+      ? suppliedLeadForOwner ||
+        suppliedPartnerForOwner ||
+        existing.recordOwnerId ||
         resolvedSaveRoles.leadFeeEarnerId ||
         resolvedSaveRoles.responsiblePartnerId ||
         opts.byId
@@ -9437,18 +9463,36 @@ export async function markEngagementLetterDrafted(
   ) {
     return { matter: existing };
   }
-  const prevStatus = existing.engagementLetterStatus;
-  existing.engagementLetterStatus = 'Drafted';
-  const now = touchMatter(existing, byId);
-  let saved!: Matter;
+  let saved: Matter = existing;
   await runWithAuditStagingScope(() =>
     matterRepo.withTenantTransaction(ctx, async () => {
-      saved = await putMatterWithInTxRestrictions(ctx, existing, {
+      // R1124: Lock and re-read matter inside tx and recheck engagement status guard.
+      const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+        ctx,
+        { matterIds: [existing.id] },
+      );
+      if (!freshMatter) return;
+      if (
+        freshMatter.engagementLetterStatus === 'Drafted' ||
+        freshMatter.engagementLetterStatus === 'Sent' ||
+        freshMatter.engagementLetterStatus === 'Sent to client' ||
+        freshMatter.engagementLetterStatus === 'Signed' ||
+        freshMatter.engagementLetterStatus === 'Signed & returned' ||
+        Boolean(freshMatter.engagementLetterSentAt) ||
+        Boolean(freshMatter.engagementLetterSignedAt)
+      ) {
+        saved = freshMatter;
+        return;
+      }
+      const prevStatus = freshMatter.engagementLetterStatus;
+      freshMatter.engagementLetterStatus = 'Drafted';
+      const now = touchMatter(freshMatter, byId);
+      saved = await putMatterWithInTxRestrictions(ctx, freshMatter, {
         expectedRowVersion: null,
       });
       writeAudit(null, {
         recordType: 'matter',
-        recordId: existing.id,
+        recordId: freshMatter.id,
         action: 'update',
         field: 'Engagement letter status',
         oldValue: prevStatus,
@@ -9548,45 +9592,53 @@ export async function liftMatterRestriction(
     };
   }
 
-  const prevMatter = structuredClone(existing);
-  const now = touchMatter(existing, byId);
   const fieldLabel = 'Staff matter restriction';
-  const oldVal = String(Boolean(existing.isStaffMatter));
-
-  const staffParticipantIds = Array.from(
-    new Set(
-      [existing.clientId, ...(existing.additionalClientIds ?? [])].filter(
-        (cid): cid is string =>
-          Boolean(cid && people.some((p) => p.id === cid && isWorkingAtFirm(p))),
-      ),
-    ),
-  );
-  existing.isStaffMatter = false;
-  existing.restrictionLift = {
-    ...(existing.restrictionLift ?? {}),
-    staffMatter: {
-      liftedAt: now,
-      byId,
-      liftedParticipantIds: staffParticipantIds,
-    },
-  };
-  if (!existing.isStaffMatter) {
-    existing.restrictedAccessUserIds = [];
-  }
-
   const liftCtx = resolveDefaultServiceTenantContext(null, byId, {
     session: activeVerifiedSession,
   });
   const store = await loadTenantCatalogueStoreView(liftCtx);
-  let saved!: Matter;
+  let prevMatter: Matter = structuredClone(existing);
+  let saved: Matter = existing;
   await runWithAuditStagingScope(() =>
     matterRepo.withTenantTransaction(liftCtx, async () => {
-      saved = await putMatterWithInTxRestrictions(liftCtx, existing, {
+      // R1124: Lock and re-read matter inside tx so concurrent accepted handovers stay intact.
+      const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+        liftCtx,
+        { matterIds: [existing.id] },
+      );
+      if (!freshMatter) return;
+      if (!freshMatter.isStaffMatter) {
+        saved = freshMatter;
+        prevMatter = structuredClone(freshMatter);
+        return;
+      }
+      prevMatter = structuredClone(freshMatter);
+      const oldVal = String(Boolean(freshMatter.isStaffMatter));
+      const now = touchMatter(freshMatter, byId);
+      const staffParticipantIds = Array.from(
+        new Set(
+          [freshMatter.clientId, ...(freshMatter.additionalClientIds ?? [])].filter(
+            (cid): cid is string =>
+              Boolean(cid && people.some((p) => p.id === cid && isWorkingAtFirm(p))),
+          ),
+        ),
+      );
+      freshMatter.isStaffMatter = false;
+      freshMatter.restrictionLift = {
+        ...(freshMatter.restrictionLift ?? {}),
+        staffMatter: {
+          liftedAt: now,
+          byId,
+          liftedParticipantIds: staffParticipantIds,
+        },
+      };
+      freshMatter.restrictedAccessUserIds = [];
+      saved = await putMatterWithInTxRestrictions(liftCtx, freshMatter, {
         expectedRowVersion: null,
       });
       writeAudit(null, {
         recordType: 'matter',
-        recordId: existing.id,
+        recordId: freshMatter.id,
         action: 'matter-restriction-lift',
         field: fieldLabel,
         oldValue: oldVal,
@@ -9788,28 +9840,18 @@ export async function runMatterConflictSearchRecord(
   const hasSavedMatter = Boolean(savedMatter);
   let matterUpdated = false;
   let auditWritten = false;
-  if (
+  const shouldUpdateMatter = Boolean(
     savedMatter &&
-    canAccessCurrentMatter &&
-    hasPersonPermission(actingUser, 'matter:edit', {
-      allPeople: people,
-      teams,
-      tokenRoles: effectiveTokenRoles,
-      tokenRolesActorId: byId,
-      config: { rbac: rbacConfig },
-    }) &&
-    savedMatter.conflictCheckRecord
-  ) {
-    savedMatter.conflictCheckRecord.runs = [
-      ...(savedMatter.conflictCheckRecord.runs ?? []),
-      run,
-    ];
-    savedMatter.conflictCheckRecord.lastRunAtDisplay = displayNow;
-    savedMatter.conflictCheckRecord.lastRunById = byId;
-    savedMatter.conflictCheckRecord.lastRunByName = actorDisplayName;
-    touchMatter(savedMatter, byId);
-    matterUpdated = true;
-  }
+      canAccessCurrentMatter &&
+      hasPersonPermission(actingUser, 'matter:edit', {
+        allPeople: people,
+        teams,
+        tokenRoles: effectiveTokenRoles,
+        tokenRolesActorId: byId,
+        config: { rbac: rbacConfig },
+      }) &&
+      savedMatter.conflictCheckRecord,
+  );
   const restrictedCount = matches.filter((m) => m.restricted).length;
   await runWithAuditStagingScope(async () => {
     if (restrictedCount > 0) {
@@ -9843,12 +9885,28 @@ export async function runMatterConflictSearchRecord(
         }),
       );
     }
-    if (matterUpdated || auditWritten) {
+    if (shouldUpdateMatter || auditWritten) {
       await matterRepo.withTenantTransaction(ctx, async () => {
-        if (matterUpdated && savedMatter) {
-          savedMatter = await putMatterWithInTxRestrictions(ctx, savedMatter, {
-            expectedRowVersion: null,
-          });
+        if (shouldUpdateMatter && savedMatter) {
+          // R1124: Lock and re-read matter inside tx so concurrent accepted handovers stay intact.
+          const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+            ctx,
+            { matterIds: [savedMatter.id] },
+          );
+          if (freshMatter?.conflictCheckRecord) {
+            freshMatter.conflictCheckRecord.runs = [
+              ...(freshMatter.conflictCheckRecord.runs ?? []),
+              run,
+            ];
+            freshMatter.conflictCheckRecord.lastRunAtDisplay = displayNow;
+            freshMatter.conflictCheckRecord.lastRunById = byId;
+            freshMatter.conflictCheckRecord.lastRunByName = actorDisplayName;
+            touchMatter(freshMatter, byId);
+            savedMatter = await putMatterWithInTxRestrictions(ctx, freshMatter, {
+              expectedRowVersion: null,
+            });
+            matterUpdated = true;
+          }
         }
         if (auditWritten) {
           await flushStagedAuditEntries(ctx);
