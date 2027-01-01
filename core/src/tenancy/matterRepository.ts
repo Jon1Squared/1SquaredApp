@@ -4076,6 +4076,21 @@ export class TenantMatterRepository extends TenantScopedRepository {
         throw err;
       }
 
+      const correspondenceCheck = await tx.query<{ exists_flag: number }>(
+        `SELECT 1 AS exists_flag
+           FROM public.correspondence_entries
+          WHERE tenant_id = $1 AND matter_id = $2
+          LIMIT 1`,
+        [ctx.tenantId, id],
+      );
+      if (correspondenceCheck.rows.length > 0) {
+        const err = new Error(
+          'This matter has correspondence log records and cannot be deleted.',
+        ) as Error & { code: string };
+        err.code = 'MATTER_HAS_CORRESPONDENCE_RECORDS';
+        throw err;
+      }
+
       // R752: Auto-withdraw any pending High-Risk opening approvals when a prospective matter is deleted/abandoned
       // (approved records are historical and never withdrawn).
       const pendingHroRes = await tx.query<{

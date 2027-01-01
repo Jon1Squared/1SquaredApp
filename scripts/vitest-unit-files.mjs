@@ -45,6 +45,7 @@ export const UNIT_TEST_FILES = Object.freeze([
   'src/domain/homeTasks.test.ts',
   'src/platform/__tests__/tenantConfigCache.test.ts',
   'src/pms/__tests__/importPmsCli.test.ts',
+  'src/server/__tests__/clientEmailCorrespondenceGuard.test.ts',
   'src/server/__tests__/includeRestrictedGuard.test.ts',
   'src/server/__tests__/internalOutboxRecipientGuard.test.ts',
   'src/server/__tests__/noBareNotificationWriteGuard.test.ts',

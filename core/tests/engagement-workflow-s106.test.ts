@@ -3228,17 +3228,60 @@ describe('S1-06: Client Care dispatch, Monotonic B2, R817 purpose decoupling, R8
       ),
     ).toBe(true);
 
-    // 3. Deleting a matter via deleteMatterById stops active chases in the SAME TX with entity_missing + audit (R854)
-    const deleted = await matterRepo.deleteMatterById(ctx, mDeleteId);
+    // 3a. Matters with permanent correspondence log entries refuse deletion (S2-09a, ADR 0048)
+    await expect(matterRepo.deleteMatterById(ctx, mDeleteId)).rejects.toThrow(
+      /correspondence log records|MATTER_HAS_CORRESPONDENCE_RECORDS/i,
+    );
+    expect((await chasingRepo.getChaseById(ctx, cDeleteId))?.status).toBe('active');
+
+    // 3b. Deleting a deletable chase-only matter stops active chases in the SAME TX with entity_missing + audit (R854)
+    let mDeleteChaseOnlyId = '';
+    await runAsActionActor(
+      'P-000001',
+      async () => {
+        const m = await saveMatterRecord(
+          {
+            title: 'R838 Delete Chase-Only Matter',
+            clientId: 'O-000001',
+            practiceAreaId: 'work_type.employment_and_hr',
+            workTypeSubcategoryId: 'work_type.employment_and_hr_employment_contracts',
+            responsiblePartnerId: 'P-000001',
+            supervisingPartnerId: 'P-000001',
+            leadFeeEarnerId: 'P-000002',
+            teamMemberIds: ['P-000001', 'P-000002'],
+            conflictCheckRecord: makeConflictRecord('P-000001', 'R838 Delete Chase-Only'),
+            riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
+          },
+          { byId: 'P-000001', saveMode: 'submit_cleared' },
+        );
+        expect(m.errors).toBeUndefined();
+        mDeleteChaseOnlyId = m.matter!.id;
+      },
+      { roles: ['partner'], mfaVerified: false },
+    );
+    const chaseOnlyRes = await chasingRepo.withTenantTransaction(ctx, (tx) =>
+      chasingRepo.startOrReplaceChaseInTx(tx, ctx, {
+        entityKind: 'engagement_letter',
+        entityId: mDeleteChaseOnlyId,
+        matterId: mDeleteChaseOnlyId,
+        recipientEmail: 'r838-chase-only@example.test',
+        recipientName: 'Chase Only Client',
+        sentAt: new Date().toISOString(),
+        nextActionAt: new Date(Date.now() + 86_400_000).toISOString(),
+        createdByPersonId: 'P-000001',
+      }),
+    );
+    const cDeleteChaseOnlyId = chaseOnlyRes.chase.id;
+    const deleted = await matterRepo.deleteMatterById(ctx, mDeleteChaseOnlyId);
     expect(deleted).toBe(true);
-    const chaseAfterDelete = await chasingRepo.getChaseById(ctx, cDeleteId);
+    const chaseAfterDelete = await chasingRepo.getChaseById(ctx, cDeleteChaseOnlyId);
     expect(chaseAfterDelete?.status).toBe('stopped');
     expect(chaseAfterDelete?.stoppedReason).toBe('entity_missing');
     expect(chaseAfterDelete?.nextActionAt).toBeNull();
     const deleteAudits = await auditRepo.listAuditEntriesForRecord(
       ctx,
       'communication_chase',
-      cDeleteId,
+      cDeleteChaseOnlyId,
       { limit: 50 },
     );
     expect(

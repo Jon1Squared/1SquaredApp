@@ -40,6 +40,7 @@ export const EXTRACTED_SERVICE_MODULES = [
   'handoverBarrierCancellation.ts',
   'matterHandoverServices.ts',
   'leaverHandoverServices.ts',
+  'correspondenceServices.ts',
 ] as const;
 
 /**

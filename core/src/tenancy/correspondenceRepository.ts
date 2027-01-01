@@ -37,6 +37,8 @@ import {
 } from './visibilitySql';
 
 export const SYSTEM_CHASE_ACTOR_ID = 'system:communication-chasing';
+export const MATTER_HAS_CORRESPONDENCE_RECORDS_CODE =
+  'MATTER_HAS_CORRESPONDENCE_RECORDS';
 export const CORRESPONDENCE_ANONYMISED_SUBJECT = 'Anonymised correspondence';
 export const CORRESPONDENCE_ANONYMISED_SENDER = 'Anonymised';
 export const CORRESPONDENCE_ANONYMISED_FILE_NAME = 'anonymised-attachment';
@@ -745,7 +747,7 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     input: {
       readonly enquiryId: string;
-      readonly unconvertedQuoteIds: readonly string[];
+      readonly unconvertedQuoteIds?: readonly string[];
       readonly nowIso?: string;
     },
   ): Promise<{
@@ -754,7 +756,7 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
     queuedBlobDeletionCount: number;
   }> {
     const nowIso = input.nowIso ?? new Date().toISOString();
-    const quoteIds = toStringArray(input.unconvertedQuoteIds);
+    const quoteIds = toStringArray(input.unconvertedQuoteIds ?? []);
 
     const entriesRes = await tx.query<{ tenant_id: string; id: string }>(
       `UPDATE public.correspondence_entries
@@ -771,6 +773,13 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
           AND matter_id IS NULL
           AND (
             enquiry_id = $2
+            OR quote_id IN (
+              SELECT q.id
+                FROM public.quotes q
+               WHERE q.tenant_id = $1
+                 AND q.source_enquiry_id = $2
+                 AND q.converted_matter_id IS NULL
+            )
             OR (cardinality($3::text[]) > 0 AND quote_id = ANY($3::text[]))
           )
         RETURNING tenant_id, id`,
@@ -887,6 +896,27 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
       scrubbedAttachmentCount: attRes.rows.length,
       queuedBlobDeletionCount,
     };
+  }
+
+  /**
+   * Convenience wrapper that joins an ambient tenant transaction when called inside
+   * `executeControlledTenantJobRun` (zero nested connections).
+   */
+  public async anonymiseEnquiryCorrespondenceForEnquiry(
+    ctx: TenantContext,
+    input: {
+      readonly enquiryId: string;
+      readonly unconvertedQuoteIds?: readonly string[];
+      readonly nowIso?: string;
+    },
+  ): Promise<{
+    scrubbedEntryCount: number;
+    scrubbedAttachmentCount: number;
+    queuedBlobDeletionCount: number;
+  }> {
+    return this.withTenantTransaction(ctx, (tx) =>
+      this.anonymiseEnquiryCorrespondenceInTx(ctx, tx, input),
+    );
   }
 
   public async listPendingBlobDeletions(

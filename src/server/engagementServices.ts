@@ -7,6 +7,10 @@ import 'server-only';
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  collectEnquiryLinkedParties,
+  enqueueClientEmailWithCorrespondenceInTx,
+} from './correspondenceServices';
 import { getDocumentRepository, getDocumentStorage } from './documentGenerationServices';
 import {
   escapeHtmlTextForEmail,
@@ -595,25 +599,53 @@ export async function sendNonEngagementLetterRecord(
         createdAt: nowIso,
       });
 
-      const queued = await outboxRepo.enqueueEmailInTx(tx, ctx, {
-        idempotencyKey: outboxIdempotencyKey,
-        templateKey: 'engagement.non_engagement',
-        recipients: { to: [resolvedEmail] },
-        subject: safeSubject,
-        htmlBody,
-        textBody,
-        attachments: [
-          {
-            kind: 'inline',
-            fileName: pdfFileName,
-            contentType: 'application/pdf',
-            contentBytes: pdfBytes,
+      const enqLinkedParties = collectEnquiryLinkedParties(enquiryPre);
+      const queued = (
+        await enqueueClientEmailWithCorrespondenceInTx(tx, ctx, {
+          outbox: {
+            idempotencyKey: outboxIdempotencyKey,
+            templateKey: 'engagement.non_engagement',
+            recipients: { to: [resolvedEmail] },
+            subject: safeSubject,
+            htmlBody,
+            textBody,
+            attachments: [
+              {
+                kind: 'inline',
+                fileName: pdfFileName,
+                contentType: 'application/pdf',
+                contentBytes: pdfBytes,
+              },
+            ],
+            enquiryId: enquiryPre.id,
+            createdByPersonId: actor.id,
+            correlationId: ctx.correlationId,
           },
-        ],
-        enquiryId: enquiryPre.id,
-        createdByPersonId: actor.id,
-        correlationId: ctx.correlationId,
-      });
+          correspondence: {
+            category: 'non_engagement',
+            enquiryId: enquiryPre.id,
+            subject: safeSubject,
+            bodyText: textBody,
+            senderDisplay: personDisplayName(actor),
+            recipients: [resolvedEmail],
+            linkedPersonIds: enqLinkedParties.personIds,
+            linkedOrganisationIds: enqLinkedParties.organisationIds,
+            occurredAt: nowIso,
+            loggedById: actor.id,
+            attachments: [
+              {
+                storageMode: 'document_ref',
+                documentId: docId,
+                fileName: pdfFileName,
+                mimeType: 'application/pdf',
+                sizeBytes: pdfBytes.byteLength,
+                sha256,
+                scanStatus: 'clean',
+              },
+            ],
+          },
+        })
+      ).outbox;
 
       const dispatchRes = await engagementRepo.createDispatchInTx(tx, ctx, {
         kind: 'non_engagement',

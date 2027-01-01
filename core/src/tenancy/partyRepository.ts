@@ -23,6 +23,7 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
+import { TenantCorrespondenceRepository } from './correspondenceRepository';
 import { TenantMatterHandoverRepository } from './matterHandoverRepository';
 import {
   syncPersonFirmWorkEmailInTx,
@@ -4057,6 +4058,13 @@ export class TenantPartyRepository extends TenantScopedRepository {
           nowIso: nowMergeIso,
         });
       }
+
+      // 12g. Repoint correspondence_entries linked party IDs on person/organisation merge (S2-09a, ADR 0048)
+      await new TenantCorrespondenceRepository().repointMergedPartyInTx(ctx, tx, {
+        recordType,
+        mergedId,
+        survivorId,
+      });
 
       // 13. Record merge_history & audit_entries in the same transaction
       if (params.mergeHistory) {

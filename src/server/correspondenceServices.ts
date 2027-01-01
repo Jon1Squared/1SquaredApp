@@ -1,0 +1,792 @@
+import 'server-only';
+
+/**
+ * Extracted correspondence log service (`src/server/correspondenceServices.ts`).
+ *
+ * Implements ADR 0048 (`S2-09a`, `R1155`–`R1158`, `R1172`–`R1178`):
+ * - Obeys the one-way dependency rule: NEVER imports `./services` or
+ *   `./informationBarrierServices` (so both can safely import this module).
+ * - Single client-facing outbox + correspondence writer (`enqueueClientEmailWithCorrespondenceInTx`).
+ * - Pre-transaction PDF storage with safe orphan deletion (`storeCorrespondencePdfBeforeTx`,
+ *   `deleteOrphanCorrespondenceBlobBestEffort`) so PDF bytes are never written while
+ *   matters or quotes are locked (`R1173`).
+ * - Honest post-commit blob deletion draining (`drainPendingCorrespondenceBlobDeletions`, `R1175`).
+ * - Visibility-enforced list, download token, and audit-filtering helpers (`R1157`, `R1178`).
+ */
+
+import {
+  SYSTEM_CHASE_ACTOR_ID,
+  TenantDocumentRepository,
+  type CorrespondenceAttachmentRecord,
+  type CorrespondenceCategory,
+  type CorrespondenceChannel,
+  type CorrespondenceDirection,
+  type CorrespondenceEntryRecord,
+  type CorrespondenceVisibilityContext,
+  type CreateCorrespondenceAttachmentInput,
+  type DocumentStorageProvider,
+  type EnqueueEmailOutboxInput,
+  type EnqueueEmailOutboxResult,
+  type RbacConfiguration,
+  type StorageProviderId,
+  type StoredBlobMetadata,
+  type TenantConfiguration,
+  type TenantContext,
+  type TenantSqlClient,
+} from '@platform/core';
+import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
+import {
+  getActiveTenantConfiguration,
+  getCorrespondenceRepository,
+  getHrAndRbacRepository,
+  getOutboxRepository,
+  getPartyRepository,
+  resolveCurrentTenantContext,
+  resolveVerifiedTenantConfiguration,
+} from '@/platform/tenantRuntime';
+import { getDocumentStorage } from './documentGenerationServices';
+import {
+  getDefaultTenantRbacConfig,
+  mergeRbacConfigOverlay,
+  resolvePersonPermissionSet,
+} from './rbacRuntime';
+import type { Person, Team } from '@/domain/types';
+
+export const CORRESPONDENCE_PDF_STORAGE_FAILED_CODE =
+  'CORRESPONDENCE_PDF_STORAGE_FAILED' as const;
+
+export const CORRESPONDENCE_PDF_STORAGE_ERROR_MESSAGE =
+  'Unable to store the PDF attachment for the correspondence log. The email has not been sent. Please try again.';
+
+export interface StoredCorrespondencePdf {
+  readonly ref: StoredBlobMetadata;
+  readonly storageProvider: StorageProviderId;
+  readonly storageKey: string;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly attachmentInput: CreateCorrespondenceAttachmentInput;
+}
+
+export type StoreCorrespondencePdfResult =
+  | { readonly ok: true; readonly stored: StoredCorrespondencePdf }
+  | { readonly ok: false; readonly code: typeof CORRESPONDENCE_PDF_STORAGE_FAILED_CODE; readonly error: string };
+
+export interface DrainPendingBlobDeletionsResult {
+  readonly processed: number;
+  readonly deleted: number;
+  readonly unavailableLocalFs: number;
+  readonly failed: number;
+}
+
+export interface LinkedPartyIds {
+  readonly personIds: readonly string[];
+  readonly organisationIds: readonly string[];
+}
+
+function addUniquePartyId(
+  id: string | null | undefined,
+  personSet: Set<string>,
+  orgSet: Set<string>,
+  hint?: 'person' | 'organisation',
+): void {
+  const trimmed = id?.trim();
+  if (!trimmed) return;
+  if (hint === 'person') {
+    personSet.add(trimmed);
+    return;
+  }
+  if (hint === 'organisation') {
+    orgSet.add(trimmed);
+    return;
+  }
+  if (trimmed.startsWith('O-')) {
+    orgSet.add(trimmed);
+  } else if (trimmed.startsWith('P-')) {
+    personSet.add(trimmed);
+  }
+}
+
+export function collectMatterLinkedParties(
+  matter:
+    | {
+        readonly clientId?: string | null;
+        readonly clientType?: string | null;
+        readonly additionalClientIds?: readonly string[] | null;
+        readonly instructingContactId?: string | null;
+      }
+    | null
+    | undefined,
+): LinkedPartyIds {
+  const personSet = new Set<string>();
+  const orgSet = new Set<string>();
+  if (!matter) return { personIds: [], organisationIds: [] };
+  const clientHint =
+    matter.clientType === 'organisation'
+      ? 'organisation'
+      : matter.clientType === 'person' || matter.clientType === 'individual'
+        ? 'person'
+        : undefined;
+  addUniquePartyId(matter.clientId, personSet, orgSet, clientHint);
+  for (const extraId of matter.additionalClientIds ?? []) {
+    addUniquePartyId(extraId, personSet, orgSet);
+  }
+  addUniquePartyId(matter.instructingContactId, personSet, orgSet, 'person');
+  return {
+    personIds: Array.from(personSet),
+    organisationIds: Array.from(orgSet),
+  };
+}
+
+export function collectEnquiryLinkedParties(
+  enquiry:
+    | {
+        readonly linkedPersonId?: string | null;
+        readonly linkedOrganisationId?: string | null;
+      }
+    | null
+    | undefined,
+): LinkedPartyIds {
+  const personSet = new Set<string>();
+  const orgSet = new Set<string>();
+  if (!enquiry) return { personIds: [], organisationIds: [] };
+  addUniquePartyId(enquiry.linkedPersonId, personSet, orgSet, 'person');
+  addUniquePartyId(
+    enquiry.linkedOrganisationId,
+    personSet,
+    orgSet,
+    'organisation',
+  );
+  return {
+    personIds: Array.from(personSet),
+    organisationIds: Array.from(orgSet),
+  };
+}
+
+export function collectQuoteLinkedParties(
+  quote:
+    | {
+        readonly linkedPersonId?: string | null;
+        readonly linkedOrganisationId?: string | null;
+        readonly clientPersonId?: string | null;
+        readonly clientOrganisationId?: string | null;
+      }
+    | null
+    | undefined,
+): LinkedPartyIds {
+  const personSet = new Set<string>();
+  const orgSet = new Set<string>();
+  if (!quote) return { personIds: [], organisationIds: [] };
+  addUniquePartyId(quote.linkedPersonId, personSet, orgSet, 'person');
+  addUniquePartyId(quote.clientPersonId, personSet, orgSet, 'person');
+  addUniquePartyId(
+    quote.linkedOrganisationId,
+    personSet,
+    orgSet,
+    'organisation',
+  );
+  addUniquePartyId(
+    quote.clientOrganisationId,
+    personSet,
+    orgSet,
+    'organisation',
+  );
+  return {
+    personIds: Array.from(personSet),
+    organisationIds: Array.from(orgSet),
+  };
+}
+
+export function mergeLinkedParties(
+  ...groups: readonly LinkedPartyIds[]
+): LinkedPartyIds {
+  const personSet = new Set<string>();
+  const orgSet = new Set<string>();
+  for (const g of groups) {
+    for (const id of g.personIds) if (id.trim()) personSet.add(id.trim());
+    for (const id of g.organisationIds) if (id.trim()) orgSet.add(id.trim());
+  }
+  return {
+    personIds: Array.from(personSet),
+    organisationIds: Array.from(orgSet),
+  };
+}
+
+function sanitiseErrorCode(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object') {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && code.trim()) {
+      return code.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64);
+    }
+    if (err instanceof Error && err.name) {
+      return err.name.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64);
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Stores a rendered PDF in the tenant's `'correspondence'` storage category **before**
+ * opening a database transaction (`R1173`). Never call while matters or quotes are locked.
+ */
+export async function storeCorrespondencePdfBeforeTx(
+  ctx: TenantContext,
+  storage: DocumentStorageProvider,
+  input: {
+    readonly objectId: string;
+    readonly fileName: string;
+    readonly pdfBytes: Uint8Array;
+  },
+): Promise<StoreCorrespondencePdfResult> {
+  try {
+    const stored = await storage.putObject(ctx, {
+      category: 'correspondence',
+      objectId: input.objectId,
+      fileName: input.fileName,
+      contentType: 'application/pdf',
+      bytes: input.pdfBytes,
+    });
+    if (stored.scanStatus !== 'clean') {
+      await deleteOrphanCorrespondenceBlobBestEffort(storage, ctx, stored, {
+        subjectKind: 'correspondence',
+        subjectId: input.objectId,
+      });
+      return {
+        ok: false,
+        code: CORRESPONDENCE_PDF_STORAGE_FAILED_CODE,
+        error: CORRESPONDENCE_PDF_STORAGE_ERROR_MESSAGE,
+      };
+    }
+    return {
+      ok: true,
+      stored: {
+        ref: stored,
+        storageProvider: stored.storageProvider,
+        storageKey: stored.blobKey,
+        fileName: input.fileName,
+        mimeType: 'application/pdf',
+        sizeBytes: stored.sizeBytes,
+        sha256: stored.sha256,
+        attachmentInput: {
+          storageMode: 'correspondence_blob',
+          storageProvider: stored.storageProvider,
+          storageKey: stored.blobKey,
+          fileName: input.fileName,
+          mimeType: 'application/pdf',
+          sizeBytes: stored.sizeBytes,
+          sha256: stored.sha256,
+          scanStatus: 'clean',
+        },
+      },
+    };
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        event: 'correspondence.pdf_storage_failed',
+        tenantId: ctx.tenantId,
+        correlationId: ctx.correlationId,
+        objectId: input.objectId,
+        errorCode: sanitiseErrorCode(err, 'STORAGE_PUT_FAILED'),
+      }),
+    );
+    return {
+      ok: false,
+      code: CORRESPONDENCE_PDF_STORAGE_FAILED_CODE,
+      error: CORRESPONDENCE_PDF_STORAGE_ERROR_MESSAGE,
+    };
+  }
+}
+
+export async function deleteOrphanCorrespondenceBlobBestEffort(
+  storage: DocumentStorageProvider,
+  ctx: TenantContext,
+  ref: { readonly blobKey: string; readonly externalId?: string } | null | undefined,
+  meta: {
+    readonly subjectKind: string;
+    readonly subjectId: string;
+  },
+): Promise<void> {
+  if (!ref?.blobKey) return;
+  try {
+    await storage.deleteObject(ctx, {
+      blobKey: ref.blobKey,
+      ...(ref.externalId ? { externalId: ref.externalId } : {}),
+    });
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        event: 'correspondence.orphan_blob_delete_failed',
+        tenantId: ctx.tenantId,
+        correlationId: ctx.correlationId,
+        subjectKind: meta.subjectKind,
+        subjectId: meta.subjectId,
+        errorCode: sanitiseErrorCode(err, 'ORPHAN_BLOB_DELETE_FAILED'),
+      }),
+    );
+  }
+}
+
+export interface EnqueueClientEmailWithCorrespondenceInput {
+  readonly outbox: EnqueueEmailOutboxInput;
+  readonly correspondence: {
+    readonly category: CorrespondenceCategory;
+    readonly channel?: CorrespondenceChannel;
+    readonly direction?: CorrespondenceDirection;
+    readonly matterId?: string | null;
+    readonly enquiryId?: string | null;
+    readonly quoteId?: string | null;
+    readonly subject: string;
+    readonly summary?: string;
+    readonly bodyText: string;
+    readonly senderDisplay: string;
+    readonly recipients?: readonly string[];
+    readonly linkedPersonIds?: readonly string[];
+    readonly linkedOrganisationIds?: readonly string[];
+    readonly occurredAt?: string;
+    readonly loggedById?: string;
+    readonly attachments?: readonly CreateCorrespondenceAttachmentInput[];
+  };
+}
+
+/**
+ * Single shared writer for all client-facing outbound emails (`ADR 0048 §2.4`).
+ * Queues the `public.email_outbox` row and inserts its permanent `public.correspondence_entries`
+ * record inside the SAME PostgreSQL transaction (`delivery_status = 'queued'`).
+ * Deduplicates idempotent replays cleanly without duplicating entries or attachments.
+ */
+export async function enqueueClientEmailWithCorrespondenceInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  input: EnqueueClientEmailWithCorrespondenceInput,
+): Promise<{
+  readonly outbox: EnqueueEmailOutboxResult;
+  readonly correspondence: CorrespondenceEntryRecord;
+  readonly correspondenceCreated: boolean;
+}> {
+  const outboxRepo = getOutboxRepository();
+  const corrRepo = getCorrespondenceRepository();
+
+  const outbox = await outboxRepo.enqueueEmailInTx(tx, ctx, input.outbox);
+  const recipients =
+    input.correspondence.recipients ?? [
+      ...input.outbox.recipients.to,
+      ...(input.outbox.recipients.cc ?? []),
+      ...(input.outbox.recipients.bcc ?? []),
+    ];
+  const loggedById =
+    input.correspondence.loggedById?.trim() ||
+    input.outbox.createdByPersonId?.trim() ||
+    SYSTEM_CHASE_ACTOR_ID;
+
+  const { entry, created } = await corrRepo.insertAutoOutboxEntryInTx(ctx, tx, {
+    outboxId: outbox.record.id,
+    outboxTemplateKey: input.outbox.templateKey,
+    category: input.correspondence.category,
+    channel: input.correspondence.channel ?? 'email',
+    direction: input.correspondence.direction ?? 'outbound',
+    matterId: input.correspondence.matterId ?? input.outbox.matterId ?? null,
+    enquiryId: input.correspondence.enquiryId ?? input.outbox.enquiryId ?? null,
+    quoteId: input.correspondence.quoteId ?? input.outbox.quoteId ?? null,
+    subject: input.correspondence.subject,
+    summary: input.correspondence.summary ?? '',
+    bodyText: input.correspondence.bodyText,
+    senderDisplay: input.correspondence.senderDisplay,
+    recipients,
+    linkedPersonIds: input.correspondence.linkedPersonIds ?? [],
+    linkedOrganisationIds: input.correspondence.linkedOrganisationIds ?? [],
+    occurredAt: input.correspondence.occurredAt,
+    loggedById,
+    attachments: input.correspondence.attachments ?? [],
+  });
+
+  return {
+    outbox,
+    correspondence: entry,
+    correspondenceCreated: created,
+  };
+}
+
+/**
+ * Drains `pending` and `unavailable_local_fs` correspondence blob deletion rows
+ * **after** the anonymisation transaction has committed (`R1155`, `R1175`).
+ *
+ * - On `local-fs`, checks `objectExists` before `deleteObject`. Missing files are
+ *   marked `'unavailable_local_fs'`, never `'deleted'`.
+ * - Each row is isolated in its own `try/catch` so one failure never stops the rest.
+ * - Reports zero-PII counts only.
+ */
+export async function drainPendingCorrespondenceBlobDeletions(
+  ctx: TenantContext,
+  options?: {
+    readonly storage?: DocumentStorageProvider;
+    readonly tenantConfig?: TenantConfiguration;
+    readonly limit?: number;
+  },
+): Promise<DrainPendingBlobDeletionsResult> {
+  const corrRepo = getCorrespondenceRepository();
+  const tenantCfg = options?.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
+    : getActiveTenantConfiguration();
+  const storage = options?.storage ?? getDocumentStorage(tenantCfg);
+
+  const pending = await corrRepo.listPendingBlobDeletions(
+    ctx,
+    options?.limit ?? 100,
+  );
+  let deleted = 0;
+  let unavailableLocalFs = 0;
+  let failed = 0;
+
+  for (const row of pending) {
+    try {
+      if (storage.providerId === 'local-fs' && storage.objectExists) {
+        const exists = await storage.objectExists(ctx, {
+          blobKey: row.storageKey,
+        });
+        if (!exists) {
+          await corrRepo.markBlobDeletionOutcome(ctx, {
+            id: row.id,
+            status: 'unavailable_local_fs',
+            lastErrorCode: 'LOCAL_FILE_NOT_FOUND',
+          });
+          unavailableLocalFs += 1;
+          continue;
+        }
+      }
+
+      await storage.deleteObject(ctx, { blobKey: row.storageKey });
+      await corrRepo.markBlobDeletionOutcome(ctx, {
+        id: row.id,
+        status: 'deleted',
+        lastErrorCode: null,
+        deletedAt: new Date().toISOString(),
+      });
+      deleted += 1;
+    } catch (err) {
+      failed += 1;
+      const errCode = sanitiseErrorCode(err, 'BLOB_DELETE_FAILED');
+      await corrRepo
+        .markBlobDeletionOutcome(ctx, {
+          id: row.id,
+          status: 'pending',
+          lastErrorCode: errCode,
+        })
+        .catch(() => undefined);
+      console.warn(
+        JSON.stringify({
+          event: 'correspondence.blob_deletion_failed',
+          tenantId: ctx.tenantId,
+          correlationId: ctx.correlationId,
+          deletionId: row.id,
+          errorCode: errCode,
+        }),
+      );
+    }
+  }
+
+  return {
+    processed: pending.length,
+    deleted,
+    unavailableLocalFs,
+    failed,
+  };
+}
+
+async function resolveViewerCorrespondenceVisibility(
+  ctx: TenantContext,
+  actorId: string | null | undefined,
+  tenantConfig?: TenantConfiguration,
+): Promise<{
+  readonly visibility: CorrespondenceVisibilityContext;
+  readonly canDownloadAttachments: boolean;
+}> {
+  if (!actorId?.trim()) {
+    return {
+      visibility: {
+        viewerPersonId: null,
+        hasRestrictedAccess: false,
+        canViewQuotes: false,
+        canViewMoneyOnAccount: false,
+        canViewFinanceMatter: false,
+      },
+      canDownloadAttachments: false,
+    };
+  }
+  const hrRepo = getHrAndRbacRepository();
+  const [people, teams, rbacOverride] = await Promise.all([
+    getPartyRepository().listAllPeople<Person>(ctx, {
+      employeesAndLeaversOnly: true,
+    }),
+    hrRepo.listAllTeams<Team>(ctx),
+    hrRepo.getRbacConfigOverride<RbacConfiguration>(ctx),
+  ]);
+  const effectiveCfg = tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, tenantConfig)
+    : getActiveTenantConfiguration();
+  void effectiveCfg;
+  const baseRbac = getDefaultTenantRbacConfig(ctx.tenantId);
+  const rbac = rbacOverride
+    ? mergeRbacConfigOverlay(baseRbac, rbacOverride)
+    : baseRbac;
+  const actor = people.find((p) => p.id === actorId) ?? null;
+  const permSet = resolvePersonPermissionSet(actor, {
+    tenantId: ctx.tenantId,
+    context: ctx,
+    allPeople: people,
+    teams,
+    config: { rbac },
+    tokenRoles: ctx.actorRoles,
+  });
+  return {
+    visibility: {
+      viewerPersonId: actorId,
+      hasRestrictedAccess: permSet.permissions.has('matter:restricted:access'),
+      canViewQuotes: permSet.permissions.has('quote:view'),
+      canViewMoneyOnAccount: permSet.permissions.has('money_on_account:view'),
+      canViewFinanceMatter: permSet.permissions.has('finance:view_matter'),
+    },
+    canDownloadAttachments:
+      permSet.permissions.has('document:download') ||
+      permSet.permissions.has('document:view'),
+  };
+}
+
+export async function listVisibleCorrespondenceForParent(
+  ctx: TenantContext,
+  actorId: string | null | undefined,
+  input: {
+    readonly parentType: 'matter' | 'enquiry' | 'quote';
+    readonly parentId: string;
+    readonly limit?: number;
+    readonly tenantConfig?: TenantConfiguration;
+  },
+): Promise<{
+  readonly entries: readonly CorrespondenceEntryRecord[];
+  readonly canDownloadAttachments: boolean;
+}> {
+  const { visibility, canDownloadAttachments } =
+    await resolveViewerCorrespondenceVisibility(
+      ctx,
+      actorId,
+      input.tenantConfig,
+    );
+  const entries = await getCorrespondenceRepository().listVisibleEntriesForParent(
+    ctx,
+    {
+      parentType: input.parentType,
+      parentId: input.parentId,
+      visibility,
+      limit: input.limit,
+    },
+  );
+  return { entries, canDownloadAttachments };
+}
+
+export async function issueCorrespondenceAttachmentDownloadToken(
+  input: { readonly attachmentId: string },
+  byId?: string,
+  options?: {
+    readonly tenantCtx?: TenantContext | null;
+    readonly tenantConfig?: TenantConfiguration;
+    readonly storageProvider?: DocumentStorageProvider;
+  },
+): Promise<
+  | { readonly ok: true; readonly token: string; readonly downloadUrl: string; readonly fileName: string }
+  | { readonly ok: false; readonly code: 'NOT_FOUND'; readonly error: string }
+  | ActionDenied
+> {
+  const ctx = options?.tenantCtx ?? resolveCurrentTenantContext();
+  if (!ctx || !byId?.trim()) {
+    return buildActionDenied(
+      'UNAUTHENTICATED',
+      'Authentication required to download correspondence attachments.',
+    );
+  }
+  const cleanId = input.attachmentId?.trim() ?? '';
+  if (!cleanId) {
+    return { ok: false, code: 'NOT_FOUND', error: 'Attachment not found.' };
+  }
+
+  const tenantCfg = options?.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
+    : getActiveTenantConfiguration();
+  const { visibility, canDownloadAttachments } =
+    await resolveViewerCorrespondenceVisibility(ctx, byId, tenantCfg);
+  if (!canDownloadAttachments) {
+    return { ok: false, code: 'NOT_FOUND', error: 'Attachment not found.' };
+  }
+
+  const found = await getCorrespondenceRepository().getVisibleAttachmentById(
+    ctx,
+    { attachmentId: cleanId, visibility },
+  );
+  if (!found || found.attachment.anonymisedAt) {
+    return { ok: false, code: 'NOT_FOUND', error: 'Attachment not found.' };
+  }
+
+  const storage = options?.storageProvider ?? getDocumentStorage(tenantCfg);
+  let blobKey: string | null = null;
+  let externalId: string | undefined;
+  if (found.attachment.storageMode === 'document_ref') {
+    if (!found.attachment.documentId) {
+      return { ok: false, code: 'NOT_FOUND', error: 'Attachment not found.' };
+    }
+    const doc = await new TenantDocumentRepository().getDocumentById(
+      ctx,
+      found.attachment.documentId,
+      {
+        viewerId: byId,
+        hasRestrictedMatterAccess: visibility.hasRestrictedAccess,
+      },
+    );
+    if (!doc || doc.isDeleted) {
+      return { ok: false, code: 'NOT_FOUND', error: 'Attachment not found.' };
+    }
+    blobKey = doc.storageKey;
+    externalId = doc.externalId ?? undefined;
+  } else {
+    blobKey = found.attachment.storageKey;
+  }
+
+  if (!blobKey) {
+    return { ok: false, code: 'NOT_FOUND', error: 'Attachment not found.' };
+  }
+
+  const scoped = await storage.issueScopedDownloadToken(
+    ctx,
+    {
+      blobKey,
+      ...(externalId ? { externalId } : {}),
+      fileName: found.attachment.fileName,
+      documentId: found.attachment.id,
+    },
+    300,
+  );
+
+  return {
+    ok: true,
+    token: scoped.token,
+    downloadUrl: `/api/correspondence/download?token=${encodeURIComponent(scoped.token)}`,
+    fileName: found.attachment.fileName,
+  };
+}
+
+export async function resolveCorrespondenceAttachmentDownload(
+  input: { readonly token: string },
+  byId?: string,
+  options?: {
+    readonly tenantCtx?: TenantContext | null;
+    readonly tenantConfig?: TenantConfiguration;
+    readonly storageProvider?: DocumentStorageProvider;
+  },
+): Promise<
+  | {
+      readonly ok: true;
+      readonly bytes: Uint8Array;
+      readonly attachment: CorrespondenceAttachmentRecord;
+    }
+  | { readonly ok: false; readonly code: 'NOT_FOUND'; readonly error: string }
+> {
+  const notFound = {
+    ok: false as const,
+    code: 'NOT_FOUND' as const,
+    error: 'Attachment not found.',
+  };
+  const ctx = options?.tenantCtx ?? resolveCurrentTenantContext();
+  if (!ctx || !byId?.trim()) return notFound;
+  const cleanToken = input.token?.trim() ?? '';
+  if (!cleanToken) return notFound;
+
+  const tenantCfg = options?.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
+    : getActiveTenantConfiguration();
+  const storage = options?.storageProvider ?? getDocumentStorage(tenantCfg);
+
+  let verified: {
+    blobKey: string;
+    fileName: string;
+    sub: string;
+    documentId?: string;
+  };
+  try {
+    verified = await storage.verifyScopedDownloadToken(ctx, cleanToken);
+  } catch {
+    return notFound;
+  }
+
+  const attachmentId = verified.documentId?.trim() ?? '';
+  if (!attachmentId) return notFound;
+
+  const { visibility, canDownloadAttachments } =
+    await resolveViewerCorrespondenceVisibility(ctx, byId, tenantCfg);
+  if (!canDownloadAttachments) return notFound;
+
+  const found = await getCorrespondenceRepository().getVisibleAttachmentById(
+    ctx,
+    { attachmentId, visibility },
+  );
+  if (!found || found.attachment.anonymisedAt) return notFound;
+
+  let blobKey: string | null = null;
+  let externalId: string | undefined;
+  if (found.attachment.storageMode === 'document_ref') {
+    if (!found.attachment.documentId) return notFound;
+    const doc = await new TenantDocumentRepository().getDocumentById(
+      ctx,
+      found.attachment.documentId,
+      {
+        viewerId: byId,
+        hasRestrictedMatterAccess: visibility.hasRestrictedAccess,
+      },
+    );
+    if (!doc || doc.isDeleted) return notFound;
+    blobKey = doc.storageKey;
+    externalId = doc.externalId ?? undefined;
+  } else {
+    blobKey = found.attachment.storageKey;
+  }
+
+  if (!blobKey || blobKey !== verified.blobKey) return notFound;
+
+  try {
+    const bytes = await storage.getObjectBytes(ctx, {
+      blobKey,
+      ...(externalId ? { externalId } : {}),
+    });
+    return { ok: true, bytes, attachment: found.attachment };
+  } catch {
+    return notFound;
+  }
+}
+
+export async function addHiddenCorrespondenceAuditKeysInBatch(
+  ctx: TenantContext,
+  params: {
+    readonly entryIds: readonly string[];
+    readonly viewerPersonId: string;
+    readonly hasRestrictedAccess: boolean;
+    readonly canViewQuotes: boolean;
+    readonly canViewMoneyOnAccount: boolean;
+    readonly canViewFinanceMatter: boolean;
+    readonly hiddenKeys: Set<string>;
+  },
+): Promise<void> {
+  if (params.entryIds.length === 0) return;
+  const visible = await getCorrespondenceRepository().listVisibleEntryIds(
+    ctx,
+    params.entryIds,
+    {
+      viewerPersonId: params.viewerPersonId,
+      hasRestrictedAccess: params.hasRestrictedAccess,
+      canViewQuotes: params.canViewQuotes,
+      canViewMoneyOnAccount: params.canViewMoneyOnAccount,
+      canViewFinanceMatter: params.canViewFinanceMatter,
+    },
+  );
+  for (const id of params.entryIds) {
+    if (!visible.has(id)) {
+      params.hiddenKeys.add(`correspondence:${id}`);
+    }
+  }
+}
