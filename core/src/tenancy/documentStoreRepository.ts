@@ -28,7 +28,20 @@ import {
   TenantScopedRepository,
   toIsoString,
   toNullableIsoString,
+  type TenantSqlClient,
 } from './tenantScopedRepository';
+
+export const RETRYABLE_LIFECYCLE_JOB_TYPES = [
+  'recalculate_permissions',
+  'close_matter_folder',
+  'reopen_matter_folder',
+] as const;
+
+export type RetryableDocumentLifecycleJobType =
+  (typeof RETRYABLE_LIFECYCLE_JOB_TYPES)[number];
+
+export const DEFAULT_LIFECYCLE_STALE_LEASE_MS = 120_000;
+export const DEFAULT_LIFECYCLE_BASE_BACKOFF_MS = 30_000;
 
 export interface PersonEntraIdentityRecord {
   tenantId: string;
@@ -796,6 +809,353 @@ export class TenantDocumentStoreRepository extends TenantScopedRepository {
         this.assertRowTenant(ctx, r.tenant_id, 'DocumentLifecycleJobRecord');
         return mapLifecycleJobRow(r);
       });
+    });
+  }
+
+  /**
+   * Lists provisioned matter document locations for a batch of matter IDs inside an existing
+   * tenant transaction (S2-06b R1140: enqueue only matters that actually have a provisioned folder).
+   */
+  public async listProvisionedLocationsForMattersInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    matterIds: readonly string[],
+  ): Promise<Array<{ id: string; matterId: string; storeId: string }>> {
+    const cleanIds = Array.from(new Set(matterIds.map((id) => id.trim()).filter(Boolean)));
+    if (cleanIds.length === 0) return [];
+    const res = await tx.query<{
+      id: string;
+      tenant_id: string;
+      matter_id: string;
+      store_id: string;
+    }>(
+      `SELECT id, tenant_id, matter_id, store_id
+         FROM matter_document_locations
+        WHERE tenant_id = $1
+          AND matter_id = ANY($2::text[])
+          AND provisioning_status = 'provisioned'
+        ORDER BY matter_id ASC, id ASC`,
+      [ctx.tenantId, cleanIds],
+    );
+    return res.rows.map((r) => {
+      this.assertRowTenant(ctx, r.tenant_id, 'MatterDocumentLocationRecord');
+      return {
+        id: r.id,
+        matterId: r.matter_id,
+        storeId: r.store_id,
+      };
+    });
+  }
+
+  /**
+   * Inserts queued retryable lifecycle job rows inside an existing tenant transaction (S2-06b R1140).
+   */
+  public async insertQueuedLifecycleJobsInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    jobs: readonly DocumentLifecycleJobRecord[],
+  ): Promise<DocumentLifecycleJobRecord[]> {
+    if (jobs.length === 0) return [];
+    const saved: DocumentLifecycleJobRecord[] = [];
+    for (const job of jobs) {
+      this.assertRowTenant(ctx, job.tenantId, 'DocumentLifecycleJobRecord');
+      const res = await tx.query<DbLifecycleJobRow>(
+        `INSERT INTO document_lifecycle_jobs (
+           id, tenant_id, correlation_id, store_id, matter_id, job_type,
+           status, attempt_count, max_attempts, triggered_by_user_id, trigger_event,
+           payload, result, last_error_code, last_error_message, created_at, updated_at
+         ) VALUES (
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,$17
+         )
+         ON CONFLICT (id) DO NOTHING
+         RETURNING *`,
+        [
+          job.id,
+          ctx.tenantId,
+          job.correlationId,
+          job.storeId,
+          job.matterId ?? null,
+          job.jobType,
+          job.status,
+          job.attemptCount,
+          job.maxAttempts,
+          job.triggeredByUserId ?? null,
+          job.triggerEvent,
+          JSON.stringify(job.payload ?? {}),
+          job.result ? JSON.stringify(job.result) : null,
+          job.lastErrorCode ?? null,
+          job.lastErrorMessage ?? null,
+          job.createdAt,
+          job.updatedAt,
+        ],
+      );
+      const row = res.rows[0];
+      if (row) {
+        this.assertRowTenant(ctx, row.tenant_id, 'DocumentLifecycleJobRecord');
+        saved.push(mapLifecycleJobRow(row));
+      }
+    }
+    return saved;
+  }
+
+  /**
+   * Claims the next due retryable lifecycle job using `FOR UPDATE SKIP LOCKED` in a short
+   * transaction that commits BEFORE any external SharePoint call (S2-06b R1140).
+   *
+   * Derives backoff and stale-lease recovery purely from `updated_at` and `attempt_count`
+   * (no migration). Ensures at most one active non-stale `running` job per `matter_id`.
+   */
+  public async claimNextDueLifecycleJob(
+    ctx: TenantContext,
+    options?: {
+      readonly now?: Date;
+      readonly staleLeaseMs?: number;
+      readonly baseBackoffMs?: number;
+      readonly excludeJobIds?: readonly string[];
+    },
+  ): Promise<{
+    readonly claimed: DocumentLifecycleJobRecord | null;
+    readonly exhaustedStaleJobs: DocumentLifecycleJobRecord[];
+  }> {
+    const nowDate = options?.now ?? new Date();
+    const nowIso = nowDate.toISOString();
+    const staleLeaseMs = options?.staleLeaseMs ?? DEFAULT_LIFECYCLE_STALE_LEASE_MS;
+    const baseBackoffMs = options?.baseBackoffMs ?? DEFAULT_LIFECYCLE_BASE_BACKOFF_MS;
+    const staleCutoffIso = new Date(nowDate.getTime() - staleLeaseMs).toISOString();
+    const excludeIds = Array.from(new Set(options?.excludeJobIds ?? []));
+
+    return this.withTenantTransaction(ctx, async (tx) => {
+      // 1. Mark stale `running` jobs that already hit max_attempts as permanently failed so they never loop.
+      const exhaustedRes = await tx.query<DbLifecycleJobRow>(
+        `UPDATE document_lifecycle_jobs
+            SET status = 'failed',
+                last_error_code = COALESCE(last_error_code, 'stale_lease_exhausted'),
+                last_error_message = COALESCE(last_error_message, 'stale_lease_exhausted'),
+                updated_at = $2
+          WHERE tenant_id = $1
+            AND job_type = ANY($3::text[])
+            AND status = 'running'
+            AND attempt_count >= max_attempts
+            AND updated_at <= $4
+          RETURNING *`,
+        [
+          ctx.tenantId,
+          nowIso,
+          [...RETRYABLE_LIFECYCLE_JOB_TYPES],
+          staleCutoffIso,
+        ],
+      );
+      const exhaustedStaleJobs = exhaustedRes.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'DocumentLifecycleJobRecord');
+        return mapLifecycleJobRow(r);
+      });
+
+      // 2. Claim one due queued/failed/stale-running job with no active non-stale running sibling for its matter.
+      const baseBackoffSeconds = Math.max(0, baseBackoffMs / 1000);
+      const claimRes = await tx.query<DbLifecycleJobRow>(
+        `WITH candidate AS (
+           SELECT j.id
+             FROM document_lifecycle_jobs j
+            WHERE j.tenant_id = $1
+              AND j.job_type = ANY($2::text[])
+              AND j.attempt_count < j.max_attempts
+              AND (cardinality($6::text[]) = 0 OR NOT (j.id = ANY($6::text[])))
+              AND (
+                j.status = 'queued'
+                OR (
+                  j.status = 'failed'
+                  AND (
+                    j.attempt_count <= 0
+                    OR j.updated_at <= ($3::timestamptz - make_interval(secs => $5::double precision * power(2::double precision, GREATEST(0, j.attempt_count - 1))))
+                  )
+                )
+                OR (
+                  j.status = 'running'
+                  AND j.updated_at <= $4::timestamptz
+                )
+              )
+              AND (
+                j.matter_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1
+                    FROM document_lifecycle_jobs active
+                   WHERE active.tenant_id = j.tenant_id
+                     AND active.matter_id = j.matter_id
+                     AND active.id <> j.id
+                     AND active.status = 'running'
+                     AND active.updated_at > $4::timestamptz
+                )
+              )
+            ORDER BY j.created_at ASC, j.id ASC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE document_lifecycle_jobs target
+            SET status = 'running',
+                attempt_count = target.attempt_count + 1,
+                updated_at = $3::timestamptz
+           FROM candidate
+          WHERE target.tenant_id = $1
+            AND target.id = candidate.id
+         RETURNING target.*`,
+        [
+          ctx.tenantId,
+          [...RETRYABLE_LIFECYCLE_JOB_TYPES],
+          nowIso,
+          staleCutoffIso,
+          baseBackoffSeconds,
+          excludeIds,
+        ],
+      );
+      const claimedRow = claimRes.rows[0];
+      if (!claimedRow) {
+        return { claimed: null, exhaustedStaleJobs };
+      }
+      this.assertRowTenant(ctx, claimedRow.tenant_id, 'DocumentLifecycleJobRecord');
+      return {
+        claimed: mapLifecycleJobRow(claimedRow),
+        exhaustedStaleJobs,
+      };
+    });
+  }
+
+  public async hasNewerSucceededLifecycleJobForMatter(
+    ctx: TenantContext,
+    params: {
+      readonly matterId: string;
+      readonly storeId: string;
+      readonly afterCreatedAt: string;
+      readonly excludeJobId: string;
+    },
+  ): Promise<boolean> {
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ exists_flag: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1
+             FROM document_lifecycle_jobs
+            WHERE tenant_id = $1
+              AND matter_id = $2
+              AND store_id = $3
+              AND id <> $4
+              AND job_type = ANY($5::text[])
+              AND status = 'succeeded'
+              AND (
+                created_at > $6::timestamptz
+                OR (created_at = $6::timestamptz AND id > $4)
+              )
+         ) AS exists_flag`,
+        [
+          ctx.tenantId,
+          params.matterId,
+          params.storeId,
+          params.excludeJobId,
+          [...RETRYABLE_LIFECYCLE_JOB_TYPES],
+          params.afterCreatedAt,
+        ],
+      );
+      return Boolean(res.rows[0]?.exists_flag);
+    });
+  }
+
+  public async markLifecycleJobResult(
+    ctx: TenantContext,
+    params: {
+      readonly jobId: string;
+      readonly status: DocumentLifecycleJobRecord['status'];
+      readonly result?: Record<string, unknown> | null;
+      readonly lastErrorCode?: string | null;
+      readonly lastErrorMessage?: string | null;
+      readonly updatedAt: string;
+    },
+  ): Promise<DocumentLifecycleJobRecord | null> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      const res = await tx.query<DbLifecycleJobRow>(
+        `UPDATE document_lifecycle_jobs
+            SET status = $3,
+                result = COALESCE($4::jsonb, result),
+                last_error_code = $5,
+                last_error_message = $6,
+                updated_at = $7
+          WHERE tenant_id = $1
+            AND id = $2
+          RETURNING *`,
+        [
+          ctx.tenantId,
+          params.jobId,
+          params.status,
+          params.result !== undefined ? JSON.stringify(params.result) : null,
+          params.lastErrorCode ?? null,
+          params.lastErrorMessage ?? null,
+          params.updatedAt,
+        ],
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      this.assertRowTenant(ctx, row.tenant_id, 'DocumentLifecycleJobRecord');
+      return mapLifecycleJobRow(row);
+    });
+  }
+
+  public async listExhaustedLifecycleJobs(
+    ctx: TenantContext,
+    limit = 50,
+  ): Promise<DocumentLifecycleJobRecord[]> {
+    const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<DbLifecycleJobRow>(
+        `SELECT *
+           FROM document_lifecycle_jobs
+          WHERE tenant_id = $1
+            AND job_type = ANY($2::text[])
+            AND status = 'failed'
+            AND attempt_count >= max_attempts
+          ORDER BY updated_at DESC, id DESC
+          LIMIT $3`,
+        [ctx.tenantId, [...RETRYABLE_LIFECYCLE_JOB_TYPES], safeLimit],
+      );
+      return res.rows.map((r) => {
+        this.assertRowTenant(ctx, r.tenant_id, 'DocumentLifecycleJobRecord');
+        return mapLifecycleJobRow(r);
+      });
+    });
+  }
+
+  public async requeueExhaustedLifecycleJob(
+    ctx: TenantContext,
+    params: {
+      readonly jobId: string;
+      readonly nowIso: string;
+    },
+  ): Promise<DocumentLifecycleJobRecord | null> {
+    return this.withTenantTransaction(ctx, async (tx) => {
+      const res = await tx.query<DbLifecycleJobRow>(
+        `UPDATE document_lifecycle_jobs
+            SET status = 'queued',
+                attempt_count = 0,
+                result = CASE
+                  WHEN result IS NULL THEN NULL
+                  ELSE result - 'failureAlertEmittedAt' - 'supersededByNewerJob'
+                END,
+                last_error_code = NULL,
+                last_error_message = NULL,
+                updated_at = $3
+          WHERE tenant_id = $1
+            AND id = $2
+            AND job_type = ANY($4::text[])
+            AND status = 'failed'
+            AND attempt_count >= max_attempts
+          RETURNING *`,
+        [
+          ctx.tenantId,
+          params.jobId,
+          params.nowIso,
+          [...RETRYABLE_LIFECYCLE_JOB_TYPES],
+        ],
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      this.assertRowTenant(ctx, row.tenant_id, 'DocumentLifecycleJobRecord');
+      return mapLifecycleJobRow(row);
     });
   }
 

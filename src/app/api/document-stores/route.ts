@@ -14,6 +14,7 @@ import {
   previewAdminMatterFolderTemplate,
   remediateAdminReconciliationFinding,
   resolveAdminSharePointLocationUrl,
+  retryAdminDocumentLifecycleJob,
   runAdminDocumentReconciliationScan,
   saveAdminDocumentStoreConfiguration,
   testAdminDocumentStoreConnection,
@@ -244,6 +245,23 @@ export const POST = guardedRoute(
             correlationId,
           });
           return NextResponse.json({ ok: true, finding, dashboard });
+        }
+
+        case 'retry_lifecycle_job': {
+          const jobId = String(body.jobId ?? '');
+          const job = await retryAdminDocumentLifecycleJob({
+            jobId,
+            userId,
+            session,
+            mfaVerified,
+            correlationId,
+          });
+          const dashboard = await getDocumentStoresAdminDashboard(userId, {
+            session,
+            mfaVerified,
+            correlationId,
+          });
+          return NextResponse.json({ ok: true, job, dashboard });
         }
 
         default:

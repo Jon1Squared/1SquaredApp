@@ -15,6 +15,7 @@ import 'server-only';
  *      `people`, `organisations`, `email_outbox`, `teams_activity_outbox`) in ascending `id` order
  */
 
+import { randomUUID } from 'node:crypto';
 import {
   resolveTenantLocalDateAndHour,
   type FirmAuditEntryInput,
@@ -53,7 +54,11 @@ import {
   mergeRbacConfigOverlay,
   resolvePersonPermissionSet,
 } from './rbacRuntime';
-import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
+import {
+  getRepositorySingleton,
+  scheduleDocumentLifecycleDrainInBackground,
+} from './documentStoreServices';
+import { syncKeyDateCalendarsForMatterIds } from './keyDateCalendarSyncService';
 import {
   createAllLeaverBarrierReviewTasksInTx,
   loadLeaverOwnedPartiesForHandover,
@@ -266,10 +271,8 @@ export async function reassignLeaverOwnedRecords(
   const requestedUndertakingsRecipientId = options?.undertakingsToEmployeeId?.trim() || null;
   const effectiveUndertakingsRecipientId = requestedUndertakingsRecipientId ?? toEmployeeId;
 
-  const pendingLifecycleSyncs: Array<{
-    matter: Matter;
-    previousMatter: Matter;
-  }> = [];
+  const movedKeyDateMatterIdsSet = new Set<string>();
+  let enqueuedSharePointCount = 0;
 
   const txResult = await partyRepo.withTenantTransaction(reassignCtx, async (tx) => {
     // 1. Per-leaver advisory lock (`R1132`).
@@ -910,6 +913,7 @@ export async function reassignLeaverOwnedRecords(
         for (const rec of partRes.movedRecords) {
           if (rec.outcome === 'moved') {
             changedKeyDates.push({ id: rec.recordId, matterId: rec.matterIds[0] ?? null });
+            for (const mid of rec.matterIds) movedKeyDateMatterIdsSet.add(mid);
           }
         }
       } else if (participant.recordType === 'register_record') {
@@ -1247,11 +1251,43 @@ export async function reassignLeaverOwnedRecords(
       nowIso,
     });
 
-    // Queue restricted-matter SharePoint syncs for post-commit (Commit 5 upgrades to persisted queue).
-    for (const { matter: m, prevMatter } of changedMatters) {
-      const hasBarrier = (activeBarriersByMatterId.get(m.id)?.length ?? 0) > 0;
-      if (hasBarrier || m.isStaffMatter || m.hasEthicalWall || (m.restrictedAccessUserIds?.length ?? 0) > 0) {
-        pendingLifecycleSyncs.push({ matter: m, previousMatter: prevMatter });
+    // R1140: Queue SharePoint permission updates inside the handover TX for ALL moved provisioned matters.
+    if (changedMatters.length > 0) {
+      const docRepo = getRepositorySingleton();
+      const provisionedLocations = await docRepo.listProvisionedLocationsForMattersInTx(
+        tx,
+        reassignCtx,
+        changedMatters.map((cm) => cm.matter.id),
+      );
+      if (provisionedLocations.length > 0) {
+        const queuedJobs = provisionedLocations.map((loc) => ({
+          id: `job-perm-${randomUUID()}`,
+          tenantId: reassignCtx.tenantId,
+          correlationId: `corr-leaver-reassign-${loc.matterId}-${handoverId}`,
+          storeId: loc.storeId,
+          matterId: loc.matterId,
+          jobType: 'recalculate_permissions' as const,
+          status: 'queued' as const,
+          attemptCount: 0,
+          maxAttempts: 3,
+          triggeredByUserId: byId,
+          triggerEvent: 'matter.leaver_handover',
+          payload: {
+            locationId: loc.id,
+            handoverId,
+          },
+          result: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        }));
+        const insertedJobs = await docRepo.insertQueuedLifecycleJobsInTx(
+          tx,
+          reassignCtx,
+          queuedJobs,
+        );
+        enqueuedSharePointCount = insertedJobs.length;
       }
     }
 
@@ -1268,6 +1304,7 @@ export async function reassignLeaverOwnedRecords(
       people,
       teams,
       rbacConfig: effectiveRbac,
+      effectiveTenantConfig,
       unassignedBarrierReviewCount: reviewOutcome.unassignedReviewCount,
       unassignedAffectedRecordCount: reviewOutcome.unassignedAffectedRecordCount,
       staffMatterUnassignedCount,
@@ -1280,19 +1317,43 @@ export async function reassignLeaverOwnedRecords(
     return txResult.result as unknown as ReassignLeaverResult;
   }
 
-  for (const syncItem of pendingLifecycleSyncs) {
-    const syncCorrelationId = `corr-leaver-reassign-${syncItem.matter.id}-${Date.now()}`;
+  // R1140: Kick off queued SharePoint updates in the background (max 4 at a time; never fails handover).
+  if (enqueuedSharePointCount > 0) {
     try {
-      void syncMatterLifecycleOnSaveSync({
-        matter: syncItem.matter,
-        previousMatter: syncItem.previousMatter,
-        userId: byId,
-        correlationId: syncCorrelationId,
-      }).catch((err) => {
-        logLeaverSharePointSyncError(reassignCtx.tenantId, err, syncCorrelationId);
+      scheduleDocumentLifecycleDrainInBackground(reassignCtx, {
+        tenantConfig: txResult.effectiveTenantConfig,
+        maxConcurrency: 4,
       });
     } catch (err) {
-      logLeaverSharePointSyncError(reassignCtx.tenantId, err, syncCorrelationId);
+      logLeaverSharePointSyncError(
+        reassignCtx.tenantId,
+        err,
+        `corr-leaver-reassign-${txResult.handoverId}`,
+      );
+    }
+  }
+
+  // Sync Outlook key date calendars for moved open key dates (explicit tenantConfig; never fails handover).
+  if (movedKeyDateMatterIdsSet.size > 0) {
+    try {
+      await syncKeyDateCalendarsForMatterIds(
+        reassignCtx,
+        Array.from(movedKeyDateMatterIdsSet),
+        {
+          tenantConfig: txResult.effectiveTenantConfig,
+          nowIso,
+        },
+      );
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'leaver.calendar_sync_error',
+          tenantId: reassignCtx.tenantId,
+          correlationId: reassignCtx.correlationId,
+          code: (err as { code?: string })?.code ?? 'unavailable',
+        }),
+      );
     }
   }
 

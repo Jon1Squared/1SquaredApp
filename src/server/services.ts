@@ -2,7 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cookies } from 'next/headers';
 import { resolveRequestCorrelationId } from './correlationId';
 import { storeEvidenceBlobAndCreateArtifact } from './evidenceUploadStore';
-import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
+import {
+  drainDocumentLifecycleJobsForTenant,
+  syncMatterLifecycleOnSaveSync,
+  type DocumentLifecycleDrainResult,
+} from './documentStoreServices';
 import {
   assertRequiredKeyDatesForActiveSave,
   CALENDAR_SYNC_WARNING_MESSAGE,
@@ -34377,7 +34381,12 @@ export async function runScheduledQuoteExpiryJobSweep(options?: {
 }
 
 export interface OutboxDrainSweepSummary extends ScheduledTenantJobSweepSummary {
-  readonly resultsByTenant: Record<string, CombinedOutboxDrainResult>;
+  readonly resultsByTenant: Record<
+    string,
+    CombinedOutboxDrainResult & {
+      readonly documentLifecycle?: DocumentLifecycleDrainResult;
+    }
+  >;
 }
 
 /**
@@ -34414,22 +34423,29 @@ export async function runScheduledOutboxDrainJobSweep(options?: {
     readonly tenantId: string;
     readonly errorCode?: string;
   }> = [];
-  const resultsByTenant: Record<string, CombinedOutboxDrainResult> = {};
+  const resultsByTenant: Record<
+    string,
+    CombinedOutboxDrainResult & {
+      readonly documentLifecycle?: DocumentLifecycleDrainResult;
+    }
+  > = {};
 
   for (const entry of registry.tenants) {
     if (!entry.enabled) continue;
     try {
+      const totalTimeoutMs = options?.timeoutMs ?? 120_000;
       const outcome = await guardedJob(
         'outbox-drain',
         entry,
-        async ({ tenantContext, tenantEntry }) => {
+        async ({ tenantContext, tenantEntry, signal }) => {
+          const startedAtMs = Date.now();
           const tenantConfig =
             options?.tenantConfigOverrideByTenantId?.[tenantEntry.tenantId] ??
             getTenantConfigurationForRegistryEntry(
               tenantEntry,
               registry.hostingMode,
             );
-          return drainOutboxForTenant(tenantContext, {
+          const outboxOutcome = await drainOutboxForTenant(tenantContext, {
             tenantConfig,
             outboxRepository: outboxRepo,
             emailSender: options?.emailSender,
@@ -34443,6 +34459,41 @@ export async function runScheduledOutboxDrainJobSweep(options?: {
             baseBackoffSeconds: options?.baseBackoffSeconds,
             now: options?.now,
           });
+          // R1141: Send email & Teams FIRST; then use a fixed share of remaining time for SharePoint retries.
+          let documentLifecycle: DocumentLifecycleDrainResult | undefined;
+          const remainingMs = totalTimeoutMs - (Date.now() - startedAtMs);
+          if (!signal?.aborted && remainingMs > 1_000) {
+            const sharePointBudgetMs = Math.min(
+              Math.floor(remainingMs * 0.5),
+              40_000,
+            );
+            try {
+              documentLifecycle = await drainDocumentLifecycleJobsForTenant(
+                tenantContext,
+                {
+                  tenantConfig,
+                  maxConcurrency: 4,
+                  budgetMs: sharePointBudgetMs,
+                  signal,
+                  now: options?.now,
+                },
+              );
+            } catch (spErr) {
+              console.error(
+                JSON.stringify({
+                  level: 'error',
+                  event: 'document_lifecycle.outbox_drain_error',
+                  tenantId: tenantContext.tenantId,
+                  correlationId: tenantContext.correlationId,
+                  code: sanitizeJobErrorCode(spErr),
+                }),
+              );
+            }
+          }
+          return {
+            ...outboxOutcome,
+            ...(documentLifecycle ? { documentLifecycle } : {}),
+          };
         },
         {
           registry,
@@ -34455,7 +34506,9 @@ export async function runScheduledOutboxDrainJobSweep(options?: {
       if (
         outcome.skippedDisabled &&
         outcome.scrubbedCount === 0 &&
-        outcome.teams.scrubbedCount === 0
+        outcome.teams.scrubbedCount === 0 &&
+        (outcome.documentLifecycle?.attemptedCount ?? 0) === 0 &&
+        (outcome.documentLifecycle?.failedPermanentCount ?? 0) === 0
       ) {
         skippedTenants.push({
           tenantId: entry.tenantId,
