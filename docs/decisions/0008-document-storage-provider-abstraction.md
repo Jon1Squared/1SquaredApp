@@ -110,3 +110,12 @@ export interface DocumentStorageProvider {
    - When `inMemoryOnly: false`, `LocalTenantStorageProvider` reads and writes strictly on disk (`memoryBlobs` stays empty) and returns `'pending'` (never `'clean'`) for unknown blob keys (`R579`).
    - Any deployment configured with `documentStorageProvider == 'local-fs'` across any environment (`dev`, `test`, `training`, or `demo`) is pinned to **one replica** (`webMinReplicas <= 1`, `webMaxReplicas == 1`, guarded in `core/infra/modules/platform.bicep` by `LOCAL_FS_SINGLE_REPLICA_REQUIRED`, while `STORAGE_LIVE_LOCAL_FS_FORBIDDEN` blocks `local-fs` in `live`), and the container image grants `USER node` write ownership of `/app/data/storage` (`Dockerfile`).
 3. **Removal condition (recorded on `docs/roadmap/stage-0-plan.md`):** Before onboarding the first hosted live client, implement `AzureBlobDocumentStorageProvider` (`azure-blob`) backed by the per-tenant Azure Blob containers (`modules/tenant.bicep`) with short-lived user-delegation SAS tokens and Microsoft Defender for Storage scan status integration, then remove this exception and allow multi-replica scaling.
+
+## Proposed Amendment: `'evidence'` and `'correspondence'` Storage Categories (`S1-03`, `S2-09`)
+
+- **Date:** 2027-01-01
+- **Status:** Proposed (companion to [ADR 0048](./0048-correspondence-log.md))
+
+1. **Additive category expansion:** `DocumentStorageProvider.putObject` (`core/src/api/index.ts`) and `BaseTenantStorageProvider.putObject` (`core/src/tenancy/blobStorage.ts`) are expanded additively from `'templates' | 'documents'` to `'templates' | 'documents' | 'evidence' | 'correspondence'`. The `'evidence'` category was added in `S1-03` for scanned client due diligence and engagement proofs; `'correspondence'` is proposed in `S2-09` for permanent correspondence attachments that are not already stored as `public.documents` rows.
+2. **Stage 2 demo storage (`S2-D4`):** No Azure Blob storage provider is introduced during Stage 2. In the demo environment, `'correspondence'` blobs continue to use `local-fs` on a single container replica, subject to the existing Stage 0 caveat that files written to local disk may not survive a redeployment.
+3. **Unchanged live guard:** The `live` prohibition (`STORAGE_LIVE_LOCAL_FS_FORBIDDEN`) and the pre-first-hosted-client removal condition above remain strictly in force for all four categories.
