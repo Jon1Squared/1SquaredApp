@@ -3,6 +3,15 @@
 import { revalidatePath } from 'next/cache';
 import { transferUndertakingOwnerService } from '@/server/undertakingServices';
 import {
+  acceptMatterHandoverRecord,
+  declineMatterHandoverRecord,
+  getMatterHandoverDetailRecord,
+  listMatterHandoversForMatterRecord,
+  previewMatterHandoverRecord,
+  proposeMatterHandoverRecord,
+  withdrawMatterHandoverRecord,
+} from '@/server/matterHandoverServices';
+import {
   MATTER_CONCURRENCY_CONFLICT_CODE,
   MATTER_CONCURRENCY_CONFLICT_MESSAGE,
   type CddClientCategoryKey,
@@ -17,6 +26,7 @@ import {
   type InformationBarrierStatus,
   type InformationBarrierTargetType,
   type IntakeEvidenceArtifactRef,
+  type MatterHandoverRoleKey,
   type MatterNumberingConfig,
   type MoneyOnAccountConfiguration,
   type NotificationChannelFrequency,
@@ -29,7 +39,7 @@ import {
 } from '@platform/core';
 import type {
   AppRole,
-  AutoTaskTrigger,
+  TaskAutoTrigger,
   CapacityGroupName,
   ConflictCheckRecordInput,
   ContactLogMethod,
@@ -745,7 +755,7 @@ export async function saveTaskAction(input: {
   multiAssigneeMode?: 'shared' | 'separate';
   status?: TaskStatus;
   linkedRecords?: TaskLinkedRecord[];
-  autoTrigger?: AutoTaskTrigger | null;
+  autoTrigger?: TaskAutoTrigger | null;
 }) {
   return guardedAction('saveTaskAction', async ({ personId: byId }) => {
     const res = await saveTaskRecord(input, byId);
@@ -2743,6 +2753,75 @@ export async function searchBarrierTargetsAction(input: {
       tenantCtx: actor.tenantContext,
       mfaVerified: actor.mfaVerified,
     });
+  });
+}
+
+// Interactive matter handover (S2-06a, ADR 0046)
+export async function previewMatterHandoverAction(input: {
+  readonly matterId: string;
+  readonly roles: readonly MatterHandoverRoleKey[];
+}) {
+  return guardedAction('previewMatterHandoverAction', async (actor) => {
+    return previewMatterHandoverRecord(actor.tenantContext, input);
+  });
+}
+
+export async function proposeMatterHandoverAction(input: {
+  readonly matterId: string;
+  readonly roles: readonly MatterHandoverRoleKey[];
+  readonly toPersonId: string;
+  readonly moveTeamMembership?: boolean;
+  readonly handoverNote?: string | null;
+}) {
+  return guardedAction('proposeMatterHandoverAction', async (actor) => {
+    const res = await proposeMatterHandoverRecord(actor.tenantContext, input);
+    if (res.ok) revalidateAll();
+    return res;
+  });
+}
+
+export async function acceptMatterHandoverAction(input: {
+  readonly handoverId: string;
+  readonly decisionNote?: string | null;
+}) {
+  return guardedAction('acceptMatterHandoverAction', async (actor) => {
+    const res = await acceptMatterHandoverRecord(actor.tenantContext, input);
+    if (res.ok) revalidateAll();
+    return res;
+  });
+}
+
+export async function declineMatterHandoverAction(input: {
+  readonly handoverId: string;
+  readonly decisionNote?: string | null;
+}) {
+  return guardedAction('declineMatterHandoverAction', async (actor) => {
+    const res = await declineMatterHandoverRecord(actor.tenantContext, input);
+    if (res.ok) revalidateAll();
+    return res;
+  });
+}
+
+export async function withdrawMatterHandoverAction(input: {
+  readonly handoverId: string;
+  readonly decisionNote?: string | null;
+}) {
+  return guardedAction('withdrawMatterHandoverAction', async (actor) => {
+    const res = await withdrawMatterHandoverRecord(actor.tenantContext, input);
+    if (res.ok) revalidateAll();
+    return res;
+  });
+}
+
+export async function listMatterHandoversAction(matterId: string) {
+  return guardedAction('listMatterHandoversAction', async (actor) => {
+    return listMatterHandoversForMatterRecord(actor.tenantContext, matterId);
+  });
+}
+
+export async function getMatterHandoverDetailAction(handoverId: string) {
+  return guardedAction('getMatterHandoverDetailAction', async (actor) => {
+    return getMatterHandoverDetailRecord(actor.tenantContext, handoverId);
   });
 }
 

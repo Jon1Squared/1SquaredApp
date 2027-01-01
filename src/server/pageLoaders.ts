@@ -43,6 +43,12 @@ import {
   loadMatterOpenBlockersSummaryForBanner,
   type MatterOpenBlockersBannerSummary,
 } from './matterClosureServices';
+import { listMatterHandoversForMatterRecord } from './matterHandoverServices';
+import type {
+  MatterHandoverItemRecord,
+  MatterHandoverRecord,
+} from '@platform/core';
+import { getMatterHandoverRepository } from '@/platform/tenantRuntime';
 import { attentionList, type AttentionItem } from '@/domain/attention';
 import { buildLoginRedirectPath } from '@/domain/authReturnTo';
 import {
@@ -2860,6 +2866,9 @@ export async function loadMatterDetailPageData(
       keyDateCalendarSyncs: KeyDateCalendarSync[];
       canVerifyByKeyDateId: Record<string, { allowed: boolean; reason?: string }>;
       matterOpenBlockersBanner?: MatterOpenBlockersBannerSummary | null;
+      matterHandovers?: readonly (MatterHandoverRecord & {
+        readonly items: readonly MatterHandoverItemRecord[];
+      })[];
       registersConfig: RegistersConfiguration;
       registerTypes: RegisterTypeDefinition[];
       matterRegisterRecords: RegisterRecord[];
@@ -3393,6 +3402,10 @@ export async function loadMatterDetailPageData(
       ),
       canViewCdd: shell.currentUserPermissions.includes('cdd:view'),
     }),
+    matterHandovers: await (async () => {
+      const hoRes = await listMatterHandoversForMatterRecord(ctx, matter.id);
+      return hoRes.ok ? hoRes.handovers : [];
+    })(),
     registersConfig: registersMeta.registersConfig,
     registerTypes: registersMeta.registerTypes,
     matterRegisterRecords:
@@ -4659,6 +4672,7 @@ export async function loadTaskDetailPageData(
   audit: AuditEntry[];
   canTake: boolean;
   canReassign: boolean;
+  linkedHandover?: MatterHandoverRecord | null;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const taskRepo = getTaskWorkflowRepository();
@@ -4709,6 +4723,11 @@ export async function loadTaskDetailPageData(
     shell.currentUserPermissions,
   );
 
+  const linkedHandover =
+    task.autoTrigger === 'handover_accept'
+      ? await getMatterHandoverRepository().getHandoverByAcceptanceTaskId(shell.ctx, task.id)
+      : null;
+
   return {
     shell,
     task,
@@ -4720,6 +4739,7 @@ export async function loadTaskDetailPageData(
     audit,
     canTake,
     canReassign,
+    linkedHandover,
   };
   });
 }

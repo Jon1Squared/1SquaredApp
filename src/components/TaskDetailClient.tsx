@@ -2,7 +2,15 @@
 
 import React, { useMemo, useState, useTransition } from 'react';
 import Link from 'next/link';
-import { addTaskCommentAction, saveTaskAction, takeTaskAction } from '@/app/actions';
+import {
+  acceptMatterHandoverAction,
+  addTaskCommentAction,
+  declineMatterHandoverAction,
+  saveTaskAction,
+  takeTaskAction,
+} from '@/app/actions';
+import { isActionDenied } from '@/domain/actionResult';
+import type { MatterHandoverRecord } from '@platform/core-api';
 import { formatDate, formatDateTime } from '@/domain/dates';
 import { enquiryDisplayName } from '@/domain/enquiries';
 import { resolveLabel, valuesForList } from '@/domain/lists';
@@ -41,6 +49,7 @@ interface Props {
   currentUserId: string;
   canTake?: boolean;
   canReassign?: boolean;
+  linkedHandover?: MatterHandoverRecord | null;
 }
 
 export function TaskDetailClient({
@@ -56,7 +65,11 @@ export function TaskDetailClient({
   currentUserId,
   canTake = false,
   canReassign = false,
+  linkedHandover = null,
 }: Props) {
+  const isHandoverAcceptTask = task.autoTrigger === 'handover_accept';
+  const [handoverBusy, setHandoverBusy] = useState(false);
+  const [handoverError, setHandoverError] = useState<string | null>(null);
   const { showToast } = useToast();
   const [pending, startTransition] = useTransition();
 
@@ -303,57 +316,144 @@ export function TaskDetailClient({
         </div>
 
         <div className="page-header__actions">
-          {canTake ? (
-            <button
-              type="button"
-              className="btn btn--primary"
-              disabled={pending}
-              onClick={handleTake}
-            >
-              Take task
-            </button>
-          ) : null}
-          {isTaskOpen(task) && task.status === 'To do' ? (
-            <button
-              type="button"
-              className="btn btn--secondary"
-              disabled={pending}
-              onClick={() => handleQuickStatus('In progress')}
-            >
-              Start task
-            </button>
-          ) : null}
-          {isTaskOpen(task) ? (
-            <button
-              type="button"
-              className="btn btn--primary"
-              disabled={pending}
-              onClick={() => handleQuickStatus('Done')}
-            >
-              Complete task
-            </button>
+          {isHandoverAcceptTask ? (
+            linkedHandover &&
+            linkedHandover.status === 'proposed' &&
+            linkedHandover.toPersonId === currentUserId ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  data-testid="task-handover-accept-btn"
+                  disabled={handoverBusy}
+                  onClick={async () => {
+                    setHandoverBusy(true);
+                    setHandoverError(null);
+                    try {
+                      const res = await acceptMatterHandoverAction({ handoverId: linkedHandover.id });
+                      if (isActionDenied(res)) {
+                        setHandoverError(res.message);
+                        return;
+                      }
+                      if (!res.ok) {
+                        setHandoverError(res.message);
+                        return;
+                      }
+                      showToast('Matter handover accepted.');
+                      window.location.reload();
+                    } finally {
+                      setHandoverBusy(false);
+                    }
+                  }}
+                >
+                  Accept handover
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  data-testid="task-handover-decline-btn"
+                  disabled={handoverBusy}
+                  onClick={async () => {
+                    setHandoverBusy(true);
+                    setHandoverError(null);
+                    try {
+                      const res = await declineMatterHandoverAction({ handoverId: linkedHandover.id });
+                      if (isActionDenied(res)) {
+                        setHandoverError(res.message);
+                        return;
+                      }
+                      if (!res.ok) {
+                        setHandoverError(res.message);
+                        return;
+                      }
+                      showToast('Matter handover declined.');
+                      window.location.reload();
+                    } finally {
+                      setHandoverBusy(false);
+                    }
+                  }}
+                >
+                  Decline handover
+                </button>
+              </>
+            ) : null
           ) : (
-            <button
-              type="button"
-              className="btn btn--secondary"
-              disabled={pending}
-              onClick={() => handleQuickStatus('To do')}
-            >
-              Reopen task
-            </button>
+            <>
+              {canTake ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={pending}
+                  onClick={handleTake}
+                >
+                  Take task
+                </button>
+              ) : null}
+              {isTaskOpen(task) && task.status === 'To do' ? (
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  disabled={pending}
+                  onClick={() => handleQuickStatus('In progress')}
+                >
+                  Start task
+                </button>
+              ) : null}
+              {isTaskOpen(task) ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={pending}
+                  onClick={() => handleQuickStatus('Done')}
+                >
+                  Complete task
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  disabled={pending}
+                  onClick={() => handleQuickStatus('To do')}
+                >
+                  Reopen task
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={() => setEditing((v) => !v)}
+              >
+                {editing ? 'Cancel edit' : 'Edit details'}
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            className="btn btn--secondary"
-            onClick={() => setEditing((v) => !v)}
-          >
-            {editing ? 'Cancel edit' : 'Edit details'}
-          </button>
         </div>
       </div>
 
+      {isHandoverAcceptTask ? (
+        <div
+          role="note"
+          data-testid="handover-accept-task-notice"
+          style={{
+            marginBottom: 16,
+            padding: '10px 14px',
+            borderRadius: 8,
+            background: '#f8fafc',
+            border: '1px solid var(--border-subtle)',
+            fontSize: 13.5,
+          }}
+        >
+          This handover acceptance task can only be updated from the matter handover. You can still add comments below.
+          {handoverError ? (
+            <div role="alert" style={{ color: 'var(--status-alert)', marginTop: 6 }}>
+              {handoverError}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* EDIT FORM */}
-      {editing ? (
+      {editing && !isHandoverAcceptTask ? (
         <form onSubmit={handleSaveEdit} className="form-section" style={{ marginBottom: 24 }}>
           <div className="form-section__header">
             <h2>Edit task</h2>
