@@ -486,20 +486,74 @@ export class TenantMatterHandoverRepository extends TenantScopedRepository {
     ctx: TenantContext,
     taskId: string,
   ): Promise<MatterHandoverRecord | null> {
-    return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<DbHandoverRow>(
-        `SELECT *
-           FROM public.matter_handovers
-          WHERE tenant_id = $1
-            AND confirmation_task_id = $2
-          LIMIT 1`,
-        [ctx.tenantId, taskId],
-      );
-      const row = res.rows[0];
-      if (!row) return null;
+    const list = await this.listHandoversByConfirmationTaskId(ctx, taskId);
+    return list[0] ?? null;
+  }
+
+  /**
+   * R1146: Lists all leaver handover rows sharing a single `confirmation_task_id`
+   * in ascending ID order so counts and confirmations cover every unconfirmed run together.
+   */
+  public async listHandoversByConfirmationTaskId(
+    ctx: TenantContext,
+    taskId: string,
+  ): Promise<MatterHandoverRecord[]> {
+    return this.withTenantReadTransaction(ctx, (tx) =>
+      this.listHandoversByConfirmationTaskIdInTx(tx, ctx, taskId),
+    );
+  }
+
+  public async listHandoversByConfirmationTaskIdInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    taskId: string,
+    options?: { readonly forUpdate?: boolean },
+  ): Promise<MatterHandoverRecord[]> {
+    const res = await tx.query<DbHandoverRow>(
+      `SELECT *
+         FROM public.matter_handovers
+        WHERE tenant_id = $1
+          AND confirmation_task_id = $2
+        ORDER BY id ASC${options?.forUpdate ? '\n        FOR UPDATE' : ''}`,
+      [ctx.tenantId, taskId],
+    );
+    return res.rows.map((row) => {
       this.assertRowTenant(ctx, row.tenant_id, 'MatterHandover');
       return mapHandoverRow(row);
     });
+  }
+
+  /**
+   * R1146: Finds an existing open `handover_confirm` task for `(fromPersonId, toPersonId)`
+   * so repeated leaver handovers reuse one open confirmation task per pair.
+   */
+  public async findOpenConfirmationTaskForPairInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    fromPersonId: string,
+    toPersonId: string,
+  ): Promise<string | null> {
+    const res = await tx.query<{ tenant_id: string; id: string }>(
+      `SELECT t.tenant_id, t.id
+         FROM public.tasks t
+         JOIN public.matter_handovers h
+           ON h.tenant_id = t.tenant_id
+          AND h.confirmation_task_id = t.id
+        WHERE t.tenant_id = $1
+          AND t.auto_trigger = 'handover_confirm'
+          AND t.status NOT IN ('Done', 'Cancelled')
+          AND h.kind = 'leaver'
+          AND h.from_person_id = $2
+          AND h.to_person_id = $3
+          AND h.confirmed_at IS NULL
+        ORDER BY t.created_at ASC, t.id ASC
+        LIMIT 1`,
+      [ctx.tenantId, fromPersonId, toPersonId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    this.assertRowTenant(ctx, row.tenant_id, 'Task');
+    return row.id;
   }
 
   public async updateHandoverInTx(

@@ -31,7 +31,11 @@ import {
   type TenantContext,
 } from '@platform/core';
 import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
-import { isLeaverPerson } from '@/domain/employment';
+import {
+  filterEmploymentForUser,
+  isLeaverPerson,
+  isRegisterRecordTransferableByLeaver,
+} from '@/domain/employment';
 import { personDisplayName } from '@/domain/names';
 import { isClosedArchivedOrAbortedMatterStatus } from '@/domain/workTypeConfig';
 import { isEnquiryOpen } from '@/domain/enquiries';
@@ -107,6 +111,7 @@ export interface LeaverHandoverCountsByType {
 export interface LeaverHandoverPreviewSummary {
   readonly leaverId: string;
   readonly counts: LeaverHandoverCountsByType;
+  readonly flaggedManualCount?: number;
   readonly hasVisibleOpenUndertakings: boolean;
   readonly notice: string;
   readonly hrChecklist: readonly LeaverHrChecklistItem[] | null;
@@ -188,11 +193,54 @@ function buildHrChecklistForLeaver(params: {
   readonly fromLeaverId: string;
   readonly people: readonly Person[];
   readonly teams: readonly Team[];
-}): LeaverHrChecklistItem[] {
-  const { fromLeaverId, people, teams } = params;
+  readonly viewer?: Person | null;
+  readonly rbacConfig?: RbacConfiguration;
+  readonly tenantConfig?: TenantConfiguration;
+  readonly tenantId?: string;
+}): LeaverHrChecklistItem[] | null {
+  const { fromLeaverId, people, teams, viewer, rbacConfig, tenantConfig, tenantId } = params;
+  const rbacOpts = rbacConfig
+    ? {
+        config: { ...(tenantConfig ?? {}), rbac: rbacConfig },
+        ...(tenantId ?? tenantConfig?.tenantId
+          ? { tenantId: tenantId ?? tenantConfig?.tenantId }
+          : {}),
+      }
+    : undefined;
+  const fromLeaver = people.find((p) => p.id === fromLeaverId);
+  if (viewer !== undefined) {
+    if (
+      !viewer ||
+      !fromLeaver ||
+      !filterEmploymentForUser(
+        fromLeaver.employment,
+        viewer,
+        [...people],
+        [...teams],
+        undefined,
+        rbacOpts,
+      )
+    ) {
+      return null;
+    }
+  }
+  const canViewPersonEmp = (p: Person): boolean => {
+    if (viewer === undefined) return true;
+    return Boolean(
+      filterEmploymentForUser(
+        p.employment,
+        viewer,
+        [...people],
+        [...teams],
+        undefined,
+        rbacOpts,
+      ),
+    );
+  };
   const items: LeaverHrChecklistItem[] = [];
   for (const p of people) {
     if (p.id === fromLeaverId || p.mergedIntoId) continue;
+    if (!canViewPersonEmp(p)) continue;
     const label = personDisplayName(p);
     const emp = p.employment;
     if (emp?.lineManagerId === fromLeaverId) {
@@ -1205,38 +1253,47 @@ export async function reassignLeaverOwnedRecords(
       });
     }
 
-    // 13. Persist leaver handover header + confirmation task (`R1086`, `R1138`: zero counts/names stored).
+    // 13. Persist leaver handover header + reuse single open confirmation task per pair (`R1086`, `R1138`, `R1146`).
     const taskRepo = getTaskWorkflowRepository();
     const dueDateYmd = resolveTenantLocalDateAndHour(
       new Date(nowIso),
       tenantCfg.timeZone || 'Europe/London',
     ).localDate;
     const handoverId = await handoverRepo.allocateNextHandoverIdInTx(tx, reassignCtx);
-    const confirmTaskId = await taskRepo.allocateNextTaskId(reassignCtx);
-    await taskRepo.putTask(reassignCtx, {
-      id: confirmTaskId,
-      reference: confirmTaskId,
-      title: 'Confirm leaver handover',
-      description:
-        'Records from a colleague leaving the firm have been reassigned to you. Open this task to review the records you can view and confirm the handover.',
-      taskTypeId: choiceCtx.defaultTaskTypeId,
-      priorityId: choiceCtx.defaultTaskPriorityId,
-      dueAt: dueDateYmd,
-      assignedTeamId: null,
-      assignedPersonId: toEmployeeId,
-      assignedPersonIds: [toEmployeeId],
-      status: 'To do',
-      linkedRecords: [],
-      autoTrigger: 'handover_confirm',
-      idempotencyKey: `handover-confirm:${handoverId}`,
-      createdById: byId,
-      createdAt: nowIso,
-      updatedById: byId,
-      updatedAt: nowIso,
-      completedById: null,
-      completedAt: null,
-      comments: [],
-    });
+    const existingConfirmTaskId = await handoverRepo.findOpenConfirmationTaskForPairInTx(
+      tx,
+      reassignCtx,
+      fromLeaverId,
+      toEmployeeId,
+    );
+    const confirmTaskId =
+      existingConfirmTaskId ?? (await taskRepo.allocateNextTaskId(reassignCtx));
+    if (!existingConfirmTaskId) {
+      await taskRepo.putTask(reassignCtx, {
+        id: confirmTaskId,
+        reference: confirmTaskId,
+        title: 'Confirm leaver handover',
+        description:
+          'Records from a colleague leaving the firm have been reassigned to you. Open this task to review the records you can view and confirm the handover.',
+        taskTypeId: choiceCtx.defaultTaskTypeId,
+        priorityId: choiceCtx.defaultTaskPriorityId,
+        dueAt: dueDateYmd,
+        assignedTeamId: null,
+        assignedPersonId: toEmployeeId,
+        assignedPersonIds: [toEmployeeId],
+        status: 'To do',
+        linkedRecords: [],
+        autoTrigger: 'handover_confirm',
+        idempotencyKey: `handover-confirm:${handoverId}`,
+        createdById: byId,
+        createdAt: nowIso,
+        updatedById: byId,
+        updatedAt: nowIso,
+        completedById: null,
+        completedAt: null,
+        comments: [],
+      });
+    }
 
     await handoverRepo.createHandoverInTx(tx, reassignCtx, {
       id: handoverId,
@@ -1535,6 +1592,10 @@ export async function reassignLeaverOwnedRecords(
       fromLeaverId,
       people: staffPeople,
       teams,
+      viewer: actor,
+      rbacConfig: effectiveRbac,
+      tenantConfig: effectiveTenantConfig,
+      tenantId: reassignCtx.tenantId,
     });
 
     return {
@@ -1551,7 +1612,7 @@ export async function reassignLeaverOwnedRecords(
       staffMatterAlertExcludeIds,
       flaggedRegisterUnassignedCount,
       flaggedExcludeIds,
-      hrChecklist,
+      hrChecklist: hrChecklist ?? undefined,
       lockedMatterById,
     };
   });
@@ -1655,12 +1716,12 @@ export async function reassignLeaverOwnedRecords(
     }
   }
 
-  // R1135: Never return unassignedBarrierReviewCount to the runner.
+  // R1135 / R1148: Never return unassignedBarrierReviewCount; omit hrChecklist when runner cannot view employment.
   return {
     reassignedCount: txResult.count,
     handoverId: txResult.handoverId,
     notice: LEAVER_HIDDEN_RECORDS_NOTICE,
-    hrChecklist: txResult.hrChecklist,
+    ...(txResult.hrChecklist !== undefined ? { hrChecklist: txResult.hrChecklist } : {}),
   };
 }
 
@@ -1768,12 +1829,39 @@ export async function confirmLeaverHandoverRecord(
       return { ok: true, handover };
     }
 
-    const updated = await handoverRepo.updateHandoverInTx(tx, ctx, {
-      handoverId: handover.id,
-      confirmedAt: nowIso,
-      confirmedById: ctx.actorId,
-      nowIso,
-    });
+    // R1146: Confirm ALL unconfirmed leaver handovers sharing the same confirmation task.
+    const siblingHandovers = handover.confirmationTaskId
+      ? await handoverRepo.listHandoversByConfirmationTaskIdInTx(
+          tx,
+          ctx,
+          handover.confirmationTaskId,
+          { forUpdate: true },
+        )
+      : [handover];
+    const toConfirm = siblingHandovers.filter(
+      (h) => h.kind === 'leaver' && h.toPersonId === ctx.actorId && !h.confirmedAt,
+    );
+    let updated = handover;
+    const confirmAudits: FirmAuditEntryInput[] = [];
+    for (const h of toConfirm) {
+      const hUpdated = await handoverRepo.updateHandoverInTx(tx, ctx, {
+        handoverId: h.id,
+        confirmedAt: nowIso,
+        confirmedById: ctx.actorId,
+        nowIso,
+      });
+      if (h.id === handover.id) updated = hUpdated;
+      confirmAudits.push({
+        recordType: 'matter_handover',
+        recordId: h.id,
+        action: 'update',
+        field: 'confirmation',
+        oldValue: 'unconfirmed',
+        newValue: 'confirmed',
+        byId: ctx.actorId,
+        at: nowIso,
+      });
+    }
 
     if (handover.confirmationTaskId) {
       const taskRows = await taskRepo.listTasksByIdsOrIdempotencyKeysInTx<Task>(tx, ctx, {
@@ -1793,18 +1881,9 @@ export async function confirmLeaverHandoverRecord(
       }
     }
 
-    await auditRepo.appendAuditEntries(ctx, [
-      {
-        recordType: 'matter_handover',
-        recordId: handover.id,
-        action: 'update',
-        field: 'confirmation',
-        oldValue: 'unconfirmed',
-        newValue: 'confirmed',
-        byId: ctx.actorId,
-        at: nowIso,
-      },
-    ]);
+    if (confirmAudits.length > 0) {
+      await auditRepo.appendAuditEntries(ctx, confirmAudits);
+    }
 
     return { ok: true, handover: updated };
   });
@@ -1829,11 +1908,13 @@ export async function loadLeaverHandoverConfirmationSummary(
   },
 ): Promise<LeaverHandoverConfirmationSummary | null> {
   const handoverRepo = getMatterHandoverRepository();
-  const handover = await handoverRepo.getHandoverByConfirmationTaskId(
+  const handovers = await handoverRepo.listHandoversByConfirmationTaskId(
     ctx,
     params.confirmationTaskId,
   );
-  if (!handover || handover.kind !== 'leaver') {
+  const leaverHandovers = handovers.filter((h) => h.kind === 'leaver');
+  const handover = leaverHandovers[0];
+  if (!handover) {
     return null;
   }
 
@@ -1843,7 +1924,13 @@ export async function loadLeaverHandoverConfirmationSummary(
       ctx,
       params.tenantConfig,
     );
-    const items = await handoverRepo.listHandoverItems(ctx, handover.id);
+    // R1146: Combine items across ALL unconfirmed leaver handovers sharing this confirmation task.
+    const unconfirmed = leaverHandovers.filter((h) => !h.confirmedAt);
+    const scopeHandovers = unconfirmed.length > 0 ? unconfirmed : leaverHandovers;
+    const itemLists = await Promise.all(
+      scopeHandovers.map((h) => handoverRepo.listHandoverItems(ctx, h.id)),
+    );
+    const items = itemLists.flat();
     const movedAndFlagged = items.filter(
       (i) => i.outcome === 'moved' || i.outcome === 'flagged_manual',
     );
@@ -1862,8 +1949,7 @@ export async function loadLeaverHandoverConfirmationSummary(
     const movedVisible = visible.filter((i) => i.outcome === 'moved');
     const flaggedVisible = visible.filter((i) => i.outcome === 'flagged_manual');
     const canConfirm =
-      handover.toPersonId === params.viewerId &&
-      !handover.confirmedAt &&
+      scopeHandovers.some((h) => h.toPersonId === params.viewerId && !h.confirmedAt) &&
       params.taskStatus !== 'Done' &&
       params.taskStatus !== 'Cancelled';
 
@@ -1979,8 +2065,15 @@ export async function loadLeaverHandoverPreviewForViewer(
           ORDER BY id ASC`,
         [ctx.tenantId, params.leaverPersonId],
       ),
-      tx.query<{ id: string; register_type_key: string; status: string }>(
-        `SELECT id, register_type_key, status FROM public.register_records
+      tx.query<{
+        id: string;
+        register_type_key: string;
+        status: string;
+        owner_id: string | null;
+        assigned_approver_id: string | null;
+      }>(
+        `SELECT id, register_type_key, status, owner_id, assigned_approver_id
+           FROM public.register_records
           WHERE tenant_id = $1
             AND (owner_id = $2 OR assigned_approver_id = $2)
           ORDER BY id ASC`,
@@ -2013,10 +2106,16 @@ export async function loadLeaverHandoverPreviewForViewer(
       ),
     ]);
 
-    const openRegisterRows = regRes.rows.filter((row) => {
-      const rt = choiceCtx.registerTypeMap.get(row.register_type_key);
-      return !rt?.states.find((s) => s.key === row.status)?.isTerminal;
-    });
+    // R1147: Share transferable register rule (approval registers count ONLY pending assignedApproverId; ignore unknown types).
+    const openRegisterRows = regRes.rows.filter((row) =>
+      isRegisterRecordTransferableByLeaver({
+        registerType: choiceCtx.registerTypeMap.get(row.register_type_key),
+        status: row.status,
+        ownerId: row.owner_id,
+        assignedApproverId: row.assigned_approver_id,
+        leaverPersonId: params.leaverPersonId,
+      }).transferable,
+    );
     const openUndertakingIdSet = new Set(
       openRegisterRows
         .filter((r) => r.register_type_key === 'undertaking')
@@ -2067,17 +2166,76 @@ export async function loadLeaverHandoverPreviewForViewer(
       }
     }
 
+    // R1147: Surface viewer-filtered records previously flagged for manual follow-up separately.
+    const flaggedRes = await tx.query<{
+      id: string;
+      handover_id: string;
+      record_type: MatterHandoverItemRecordType;
+      record_id: string;
+      field_key: string;
+      outcome: MatterHandoverItemOutcome;
+      occurred_at: Date | string;
+    }>(
+      `SELECT DISTINCT ON (hi.record_type, hi.record_id)
+              hi.id, hi.handover_id, hi.record_type, hi.record_id, hi.field_key, hi.outcome, hi.occurred_at
+         FROM public.matter_handover_items hi
+         JOIN public.matter_handovers h
+           ON h.tenant_id = hi.tenant_id
+          AND h.id = hi.handover_id
+        WHERE hi.tenant_id = $1
+          AND h.kind = 'leaver'
+          AND h.from_person_id = $2
+          AND hi.outcome = 'flagged_manual'
+        ORDER BY hi.record_type, hi.record_id, hi.occurred_at DESC`,
+      [ctx.tenantId, params.leaverPersonId],
+    );
+    const visibleFlaggedIds = new Set<string>();
+    const flaggedItems = flaggedRes.rows.map((r) => ({
+      id: r.id,
+      tenantId: ctx.tenantId,
+      handoverId: r.handover_id,
+      recordType: r.record_type,
+      recordId: r.record_id,
+      fieldKey: r.field_key,
+      outcome: r.outcome,
+      occurredAt:
+        r.occurred_at instanceof Date
+          ? r.occurred_at.toISOString()
+          : new Date(r.occurred_at).toISOString(),
+    }));
+    for (let i = 0; i < flaggedItems.length; i += LEAVER_HANDOVER_PREVIEW_LIMIT) {
+      const chunk = flaggedItems.slice(i, i + LEAVER_HANDOVER_PREVIEW_LIMIT);
+      const visChunk = await filterVisibleHandoverItemsInTx({
+        tx,
+        ctx,
+        items: chunk,
+        viewerId: params.viewer?.id ?? ctx.actorId,
+        viewer: params.viewer,
+        viewerPerms: params.viewerPerms,
+        registerTypeMap: choiceCtx.registerTypeMap,
+        allPeople: params.allPeople,
+        teams: params.teams,
+        rbacConfig: params.rbacConfig,
+      });
+      for (const vf of visChunk) visibleFlaggedIds.add(`${vf.recordType}:${vf.recordId}`);
+    }
+
     const hrChecklist = params.canViewEmployment
       ? buildHrChecklistForLeaver({
           fromLeaverId: params.leaverPersonId,
           people: params.allPeople,
           teams: params.teams,
+          viewer: params.viewer ?? null,
+          rbacConfig: params.rbacConfig,
+          tenantConfig: params.tenantConfig,
+          tenantId: ctx.tenantId,
         })
       : null;
 
     return {
       leaverId: params.leaverPersonId,
       counts: visibleItems.length > 0 ? tallyItemsByRecordType(visibleItems) : emptyCounts(),
+      flaggedManualCount: visibleFlaggedIds.size,
       hasVisibleOpenUndertakings,
       notice: LEAVER_HIDDEN_RECORDS_NOTICE,
       hrChecklist,

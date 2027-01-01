@@ -38,6 +38,7 @@ import {
 import {
   filterEmployeesForMatterDepartment,
   isLeaverPerson,
+  isRegisterRecordTransferableByLeaver,
 } from '@/domain/employment';
 import {
   isClosedArchivedOrAbortedMatterStatus,
@@ -1395,7 +1396,14 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
 
       for (const rec of records) {
         const regType = params.registerTypeMap.get(rec.registerTypeKey);
-        if (!regType || isRegisterStatusTerminal(regType, rec.status)) continue;
+        const transferCheck = isRegisterRecordTransferableByLeaver({
+          registerType: regType,
+          status: rec.status,
+          ownerId: rec.ownerId,
+          assignedApproverId: rec.assignedApproverId,
+          leaverPersonId: params.fromPersonId,
+        });
+        if (!regType || !transferCheck.transferable) continue;
 
         const isUndertaking = rec.registerTypeKey === 'undertaking';
         const heldBackSet = isUndertaking
@@ -1404,23 +1412,15 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         const heldBackEnqMap = isUndertaking
           ? params.undertakingsHeldBackEnquiryIdToMatterIds
           : params.heldBackEnquiryIdToMatterIds;
-        const isOwnedOrPending =
-          regType.approvalRules !== null
-            ? rec.assignedApproverId === params.fromPersonId
-            : rec.ownerId === params.fromPersonId;
-        if (isOwnedOrPending) {
-          if (rec.matterId && heldBackSet.has(rec.matterId)) {
-            heldBackMatterIdsHit.add(rec.matterId);
-            continue;
-          }
-          const indirectEnqHits = rec.enquiryId
-            ? Array.from(heldBackEnqMap?.get(rec.enquiryId) ?? [])
-            : [];
-          if (indirectEnqHits.length > 0) {
-            for (const mid of indirectEnqHits) heldBackMatterIdsHit.add(mid);
-            continue;
-          }
-        } else {
+        if (rec.matterId && heldBackSet.has(rec.matterId)) {
+          heldBackMatterIdsHit.add(rec.matterId);
+          continue;
+        }
+        const indirectEnqHits = rec.enquiryId
+          ? Array.from(heldBackEnqMap?.get(rec.enquiryId) ?? [])
+          : [];
+        if (indirectEnqHits.length > 0) {
+          for (const mid of indirectEnqHits) heldBackMatterIdsHit.add(mid);
           continue;
         }
 

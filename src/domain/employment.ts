@@ -465,6 +465,42 @@ export interface FindRecordsOwnedByLeaversOptions {
 }
 
 /**
+ * Shared S2-06b rule (`R1147`): determines whether a register record can be transferred
+ * during a leaver handover.
+ * - Unknown register types and terminal records are ignored.
+ * - Approval-gated registers (`approvalRules !== null`) move ONLY a pending `assignedApproverId`;
+ *   their `ownerId` always stays untouched.
+ * - Non-approval registers move `ownerId`.
+ */
+export function isRegisterRecordTransferableByLeaver(params: {
+  readonly registerType: RegisterTypeDefinition | null | undefined;
+  readonly status: string;
+  readonly ownerId: string | null | undefined;
+  readonly assignedApproverId: string | null | undefined;
+  readonly leaverPersonId: string;
+}): {
+  readonly transferable: boolean;
+  readonly fieldKey: 'ownerId' | 'assignedApproverId' | null;
+} {
+  const { registerType, status, ownerId, assignedApproverId, leaverPersonId } = params;
+  if (!registerType) return { transferable: false, fieldKey: null };
+  const isTerminal = Boolean(
+    registerType.states.find((s) => s.key === status)?.isTerminal,
+  );
+  if (isTerminal) return { transferable: false, fieldKey: null };
+  if (registerType.approvalRules) {
+    if (assignedApproverId === leaverPersonId) {
+      return { transferable: true, fieldKey: 'assignedApproverId' };
+    }
+    return { transferable: false, fieldKey: null };
+  }
+  if (ownerId === leaverPersonId) {
+    return { transferable: true, fieldKey: 'ownerId' };
+  }
+  return { transferable: false, fieldKey: null };
+}
+
+/**
  * Builds a report of all active records still owned by or assigned to leavers so they can be reassigned.
  * Excludes closed, archived, and aborted matters (`R1139`), includes team/relationship/record-owner
  * matter roles, and optionally includes open quotes, key dates, and register records.
@@ -619,20 +655,29 @@ export function findRecordsOwnedByLeavers(
   );
   for (const rr of options?.registerRecords ?? []) {
     const rt = regTypeMap.get(rr.registerTypeKey);
-    const isTerminal = Boolean(
-      rt?.states.find((s) => s.key === rr.status)?.isTerminal,
-    );
-    if (isTerminal) continue;
     const label = `${rr.reference || rr.id} — ${rr.title}`;
-    pushIfLeaver(rr.ownerId, 'register_record', rr.id, label, 'ownerId', 'Owner');
-    pushIfLeaver(
-      rr.assignedApproverId,
-      'register_record',
-      rr.id,
-      label,
-      'assignedApproverId',
-      'Assigned approver',
-    );
+    for (const leaverId of leavers.keys()) {
+      const check = isRegisterRecordTransferableByLeaver({
+        registerType: rt,
+        status: rr.status,
+        ownerId: rr.ownerId,
+        assignedApproverId: rr.assignedApproverId,
+        leaverPersonId: leaverId,
+      });
+      if (!check.transferable || !check.fieldKey) continue;
+      if (check.fieldKey === 'ownerId') {
+        pushIfLeaver(rr.ownerId, 'register_record', rr.id, label, 'ownerId', 'Owner');
+      } else {
+        pushIfLeaver(
+          rr.assignedApproverId,
+          'register_record',
+          rr.id,
+          label,
+          'assignedApproverId',
+          'Assigned approver',
+        );
+      }
+    }
   }
 
   return items;

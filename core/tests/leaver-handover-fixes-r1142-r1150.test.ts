@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CORE_REGISTER_TYPES,
   CORE_TENANT_MIGRATIONS,
   TenantMatterHandoverRepository,
   TenantMigrationRunner,
@@ -31,7 +32,12 @@ import {
   listAuditEntriesForRecord,
   listFirmAuditEntriesPage,
 } from '@/server/informationBarrierServices';
-import { reassignLeaverOwnedRecords } from '@/server/leaverHandoverServices';
+import {
+  confirmLeaverHandoverRecord,
+  loadLeaverHandoverConfirmationSummary,
+  loadLeaverHandoverPreviewForViewer,
+  reassignLeaverOwnedRecords,
+} from '@/server/leaverHandoverServices';
 import { filterVisibleHandoverItemsInTx } from '@/server/matterHandoverServices';
 import { saveTaskRecord, takeTaskRecord } from '@/server/services';
 import { notifyUnassignedLeaverBarrierReviews } from '@/server/notificationDeliveryServices';
@@ -43,7 +49,10 @@ import {
 } from '@/server/serviceSupport';
 import { getHrAndRbacRepository } from '@/platform/tenantRuntime';
 import type { Team } from '@/domain/types';
-import { createDefaultEmploymentRecord } from '@/domain/employment';
+import {
+  createDefaultEmploymentRecord,
+  findRecordsOwnedByLeavers,
+} from '@/domain/employment';
 import { isActionDenied } from '@/domain/actionResult';
 import type { Person, Task } from '@/domain/types';
 
@@ -812,4 +821,231 @@ describe('S2-06b PR #108 Review Fixes (R1142-R1150)', () => {
       await d3Check.end();
     }
   }, 45_000);
+
+  it('R1146: reuses one open handover_confirm task per (leaver, replacement) pair across repeated runs and confirms all handovers together', async () => {
+    const tenantId = 's206b-r1146-confirm';
+    const ctx = await seedTenant(tenantId);
+    const leaverId = 'P-000005';
+    const recipId = 'P-000004';
+    await markLeaver(ctx, leaverId);
+
+    const runnerCtx = makeCtx(tenantId, 'P-000001', ['partner', 'admin'], true);
+    const r1 = await runAsTestActor(
+      'P-000001',
+      () => reassignLeaverOwnedRecords(leaverId, recipId, 'P-000001'),
+      runnerCtx,
+    );
+    expect(isActionDenied(r1)).toBe(false);
+
+    const r2 = await runAsTestActor(
+      'P-000001',
+      () => reassignLeaverOwnedRecords(leaverId, recipId, 'P-000001'),
+      runnerCtx,
+    );
+    expect(isActionDenied(r2)).toBe(false);
+
+    // Add a new task owned by the leaver before run 3
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(
+        `INSERT INTO public.tasks (tenant_id, id, reference, title, status, assigned_person_id, assigned_person_ids_json, linked_records_json, profile_json, created_by_id, updated_by_id, created_at, updated_at)
+         VALUES ($1, 'TSK-R1146-NEW', 'TSK-R1146-NEW', 'Late work', 'To do', $2, jsonb_build_array($2::text), '[]'::jsonb, '{}'::jsonb, 'P-000001', 'P-000001', NOW(), NOW())`,
+        [tenantId, leaverId],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    const r3 = await runAsTestActor(
+      'P-000001',
+      () => reassignLeaverOwnedRecords(leaverId, recipId, 'P-000001'),
+      runnerCtx,
+    );
+    expect(isActionDenied(r3)).toBe(false);
+
+    const dCheck = await createDirectMigrationClient({ ctx });
+    let openConfirmTaskId = '';
+    try {
+      const openTasks = await dCheck.query<{ id: string }>(
+        `SELECT id FROM public.tasks
+          WHERE tenant_id = $1 AND auto_trigger = 'handover_confirm' AND status NOT IN ('Done', 'Cancelled')`,
+        [tenantId],
+      );
+      expect(openTasks.rows.length).toBe(1);
+      openConfirmTaskId = openTasks.rows[0]!.id;
+    } finally {
+      await dCheck.end();
+    }
+
+    const people = await loadStaffPeople(ctx);
+    const teams = await getHrAndRbacRepository().listAllTeams<Team>(ctx);
+    const rbacCfg = (await loadEffectiveTenantRbacConfig(ctx)) ?? getDefaultTenantRbacConfig(tenantId);
+    const recipCtx = makeCtx(tenantId, recipId, ['partner'], true);
+    const summary = await loadLeaverHandoverConfirmationSummary(recipCtx, {
+      confirmationTaskId: openConfirmTaskId,
+      taskStatus: 'To do',
+      viewerId: recipId,
+      viewer: people.find((p) => p.id === recipId) ?? null,
+      viewerPerms: new Set<PermissionKey>(['matter:reassign_ownership']),
+      allPeople: people,
+      teams,
+      rbacConfig: rbacCfg,
+      tenantConfig: getActiveTenantConfiguration(),
+    });
+    expect(summary).not.toBeNull();
+    expect(summary!.movedCounts.tasks).toBeGreaterThanOrEqual(1);
+
+    const confRes = await confirmLeaverHandoverRecord(recipCtx, {
+      handoverId: r1.handoverId!,
+    });
+    expect(confRes.ok).toBe(true);
+
+    const dAfter = await createDirectMigrationClient({ ctx });
+    try {
+      const hoRows = await dAfter.query<{ id: string; confirmed_at: Date | null }>(
+        `SELECT id, confirmed_at FROM public.matter_handovers
+          WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id ASC`,
+        [tenantId, [r1.handoverId!, r2.handoverId!, r3.handoverId!]],
+      );
+      expect(hoRows.rows.length).toBe(3);
+      for (const row of hoRows.rows) {
+        expect(row.confirmed_at, `handover ${row.id} must be confirmed`).not.toBeNull();
+      }
+    } finally {
+      await dAfter.end();
+    }
+  }, 45_000);
+
+  it('R1147: preview and findRecordsOwnedByLeavers exclude non-transferable approval register owners and unknown register types', async () => {
+    const tenantId = 's206b-r1147-prev';
+    const ctx = await seedTenant(tenantId);
+    const leaverId = 'P-000005';
+    await markLeaver(ctx, leaverId);
+
+    // Ensure leaver owns NOTHING except an open approval sign-off (owner_id = leaver, assigned_approver_id != leaver)
+    // and an unknown custom register type.
+    const direct = await createDirectMigrationClient({ ctx });
+    try {
+      await direct.query(`UPDATE public.matters SET responsible_fee_earner_id = 'P-000001', responsible_partner_id = 'P-000001', supervisor_id = 'P-000001', opening_record_json = COALESCE(opening_record_json, '{}'::jsonb) || '{"teamMemberIds":[],"relationshipPartnerId":"P-000001","recordOwnerId":"P-000001"}'::jsonb WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(`UPDATE public.tasks SET assigned_person_id = 'P-000001', assigned_person_ids_json = '["P-000001"]'::jsonb WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(`UPDATE public.enquiries SET assigned_to_id = 'P-000001' WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(`UPDATE public.quotes SET prepared_by_id = 'P-000001' WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(`UPDATE public.key_dates SET responsible_person_ids = '["P-000001"]'::jsonb WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(`UPDATE public.register_records SET owner_id = 'P-000001', assigned_approver_id = NULL WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(`UPDATE public.people SET profile_json = COALESCE(profile_json, '{}'::jsonb) || '{"relationshipOwnerId":"P-000001","recordOwnerId":"P-000001","verificationReviewerId":"P-000001"}'::jsonb WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(`UPDATE public.organisations SET relationship_partner_id = 'P-000001', profile_json = COALESCE(profile_json, '{}'::jsonb) || '{"relationshipPartnerId":"P-000001","recordOwnerId":"P-000001","reviewerId":"P-000001"}'::jsonb WHERE tenant_id = $1`, [tenantId]);
+      await direct.query(
+        `INSERT INTO public.register_records (tenant_id, id, reference, register_type_key, title, status, matter_id, owner_id, assigned_approver_id, field_values_json, created_by_id, updated_by_id)
+         VALUES
+           ($1, 'SO-R1147-OWN', 'SO-47O', 'sign_off', 'Leaver-owned sign-off', 'pending', NULL, $2, 'P-000001', '{}'::jsonb, $2, $2),
+           ($1, 'UNK-R1147', 'UNK-47', 'mystery_custom_type', 'Unknown type', 'open', NULL, $2, NULL, '{}'::jsonb, $2, $2)`,
+        [tenantId, leaverId],
+      );
+    } finally {
+      await direct.end();
+    }
+
+    const people = await loadStaffPeople(ctx);
+    const teams = await getHrAndRbacRepository().listAllTeams<Team>(ctx);
+    const rbacCfg = (await loadEffectiveTenantRbacConfig(ctx)) ?? getDefaultTenantRbacConfig(tenantId);
+    const viewer = people.find((p) => p.id === 'P-000001')!;
+    const preview = await loadLeaverHandoverPreviewForViewer(ctx, {
+      leaverPersonId: leaverId,
+      viewer,
+      viewerPerms: new Set<PermissionKey>([
+        'employee:edit_core',
+        'matter:reassign_ownership',
+        'risk:view',
+        'register:view',
+      ]),
+      allPeople: people,
+      teams,
+      rbacConfig: rbacCfg,
+      tenantConfig: getActiveTenantConfiguration(),
+      canViewEmployment: true,
+    });
+    expect(preview.counts.registerRecords).toBe(0);
+    expect(preview.counts.total).toBe(0);
+
+    const owned = findRecordsOwnedByLeavers(
+      people,
+      [],
+      [],
+      [],
+      [],
+      leaverId,
+      {
+        registerTypes: Object.values(CORE_REGISTER_TYPES),
+        registerRecords: [
+          {
+            tenantId,
+            id: 'SO-R1147-OWN',
+            reference: 'SO-47O',
+            registerTypeKey: 'sign_off',
+            title: 'Leaver-owned sign-off',
+            status: 'pending',
+            ownerId: leaverId,
+            assignedApproverId: 'P-000001',
+            fieldValues: {},
+            createdById: leaverId,
+            updatedById: leaverId,
+            createdAt: '2026-10-01T00:00:00.000Z',
+            updatedAt: '2026-10-01T00:00:00.000Z',
+            rowVersion: 1,
+          } as never,
+        ],
+      },
+    );
+    expect(owned.length).toBe(0);
+  }, 30_000);
+
+  it('R1148: omits hrChecklist from reassignLeaverOwnedRecords reply when runner lacks employee:view_core and includes it when runner holds it', async () => {
+    const tenantId = 's206b-r1148-hr';
+    const ctx = await seedTenant(tenantId);
+    const partyRepo = getPartyRepository();
+    const leaverId = 'P-000005';
+    await markLeaver(ctx, leaverId);
+
+    // Give P-000006 a direct report pointing to leaverId so hrChecklist is non-empty when allowed
+    const people = await partyRepo.listAllPeople<Person>(ctx);
+    const report = people.find((p) => p.id === 'P-000007')!;
+    await partyRepo.putPerson(ctx, {
+      ...report,
+      employment: {
+        ...(report.employment ?? createDefaultEmploymentRecord({ person: report, allPeople: people, byId: 'P-000001', status: 'Active' })),
+        lineManagerId: leaverId,
+      },
+    });
+
+    // Runner A: has employee:edit_core + matter:reassign_ownership WITHOUT employee:view_core
+    const limitedRunner = people.find((p) => p.id === 'P-000006')!;
+    await partyRepo.putPerson(ctx, {
+      ...limitedRunner,
+      roles: [],
+      appRole: 'user',
+      permissionOverrides: {
+        grant: ['employee:edit_core', 'matter:reassign_ownership'],
+        revoke: ['employee:view_core'],
+      },
+    });
+
+    const limCtx = makeCtx(tenantId, limitedRunner.id, [], true);
+    const limRes = await runAsTestActor(
+      limitedRunner.id,
+      () => reassignLeaverOwnedRecords(leaverId, 'P-000004', limitedRunner.id),
+      limCtx,
+    );
+    expect(isActionDenied(limRes)).toBe(false);
+    expect(limRes.hrChecklist).toBeUndefined();
+
+    // Runner B: P-000001 (partner/admin, holds employee:view_core)
+    const hrCtx = makeCtx(tenantId, 'P-000001', ['partner', 'admin'], true);
+    const hrRes = await runAsTestActor(
+      'P-000001',
+      () => reassignLeaverOwnedRecords(leaverId, 'P-000004', 'P-000001'),
+      hrCtx,
+    );
+    expect(isActionDenied(hrRes)).toBe(false);
+    expect(hrRes.hrChecklist?.length).toBeGreaterThan(0);
+  }, 30_000);
 });

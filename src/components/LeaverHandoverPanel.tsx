@@ -161,6 +161,22 @@ export function LeaverHandoverPanel({
         </div>
       ) : null}
 
+      {!completedResult && (preview.flaggedManualCount ?? 0) > 0 ? (
+        <div
+          data-testid="leaver-flagged-manual-count"
+          style={{
+            marginBottom: 12,
+            padding: '8px 12px',
+            borderRadius: 6,
+            background: '#fffbeb',
+            border: '1px solid var(--border-subtle)',
+            fontSize: 13,
+          }}
+        >
+          <strong>{preview.flaggedManualCount}</strong> visible record(s) from a previous handover are flagged for manual follow-up and are not included in the transferable counts above.
+        </div>
+      ) : null}
+
       {errorMsg ? (
         <div
           role="alert"
