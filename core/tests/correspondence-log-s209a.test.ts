@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NextRequest } from 'next/server';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
   LocalTenantStorageProvider,
@@ -1281,12 +1281,66 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
     expect(first.ok && second.ok).toBe(true);
     if (!first.ok || !second.ok) return;
     expect(first.outboxRecord.id).toBe(second.outboxRecord.id);
-    // Repeat send short-circuits before storing a second blob OR deletes any duplicate pre-stored blob
+    // Repeat send deletes pre-stored duplicate blob
     if (putKeys.length === 2) {
       expect(deletedKeys).toContain(putKeys[1]);
     } else {
       expect(putKeys.length).toBe(1);
     }
+
+    // Failed transaction deletes pre-stored orphan blob (R1173)
+    const txFailDraft = await runAsTestActor(
+      'P-000002',
+      () =>
+        saveQuoteRecord(
+          {
+            clientType: 'prospect',
+            prospectName: 'TX Fail Storage Test',
+            prospectEmail: 'tx-fail-storage@example.test',
+            practiceAreaId: 'work_type.corporate_and_commercial',
+            scope: 'Test quote for failed TX cleanup',
+            feeBasis: 'Fixed fee',
+            feeAmountExVat: 975,
+            validUntil: '2027-12-31',
+            feeEarnerId: 'P-000002',
+            followUpAfterDays: 7,
+          },
+          { byId: 'P-000002' },
+          { tenantCtx: feeCtx, tenantConfig: cfgA },
+        ),
+      feeCtx,
+    );
+    expect(txFailDraft.quote?.id).toBeTruthy();
+    const putCountBeforeFail = putKeys.length;
+    const enqueueSpy = vi
+      .spyOn(getOutboxRepository(), 'enqueueEmailInTx')
+      .mockRejectedValueOnce(new Error('SIMULATED_TX_FAILURE'));
+    try {
+      const txFailRes = await runAsTestActor(
+        'P-000002',
+        () =>
+          sendQuoteEmailRecord(
+            { quoteId: txFailDraft.quote!.id, idempotencyKey: 'tx-fail-key-1' },
+            'P-000002',
+            { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spyStorage },
+          ),
+        feeCtx,
+      );
+      expect(txFailRes.ok).toBe(false);
+      if (!txFailRes.ok && 'code' in txFailRes) {
+        expect(txFailRes.code).toBe('INTERNAL_ERROR');
+      }
+    } finally {
+      enqueueSpy.mockRestore();
+    }
+    expect(putKeys.length).toBe(putCountBeforeFail + 1);
+    const failedBlobKey = putKeys[putKeys.length - 1]!;
+    expect(deletedKeys).toContain(failedBlobKey);
+    expect(
+      await memStorage.objectExists(feeCtx, {
+        blobKey: failedBlobKey,
+      }),
+    ).toBe(false);
   });
 
   it('7. R1178: enquiryId fix, system chase actor, conversion backfill, and party merge repointing', async () => {
@@ -1335,7 +1389,7 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
       const chaseEntry = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
         outbox: {
           idempotencyKey: `s209a-chase-sys-${Date.now()}`,
-          templateKey: 'quote.chase',
+          templateKey: 'communication.chase.quote.step1',
           recipients: { to: ['chase@example.test'] },
           subject: 'Automated Quote Follow-up',
           htmlBody: '<p>Follow up</p>',

@@ -15,6 +15,7 @@ import 'server-only';
  */
 
 import {
+  isInternalOutboxTemplateKey,
   SYSTEM_CHASE_ACTOR_ID,
   TenantDocumentRepository,
   type CorrespondenceAttachmentRecord,
@@ -349,11 +350,28 @@ export interface EnqueueClientEmailWithCorrespondenceInput {
   };
 }
 
+function maskBankDetailsInCorrespondenceBody(
+  category: CorrespondenceCategory,
+  bodyText: string,
+): string {
+  if (
+    category !== 'money_on_account' &&
+    category !== 'money_on_account_chase'
+  ) {
+    return bodyText;
+  }
+  return bodyText.replace(
+    /^(Sort code|Account number|IBAN|BIC):.*$/gim,
+    '$1: [redacted]',
+  );
+}
+
 /**
  * Single shared writer for all client-facing outbound emails (`ADR 0048 §2.4`).
  * Queues the `public.email_outbox` row and inserts its permanent `public.correspondence_entries`
  * record inside the SAME PostgreSQL transaction (`delivery_status = 'queued'`).
  * Deduplicates idempotent replays cleanly without duplicating entries or attachments.
+ * Refuses internal notification template keys so barrier attribution is never bypassed.
  */
 export async function enqueueClientEmailWithCorrespondenceInTx(
   tx: TenantSqlClient,
@@ -364,10 +382,18 @@ export async function enqueueClientEmailWithCorrespondenceInTx(
   readonly correspondence: CorrespondenceEntryRecord;
   readonly correspondenceCreated: boolean;
 }> {
+  if (isInternalOutboxTemplateKey(input.outbox.templateKey)) {
+    throw new Error(
+      `CORRESPONDENCE_INTERNAL_TEMPLATE_FORBIDDEN: Internal template "${input.outbox.templateKey}" must use the internal notification delivery route.`,
+    );
+  }
   const outboxRepo = getOutboxRepository();
   const corrRepo = getCorrespondenceRepository();
 
-  const outbox = await outboxRepo.enqueueEmailInTx(tx, ctx, input.outbox);
+  const outbox = await outboxRepo.enqueueEmailInTx(tx, ctx, {
+    ...input.outbox,
+    templateKey: input.outbox.templateKey,
+  });
   const recipients =
     input.correspondence.recipients ?? [
       ...input.outbox.recipients.to,
@@ -378,6 +404,10 @@ export async function enqueueClientEmailWithCorrespondenceInTx(
     input.correspondence.loggedById?.trim() ||
     input.outbox.createdByPersonId?.trim() ||
     SYSTEM_CHASE_ACTOR_ID;
+  const safeBodyText = maskBankDetailsInCorrespondenceBody(
+    input.correspondence.category,
+    input.correspondence.bodyText,
+  );
 
   const { entry, created } = await corrRepo.insertAutoOutboxEntryInTx(ctx, tx, {
     outboxId: outbox.record.id,
@@ -390,7 +420,7 @@ export async function enqueueClientEmailWithCorrespondenceInTx(
     quoteId: input.correspondence.quoteId ?? input.outbox.quoteId ?? null,
     subject: input.correspondence.subject,
     summary: input.correspondence.summary ?? '',
-    bodyText: input.correspondence.bodyText,
+    bodyText: safeBodyText,
     senderDisplay: input.correspondence.senderDisplay,
     recipients,
     linkedPersonIds: input.correspondence.linkedPersonIds ?? [],

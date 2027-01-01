@@ -7,6 +7,7 @@ import {
   resolveTenantFromVerifiedToken,
   resolveTenantLocalDateAndHour,
   runTenantBackgroundJob,
+  TenantCorrespondenceRepository,
   TenantInformationBarrierRepository,
   TenantKeyDateRepository,
   TenantMigrationRunner,
@@ -120,6 +121,8 @@ describe('Key Dates Two-Tenant Isolation, Migrations & Restricted Matter Omissio
     const ctxB = createVerifiedTenantContext('tenant-bravo');
 
     try {
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxA);
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxB);
       for (const v of [...CORE_TENANT_MIGRATIONS.map((m) => m.version)].reverse()) {
         await runner.rollbackVersion(ctxA, v);
         await runner.rollbackVersion(ctxB, v);
