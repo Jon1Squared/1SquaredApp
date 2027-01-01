@@ -1128,7 +1128,8 @@ export type TaskAutoTrigger =
   | 'conflict_check_review'
   | 'work_type_auto_task'
   | 'communication_chase_escalation'
-  | 'barrier_leaver_reassignment';
+  | 'barrier_leaver_reassignment'
+  | 'handover_accept';
 
 export interface Task {
   id: string; // TSK-000001
@@ -1588,6 +1589,13 @@ export type AuditAction =
   | 'keydate-export'
   | 'matter-restriction-lift'
   | 'matter-imported-open'
+  | 'matter-empty-role-filled'
+  | 'matter-handover-proposed'
+  | 'matter-handover-accepted'
+  | 'matter-handover-declined'
+  | 'matter-handover-withdrawn'
+  | 'matter-handover-cancelled'
+  | 'matter-handover-refused'
   | 'data-reset'
   | 'data-cleared'
   | 'conflict-decision'
@@ -1612,7 +1620,8 @@ export interface AuditEntry {
     | 'employee_sensitive'
     | 'key_date'
     | 'client_rate_override'
-    | 'matter_rate_override';
+    | 'matter_rate_override'
+    | 'matter_handover';
   recordId: string;
   action: AuditAction;
   field: string | null;

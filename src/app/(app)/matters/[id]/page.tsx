@@ -117,6 +117,11 @@ export default async function MatterProfilePage({
           'matter:restriction:lift',
         )}
         canEditMatter={shell.currentUserPermissions.includes('matter:edit')}
+        canReassignOwnership={shell.currentUserPermissions.includes(
+          'matter:reassign_ownership',
+        )}
+        supervisingPartnerByEmployeeId={shell.supervisingPartnerByEmployeeId}
+        matterHandovers={data.matterHandovers}
         pmsView={data.pmsView}
         engagementDispatches={data.engagementDispatches}
         engagementChases={data.engagementChases}

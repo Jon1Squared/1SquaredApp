@@ -4061,6 +4061,21 @@ export class TenantMatterRepository extends TenantScopedRepository {
         throw err;
       }
 
+      const handoverCheck = await tx.query<{ exists_flag: number }>(
+        `SELECT 1 AS exists_flag
+           FROM public.matter_handovers
+          WHERE tenant_id = $1 AND matter_id = $2
+          LIMIT 1`,
+        [ctx.tenantId, id],
+      );
+      if (handoverCheck.rows.length > 0) {
+        const err = new Error(
+          'This matter has handover records and cannot be deleted.',
+        ) as Error & { code: string };
+        err.code = 'MATTER_HAS_HANDOVER_RECORDS';
+        throw err;
+      }
+
       // R752: Auto-withdraw any pending High-Risk opening approvals when a prospective matter is deleted/abandoned
       // (approved records are historical and never withdrawn).
       const pendingHroRes = await tx.query<{

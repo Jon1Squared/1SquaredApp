@@ -796,20 +796,16 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
       expect(m11AfterW7.rowVersion).toBe(rvBeforeMerge + 1);
 
       // Writer (8): reassignLeaverOwnedRecords
-      const w8Prep = await runWithActiveActorSession(carysSession, () =>
-        saveMatterRecord(
-          {
-            ...m11AfterW7,
-            leadFeeEarnerId: 'P-000010',
-          },
-          {
-            id: 'M-000011',
-            byId: 'P-000001',
-            expectedRowVersion: m11AfterW7.rowVersion,
-          },
-        ),
+      // S2-D10/R1109: assign leadFeeEarnerId via direct repository setup on opened matter M-000011
+      const w8PrepMatter = await freshMatterRepo.updateMatter(
+        ctx,
+        {
+          ...m11AfterW7,
+          leadFeeEarnerId: 'P-000010',
+        },
+        m11AfterW7.rowVersion,
       );
-      const rvBeforeLeaverReassign = w8Prep.matter!.rowVersion!;
+      const rvBeforeLeaverReassign = w8PrepMatter.rowVersion!;
       const p10Before = structuredClone(
         (await getPartyRepository().getPersonById<import('@/domain/types').Person>(
           ctx,

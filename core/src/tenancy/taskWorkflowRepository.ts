@@ -201,6 +201,7 @@ export interface TenantTaskRecord {
     | 'work_type_auto_task'
     | 'communication_chase_escalation'
     | 'barrier_leaver_reassignment'
+    | 'handover_accept'
     | null;
   linkedKeyDateId?: string | null;
   idempotencyKey?: string | null;

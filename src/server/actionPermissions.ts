@@ -209,6 +209,41 @@ export const ACTION_PERMISSIONS = {
     key: 'matter:edit',
     enforcedBy: 'service',
   },
+  previewMatterHandoverAction: {
+    kind: 'permission',
+    key: 'matter:reassign_ownership',
+    enforcedBy: 'service',
+  },
+  proposeMatterHandoverAction: {
+    kind: 'permission',
+    key: 'matter:reassign_ownership',
+    enforcedBy: 'service',
+  },
+  acceptMatterHandoverAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'task:edit'] },
+    enforcedBy: 'service',
+  },
+  declineMatterHandoverAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'task:edit'] },
+    enforcedBy: 'service',
+  },
+  withdrawMatterHandoverAction: {
+    kind: 'permission',
+    key: 'matter:reassign_ownership',
+    enforcedBy: 'service',
+  },
+  listMatterHandoversAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'task:edit', 'risk:view'] },
+    enforcedBy: 'service',
+  },
+  getMatterHandoverDetailAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'task:edit', 'risk:view'] },
+    enforcedBy: 'service',
+  },
 
   // Tasks — claiming a task checks canUserTakeTask / task:edit (1)
   takeTaskAction: {

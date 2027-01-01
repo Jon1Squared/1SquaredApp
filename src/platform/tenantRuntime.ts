@@ -30,6 +30,7 @@ import {
   TenantIntakeQuoteRepository,
   TenantJobRunRepository,
   TenantKeyDateRepository,
+  TenantMatterHandoverRepository,
   TenantMatterRepository,
   TenantMoneyOnAccountRepository,
   TenantOutboxRepository,
@@ -977,6 +978,7 @@ const intakeQuoteRepositoryInstance = new TenantIntakeQuoteRepository();
 const taskWorkflowRepositoryInstance = new TenantTaskWorkflowRepository();
 const hrAndRbacRepositoryInstance = new TenantHrAndRbacRepository();
 const informationBarrierRepositoryInstance = new TenantInformationBarrierRepository();
+const matterHandoverRepositoryInstance = new TenantMatterHandoverRepository();
 const keyDateRepositoryInstance = new TenantKeyDateRepository();
 const catalogueRepositoryInstance = new TenantCatalogueRepository();
 const pmsRepositoryInstance = new TenantPmsRepository();
@@ -1016,6 +1018,10 @@ export function getHrAndRbacRepository(): TenantHrAndRbacRepository {
 
 export function getInformationBarrierRepository(): TenantInformationBarrierRepository {
   return informationBarrierRepositoryInstance;
+}
+
+export function getMatterHandoverRepository(): TenantMatterHandoverRepository {
+  return matterHandoverRepositoryInstance;
 }
 
 export function getKeyDateRepository(): TenantKeyDateRepository {
@@ -1343,6 +1349,7 @@ export {
   TenantIntakeQuoteRepository,
   TenantJobRunRepository,
   TenantKeyDateRepository,
+  TenantMatterHandoverRepository,
   TenantMatterRepository,
   TenantMoneyOnAccountRepository,
   TenantOutboxRepository,

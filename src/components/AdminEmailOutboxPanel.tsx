@@ -35,6 +35,7 @@ function outboxStatusTone(status: EmailOutboxStatus) {
     case 'dropped_allowlist':
     case 'dropped_barrier':
     case 'dropped_chase_stopped':
+    case 'cancelled_handover':
     case 'pending':
     case 'sending':
     default:
@@ -164,6 +165,7 @@ export function AdminEmailOutboxPanel({
               <option value="dropped_allowlist">Dropped (allow-list)</option>
               <option value="dropped_barrier">Dropped (information barrier)</option>
               <option value="dropped_chase_stopped">Dropped (chase stopped)</option>
+              <option value="cancelled_handover">Cancelled (handover)</option>
               <option value="failed_permanent">Failed permanent</option>
             </select>
             <button

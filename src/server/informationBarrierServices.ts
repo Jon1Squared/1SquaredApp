@@ -94,6 +94,7 @@ import {
   getRateOverrideRepository,
   getTaskWorkflowRepository,
 } from '@/platform/tenantRuntime';
+import { cancelBlockedHandoversInTx } from './handoverBarrierCancellation';
 import { syncMatterLifecycleOnSaveSync } from './documentStoreServices';
 import {
   getSigningSecret,
@@ -1767,6 +1768,16 @@ export async function createInformationBarrierRecord(
         },
         actorCtx.actor.id,
       );
+      await cancelBlockedHandoversInTx({
+        tx,
+        ctx: actorCtx.ctx,
+        matterIds: affectedMatterIds,
+        actorId: actorCtx.actor.id,
+        people: actorCtx.people,
+        teams: actorCtx.teams,
+        rbacConfig: actorCtx.rbacConfig,
+        hydrateBarrierCtxInTx: hydrateViewerBarrierContextInTx,
+      });
       return { record, affectedMatterIds };
     });
 
@@ -2031,6 +2042,16 @@ export async function updateInformationBarrierRecord(
         },
         actorCtx.actor.id,
       );
+      await cancelBlockedHandoversInTx({
+        tx,
+        ctx: actorCtx.ctx,
+        matterIds: updated.affectedMatterIds,
+        actorId: actorCtx.actor.id,
+        people: actorCtx.people,
+        teams: actorCtx.teams,
+        rbacConfig: actorCtx.rbacConfig,
+        hydrateBarrierCtxInTx: hydrateViewerBarrierContextInTx,
+      });
       return updated;
     });
 
@@ -2390,6 +2411,16 @@ export async function createOrSyncConflictInformationBarrierInTx(
     dropScope,
     input.actorId,
   );
+  await cancelBlockedHandoversInTx({
+    tx,
+    ctx,
+    matterIds: affectedMatterIds,
+    actorId: input.actorId,
+    people: input.people,
+    teams: input.teams,
+    rbacConfig: input.rbacConfig,
+    hydrateBarrierCtxInTx: hydrateViewerBarrierContextInTx,
+  });
 
   return { barrier, affectedMatterIds };
 }
@@ -5237,7 +5268,7 @@ export function reassignLeaverOpenTasksForHandover(params: {
   let reassignedTaskCount = 0;
 
   for (const t of params.tasks) {
-    if (t.status === 'Done' || t.status === 'Cancelled') continue;
+    if (t.status === 'Done' || t.status === 'Cancelled' || t.autoTrigger === 'handover_accept') continue;
     const isSingleMatch = t.assignedPersonId === params.fromLeaverId;
     const isMultiMatch =
       Array.isArray(t.assignedPersonIds) &&

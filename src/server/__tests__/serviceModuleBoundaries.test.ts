@@ -37,6 +37,8 @@ export const EXTRACTED_SERVICE_MODULES = [
   'homeQueryServices.ts',
   'matterClosureServices.ts',
   'undertakingServices.ts',
+  'handoverBarrierCancellation.ts',
+  'matterHandoverServices.ts',
 ] as const;
 
 /**

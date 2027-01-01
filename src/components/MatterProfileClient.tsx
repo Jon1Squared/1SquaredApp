@@ -4,6 +4,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { createSendIdempotencyController } from './sendIdempotency';
+import { MatterHandoverDrawer } from './MatterHandoverDrawer';
+import {
+  MATTER_HANDOVER_ROLE_LABELS,
+  MATTER_HANDOVER_STATUS_LABELS,
+} from '@/domain/matterHandoverLabels';
+import {
+  acceptMatterHandoverAction,
+  declineMatterHandoverAction,
+  withdrawMatterHandoverAction,
+} from '@/app/actions';
+import type {
+  MatterHandoverItemRecord,
+  MatterHandoverRecord,
+} from '@platform/core-api';
 import {
   AlertCircle,
   Calendar,
@@ -171,6 +185,11 @@ interface MatterProfileClientProps {
   canViewFinance?: boolean;
   canLiftRestriction?: boolean;
   canEditMatter?: boolean;
+  canReassignOwnership?: boolean;
+  supervisingPartnerByEmployeeId?: Readonly<Record<string, string>>;
+  matterHandovers?: readonly (MatterHandoverRecord & {
+    readonly items: readonly MatterHandoverItemRecord[];
+  })[];
   pmsView?: MatterPmsViewBundle;
   engagementDispatches?: EngagementDispatchRecord[];
   engagementChases?: Array<{
@@ -420,6 +439,9 @@ export function MatterProfileClient({
   canViewFinance = false,
   canLiftRestriction = false,
   canEditMatter = false,
+  canReassignOwnership = false,
+  supervisingPartnerByEmployeeId,
+  matterHandovers = [],
   pmsView,
   engagementDispatches = [],
   engagementChases = [],
@@ -485,6 +507,11 @@ export function MatterProfileClient({
     matter.rowVersion ?? 1,
   );
   const [lifecycleDrawerOpen, setLifecycleDrawerOpen] = useState(false);
+  const [handoverDrawerOpen, setHandoverDrawerOpen] = useState(false);
+  const [handoverActionBusy, setHandoverActionBusy] = useState(false);
+  const [handoverActionError, setHandoverActionError] = useState<string | null>(null);
+  const activeHandoverProposal =
+    matterHandovers.find((h) => h.status === 'proposed') ?? null;
   const [lifecycleActionMode, setLifecycleActionMode] = useState<'close' | 'abort' | 'reopen'>('close');
   const [lifecycleWarning, setLifecycleWarning] = useState<string | null>(initialLifecycleWarning);
   const [lifecycleClosedOn, setLifecycleClosedOn] = useState(() =>
@@ -1521,6 +1548,19 @@ export function MatterProfileClient({
               ) : null}
             </>
           ) : null}
+          {canReassignOwnership &&
+          !isMatterCurrentlyClosed &&
+          !isProspectiveMatterStatus(matter.matterStatusId, values) &&
+          !matter.matterNumber.startsWith('DRAFT') ? (
+            <button
+              type="button"
+              className="btn btn--secondary"
+              data-testid="open-handover-drawer-btn"
+              onClick={() => setHandoverDrawerOpen((o) => !o)}
+            >
+              <span>Hand over matter</span>
+            </button>
+          ) : null}
           <Link href={`/matters/${matter.id}/edit`} className="btn btn--primary">
             <Edit3 size={16} />
             <span>Edit</span>
@@ -1575,6 +1615,178 @@ export function MatterProfileClient({
       ) : null}
 
       {/* Close / Abort / Reopen Matter Lifecycle Drawer */}
+      {handoverDrawerOpen && canReassignOwnership ? (
+        <MatterHandoverDrawer
+          matter={matter}
+          employees={employees ?? []}
+          values={values}
+          supervisingPartnerByEmployeeId={supervisingPartnerByEmployeeId}
+          onClose={() => setHandoverDrawerOpen(false)}
+          onProposed={() => {
+            setHandoverDrawerOpen(false);
+            router.refresh();
+          }}
+        />
+      ) : null}
+
+      {activeHandoverProposal ? (
+        <div
+          role="status"
+          data-testid="matter-active-handover-banner"
+          style={{
+            marginBottom: 16,
+            padding: '12px 14px',
+            borderRadius: 8,
+            background: '#eff6ff',
+            border: '1px solid #bfdbfe',
+            fontSize: 13,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <strong>Handover proposal pending ({activeHandoverProposal.id})</strong> — roles:{' '}
+              {activeHandoverProposal.rolesToTransfer
+                .map((r) => MATTER_HANDOVER_ROLE_LABELS[r] ?? r)
+                .join(', ')}{' '}
+              · from{' '}
+              {(employees ?? []).find((e) => e.id === activeHandoverProposal.fromPersonId)
+                ? personDisplayName((employees ?? []).find((e) => e.id === activeHandoverProposal.fromPersonId)!)
+                : activeHandoverProposal.fromPersonId}{' '}
+              to{' '}
+              {(employees ?? []).find((e) => e.id === activeHandoverProposal.toPersonId)
+                ? personDisplayName((employees ?? []).find((e) => e.id === activeHandoverProposal.toPersonId)!)
+                : activeHandoverProposal.toPersonId}.
+              {activeHandoverProposal.handoverNote ? (
+                <div style={{ marginTop: 4 }} data-testid="active-handover-note">
+                  Note: {activeHandoverProposal.handoverNote}
+                </div>
+              ) : null}
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              {activeHandoverProposal.toPersonId === currentUserId ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--sm"
+                    data-testid="matter-handover-accept-btn"
+                    disabled={handoverActionBusy}
+                    onClick={async () => {
+                      setHandoverActionBusy(true);
+                      setHandoverActionError(null);
+                      try {
+                        const res = await acceptMatterHandoverAction({
+                          handoverId: activeHandoverProposal.id,
+                        });
+                        if (!res.ok) {
+                          setHandoverActionError(res.message);
+                          return;
+                        }
+                        router.refresh();
+                      } finally {
+                        setHandoverActionBusy(false);
+                      }
+                    }}
+                  >
+                    Accept handover
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--sm"
+                    data-testid="matter-handover-decline-btn"
+                    disabled={handoverActionBusy}
+                    onClick={async () => {
+                      setHandoverActionBusy(true);
+                      setHandoverActionError(null);
+                      try {
+                        const res = await declineMatterHandoverAction({
+                          handoverId: activeHandoverProposal.id,
+                        });
+                        if (!res.ok) {
+                          setHandoverActionError(res.message);
+                          return;
+                        }
+                        router.refresh();
+                      } finally {
+                        setHandoverActionBusy(false);
+                      }
+                    }}
+                  >
+                    Decline
+                  </button>
+                </>
+              ) : null}
+              {canReassignOwnership ? (
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  data-testid="matter-handover-withdraw-btn"
+                  disabled={handoverActionBusy}
+                  onClick={async () => {
+                    setHandoverActionBusy(true);
+                    setHandoverActionError(null);
+                    try {
+                      const res = await withdrawMatterHandoverAction({
+                        handoverId: activeHandoverProposal.id,
+                      });
+                      if (!res.ok) {
+                        setHandoverActionError(res.message);
+                        return;
+                      }
+                      router.refresh();
+                    } finally {
+                      setHandoverActionBusy(false);
+                    }
+                  }}
+                >
+                  Withdraw
+                </button>
+              ) : null}
+            </div>
+          </div>
+          {handoverActionError ? (
+            <div role="alert" style={{ color: 'var(--status-alert)', marginTop: 6 }}>
+              {handoverActionError}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {matterHandovers.some((h) => h.status !== 'proposed') ? (
+        <details
+          data-testid="matter-handover-history"
+          style={{
+            marginBottom: 16,
+            padding: '8px 12px',
+            borderRadius: 8,
+            border: '1px solid var(--border-subtle)',
+            fontSize: 12.5,
+          }}
+        >
+          <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+            Handover history ({matterHandovers.filter((h) => h.status !== 'proposed').length})
+          </summary>
+          <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+            {matterHandovers
+              .filter((h) => h.status !== 'proposed')
+              .map((h) => {
+                const flaggedItems = h.items.filter((i) => i.outcome === 'flagged_manual');
+                return (
+                  <li key={h.id} style={{ marginBottom: 4 }}>
+                    <strong>{h.id}</strong> ({MATTER_HANDOVER_STATUS_LABELS[h.status] ?? h.status}) —{' '}
+                    {h.rolesToTransfer
+                      .map((r) => MATTER_HANDOVER_ROLE_LABELS[r] ?? r)
+                      .join(', ')}
+                    {h.handoverNote ? ` · Note: ${h.handoverNote}` : ''}
+                    {flaggedItems.length > 0
+                      ? ` · Flagged for manual review: ${flaggedItems.map((i) => i.recordId).join(', ')}`
+                      : ''}
+                  </li>
+                );
+              })}
+          </ul>
+        </details>
+      ) : null}
+
       {lifecycleDrawerOpen && canEditMatter ? (
         <div
           className="home-panel"

@@ -104,3 +104,7 @@
 ### 8. Owner spot check (after Stage 2 demo update)
 
 Run a leaver handover on a colleague with open undertakings, key dates, a closed matter, and a direct report: verify the closed matter stays untouched, undertakings move with giver unchanged, the direct report stays on an HR checklist, and the replacement receives a confirmation task.
+
+### 9. Carried forward from `S2-06a` review (`R1128`)
+
+- **Lock order and stale matter overwrite in the leaver process (`R1128`):** Today `reassignLeaverOwnedRecords` locks tasks before handover proposals, does not lock the matter first when the leaver is only the incoming person on an open proposal, and reads matters before its transaction and writes them back without a version check (`expectedRowVersion: null`). As a result, it can deadlock with an interactive handover accept or overwrite an accepted handover. `S2-06b` must lock matters first (ascending ID order), then proposals, then linked records, and re-read each locked matter row inside the transaction before mutating it.

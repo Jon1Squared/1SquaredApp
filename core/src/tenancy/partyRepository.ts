@@ -23,6 +23,7 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
+import { TenantMatterHandoverRepository } from './matterHandoverRepository';
 import {
   syncPersonFirmWorkEmailInTx,
   upsertPersonEmploymentAndPayrollInTx,
@@ -1660,6 +1661,28 @@ export class TenantPartyRepository extends TenantScopedRepository {
     id: string,
   ): Promise<boolean> {
     return this.withTenantTransaction(ctx, async (tx) => {
+      const handoverCheck = await tx.query<{ exists_flag: number }>(
+        `SELECT 1 AS exists_flag
+           FROM public.matter_handovers
+          WHERE tenant_id = $1
+            AND (
+              from_person_id = $2
+              OR to_person_id = $2
+              OR undertakings_to_person_id = $2
+              OR proposed_by_id = $2
+              OR decided_by_id = $2
+              OR confirmed_by_id = $2
+            )
+          LIMIT 1`,
+        [ctx.tenantId, id],
+      );
+      if (handoverCheck.rows.length > 0) {
+        const err = new Error(
+          'This person is referenced by matter handover records and cannot be deleted.',
+        ) as Error & { code: string };
+        err.code = 'PERSON_HAS_HANDOVER_RECORDS';
+        throw err;
+      }
       await tx.query(
         'DELETE FROM public.person_emails WHERE tenant_id = $1 AND person_id = $2',
         [ctx.tenantId, id],
@@ -4003,6 +4026,17 @@ export class TenantPartyRepository extends TenantScopedRepository {
             AND ${outboxTargetCol} = $3`,
         [ctx.tenantId, survivorId, mergedId],
       );
+
+      // 12f. Repoint matter_handovers person FK columns on person merge (`R1116`)
+      if (recordType === 'person') {
+        const nowMergeIso = new Date().toISOString();
+        await new TenantMatterHandoverRepository().repointMergedPersonInTx(tx, ctx, {
+          mergedId,
+          survivorId,
+          actorId: ctx.actorId || survivorId,
+          nowIso: nowMergeIso,
+        });
+      }
 
       // 13. Record merge_history & audit_entries in the same transaction
       if (params.mergeHistory) {

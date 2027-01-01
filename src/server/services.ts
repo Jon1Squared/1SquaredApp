@@ -86,6 +86,13 @@ import {
   validateMatterClosurePreconditionsInTx,
 } from './matterClosureServices';
 import {
+  HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+  cancelOpenHandoversAffectedByLeaverInTx,
+  resolveMatterRoleFieldsForSave,
+  validateOpenedMatterOwnershipEdit,
+} from './matterHandoverServices';
+import type { MatterHandoverRoleKey } from '@platform/core';
+import {
   guardedJob,
   type GuardedJobOptions,
 } from './authorize';
@@ -134,6 +141,7 @@ import {
   getIntakeQuoteRepository,
   getJobRunRepository,
   getKeyDateRepository,
+  getMatterHandoverRepository,
   getMatterRepository,
   getMoneyOnAccountRepository,
   getPartyRepository,
@@ -168,6 +176,7 @@ export {
   getIntakeQuoteRepository,
   getJobRunRepository,
   getKeyDateRepository,
+  getMatterHandoverRepository,
   getMatterRepository,
   getMoneyOnAccountRepository,
   getPartyRepository,
@@ -678,6 +687,7 @@ import type {
   AuditAction,
   AuditEntry,
   AutoTaskTrigger,
+  TaskAutoTrigger,
   CapacityGroupName,
   ChoiceList,
   ChoiceValue,
@@ -1840,8 +1850,10 @@ export async function reassignLeaverOwnedRecords(
         }
       }
 
+      const movedRolesByMatterId = new Map<string, Set<MatterHandoverRoleKey>>();
       for (const m of matters) {
         const movedRoles: string[] = [];
+        const movedRoleKeys = new Set<MatterHandoverRoleKey>();
         const prevMatter =
           m.responsiblePartnerId === fromLeaverId ||
           m.supervisingPartnerId === fromLeaverId ||
@@ -1853,16 +1865,22 @@ export async function reassignLeaverOwnedRecords(
           m.responsiblePartnerId = toEmployeeId;
           count++;
           movedRoles.push('Responsible partner');
+          movedRoleKeys.add('responsiblePartner');
         }
         if (m.supervisingPartnerId === fromLeaverId) {
           m.supervisingPartnerId = toEmployeeId;
           count++;
           movedRoles.push('Supervising partner');
+          movedRoleKeys.add('supervisingPartner');
         }
         if (m.leadFeeEarnerId === fromLeaverId) {
           m.leadFeeEarnerId = toEmployeeId;
           count++;
           movedRoles.push('Lead fee earner');
+          movedRoleKeys.add('leadFeeEarner');
+        }
+        if (movedRoleKeys.size > 0) {
+          movedRolesByMatterId.set(m.id, movedRoleKeys);
         }
         if (movedRoles.length > 0) {
           const activeBarriersForMatter =
@@ -1955,6 +1973,13 @@ export async function reassignLeaverOwnedRecords(
       for (const { enquiry: e } of changedEnquiries) {
         await intakeRepo.putEnquiry(reassignCtx, e);
       }
+      // R1106: Cancel open proposals where leaver is incoming person or where a selected role moved.
+      await cancelOpenHandoversAffectedByLeaverInTx(tx, reassignCtx, {
+        fromLeaverId,
+        movedRolesByMatterId,
+        actorId: byId,
+        nowIso: now,
+      });
 
       // Decisions 13 & 15 (#27) & R935: For reassigned barriered matters and clients where
       // new owner is blocked, raise count-only Risk & Compliance review tasks.
@@ -2912,27 +2937,39 @@ export async function savePersonRecord(
         }
       }
 
+      // R1124: Lock and re-read open matters BEFORE mutating so concurrent accepted handovers are never overwritten.
       if (openMattersOnHire.length > 0 && person.employment?.conflictCheckOnHire) {
-        for (const m of openMattersOnHire) {
-          if (m.clientId === person.id || m.additionalClientIds?.includes(person.id)) {
-            const prevMatter = structuredClone(m);
-            m.isStaffMatter = true;
-            const allowed = new Set<string>([
-              ...(m.restrictedAccessUserIds ?? []),
-              ...(m.responsiblePartnerId ? [m.responsiblePartnerId] : []),
-              ...(m.supervisingPartnerId ? [m.supervisingPartnerId] : []),
-              ...(m.leadFeeEarnerId ? [m.leadFeeEarnerId] : []),
-              ...(m.teamMemberIds ?? []),
-            ]);
-            m.restrictedAccessUserIds = Array.from(allowed);
-            touchMatter(m, opts.byId);
-            changedMattersOnHire.push({ matter: m, prevMatter });
+        const candidateMatterIds = openMattersOnHire
+          .filter(
+            (m) =>
+              m.clientId === person.id ||
+              Boolean(m.additionalClientIds?.includes(person.id)),
+          )
+          .map((m) => m.id);
+        if (candidateMatterIds.length > 0) {
+          const freshLockedMatters =
+            await matterRepo.lockMattersForRestrictionRecompute<Matter>(personCtx, {
+              matterIds: candidateMatterIds,
+            });
+          for (const m of freshLockedMatters) {
+            if (
+              m.clientId === person.id ||
+              Boolean(m.additionalClientIds?.includes(person.id))
+            ) {
+              const prevMatter = structuredClone(m);
+              m.isStaffMatter = true;
+              const allowed = new Set<string>([
+                ...(m.restrictedAccessUserIds ?? []),
+                ...(m.responsiblePartnerId ? [m.responsiblePartnerId] : []),
+                ...(m.supervisingPartnerId ? [m.supervisingPartnerId] : []),
+                ...(m.leadFeeEarnerId ? [m.leadFeeEarnerId] : []),
+                ...(m.teamMemberIds ?? []),
+              ]);
+              m.restrictedAccessUserIds = Array.from(allowed);
+              touchMatter(m, opts.byId);
+              changedMattersOnHire.push({ matter: m, prevMatter });
+            }
           }
-        }
-        if (changedMattersOnHire.length > 0) {
-          await matterRepo.lockMattersForRestrictionRecompute<Matter>(personCtx, {
-            matterIds: changedMattersOnHire.map((x) => x.matter.id),
-          });
         }
 
         const riskOfficers = people.filter(
@@ -4229,11 +4266,9 @@ export async function addNoteToRecord(
     new Date(),
     getActiveTenantConfiguration().timeZone || 'Europe/London',
   ).localDate;
-  const oldInteraction = target.lastInteractionAt;
-  target.lastInteractionAt = today;
-  if (recordType === 'matter') {
-    touchMatter(target as Matter, byId);
-  } else {
+  let oldInteraction = target.lastInteractionAt;
+  if (recordType !== 'matter') {
+    target.lastInteractionAt = today;
     target.updatedAt = now;
     target.updatedById = byId;
   }
@@ -4256,9 +4291,19 @@ export async function addNoteToRecord(
     } else if (recordType === 'organisation') {
       await partyRepo.putOrganisation(noteCtx, target as Organisation);
     } else {
-      await putMatterWithInTxRestrictions(noteCtx, target as Matter, {
-        expectedRowVersion: null,
-      });
+      // R1124: Lock and re-read matter inside tx so concurrent accepted handovers stay intact.
+      const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+        noteCtx,
+        { matterIds: [recordId] },
+      );
+      if (freshMatter) {
+        oldInteraction = freshMatter.lastInteractionAt;
+        freshMatter.lastInteractionAt = today;
+        touchMatter(freshMatter, byId);
+        await putMatterWithInTxRestrictions(noteCtx, freshMatter, {
+          expectedRowVersion: null,
+        });
+      }
     }
     writeAudit(null, {
       recordType,
@@ -6776,11 +6821,18 @@ export async function saveMatterRecord(
   }
 
   if (existing) {
+    const existingHasOpenedForDeptCheck = matterHasOpened(
+      existing,
+      resolveProspectiveStatusId(store),
+      store.values,
+    );
     if (
+      existingHasOpenedForDeptCheck &&
       (deptChanged || teamChanged) &&
       !hasPersonPermission(actingUser, 'matter:reassign_ownership', {
         allPeople: people,
         teams,
+        config: { rbac: matterRbacConfig },
       })
     ) {
       if (deptChanged) {
@@ -7327,18 +7379,15 @@ export async function saveMatterRecord(
       ? [...organisations, ...pendingOrganisations]
       : organisations;
 
-  const effectiveResponsiblePartnerId =
-    input.responsiblePartnerId !== undefined
-      ? input.responsiblePartnerId
-      : existing?.responsiblePartnerId ?? opts.byId;
-  const effectiveSupervisingPartnerId =
-    input.supervisingPartnerId !== undefined
-      ? input.supervisingPartnerId
-      : existing?.supervisingPartnerId ?? opts.byId;
-  const effectiveLeadFeeEarnerId =
-    input.leadFeeEarnerId !== undefined
-      ? input.leadFeeEarnerId
-      : existing?.leadFeeEarnerId ?? opts.byId;
+  // R1109: On existing matters, omitted role fields mean "no change" (never fall back to opts.byId).
+  const resolvedSaveRoles = resolveMatterRoleFieldsForSave({
+    input,
+    existing,
+    byId: opts.byId,
+  });
+  const effectiveResponsiblePartnerId = resolvedSaveRoles.responsiblePartnerId;
+  const effectiveSupervisingPartnerId = resolvedSaveRoles.supervisingPartnerId;
+  const effectiveLeadFeeEarnerId = resolvedSaveRoles.leadFeeEarnerId;
   const effectiveTeamMemberIds = input.teamMemberIds ?? existing?.teamMemberIds ?? [];
   const resolvedAdditionalClientIds: string[] = [];
   for (const cid of input.additionalClientIds ?? existing?.additionalClientIds ?? []) {
@@ -7505,6 +7554,39 @@ export async function saveMatterRecord(
   );
   const isPmsImport = opts.source === 'pms_import';
   const persistedIsPmsImport = Boolean(isPmsImport || existing?.isPmsImport);
+
+  // S2-D10 / S2-D14 / R1092 / R1109: Enforce opened-matter ownership rules for EVERY caller (including pms_import).
+  let filledEmptyRolesOnSave: readonly {
+    readonly roleKey: string;
+    readonly fieldKey: string;
+    readonly newPersonId: string;
+  }[] = [];
+  if (existing && existingHasOpened) {
+    const practiceAreaValues = store.values.filter((v) => v.listKey === 'practice_area');
+    const ownershipCheck = await validateOpenedMatterOwnershipEdit({
+      ctx: extensionCtx,
+      existing,
+      nextRoles: resolvedSaveRoles,
+      nextPracticeAreaId:
+        input.practiceAreaId !== undefined
+          ? input.practiceAreaId
+          : existing.practiceAreaId ?? '',
+      actingUser,
+      allPeople: people,
+      teams,
+      practiceAreas: practiceAreaValues,
+      rbacConfig: matterRbacConfig,
+    });
+    if (!ownershipCheck.ok) {
+      return {
+        matter: null,
+        code: ownershipCheck.code,
+        message: ownershipCheck.message,
+        errors: ownershipCheck.errors,
+      };
+    }
+    filledEmptyRolesOnSave = ownershipCheck.filledEmptyRoles;
+  }
   if (existingHasOpened && !isPmsImport) {
     if (opts.saveMode === 'draft') {
       return {
@@ -7800,12 +7882,25 @@ export async function saveMatterRecord(
       ? [...existing!.restrictedAccessUserIds!]
       : [];
 
+  const suppliedLeadForOwner =
+    input.leadFeeEarnerId !== undefined ? resolvedSaveRoles.leadFeeEarnerId : null;
+  const suppliedPartnerForOwner =
+    input.responsiblePartnerId !== undefined ? resolvedSaveRoles.responsiblePartnerId : null;
   const candidateMatterId = existing?.id ?? 'M-PENDING';
   let matter: Matter = {
     id: candidateMatterId,
     recordType: 'matter',
     rowVersion: existing?.rowVersion ?? 1,
-    recordOwnerId: input.leadFeeEarnerId || input.responsiblePartnerId || existing?.recordOwnerId || opts.byId,
+    recordOwnerId: existing
+      ? suppliedLeadForOwner ||
+        suppliedPartnerForOwner ||
+        existing.recordOwnerId ||
+        resolvedSaveRoles.leadFeeEarnerId ||
+        resolvedSaveRoles.responsiblePartnerId ||
+        opts.byId
+      : resolvedSaveRoles.leadFeeEarnerId ||
+        resolvedSaveRoles.responsiblePartnerId ||
+        opts.byId,
     recordStatusId: nextStatusId,
     createdById: existing?.createdById ?? opts.byId,
     createdAt: existing?.createdAt ?? now,
@@ -7853,12 +7948,9 @@ export async function saveMatterRecord(
     jurisdictionIds: input.jurisdictionIds ?? existing?.jurisdictionIds ?? [],
     governingLawId: input.governingLawId !== undefined ? input.governingLawId : existing?.governingLawId ?? null,
     forumCourt: (input.forumCourt ?? existing?.forumCourt ?? '').trim(),
-    responsiblePartnerId:
-      input.responsiblePartnerId !== undefined ? input.responsiblePartnerId : existing?.responsiblePartnerId ?? opts.byId,
-    supervisingPartnerId:
-      input.supervisingPartnerId !== undefined ? input.supervisingPartnerId : existing?.supervisingPartnerId ?? opts.byId,
-    leadFeeEarnerId:
-      input.leadFeeEarnerId !== undefined ? input.leadFeeEarnerId : existing?.leadFeeEarnerId ?? opts.byId,
+    responsiblePartnerId: resolvedSaveRoles.responsiblePartnerId,
+    supervisingPartnerId: resolvedSaveRoles.supervisingPartnerId,
+    leadFeeEarnerId: resolvedSaveRoles.leadFeeEarnerId,
     teamMemberIds: input.teamMemberIds ?? existing?.teamMemberIds ?? [],
     relationshipPartnerId:
       input.relationshipPartnerId !== undefined ? input.relationshipPartnerId : existing?.relationshipPartnerId ?? opts.byId,
@@ -8765,6 +8857,24 @@ export async function saveMatterRecord(
       }
 
       if (isClosedArchivedOrAbortedMatterStatus(matter.matterStatusId, inTxDbValues)) {
+        const openHo = await getMatterHandoverRepository().getOpenProposalForMatterInTx(
+          tx,
+          extensionCtx,
+          matter.id,
+          { forUpdate: true },
+        );
+        if (openHo) {
+          await getMatterHandoverRepository().cancelOpenHandoverProposalAndCloseTaskInTx(
+            tx,
+            extensionCtx,
+            {
+              handoverId: openHo.id,
+              actorId: opts.byId,
+              nowIso: now,
+              decisionNote: 'Cancelled because the matter was closed, archived, or aborted.',
+            },
+          );
+        }
         const stoppedChases = await getChasingRepository().stopActiveChasesForMatterInTx(
           tx,
           extensionCtx,
@@ -8906,6 +9016,18 @@ export async function saveMatterRecord(
           byId: opts.byId,
           at: now,
         });
+        for (const filled of filledEmptyRolesOnSave) {
+          writeAudit(store, {
+            recordType: 'matter',
+            recordId: matter.id,
+            action: 'matter-empty-role-filled',
+            field: filled.fieldKey,
+            oldValue: null,
+            newValue: filled.newPersonId,
+            byId: opts.byId,
+            at: now,
+          });
+        }
         if (
           !existingHasOpened &&
           (opts.saveMode === 'submit_cleared' || opts.saveMode === 'submit_referred')
@@ -9341,18 +9463,36 @@ export async function markEngagementLetterDrafted(
   ) {
     return { matter: existing };
   }
-  const prevStatus = existing.engagementLetterStatus;
-  existing.engagementLetterStatus = 'Drafted';
-  const now = touchMatter(existing, byId);
-  let saved!: Matter;
+  let saved: Matter = existing;
   await runWithAuditStagingScope(() =>
     matterRepo.withTenantTransaction(ctx, async () => {
-      saved = await putMatterWithInTxRestrictions(ctx, existing, {
+      // R1124: Lock and re-read matter inside tx and recheck engagement status guard.
+      const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+        ctx,
+        { matterIds: [existing.id] },
+      );
+      if (!freshMatter) return;
+      if (
+        freshMatter.engagementLetterStatus === 'Drafted' ||
+        freshMatter.engagementLetterStatus === 'Sent' ||
+        freshMatter.engagementLetterStatus === 'Sent to client' ||
+        freshMatter.engagementLetterStatus === 'Signed' ||
+        freshMatter.engagementLetterStatus === 'Signed & returned' ||
+        Boolean(freshMatter.engagementLetterSentAt) ||
+        Boolean(freshMatter.engagementLetterSignedAt)
+      ) {
+        saved = freshMatter;
+        return;
+      }
+      const prevStatus = freshMatter.engagementLetterStatus;
+      freshMatter.engagementLetterStatus = 'Drafted';
+      const now = touchMatter(freshMatter, byId);
+      saved = await putMatterWithInTxRestrictions(ctx, freshMatter, {
         expectedRowVersion: null,
       });
       writeAudit(null, {
         recordType: 'matter',
-        recordId: existing.id,
+        recordId: freshMatter.id,
         action: 'update',
         field: 'Engagement letter status',
         oldValue: prevStatus,
@@ -9452,45 +9592,48 @@ export async function liftMatterRestriction(
     };
   }
 
-  const prevMatter = structuredClone(existing);
-  const now = touchMatter(existing, byId);
   const fieldLabel = 'Staff matter restriction';
-  const oldVal = String(Boolean(existing.isStaffMatter));
-
-  const staffParticipantIds = Array.from(
-    new Set(
-      [existing.clientId, ...(existing.additionalClientIds ?? [])].filter(
-        (cid): cid is string =>
-          Boolean(cid && people.some((p) => p.id === cid && isWorkingAtFirm(p))),
-      ),
-    ),
-  );
-  existing.isStaffMatter = false;
-  existing.restrictionLift = {
-    ...(existing.restrictionLift ?? {}),
-    staffMatter: {
-      liftedAt: now,
-      byId,
-      liftedParticipantIds: staffParticipantIds,
-    },
-  };
-  if (!existing.isStaffMatter) {
-    existing.restrictedAccessUserIds = [];
-  }
-
   const liftCtx = resolveDefaultServiceTenantContext(null, byId, {
     session: activeVerifiedSession,
   });
   const store = await loadTenantCatalogueStoreView(liftCtx);
-  let saved!: Matter;
+  let prevMatter: Matter = structuredClone(existing);
+  let saved: Matter = existing;
   await runWithAuditStagingScope(() =>
     matterRepo.withTenantTransaction(liftCtx, async () => {
-      saved = await putMatterWithInTxRestrictions(liftCtx, existing, {
+      // R1124: Lock and re-read matter inside tx so concurrent accepted handovers stay intact.
+      const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+        liftCtx,
+        { matterIds: [existing.id] },
+      );
+      if (!freshMatter) return;
+      prevMatter = structuredClone(freshMatter);
+      const oldVal = String(Boolean(freshMatter.isStaffMatter));
+      const now = touchMatter(freshMatter, byId);
+      const staffParticipantIds = Array.from(
+        new Set(
+          [freshMatter.clientId, ...(freshMatter.additionalClientIds ?? [])].filter(
+            (cid): cid is string =>
+              Boolean(cid && people.some((p) => p.id === cid && isWorkingAtFirm(p))),
+          ),
+        ),
+      );
+      freshMatter.isStaffMatter = false;
+      freshMatter.restrictionLift = {
+        ...(freshMatter.restrictionLift ?? {}),
+        staffMatter: {
+          liftedAt: now,
+          byId,
+          liftedParticipantIds: staffParticipantIds,
+        },
+      };
+      freshMatter.restrictedAccessUserIds = [];
+      saved = await putMatterWithInTxRestrictions(liftCtx, freshMatter, {
         expectedRowVersion: null,
       });
       writeAudit(null, {
         recordType: 'matter',
-        recordId: existing.id,
+        recordId: freshMatter.id,
         action: 'matter-restriction-lift',
         field: fieldLabel,
         oldValue: oldVal,
@@ -9692,28 +9835,18 @@ export async function runMatterConflictSearchRecord(
   const hasSavedMatter = Boolean(savedMatter);
   let matterUpdated = false;
   let auditWritten = false;
-  if (
+  const shouldUpdateMatter = Boolean(
     savedMatter &&
-    canAccessCurrentMatter &&
-    hasPersonPermission(actingUser, 'matter:edit', {
-      allPeople: people,
-      teams,
-      tokenRoles: effectiveTokenRoles,
-      tokenRolesActorId: byId,
-      config: { rbac: rbacConfig },
-    }) &&
-    savedMatter.conflictCheckRecord
-  ) {
-    savedMatter.conflictCheckRecord.runs = [
-      ...(savedMatter.conflictCheckRecord.runs ?? []),
-      run,
-    ];
-    savedMatter.conflictCheckRecord.lastRunAtDisplay = displayNow;
-    savedMatter.conflictCheckRecord.lastRunById = byId;
-    savedMatter.conflictCheckRecord.lastRunByName = actorDisplayName;
-    touchMatter(savedMatter, byId);
-    matterUpdated = true;
-  }
+      canAccessCurrentMatter &&
+      hasPersonPermission(actingUser, 'matter:edit', {
+        allPeople: people,
+        teams,
+        tokenRoles: effectiveTokenRoles,
+        tokenRolesActorId: byId,
+        config: { rbac: rbacConfig },
+      }) &&
+      savedMatter.conflictCheckRecord,
+  );
   const restrictedCount = matches.filter((m) => m.restricted).length;
   await runWithAuditStagingScope(async () => {
     if (restrictedCount > 0) {
@@ -9747,12 +9880,28 @@ export async function runMatterConflictSearchRecord(
         }),
       );
     }
-    if (matterUpdated || auditWritten) {
+    if (shouldUpdateMatter || auditWritten) {
       await matterRepo.withTenantTransaction(ctx, async () => {
-        if (matterUpdated && savedMatter) {
-          savedMatter = await putMatterWithInTxRestrictions(ctx, savedMatter, {
-            expectedRowVersion: null,
-          });
+        if (shouldUpdateMatter && savedMatter) {
+          // R1124: Lock and re-read matter inside tx so concurrent accepted handovers stay intact.
+          const [freshMatter] = await matterRepo.lockMattersForRestrictionRecompute<Matter>(
+            ctx,
+            { matterIds: [savedMatter.id] },
+          );
+          if (freshMatter?.conflictCheckRecord) {
+            freshMatter.conflictCheckRecord.runs = [
+              ...(freshMatter.conflictCheckRecord.runs ?? []),
+              run,
+            ];
+            freshMatter.conflictCheckRecord.lastRunAtDisplay = displayNow;
+            freshMatter.conflictCheckRecord.lastRunById = byId;
+            freshMatter.conflictCheckRecord.lastRunByName = actorDisplayName;
+            touchMatter(freshMatter, byId);
+            savedMatter = await putMatterWithInTxRestrictions(ctx, freshMatter, {
+              expectedRowVersion: null,
+            });
+            matterUpdated = true;
+          }
         }
         if (auditWritten) {
           await flushStagedAuditEntries(ctx);
@@ -13458,7 +13607,7 @@ export async function saveTaskRecord(
     status?: TaskStatus;
     linkedRecords?: TaskLinkedRecord[];
     linkedKeyDateId?: string | null;
-    autoTrigger?: AutoTaskTrigger | null;
+    autoTrigger?: TaskAutoTrigger | null;
   },
   byId: string,
   opts?: { viaTakeTask?: boolean; internalSystemStep?: boolean },
@@ -13496,6 +13645,17 @@ export async function saveTaskRecord(
   if (input.id && !existing) {
     const msg = 'Task not found.';
     return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+  }
+
+  // R1107: Only the handover service may complete, cancel, or reassign handover_accept tasks.
+  if (
+    !opts?.internalSystemStep &&
+    (existing?.autoTrigger === 'handover_accept' || input.autoTrigger === 'handover_accept')
+  ) {
+    return {
+      ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
+      error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+    };
   }
 
   const candidateLinks = input.linkedRecords ?? existing?.linkedRecords ?? [];
@@ -14167,6 +14327,12 @@ export async function takeTaskRecord(
     if (!visibility.canViewTask(existing)) {
       const msg = 'Task not found.';
       return { ...buildActionDenied('FORBIDDEN', msg), error: msg };
+    }
+    if (existing.autoTrigger === 'handover_accept') {
+      return {
+        ...buildActionDenied('FORBIDDEN', HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE),
+        error: HANDOVER_ACCEPT_TASK_PROTECTED_MESSAGE,
+      };
     }
     if (!canUserTakeTask(byId, existing, teams, people, store.values)) {
       const msg = 'You do not have permission to claim this task.';
@@ -28622,6 +28788,24 @@ export async function updateMatterLifecycleStatusRecord(
         });
 
         if (action === 'close' || action === 'abort') {
+          const openHo = await getMatterHandoverRepository().getOpenProposalForMatterInTx(
+            tx,
+            ctx,
+            saved.id,
+            { forUpdate: true },
+          );
+          if (openHo) {
+            await getMatterHandoverRepository().cancelOpenHandoverProposalAndCloseTaskInTx(
+              tx,
+              ctx,
+              {
+                handoverId: openHo.id,
+                actorId,
+                nowIso: now,
+                decisionNote: 'Cancelled because the matter was closed, archived, or aborted.',
+              },
+            );
+          }
           const stoppedChases = await getChasingRepository().stopActiveChasesForMatterInTx(
             tx,
             ctx,

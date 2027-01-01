@@ -29,6 +29,7 @@ export default async function TaskDetailPage({
         currentUserId={shell.currentUserId}
         canTake={data.canTake}
         canReassign={data.canReassign}
+        linkedHandover={data.linkedHandover}
       />
     );
   }, `/tasks/${encodeURIComponent(id)}`);
