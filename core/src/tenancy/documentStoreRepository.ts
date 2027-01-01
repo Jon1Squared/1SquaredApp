@@ -950,54 +950,48 @@ export class TenantDocumentStoreRepository extends TenantScopedRepository {
         return mapLifecycleJobRow(r);
       });
 
-      // 2. Claim one due queued/failed/stale-running job with no active non-stale running sibling for its matter.
+      // 2. Select up to 25 due candidate IDs without holding row locks across other matters,
+      //    then serialize per (tenant, matter) with pg_try_advisory_xact_lock and lock/claim ONLY
+      //    the single winning row so busy matters never block other matters (R1149).
       const baseBackoffSeconds = Math.max(0, baseBackoffMs / 1000);
-      const claimRes = await tx.query<DbLifecycleJobRow>(
-        `WITH candidate AS (
-           SELECT j.id
-             FROM document_lifecycle_jobs j
-            WHERE j.tenant_id = $1
-              AND j.job_type = ANY($2::text[])
-              AND j.attempt_count < j.max_attempts
-              AND (cardinality($6::text[]) = 0 OR NOT (j.id = ANY($6::text[])))
-              AND (
-                j.status = 'queued'
-                OR (
-                  j.status = 'failed'
-                  AND (
-                    j.attempt_count <= 0
-                    OR j.updated_at <= ($3::timestamptz - make_interval(secs => $5::double precision * power(2::double precision, GREATEST(0, j.attempt_count - 1))))
-                  )
-                )
-                OR (
-                  j.status = 'running'
-                  AND j.updated_at <= $4::timestamptz
+      const candidatesRes = await tx.query<{
+        id: string;
+        matter_id: string | null;
+      }>(
+        `SELECT j.id, j.matter_id
+           FROM document_lifecycle_jobs j
+          WHERE j.tenant_id = $1
+            AND j.job_type = ANY($2::text[])
+            AND j.attempt_count < j.max_attempts
+            AND (cardinality($6::text[]) = 0 OR NOT (j.id = ANY($6::text[])))
+            AND (
+              j.status = 'queued'
+              OR (
+                j.status = 'failed'
+                AND (
+                  j.attempt_count <= 0
+                  OR j.updated_at <= ($3::timestamptz - make_interval(secs => $5::double precision * power(2::double precision, GREATEST(0, j.attempt_count - 1))))
                 )
               )
-              AND (
-                j.matter_id IS NULL
-                OR NOT EXISTS (
-                  SELECT 1
-                    FROM document_lifecycle_jobs active
-                   WHERE active.tenant_id = j.tenant_id
-                     AND active.matter_id = j.matter_id
-                     AND active.id <> j.id
-                     AND active.status = 'running'
-                     AND active.updated_at > $4::timestamptz
-                )
+              OR (
+                j.status = 'running'
+                AND j.updated_at <= $4::timestamptz
               )
-            ORDER BY j.created_at ASC, j.id ASC
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED
-         )
-         UPDATE document_lifecycle_jobs target
-            SET status = 'running',
-                attempt_count = target.attempt_count + 1,
-                updated_at = $3::timestamptz
-           FROM candidate
-          WHERE target.tenant_id = $1
-            AND target.id = candidate.id
-         RETURNING target.*`,
+            )
+            AND (
+              j.matter_id IS NULL
+              OR NOT EXISTS (
+                SELECT 1
+                  FROM document_lifecycle_jobs active
+                 WHERE active.tenant_id = j.tenant_id
+                   AND active.matter_id = j.matter_id
+                   AND active.id <> j.id
+                   AND active.status = 'running'
+                   AND active.updated_at > $4::timestamptz
+              )
+            )
+          ORDER BY j.created_at ASC, j.id ASC
+          LIMIT 25`,
         [
           ctx.tenantId,
           [...RETRYABLE_LIFECYCLE_JOB_TYPES],
@@ -1007,15 +1001,77 @@ export class TenantDocumentStoreRepository extends TenantScopedRepository {
           excludeIds,
         ],
       );
-      const claimedRow = claimRes.rows[0];
-      if (!claimedRow) {
-        return { claimed: null, exhaustedStaleJobs };
+
+      for (const cand of candidatesRes.rows) {
+        if (cand.matter_id) {
+          const lockRes = await tx.query<{ acquired: boolean }>(
+            `SELECT pg_try_advisory_xact_lock(
+               hashtext('doc_lifecycle_matter:' || $1 || ':' || $2)
+             ) AS acquired`,
+            [ctx.tenantId, cand.matter_id],
+          );
+          if (!lockRes.rows[0]?.acquired) {
+            continue;
+          }
+          // Re-check under the per-matter advisory lock so two concurrent workers never run together.
+          const activeCheck = await tx.query<{ exists_flag: boolean }>(
+            `SELECT EXISTS (
+               SELECT 1
+                 FROM document_lifecycle_jobs active
+                WHERE active.tenant_id = $1
+                  AND active.matter_id = $2
+                  AND active.id <> $3
+                  AND active.status = 'running'
+                  AND active.updated_at > $4::timestamptz
+             ) AS exists_flag`,
+            [ctx.tenantId, cand.matter_id, cand.id, staleCutoffIso],
+          );
+          if (activeCheck.rows[0]?.exists_flag) {
+            continue;
+          }
+        }
+        const claimRes = await tx.query<DbLifecycleJobRow>(
+          `WITH target_row AS (
+             SELECT id
+               FROM document_lifecycle_jobs j
+              WHERE j.tenant_id = $1
+                AND j.id = $2
+                AND j.attempt_count < j.max_attempts
+                AND (
+                  j.status = 'queued'
+                  OR (
+                    j.status = 'failed'
+                    AND (
+                      j.attempt_count <= 0
+                      OR j.updated_at <= ($3::timestamptz - make_interval(secs => $5::double precision * power(2::double precision, GREATEST(0, j.attempt_count - 1))))
+                    )
+                  )
+                  OR (
+                    j.status = 'running'
+                    AND j.updated_at <= $4::timestamptz
+                  )
+                )
+              FOR UPDATE SKIP LOCKED
+           )
+           UPDATE document_lifecycle_jobs target
+              SET status = 'running',
+                  attempt_count = target.attempt_count + 1,
+                  updated_at = $3::timestamptz
+             FROM target_row
+            WHERE target.tenant_id = $1
+              AND target.id = target_row.id
+           RETURNING target.*`,
+          [ctx.tenantId, cand.id, nowIso, staleCutoffIso, baseBackoffSeconds],
+        );
+        const claimedRow = claimRes.rows[0];
+        if (!claimedRow) continue;
+        this.assertRowTenant(ctx, claimedRow.tenant_id, 'DocumentLifecycleJobRecord');
+        return {
+          claimed: mapLifecycleJobRow(claimedRow),
+          exhaustedStaleJobs,
+        };
       }
-      this.assertRowTenant(ctx, claimedRow.tenant_id, 'DocumentLifecycleJobRecord');
-      return {
-        claimed: mapLifecycleJobRow(claimedRow),
-        exhaustedStaleJobs,
-      };
+      return { claimed: null, exhaustedStaleJobs };
     });
   }
 
@@ -1024,6 +1080,7 @@ export class TenantDocumentStoreRepository extends TenantScopedRepository {
     params: {
       readonly matterId: string;
       readonly storeId: string;
+      readonly locationId?: string | null;
       readonly afterCreatedAt: string;
       readonly excludeJobId: string;
     },
@@ -1039,10 +1096,8 @@ export class TenantDocumentStoreRepository extends TenantScopedRepository {
               AND id <> $4
               AND job_type = ANY($5::text[])
               AND status = 'succeeded'
-              AND (
-                created_at > $6::timestamptz
-                OR (created_at = $6::timestamptz AND id > $4)
-              )
+              AND COALESCE(payload->>'locationId', '') = COALESCE($7::text, '')
+              AND created_at > $6::timestamptz
          ) AS exists_flag`,
         [
           ctx.tenantId,
@@ -1051,6 +1106,7 @@ export class TenantDocumentStoreRepository extends TenantScopedRepository {
           params.excludeJobId,
           [...RETRYABLE_LIFECYCLE_JOB_TYPES],
           params.afterCreatedAt,
+          params.locationId ?? null,
         ],
       );
       return Boolean(res.rows[0]?.exists_flag);

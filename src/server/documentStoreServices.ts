@@ -2973,10 +2973,12 @@ export async function executeClaimedDocumentLifecycleJob(
     return 'succeeded';
   }
 
-  // Superseded check: if a newer job for this matter & store already succeeded, close out this row without calling SharePoint.
+  // Superseded check: if a strictly newer job for this matter, store, and folder already succeeded, close out this row without calling SharePoint (R1150).
   const superseded = await repo.hasNewerSucceededLifecycleJobForMatter(ctx, {
     matterId: job.matterId,
     storeId: job.storeId,
+    locationId:
+      typeof job.payload?.locationId === 'string' ? job.payload.locationId : null,
     afterCreatedAt: job.createdAt,
     excludeJobId: job.id,
   });

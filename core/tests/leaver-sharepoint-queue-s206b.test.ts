@@ -667,4 +667,196 @@ describe('S2-06b Commit 5: SharePoint lifecycle queue, retry drain and admin ret
     expect(sweep.exitCode).toBe(0);
     expect(sweep.failedTenants).toEqual([]);
   }, 15_000);
+
+  it('8. R1149: 4 concurrent claim workers never claim two jobs for the same matter, while other matters still progress', async () => {
+    const { ctx } = await seedTenant('s206b-r1149-conc');
+    const repo = new TenantDocumentStoreRepository();
+    const matters = await getMatterRepository().listAllMattersUnfiltered<Matter>(ctx);
+    const [matterA, matterB] = matters;
+    await seedProvisionedLocation(repo, ctx, matterA!.id);
+    await seedProvisionedLocation(repo, ctx, matterB!.id);
+
+    for (let round = 0; round < 6; round++) {
+      const t0 = new Date(Date.UTC(2026, 9, 1, 12, round, 0));
+      const direct = await createDirectMigrationClient({ ctx });
+      try {
+        await direct.query(`DELETE FROM public.document_lifecycle_jobs WHERE tenant_id = $1`, [ctx.tenantId]);
+      } finally {
+        await direct.end();
+      }
+      await repo.withTenantTransaction(ctx, (tx) =>
+        repo.insertQueuedLifecycleJobsInTx(tx, ctx, [
+          makeQueuedJob(ctx, { id: `job-r1149-a1-${round}`, matterId: matterA!.id, createdAt: t0.toISOString(), updatedAt: t0.toISOString() }),
+          makeQueuedJob(ctx, { id: `job-r1149-a2-${round}`, matterId: matterA!.id, createdAt: t0.toISOString(), updatedAt: t0.toISOString() }),
+          makeQueuedJob(ctx, { id: `job-r1149-b1-${round}`, matterId: matterB!.id, createdAt: t0.toISOString(), updatedAt: t0.toISOString() }),
+        ]),
+      );
+
+      const claims = await Promise.all([
+        repo.claimNextDueLifecycleJob(ctx, { now: t0 }),
+        repo.claimNextDueLifecycleJob(ctx, { now: t0 }),
+        repo.claimNextDueLifecycleJob(ctx, { now: t0 }),
+        repo.claimNextDueLifecycleJob(ctx, { now: t0 }),
+      ]);
+      const claimedJobs = claims.map((c) => c.claimed).filter(Boolean) as DocumentLifecycleJobRecord[];
+      const forA = claimedJobs.filter((j) => j.matterId === matterA!.id);
+      const forB = claimedJobs.filter((j) => j.matterId === matterB!.id);
+      expect(forA.length, `round ${round}: matter A must have at most 1 running job`).toBeLessThanOrEqual(1);
+      expect(forB.length, `round ${round}: matter B must still progress`).toBe(1);
+    }
+  }, 30_000);
+
+  it('9. R1150: same-timestamp jobs for two folders (libraries) in one store both run, while a strictly newer success for the same folder still supersedes', async () => {
+    const tenantId = 's206b-r1150-folder';
+    const baseCfg = makeTestDocConfig(tenantId);
+    const twoLibCfg: TenantConfiguration = {
+      ...baseCfg,
+      documentStores: [
+        {
+          ...baseCfg.documentStores![0]!,
+          sharepoint: {
+            ...baseCfg.documentStores![0]!.sharepoint!,
+            libraries: [
+              { libraryId: 'lib-a', displayName: 'Library A', libraryUrlSegment: 'LibA', driveId: 'drive-a' },
+              { libraryId: 'lib-b', displayName: 'Library B', libraryUrlSegment: 'LibB', driveId: 'drive-b' },
+            ],
+          },
+        },
+      ],
+      documentRouting: [
+        {
+          ...baseCfg.documentRouting![0]!,
+          libraryId: 'lib-a',
+        },
+      ],
+    };
+    const { ctx, cfg } = await seedTenant(tenantId, twoLibCfg);
+    const repo = new TenantDocumentStoreRepository();
+    const m = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctx))[0]!;
+    const tSame = '2026-10-01T10:00:00.000Z';
+    const tNewer = '2026-10-01T10:05:00.000Z';
+
+    await repo.putMatterLocation(ctx, {
+      id: 'loc-r1150-a',
+      tenantId,
+      matterId: m.id,
+      storeId: 'store-primary',
+      libraryId: 'lib-a',
+      providerSiteId: `site-${tenantId}`,
+      providerDriveId: 'drive-a',
+      providerFolderItemId: 'item-lib-a',
+      webUrl: `https://${tenantId}.sharepoint.example/a`,
+      relativePath: `Matters/A/${m.id}`,
+      folderItemMap: {},
+      templateId: 'tpl-firm-default',
+      templateVersion: 1,
+      provisioningStatus: 'provisioned',
+      linkMode: 'provisioned',
+      routingMismatchNote: null,
+      hasUniquePermissions: false,
+      uniqueScopeCount: 0,
+      intendedGrants: [],
+      retentionLabelId: null,
+      deltaSyncCursor: null,
+      lastJobId: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      provisionedAt: tSame,
+      updatedAt: tSame,
+    });
+    await repo.putMatterLocation(ctx, {
+      id: 'loc-r1150-b',
+      tenantId,
+      matterId: m.id,
+      storeId: 'store-primary',
+      libraryId: 'lib-b',
+      providerSiteId: `site-${tenantId}`,
+      providerDriveId: 'drive-b',
+      providerFolderItemId: 'item-lib-b',
+      webUrl: `https://${tenantId}.sharepoint.example/b`,
+      relativePath: `Matters/B/${m.id}`,
+      folderItemMap: {},
+      templateId: 'tpl-firm-default',
+      templateVersion: 1,
+      provisioningStatus: 'provisioned',
+      linkMode: 'provisioned',
+      routingMismatchNote: null,
+      hasUniquePermissions: false,
+      uniqueScopeCount: 0,
+      intendedGrants: [],
+      retentionLabelId: null,
+      deltaSyncCursor: null,
+      lastJobId: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      provisionedAt: tSame,
+      updatedAt: tSame,
+    });
+
+    await repo.withTenantTransaction(ctx, (tx) =>
+      repo.insertQueuedLifecycleJobsInTx(tx, ctx, [
+        makeQueuedJob(ctx, {
+          id: 'job-r1150-z-succeeded',
+          matterId: m.id,
+          status: 'succeeded',
+          payload: { locationId: 'loc-r1150-b' },
+          createdAt: tSame,
+          updatedAt: tSame,
+        }),
+        makeQueuedJob(ctx, {
+          id: 'job-r1150-a-queued',
+          matterId: m.id,
+          status: 'queued',
+          payload: { locationId: 'loc-r1150-a' },
+          createdAt: tSame,
+          updatedAt: tSame,
+        }),
+      ]),
+    );
+
+    const updatedItemIds: string[] = [];
+    const deps = makeFakeDeps(repo, cfg, async (_grants, _opts, target) => {
+      if (target?.itemId) updatedItemIds.push(target.itemId);
+    });
+    await drainDocumentLifecycleJobsForTenant(ctx, {
+      depsOverride: deps,
+      tenantConfig: cfg,
+      now: new Date(tSame),
+    });
+
+    // Different folder at same timestamp must NOT be skipped as superseded!
+    const libAJob = (await repo.listLifecycleJobs(ctx, m.id)).find((j) => j.id === 'job-r1150-a-queued');
+    expect(libAJob?.result?.supersededByNewerJob).not.toBe(true);
+    expect(updatedItemIds).toContain('item-lib-a');
+
+    // A genuinely newer succeeded job for the SAME folder DOES supersede the older job
+    await repo.withTenantTransaction(ctx, (tx) =>
+      repo.insertQueuedLifecycleJobsInTx(tx, ctx, [
+        makeQueuedJob(ctx, {
+          id: 'job-r1150-a-2',
+          matterId: m.id,
+          status: 'succeeded',
+          payload: { locationId: 'loc-r1150-a' },
+          createdAt: tNewer,
+          updatedAt: tNewer,
+        }),
+      ]),
+    );
+    const supersededSameFolder = await repo.hasNewerSucceededLifecycleJobForMatter(ctx, {
+      matterId: m.id,
+      storeId: 'store-primary',
+      locationId: 'loc-r1150-a',
+      afterCreatedAt: tSame,
+      excludeJobId: 'job-r1150-a-queued',
+    } as Parameters<typeof repo.hasNewerSucceededLifecycleJobForMatter>[1]);
+    expect(supersededSameFolder).toBe(true);
+    const supersededOtherFolder = await repo.hasNewerSucceededLifecycleJobForMatter(ctx, {
+      matterId: m.id,
+      storeId: 'store-primary',
+      locationId: 'loc-r1150-b',
+      afterCreatedAt: tSame,
+      excludeJobId: 'job-r1150-z-succeeded',
+    } as Parameters<typeof repo.hasNewerSucceededLifecycleJobForMatter>[1]);
+    expect(supersededOtherFolder).toBe(false);
+  }, 30_000);
 });
