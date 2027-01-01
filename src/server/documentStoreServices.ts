@@ -1194,8 +1194,14 @@ export async function flushDocumentLifecycleSyncForTesting(): Promise<void> {
       'SECURITY_ERROR: flushDocumentLifecycleSyncForTesting is only permitted when NODE_ENV === "test".',
     );
   }
-  while (pendingLifecycleSyncPromises.size > 0) {
-    const batch = Array.from(pendingLifecycleSyncPromises);
+  while (
+    pendingLifecycleSyncPromises.size > 0 ||
+    pendingLifecycleDrainPromises.size > 0
+  ) {
+    const batch = [
+      ...Array.from(pendingLifecycleSyncPromises),
+      ...Array.from(pendingLifecycleDrainPromises),
+    ];
     await Promise.allSettled(batch);
   }
 }
