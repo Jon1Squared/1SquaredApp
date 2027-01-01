@@ -46,6 +46,7 @@ import {
   getMatterRepository,
   getOutboxRepository,
   getPartyRepository,
+  getTaskWorkflowRepository,
 } from '@/platform/tenantRuntime';
 import {
   getDefaultTenantRbacConfig,
@@ -59,6 +60,7 @@ import {
 } from './informationBarrierServices';
 import { notifyUnassignedLeaverBarrierReviews } from './notificationDeliveryServices';
 import {
+  filterVisibleHandoverItemsInTx,
   HANDOVER_RECORD_PARTICIPANTS,
   isActiveEmployeeForHandover,
   isPersonPartyOrClientOnMatter,
@@ -98,7 +100,6 @@ export interface ReassignLeaverOptions {
 
 export interface ReassignLeaverResult extends Partial<ActionDenied> {
   readonly reassignedCount: number;
-  readonly unassignedBarrierReviewCount?: number;
   readonly inProgress?: boolean;
   readonly notice?: string;
   readonly handoverId?: string;
@@ -455,38 +456,28 @@ export async function reassignLeaverOwnedRecords(
     }
 
     // 6. Pre-check undertaking:manage on non-held-back open undertakings BEFORE any mutation (`R1084`, `R1132`, `R1134`).
-    const preCheckUndRes = await tx.query<{ matter_id: string | null }>(
-      `SELECT matter_id
+    const undertakingRegType = choiceCtx.registerTypeMap.get('undertaking');
+    const fullUndRes = await tx.query<{ matter_id: string | null; status: string }>(
+      `SELECT matter_id, status
          FROM public.register_records
         WHERE tenant_id = $1
           AND register_type_key = 'undertaking'
-          AND owner_id = $2`,
+          AND owner_id = $2
+        ORDER BY id ASC
+        FOR UPDATE`,
       [reassignCtx.tenantId, fromLeaverId],
     );
-    const undertakingRegType = choiceCtx.registerTypeMap.get('undertaking');
     let hasTransferableOpenUndertaking = false;
-    if (undertakingRegType) {
-      const fullUndRes = await tx.query<{ matter_id: string | null; status: string }>(
-        `SELECT matter_id, status
-           FROM public.register_records
-          WHERE tenant_id = $1
-            AND register_type_key = 'undertaking'
-            AND owner_id = $2
-          ORDER BY id ASC
-          FOR UPDATE`,
-        [reassignCtx.tenantId, fromLeaverId],
-      );
-      for (const row of fullUndRes.rows) {
-        const isTerminal = Boolean(
-          undertakingRegType.states.find((s) => s.key === row.status)?.isTerminal,
-        );
-        if (isTerminal) continue;
-        if (row.matter_id && undertakingsHeldBackMatterIds.has(row.matter_id)) continue;
-        hasTransferableOpenUndertaking = true;
-        break;
+    for (const row of fullUndRes.rows) {
+      if (row.matter_id && undertakingsHeldBackMatterIds.has(row.matter_id)) continue;
+      if (
+        undertakingRegType &&
+        undertakingRegType.states.find((s) => s.key === row.status)?.isTerminal
+      ) {
+        continue;
       }
-    } else if (preCheckUndRes.rows.length > 0) {
       hasTransferableOpenUndertaking = true;
+      break;
     }
 
     if (
@@ -856,6 +847,10 @@ export async function reassignLeaverOwnedRecords(
 
     // 10. Transfer linked child records via HANDOVER_RECORD_PARTICIPANTS (`R1133`, `R1137`).
     const changedTasks: Array<{ task: Task }> = [];
+    const changedQuotes: Array<{ id: string; matterId?: string | null; personId?: string | null; organisationId?: string | null }> = [];
+    const changedKeyDates: Array<{ id: string; matterId?: string | null }> = [];
+    const changedRegisterRecords: Array<{ id: string; matterId?: string | null; personId?: string | null; organisationId?: string | null }> = [];
+    let flaggedManualRegisterCount = 0;
     for (const participant of HANDOVER_RECORD_PARTICIPANTS) {
       const partRes = await participant.transferForPersonInTx({
         tx,
@@ -863,16 +858,14 @@ export async function reassignLeaverOwnedRecords(
         fromPersonId: fromLeaverId,
         toPersonId: toEmployeeId,
         undertakingsToPersonId: effectiveUndertakingsRecipientId,
-        recipientPerms:
-          participant.recordType === 'register_record'
-            ? recipientPerms
-            : recipientPerms,
+        recipientPerms,
         actorId: byId,
         nowIso,
         heldBackMatterIds,
         undertakingsHeldBackMatterIds,
         registerTypeMap: choiceCtx.registerTypeMap,
       });
+      flaggedManualRegisterCount += partRes.flaggedManualRegisterCount ?? 0;
       for (const item of partRes.items) {
         ledgerInputs.push(item);
         if (item.outcome === 'moved') count += 1;
@@ -898,12 +891,32 @@ export async function reassignLeaverOwnedRecords(
           changedTasks.push({
             task: {
               id: rec.recordId,
-              linkedRecords: rec.matterIds.map((mid) => ({
-                recordType: 'matter' as const,
-                recordId: mid,
-              })),
+              linkedRecords: rec.linkedRecords
+                ? [...rec.linkedRecords]
+                : rec.matterIds.map((mid) => ({
+                    recordType: 'matter' as const,
+                    recordId: mid,
+                  })),
             } as Task,
           });
+        }
+      } else if (participant.recordType === 'quote') {
+        for (const rec of partRes.movedRecords) {
+          if (rec.outcome === 'moved') {
+            changedQuotes.push({ id: rec.recordId, matterId: rec.matterIds[0] ?? null, personId: rec.personId ?? null, organisationId: rec.organisationId ?? null });
+          }
+        }
+      } else if (participant.recordType === 'key_date') {
+        for (const rec of partRes.movedRecords) {
+          if (rec.outcome === 'moved') {
+            changedKeyDates.push({ id: rec.recordId, matterId: rec.matterIds[0] ?? null });
+          }
+        }
+      } else if (participant.recordType === 'register_record') {
+        for (const rec of partRes.movedRecords) {
+          if (rec.outcome === 'moved') {
+            changedRegisterRecords.push({ id: rec.recordId, matterId: rec.matterIds[0] ?? null, personId: rec.personId ?? null, organisationId: rec.organisationId ?? null });
+          }
         }
       }
     }
@@ -964,6 +977,24 @@ export async function reassignLeaverOwnedRecords(
     );
 
     // 12. Cancel ALL pending internal outbox messages to the leaver (incl. digests, `R1133`).
+    // R1134: Omit ledger rows for any message linked to a held-back matter (directly or via quote/enquiry).
+    const heldBackQuoteIds = new Set<string>();
+    const heldBackEnquiryIds = new Set<string>();
+    if (heldBackMatterIds.size > 0) {
+      const hbIds = Array.from(heldBackMatterIds);
+      const [hbQ, hbE] = await Promise.all([
+        tx.query<{ id: string }>(
+          `SELECT id FROM public.quotes WHERE tenant_id = $1 AND converted_matter_id = ANY($2::text[])`,
+          [reassignCtx.tenantId, hbIds],
+        ),
+        tx.query<{ id: string }>(
+          `SELECT id FROM public.enquiries WHERE tenant_id = $1 AND converted_matter_id = ANY($2::text[])`,
+          [reassignCtx.tenantId, hbIds],
+        ),
+      ]);
+      for (const r of hbQ.rows) heldBackQuoteIds.add(r.id);
+      for (const r of hbE.rows) heldBackEnquiryIds.add(r.id);
+    }
     const outboxCancelRes = await outboxRepo.cancelAllPendingInternalOutboxItemsForLeaverInTx(
       tx,
       reassignCtx,
@@ -972,6 +1003,8 @@ export async function reassignLeaverOwnedRecords(
     for (const em of outboxCancelRes.cancelledEmails) {
       const touchesHeldBack =
         (em.matterId && heldBackMatterIds.has(em.matterId)) ||
+        (em.quoteId && heldBackQuoteIds.has(em.quoteId)) ||
+        (em.enquiryId && heldBackEnquiryIds.has(em.enquiryId)) ||
         em.relatedMatterIds.some((mid) => heldBackMatterIds.has(mid));
       if (touchesHeldBack) continue;
       ledgerInputs.push({
@@ -984,6 +1017,8 @@ export async function reassignLeaverOwnedRecords(
     for (const tm of outboxCancelRes.cancelledTeams) {
       const touchesHeldBack =
         (tm.matterId && heldBackMatterIds.has(tm.matterId)) ||
+        (tm.quoteId && heldBackQuoteIds.has(tm.quoteId)) ||
+        (tm.enquiryId && heldBackEnquiryIds.has(tm.enquiryId)) ||
         tm.relatedMatterIds.some((mid) => heldBackMatterIds.has(mid));
       if (touchesHeldBack) continue;
       ledgerInputs.push({
@@ -1015,12 +1050,27 @@ export async function reassignLeaverOwnedRecords(
       decidedById: byId,
       decidedAt: nowIso,
     });
-    await handoverRepo.batchInsertHandoverItemsInTx(
+    const insertedItems = await handoverRepo.batchInsertHandoverItemsInTx(
       tx,
       reassignCtx,
       handoverId,
       ledgerInputs,
     );
+
+    // R1135: Return ONLY the count of moved records the runner is permitted to view.
+    const visibleItemsForRunner = await filterVisibleHandoverItemsInTx({
+      tx,
+      ctx: reassignCtx,
+      items: insertedItems.filter((i) => i.outcome === 'moved'),
+      viewerId: byId,
+      viewer: actor,
+      viewerPerms: actorPerms,
+      registerTypeMap: choiceCtx.registerTypeMap,
+      allPeople: people,
+      teams,
+      rbacConfig: effectiveRbac,
+    });
+    const runnerVisibleMovedCount = visibleItemsForRunner.length;
 
     // 14. Leaver summary audit entry — NO count (`R1135`).
     auditEntries.push({
@@ -1033,15 +1083,147 @@ export async function reassignLeaverOwnedRecords(
       byId,
       at: nowIso,
     });
-    if (auditEntries.length > 0) {
-      await auditRepo.appendAuditEntries(reassignCtx, auditEntries);
-    }
 
-    // 15. Count-only Risk & Compliance barrier review tasks.
+    // R1134: Urgent count-only staff-matter review task & restricted audit entry (zero leakage to runner/recipients).
     const dueDateYmd = resolveTenantLocalDateAndHour(
       new Date(nowIso),
       tenantCfg.timeZone || 'Europe/London',
     ).localDate;
+    const combinedHeldBackMatterIds = new Set<string>([
+      ...heldBackMatterIds,
+      ...undertakingsHeldBackMatterIds,
+    ]);
+    let staffMatterUnassignedCount = 0;
+    const taskRepo = getTaskWorkflowRepository();
+    if (combinedHeldBackMatterIds.size > 0) {
+      const heldBackCount = combinedHeldBackMatterIds.size;
+      const allConflictedPartyIds = new Set<string>([
+        fromLeaverId,
+        toEmployeeId,
+        effectiveUndertakingsRecipientId,
+      ]);
+      for (const mId of combinedHeldBackMatterIds) {
+        const m = lockedMatterById.get(mId);
+        if (m) {
+          if (m.clientId) allConflictedPartyIds.add(m.clientId);
+          for (const cid of m.additionalClientIds ?? []) allConflictedPartyIds.add(cid);
+        }
+        for (const pid of partyPersonIdsByMatterId.get(mId) ?? []) {
+          allConflictedPartyIds.add(pid);
+        }
+      }
+      const eligibleStaffReviewers = people
+        .filter((p) => {
+          if (!isActiveEmployeeForHandover(p)) return false;
+          if (allConflictedPartyIds.has(p.id)) return false;
+          const pPerms = resolvePersonPermissionSet(p, {
+            allPeople: people,
+            teams,
+            mfaVerified: true,
+            config: { ...tenantCfg, rbac: effectiveRbac },
+          }).permissions;
+          return pPerms.has('matter:restricted:access') || pPerms.has('barrier:manage');
+        })
+        .map((p) => p.id);
+
+      const staffReviewKey = `staff-matter-leaver-reassignment:${fromLeaverId}:${toEmployeeId}:${effectiveUndertakingsRecipientId}:${heldBackCount}`;
+      const existingStaffTasks = await taskRepo.listTasksByIdsOrIdempotencyKeysInTx<Task>(tx, reassignCtx, {
+        idempotencyKeys: [staffReviewKey],
+        openOnly: true,
+      });
+      if (!existingStaffTasks.some((t) => t.status !== 'Done' && t.status !== 'Cancelled')) {
+        const staffTaskId = await taskRepo.allocateNextTaskId(reassignCtx);
+        await taskRepo.putTask(reassignCtx, {
+          id: staffTaskId,
+          reference: staffTaskId,
+          title: 'Staff matter leaver handover review',
+          description: `${heldBackCount} staff matter${heldBackCount === 1 ? '' : 's'} could not be reassigned automatically during a leaver handover. Someone holding both matter:reassign_ownership and access to the matter must propose an interactive handover to an eligible colleague.`,
+          taskTypeId: choiceCtx.defaultTaskTypeId,
+          priorityId: choiceCtx.defaultTaskPriorityId,
+          dueAt: dueDateYmd,
+          assignedTeamId: null,
+          assignedPersonId: eligibleStaffReviewers[0] ?? null,
+          assignedPersonIds: eligibleStaffReviewers,
+          status: 'To do',
+          linkedRecords: [],
+          autoTrigger: 'staff_matter_leaver_reassignment',
+          idempotencyKey: staffReviewKey,
+          createdById: byId,
+          createdAt: nowIso,
+          updatedById: byId,
+          updatedAt: nowIso,
+          completedById: null,
+          completedAt: null,
+          comments: [],
+        });
+        if (eligibleStaffReviewers.length === 0) {
+          staffMatterUnassignedCount = 1;
+        }
+      }
+      auditEntries.push({
+        recordType: 'matter_handover',
+        recordId: handoverId,
+        action: 'staff_matter_review',
+        field: 'staff_matter_hold_back',
+        oldValue: 'auto_transfer',
+        newValue: 'review_required',
+        byId,
+        at: nowIso,
+      });
+    }
+
+    // R1137: Count-only Risk & Compliance review task when non-approval/approval registers were flagged_manual.
+    if (flaggedManualRegisterCount > 0) {
+      const flagKey = `flagged-register-leaver-reassignment:${fromLeaverId}:${toEmployeeId}:${flaggedManualRegisterCount}`;
+      const existingFlagTasks = await taskRepo.listTasksByIdsOrIdempotencyKeysInTx<Task>(tx, reassignCtx, {
+        idempotencyKeys: [flagKey],
+        openOnly: true,
+      });
+      if (!existingFlagTasks.some((t) => t.status !== 'Done' && t.status !== 'Cancelled')) {
+        const eligibleRcIds = people
+          .filter((p) => {
+            if (!isActiveEmployeeForHandover(p)) return false;
+            const pPerms = resolvePersonPermissionSet(p, {
+              allPeople: people,
+              teams,
+              mfaVerified: true,
+              config: { ...tenantCfg, rbac: effectiveRbac },
+            }).permissions;
+            return pPerms.has('barrier:manage') || pPerms.has('risk:view');
+          })
+          .map((p) => p.id);
+        const flagTaskId = await taskRepo.allocateNextTaskId(reassignCtx);
+        await taskRepo.putTask(reassignCtx, {
+          id: flagTaskId,
+          reference: flagTaskId,
+          title: 'Register records requiring manual reassignment',
+          description: `${flaggedManualRegisterCount} register record${flaggedManualRegisterCount === 1 ? '' : 's'} required manual reassignment after a leaver handover because the replacement lacked permission or approval eligibility.`,
+          taskTypeId: choiceCtx.defaultTaskTypeId,
+          priorityId: choiceCtx.defaultTaskPriorityId,
+          dueAt: dueDateYmd,
+          assignedTeamId: null,
+          assignedPersonId: eligibleRcIds[0] ?? null,
+          assignedPersonIds: eligibleRcIds,
+          status: 'To do',
+          linkedRecords: [],
+          autoTrigger: 'barrier_leaver_reassignment',
+          idempotencyKey: flagKey,
+          createdById: byId,
+          createdAt: nowIso,
+          updatedById: byId,
+          updatedAt: nowIso,
+          completedById: null,
+          completedAt: null,
+          comments: [],
+        });
+      }
+    }
+
+    if (auditEntries.length > 0) {
+      await auditRepo.appendAuditEntries(reassignCtx, auditEntries);
+    }
+
+    // 15. Count-only Risk & Compliance barrier review tasks (extended with quotes/key dates/registers).
     const reviewOutcome = await createAllLeaverBarrierReviewTasksInTx(reassignCtx, tx, {
       fromLeaverId,
       toEmployeeId,
@@ -1050,6 +1232,9 @@ export async function reassignLeaverOwnedRecords(
       changedOrganisations,
       changedTasks,
       changedEnquiries,
+      changedQuotes,
+      changedKeyDates,
+      changedRegisterRecords,
       knownMatters: lockedMatters,
       people,
       teams,
@@ -1079,12 +1264,13 @@ export async function reassignLeaverOwnedRecords(
     return {
       committed: true as const,
       handoverId,
-      count,
+      count: runnerVisibleMovedCount,
       people,
       teams,
       rbacConfig: effectiveRbac,
       unassignedBarrierReviewCount: reviewOutcome.unassignedReviewCount,
       unassignedAffectedRecordCount: reviewOutcome.unassignedAffectedRecordCount,
+      staffMatterUnassignedCount,
       hrChecklist,
       lockedMatterById,
     };
@@ -1110,7 +1296,9 @@ export async function reassignLeaverOwnedRecords(
     }
   }
 
-  if (txResult.unassignedBarrierReviewCount > 0) {
+  const totalUnassignedCount =
+    txResult.unassignedBarrierReviewCount + txResult.staffMatterUnassignedCount;
+  if (totalUnassignedCount > 0) {
     try {
       await notifyUnassignedLeaverBarrierReviews({
         ctx: reassignCtx,
@@ -1118,7 +1306,7 @@ export async function reassignLeaverOwnedRecords(
         teams: txResult.teams,
         rbacConfig: txResult.rbacConfig,
         tenantConfig: tenantCfg,
-        unassignedCount: txResult.unassignedBarrierReviewCount,
+        unassignedCount: totalUnassignedCount,
         affectedRecordCount: txResult.unassignedAffectedRecordCount,
         byId,
         nowIso,
@@ -1128,9 +1316,9 @@ export async function reassignLeaverOwnedRecords(
     }
   }
 
+  // R1135: Never return unassignedBarrierReviewCount to the runner.
   return {
     reassignedCount: txResult.count,
-    unassignedBarrierReviewCount: txResult.unassignedBarrierReviewCount,
     handoverId: txResult.handoverId,
     notice: LEAVER_HIDDEN_RECORDS_NOTICE,
     hrChecklist: txResult.hrChecklist,

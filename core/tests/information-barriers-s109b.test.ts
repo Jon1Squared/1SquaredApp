@@ -6484,7 +6484,8 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
       async () => {
         const firstRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
         expect(firstRun.errors).toBeUndefined();
-        expect(firstRun.unassignedBarrierReviewCount).toBe(0);
+        // R1135: unassignedBarrierReviewCount is omitted from reply; review tasks are verified below.
+        expect((firstRun as unknown as Record<string, unknown>).unassignedBarrierReviewCount).toBeUndefined();
 
         // Case 1 & 2: client-barriered task (on matter leaver did NOT own) & doc-barriered task MOVE to recipient,
         // keep team queue unchanged, stay HIDDEN from recipient, and never widen barrier allow-lists.
@@ -6714,7 +6715,8 @@ describe('S1-09b: Client (Person, Organisation) and Generated Document Informati
 
         const thirdRun = await reassignLeaverOwnedRecords(leaverId, recipientId, 'P-000004');
         expect(thirdRun.errors).toBeUndefined();
-        expect(thirdRun.unassignedBarrierReviewCount).toBe(1);
+        // R1135: unassignedBarrierReviewCount is omitted from reply; admin notification verified below.
+        expect((thirdRun as unknown as Record<string, unknown>).unassignedBarrierReviewCount).toBeUndefined();
 
         const rcAlertNotif = (
           await taskRepo.listNotificationsForUser(ctx3, rcHolderIds[0]!)

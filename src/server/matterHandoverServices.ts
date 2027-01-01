@@ -43,7 +43,7 @@ import {
   isClosedArchivedOrAbortedMatterStatus,
   isProspectiveMatterStatus,
 } from '@/domain/workTypeConfig';
-import type { ChoiceValue, Matter, NotificationItem, Person, Team } from '@/domain/types';
+import type { ChoiceValue, Matter, NotificationItem, Person, Task, Team } from '@/domain/types';
 import {
   getActiveTenantConfiguration,
   getAuditRepository,
@@ -193,6 +193,7 @@ export interface HandoverPersonParticipantResult {
   readonly movedRecords: ReadonlyArray<{
     readonly recordId: string;
     readonly matterIds: readonly string[];
+    readonly linkedRecords?: Task['linkedRecords'];
     readonly personId?: string | null;
     readonly organisationId?: string | null;
     readonly enquiryId?: string | null;
@@ -755,6 +756,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
       const movedRecords: Array<{
         recordId: string;
         matterIds: string[];
+        linkedRecords?: Task['linkedRecords'];
         personId?: string | null;
         organisationId?: string | null;
         enquiryId?: string | null;
@@ -821,6 +823,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
         movedRecords.push({
           recordId: task.id,
           matterIds: linkedMatterIds,
+          linkedRecords: [...task.linkedRecords] as Task['linkedRecords'],
           personId: firstPersonLink,
           organisationId: firstOrgLink,
           enquiryId: firstEnquiryLink,
@@ -905,6 +908,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
       const movedRecords: Array<{
         recordId: string;
         matterIds: string[];
+        linkedRecords?: Task['linkedRecords'];
         personId?: string | null;
         organisationId?: string | null;
         fieldKey: string;
@@ -1254,6 +1258,7 @@ export const HANDOVER_RECORD_PARTICIPANTS: readonly HandoverRecordParticipant[] 
       const movedRecords: Array<{
         recordId: string;
         matterIds: string[];
+        linkedRecords?: Task['linkedRecords'];
         personId?: string | null;
         organisationId?: string | null;
         enquiryId?: string | null;
@@ -3097,23 +3102,36 @@ async function filterVisibleQuoteIdsInTx(params: {
   readonly ctx: TenantContext;
   readonly quoteIds: readonly string[];
   readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+  readonly allPeople?: readonly Person[];
+  readonly teams?: readonly Team[];
+  readonly rbacConfig?: RbacConfiguration | null;
 }): Promise<Set<string>> {
   const visible = new Set<string>();
   const uniqueIds = Array.from(new Set(params.quoteIds.filter(Boolean)));
   if (uniqueIds.length === 0) return visible;
   const quoteMetaById = new Map<
     string,
-    { personId: string | null; organisationId: string | null }
+    {
+      personId: string | null;
+      organisationId: string | null;
+      matterId: string | null;
+      enquiryId: string | null;
+    }
   >();
   const personIds = new Set<string>();
   const orgIds = new Set<string>();
+  const matterIds = new Set<string>();
+  const enquiryIds = new Set<string>();
   const res = await params.tx.query<{
     tenant_id: string;
     id: string;
     client_person_id: string | null;
     client_organisation_id: string | null;
+    converted_matter_id: string | null;
+    source_enquiry_id: string | null;
   }>(
-    `SELECT tenant_id, id, client_person_id, client_organisation_id
+    `SELECT tenant_id, id, client_person_id, client_organisation_id, converted_matter_id, source_enquiry_id
        FROM public.quotes
       WHERE tenant_id = $1 AND id = ANY($2::text[])`,
     [params.ctx.tenantId, uniqueIds],
@@ -3127,10 +3145,34 @@ async function filterVisibleQuoteIdsInTx(params: {
     quoteMetaById.set(row.id, {
       personId: row.client_person_id,
       organisationId: row.client_organisation_id,
+      matterId: row.converted_matter_id,
+      enquiryId: row.source_enquiry_id,
     });
     if (row.client_person_id) personIds.add(row.client_person_id);
     if (row.client_organisation_id) orgIds.add(row.client_organisation_id);
+    if (row.converted_matter_id) matterIds.add(row.converted_matter_id);
+    if (row.source_enquiry_id) enquiryIds.add(row.source_enquiry_id);
   }
+  const visibleMatterIds =
+    matterIds.size > 0
+      ? await filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  const visibleEnquiryIds =
+    enquiryIds.size > 0
+      ? await filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
   const barrierCtx =
     personIds.size > 0 || orgIds.size > 0
       ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
@@ -3140,21 +3182,385 @@ async function filterVisibleQuoteIdsInTx(params: {
       : null;
   for (const qId of uniqueIds) {
     const meta = quoteMetaById.get(qId);
+    if (!meta) continue;
+    if (meta.matterId && !visibleMatterIds.has(meta.matterId)) continue;
+    if (meta.enquiryId && !visibleEnquiryIds.has(meta.enquiryId)) continue;
     if (
       barrierCtx &&
-      meta?.personId &&
+      meta.personId &&
       !canPersonAccessBarrierTarget('person', meta.personId, params.viewerId, barrierCtx)
     ) {
       continue;
     }
     if (
       barrierCtx &&
-      meta?.organisationId &&
+      meta.organisationId &&
       !canPersonAccessBarrierTarget('organisation', meta.organisationId, params.viewerId, barrierCtx)
     ) {
       continue;
     }
     visible.add(qId);
+  }
+  return visible;
+}
+
+async function filterVisibleMatterIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly matterIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.matterIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const rows = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    client_id: string | null;
+    additional_client_ids_json: unknown;
+    practice_area_id: string | null;
+    is_staff_matter: boolean;
+    has_ethical_wall: boolean;
+    restricted_access_user_ids_json: unknown;
+    responsible_partner_id: string | null;
+    supervisor_id: string | null;
+    responsible_fee_earner_id: string | null;
+    opening_record_json: unknown;
+  }>(
+    `SELECT tenant_id, id, client_id, additional_client_ids_json, practice_area_id,
+            is_staff_matter, has_ethical_wall, restricted_access_user_ids_json,
+            responsible_partner_id, supervisor_id, responsible_fee_earner_id, opening_record_json
+       FROM public.matters
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const matterRows = new Map<string, (typeof rows.rows)[number]>();
+  const personClientIds = new Set<string>();
+  const orgClientIds = new Set<string>();
+  for (const r of rows.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    matterRows.set(r.id, r);
+    const addIds = Array.isArray(r.additional_client_ids_json)
+      ? (r.additional_client_ids_json as string[])
+      : [];
+    for (const cid of [r.client_id, ...addIds]) {
+      if (!cid) continue;
+      if (cid.startsWith('P-')) personClientIds.add(cid);
+      else orgClientIds.add(cid);
+    }
+  }
+  const barrierCtx = await hydrateViewerBarrierContextInTx(
+    params.tx,
+    params.ctx,
+    params.viewerId,
+    {
+      matterIds: uniqueIds,
+      ...(personClientIds.size > 0 ? { personIds: Array.from(personClientIds) } : {}),
+      ...(orgClientIds.size > 0 ? { organisationIds: Array.from(orgClientIds) } : {}),
+    },
+  );
+  const hasRestrictedPerm = Boolean(params.viewerPerms?.has('matter:restricted:access'));
+  for (const mId of uniqueIds) {
+    const r = matterRows.get(mId);
+    if (!r) continue;
+    const addIds = Array.isArray(r.additional_client_ids_json)
+      ? (r.additional_client_ids_json as string[])
+      : [];
+    const opening =
+      r.opening_record_json && typeof r.opening_record_json === 'object'
+        ? (r.opening_record_json as Record<string, unknown>)
+        : {};
+    const teamMemberIds = Array.isArray(opening.teamMemberIds)
+      ? (opening.teamMemberIds as string[])
+      : [];
+    const restrictedIds =
+      opening.hasRestrictedAccessUserIds === true &&
+      Array.isArray(opening.restrictedAccessUserIdsFallback)
+        ? (opening.restrictedAccessUserIdsFallback as string[])
+        : Array.isArray(r.restricted_access_user_ids_json)
+          ? (r.restricted_access_user_ids_json as string[])
+          : [];
+    if (
+      !canPersonAccessBarrierTarget('matter', mId, params.viewerId, barrierCtx)
+    ) {
+      continue;
+    }
+    let clientBlocked = false;
+    for (const cid of [r.client_id, ...addIds]) {
+      if (!cid) continue;
+      const tType = cid.startsWith('P-') ? 'person' : 'organisation';
+      if (!canPersonAccessBarrierTarget(tType, cid, params.viewerId, barrierCtx)) {
+        clientBlocked = true;
+        break;
+      }
+    }
+    if (clientBlocked) continue;
+    const isRestricted = Boolean(r.is_staff_matter) || restrictedIds.length > 0;
+    if (isRestricted && !hasRestrictedPerm) {
+      const allowed =
+        restrictedIds.length > 0
+          ? restrictedIds.includes(params.viewerId)
+          : r.responsible_partner_id === params.viewerId ||
+            r.supervisor_id === params.viewerId ||
+            r.responsible_fee_earner_id === params.viewerId ||
+            teamMemberIds.includes(params.viewerId);
+      if (!allowed) continue;
+    }
+    visible.add(mId);
+  }
+  return visible;
+}
+
+async function filterVisibleEnquiryIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly enquiryIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.enquiryIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    converted_matter_id: string | null;
+    linked_person_id: string | null;
+    linked_organisation_id: string | null;
+    referrer_person_id: string | null;
+    referred_to_organisation_id: string | null;
+  }>(
+    `SELECT tenant_id, id, converted_matter_id, linked_person_id, linked_organisation_id,
+            referrer_person_id, referred_to_organisation_id
+       FROM public.enquiries
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const enqById = new Map<string, (typeof res.rows)[number]>();
+  const matterIds = new Set<string>();
+  const personIds = new Set<string>();
+  const orgIds = new Set<string>();
+  for (const r of res.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    enqById.set(r.id, r);
+    if (r.converted_matter_id) matterIds.add(r.converted_matter_id);
+    if (r.linked_person_id) personIds.add(r.linked_person_id);
+    if (r.referrer_person_id) personIds.add(r.referrer_person_id);
+    if (r.linked_organisation_id) orgIds.add(r.linked_organisation_id);
+    if (r.referred_to_organisation_id) orgIds.add(r.referred_to_organisation_id);
+  }
+  const visibleMatters =
+    matterIds.size > 0
+      ? await filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  const barrierCtx =
+    personIds.size > 0 || orgIds.size > 0
+      ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          personIds: Array.from(personIds),
+          organisationIds: Array.from(orgIds),
+        })
+      : null;
+  for (const eId of uniqueIds) {
+    const r = enqById.get(eId);
+    if (!r) continue;
+    if (r.converted_matter_id && !visibleMatters.has(r.converted_matter_id)) continue;
+    if (barrierCtx) {
+      if (r.linked_person_id && !canPersonAccessBarrierTarget('person', r.linked_person_id, params.viewerId, barrierCtx)) continue;
+      if (r.referrer_person_id && !canPersonAccessBarrierTarget('person', r.referrer_person_id, params.viewerId, barrierCtx)) continue;
+      if (r.linked_organisation_id && !canPersonAccessBarrierTarget('organisation', r.linked_organisation_id, params.viewerId, barrierCtx)) continue;
+      if (r.referred_to_organisation_id && !canPersonAccessBarrierTarget('organisation', r.referred_to_organisation_id, params.viewerId, barrierCtx)) continue;
+    }
+    visible.add(eId);
+  }
+  return visible;
+}
+
+async function filterVisibleKeyDateIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly keyDateIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.keyDateIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    matter_id: string | null;
+    enquiry_id: string | null;
+  }>(
+    `SELECT tenant_id, id, matter_id, enquiry_id
+       FROM public.key_dates
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const kdById = new Map<string, (typeof res.rows)[number]>();
+  const matterIds = new Set<string>();
+  const enquiryIds = new Set<string>();
+  for (const r of res.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    kdById.set(r.id, r);
+    if (r.matter_id) matterIds.add(r.matter_id);
+    if (r.enquiry_id) enquiryIds.add(r.enquiry_id);
+  }
+  const visibleMatters =
+    matterIds.size > 0
+      ? await filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  const visibleEnquiries =
+    enquiryIds.size > 0
+      ? await filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : new Set<string>();
+  for (const kdId of uniqueIds) {
+    const r = kdById.get(kdId);
+    if (!r) continue;
+    if (r.matter_id && !visibleMatters.has(r.matter_id)) continue;
+    if (r.enquiry_id && !visibleEnquiries.has(r.enquiry_id)) continue;
+    visible.add(kdId);
+  }
+  return visible;
+}
+
+async function filterVisibleOutboxIdsInTx(params: {
+  readonly tx: TenantSqlClient;
+  readonly ctx: TenantContext;
+  readonly table: 'email_outbox' | 'teams_activity_outbox';
+  readonly outboxIds: readonly string[];
+  readonly viewerId: string;
+  readonly viewerPerms?: ReadonlySet<PermissionKey>;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  const uniqueIds = Array.from(new Set(params.outboxIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return visible;
+  const res = await params.tx.query<{
+    tenant_id: string;
+    id: string;
+    matter_id: string | null;
+    quote_id: string | null;
+    enquiry_id: string | null;
+    related_matter_ids_json: unknown;
+    target_person_id: string | null;
+    target_organisation_id: string | null;
+  }>(
+    `SELECT tenant_id, id, matter_id, quote_id, enquiry_id, related_matter_ids_json, target_person_id, target_organisation_id
+       FROM public.${params.table}
+      WHERE tenant_id = $1 AND id = ANY($2::text[])`,
+    [params.ctx.tenantId, uniqueIds],
+  );
+  const byId = new Map<string, (typeof res.rows)[number]>();
+  const matterIds = new Set<string>();
+  const quoteIds = new Set<string>();
+  const enquiryIds = new Set<string>();
+  const personIds = new Set<string>();
+  const orgIds = new Set<string>();
+  for (const r of res.rows) {
+    if (r.tenant_id !== params.ctx.tenantId) {
+      const err = new Error('TENANCY_FORGERY_DETECTED') as Error & { code: string };
+      err.code = 'TENANCY_FORGERY_DETECTED';
+      throw err;
+    }
+    byId.set(r.id, r);
+    if (r.matter_id) matterIds.add(r.matter_id);
+    if (Array.isArray(r.related_matter_ids_json)) {
+      for (const mid of r.related_matter_ids_json) {
+        if (typeof mid === 'string' && mid.trim()) matterIds.add(mid.trim());
+      }
+    }
+    if (r.quote_id) quoteIds.add(r.quote_id);
+    if (r.enquiry_id) enquiryIds.add(r.enquiry_id);
+    if (r.target_person_id) personIds.add(r.target_person_id);
+    if (r.target_organisation_id) orgIds.add(r.target_organisation_id);
+  }
+  const [visibleMatters, visibleQuotes, visibleEnquiries] = await Promise.all([
+    matterIds.size > 0
+      ? filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+    quoteIds.size > 0
+      ? filterVisibleQuoteIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          quoteIds: Array.from(quoteIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+    enquiryIds.size > 0
+      ? filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+  ]);
+  const barrierCtx =
+    personIds.size > 0 || orgIds.size > 0
+      ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          personIds: Array.from(personIds),
+          organisationIds: Array.from(orgIds),
+        })
+      : null;
+  for (const oid of uniqueIds) {
+    const r = byId.get(oid);
+    if (!r) continue;
+    if (r.matter_id && !visibleMatters.has(r.matter_id)) continue;
+    if (Array.isArray(r.related_matter_ids_json)) {
+      let hidden = false;
+      for (const mid of r.related_matter_ids_json) {
+        if (typeof mid === 'string' && mid.trim() && !visibleMatters.has(mid.trim())) {
+          hidden = true;
+          break;
+        }
+      }
+      if (hidden) continue;
+    }
+    if (r.quote_id && !visibleQuotes.has(r.quote_id)) continue;
+    if (r.enquiry_id && !visibleEnquiries.has(r.enquiry_id)) continue;
+    if (barrierCtx) {
+      if (r.target_person_id && !canPersonAccessBarrierTarget('person', r.target_person_id, params.viewerId, barrierCtx)) continue;
+      if (r.target_organisation_id && !canPersonAccessBarrierTarget('organisation', r.target_organisation_id, params.viewerId, barrierCtx)) continue;
+    }
+    visible.add(oid);
   }
   return visible;
 }
@@ -3172,18 +3578,28 @@ async function filterVisibleRegisterIdsInTx(params: {
   if (uniqueIds.length === 0) return visible;
   const regMetaById = new Map<
     string,
-    { typeKey: string; personId: string | null; organisationId: string | null }
+    {
+      typeKey: string;
+      matterId: string | null;
+      enquiryId: string | null;
+      personId: string | null;
+      organisationId: string | null;
+    }
   >();
   const personIds = new Set<string>();
   const orgIds = new Set<string>();
+  const matterIds = new Set<string>();
+  const enquiryIds = new Set<string>();
   const res = await params.tx.query<{
     tenant_id: string;
     id: string;
     register_type_key: string;
+    matter_id: string | null;
+    enquiry_id: string | null;
     person_id: string | null;
     organisation_id: string | null;
   }>(
-    `SELECT tenant_id, id, register_type_key, person_id, organisation_id
+    `SELECT tenant_id, id, register_type_key, matter_id, enquiry_id, person_id, organisation_id
        FROM public.register_records
       WHERE tenant_id = $1 AND id = ANY($2::text[])`,
     [params.ctx.tenantId, uniqueIds],
@@ -3196,12 +3612,36 @@ async function filterVisibleRegisterIdsInTx(params: {
     }
     regMetaById.set(row.id, {
       typeKey: row.register_type_key,
+      matterId: row.matter_id,
+      enquiryId: row.enquiry_id,
       personId: row.person_id,
       organisationId: row.organisation_id,
     });
+    if (row.matter_id) matterIds.add(row.matter_id);
+    if (row.enquiry_id) enquiryIds.add(row.enquiry_id);
     if (row.person_id) personIds.add(row.person_id);
     if (row.organisation_id) orgIds.add(row.organisation_id);
   }
+  const [visibleMatters, visibleEnquiries] = await Promise.all([
+    matterIds.size > 0
+      ? filterVisibleMatterIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          matterIds: Array.from(matterIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+    enquiryIds.size > 0
+      ? filterVisibleEnquiryIdsInTx({
+          tx: params.tx,
+          ctx: params.ctx,
+          enquiryIds: Array.from(enquiryIds),
+          viewerId: params.viewerId,
+          viewerPerms: params.viewerPerms,
+        })
+      : Promise.resolve(new Set<string>()),
+  ]);
   const barrierCtx =
     personIds.size > 0 || orgIds.size > 0
       ? await hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
@@ -3214,6 +3654,8 @@ async function filterVisibleRegisterIdsInTx(params: {
     const regType = meta ? params.registerTypeMap.get(meta.typeKey) : undefined;
     if (!regType || !meta) continue;
     if (!actorCanViewRegisterType(params.viewerPerms, regType)) continue;
+    if (meta.matterId && !visibleMatters.has(meta.matterId)) continue;
+    if (meta.enquiryId && !visibleEnquiries.has(meta.enquiryId)) continue;
     if (
       barrierCtx &&
       meta.personId &&
@@ -3249,8 +3691,25 @@ export async function filterVisibleHandoverItemsInTx(params: {
   const taskIds = params.items.filter((i) => i.recordType === 'task').map((i) => i.recordId);
   const regIds = params.items.filter((i) => i.recordType === 'register_record').map((i) => i.recordId);
   const quoteIds = params.items.filter((i) => i.recordType === 'quote').map((i) => i.recordId);
+  const matterIds = params.items.filter((i) => i.recordType === 'matter').map((i) => i.recordId);
+  const enquiryIds = params.items.filter((i) => i.recordType === 'enquiry').map((i) => i.recordId);
+  const keyDateIds = params.items.filter((i) => i.recordType === 'key_date').map((i) => i.recordId);
+  const personIds = params.items.filter((i) => i.recordType === 'person').map((i) => i.recordId);
+  const orgIds = params.items.filter((i) => i.recordType === 'organisation').map((i) => i.recordId);
+  const outboxEmailIds = params.items.filter((i) => i.recordType === 'outbox_email').map((i) => i.recordId);
+  const outboxTeamsIds = params.items.filter((i) => i.recordType === 'outbox_teams').map((i) => i.recordId);
 
-  const [visibleTaskIds, visibleRegIds, visibleQuoteIds] = await Promise.all([
+  const [
+    visibleTaskIds,
+    visibleRegIds,
+    visibleQuoteIds,
+    visibleMatterIds,
+    visibleEnquiryIds,
+    visibleKeyDateIds,
+    partyBarrierCtx,
+    visibleOutboxEmailIds,
+    visibleOutboxTeamsIds,
+  ] = await Promise.all([
     filterVisibleTaskIdsInTx({
       tx: params.tx,
       ctx: params.ctx,
@@ -3274,14 +3733,85 @@ export async function filterVisibleHandoverItemsInTx(params: {
       ctx: params.ctx,
       quoteIds,
       viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleMatterIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      matterIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleEnquiryIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      enquiryIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleKeyDateIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      keyDateIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    personIds.length > 0 || orgIds.length > 0
+      ? hydrateViewerBarrierContextInTx(params.tx, params.ctx, params.viewerId, {
+          ...(personIds.length > 0 ? { personIds: Array.from(new Set(personIds)) } : {}),
+          ...(orgIds.length > 0 ? { organisationIds: Array.from(new Set(orgIds)) } : {}),
+        })
+      : Promise.resolve(null),
+    filterVisibleOutboxIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      table: 'email_outbox',
+      outboxIds: outboxEmailIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
+    }),
+    filterVisibleOutboxIdsInTx({
+      tx: params.tx,
+      ctx: params.ctx,
+      table: 'teams_activity_outbox',
+      outboxIds: outboxTeamsIds,
+      viewerId: params.viewerId,
+      viewerPerms: params.viewerPerms,
     }),
   ]);
 
+  // R1136: Check every known record type explicitly; fail closed on any unrecognised type.
   return params.items.filter((item) => {
-    if (item.recordType === 'task') return visibleTaskIds.has(item.recordId);
-    if (item.recordType === 'register_record') return visibleRegIds.has(item.recordId);
-    if (item.recordType === 'quote') return visibleQuoteIds.has(item.recordId);
-    return true;
+    switch (item.recordType) {
+      case 'task':
+        return visibleTaskIds.has(item.recordId);
+      case 'register_record':
+        return visibleRegIds.has(item.recordId);
+      case 'quote':
+        return visibleQuoteIds.has(item.recordId);
+      case 'matter':
+        return visibleMatterIds.has(item.recordId);
+      case 'enquiry':
+        return visibleEnquiryIds.has(item.recordId);
+      case 'key_date':
+        return visibleKeyDateIds.has(item.recordId);
+      case 'person':
+        return Boolean(
+          partyBarrierCtx &&
+            canPersonAccessBarrierTarget('person', item.recordId, params.viewerId, partyBarrierCtx),
+        );
+      case 'organisation':
+        return Boolean(
+          partyBarrierCtx &&
+            canPersonAccessBarrierTarget('organisation', item.recordId, params.viewerId, partyBarrierCtx),
+        );
+      case 'outbox_email':
+        return visibleOutboxEmailIds.has(item.recordId);
+      case 'outbox_teams':
+        return visibleOutboxTeamsIds.has(item.recordId);
+      default:
+        return false;
+    }
   });
 }
 

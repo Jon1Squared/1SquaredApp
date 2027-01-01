@@ -1129,6 +1129,7 @@ export type TaskAutoTrigger =
   | 'work_type_auto_task'
   | 'communication_chase_escalation'
   | 'barrier_leaver_reassignment'
+  | 'staff_matter_leaver_reassignment'
   | 'handover_accept';
 
 export interface Task {
@@ -1596,6 +1597,7 @@ export type AuditAction =
   | 'matter-handover-withdrawn'
   | 'matter-handover-cancelled'
   | 'matter-handover-refused'
+  | 'staff_matter_review'
   | 'data-reset'
   | 'data-cleared'
   | 'conflict-decision'
