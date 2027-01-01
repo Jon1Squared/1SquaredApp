@@ -14,6 +14,7 @@ import { aiMatterExtractionArticle } from './articles/ai-matter-extraction';
 import { authenticationRbacAndMfaArticle } from './articles/authentication-rbac-and-mfa';
 import { clientDueDiligenceArticle } from './articles/client-due-diligence';
 import { clientsAndContactsArticle } from './articles/clients-and-contacts';
+import { correspondenceLogArticle } from './articles/correspondence-log';
 import { dataAdministrationAndRetentionArticle } from './articles/data-administration-and-retention';
 import { demoEnvironmentArticle } from './articles/demo-environment';
 import { deploymentAndSecurityArticle } from './articles/deployment-and-security';
@@ -101,6 +102,7 @@ export const ARTICLES: DocArticle[] = [
   keyDatesExceptionsArticle,
   keyDatesAdministrationArticle,
   documentGenerationArticle,
+  correspondenceLogArticle,
   engagementLettersArticle,
   sharepointDocumentStoreArticle,
   sharepointSitesSelectedSetupArticle,

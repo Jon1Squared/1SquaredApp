@@ -12,6 +12,7 @@ import {
   withdrawMatterHandoverRecord,
 } from '@/server/matterHandoverServices';
 import { confirmLeaverHandoverRecord } from '@/server/leaverHandoverServices';
+import { issueCorrespondenceAttachmentDownloadToken } from '@/server/correspondenceServices';
 import {
   MATTER_CONCURRENCY_CONFLICT_CODE,
   MATTER_CONCURRENCY_CONFLICT_MESSAGE,
@@ -2835,5 +2836,18 @@ export async function getMatterHandoverDetailAction(handoverId: string) {
   return guardedAction('getMatterHandoverDetailAction', async (actor) => {
     return getMatterHandoverDetailRecord(actor.tenantContext, handoverId);
   });
+}
+
+export async function issueCorrespondenceAttachmentDownloadAction(input: {
+  readonly attachmentId: string;
+}) {
+  return guardedAction(
+    'issueCorrespondenceAttachmentDownloadAction',
+    async (actor) => {
+      return issueCorrespondenceAttachmentDownloadToken(input, actor.personId, {
+        tenantCtx: actor.tenantContext,
+      });
+    },
+  );
 }
 

@@ -54,6 +54,8 @@ import {
 } from '@platform/core-api';
 import { formatRateTierBadgeLabel } from '@/domain/matterCosts';
 import { QuoteFormClient } from './QuoteFormClient';
+import { CorrespondenceLogPanel } from './CorrespondenceLogPanel';
+import type { CorrespondenceEntryRecord } from '@platform/core-api';
 import { createSendIdempotencyController } from './sendIdempotency';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
@@ -79,6 +81,8 @@ interface Props {
     events: CommunicationChaseEventRecord[];
   }>;
   emailProviderDisabled?: boolean;
+  correspondenceEntries?: readonly CorrespondenceEntryRecord[];
+  canDownloadCorrespondenceAttachments?: boolean;
 }
 
 export function QuoteDetailClient({
@@ -99,6 +103,8 @@ export function QuoteDetailClient({
   initialResolvedRates = null,
   quoteChases = [],
   emailProviderDisabled = false,
+  correspondenceEntries = [],
+  canDownloadCorrespondenceAttachments = false,
 }: Props) {
   const router = useRouter();
   const { showToast } = useToast();
@@ -113,6 +119,7 @@ export function QuoteDetailClient({
       ? 'revise'
       : 'detail',
   );
+  const [detailTab, setDetailTab] = useState<'details' | 'correspondence'>('details');
   const [followUpModalOpen, setFollowUpModalOpen] = useState(false);
   const [outcomeModalOpen, setOutcomeModalOpen] = useState(false);
 
@@ -744,6 +751,36 @@ export function QuoteDetailClient({
         </div>
       ) : null}
 
+      <div className="tabs-bar" role="tablist" style={{ marginBottom: 16 }}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={detailTab === 'details'}
+          className={`tab-btn ${detailTab === 'details' ? 'tab-btn--active' : ''}`}
+          onClick={() => setDetailTab('details')}
+        >
+          Details
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={detailTab === 'correspondence'}
+          className={`tab-btn ${detailTab === 'correspondence' ? 'tab-btn--active' : ''}`}
+          onClick={() => setDetailTab('correspondence')}
+          data-testid="quote-tab-correspondence"
+        >
+          Correspondence
+        </button>
+      </div>
+
+      {detailTab === 'correspondence' ? (
+        <CorrespondenceLogPanel
+          entries={correspondenceEntries}
+          emailProviderDisabled={emailProviderDisabled}
+          canDownloadAttachments={canDownloadCorrespondenceAttachments}
+        />
+      ) : (
+      <>
       {/* MAIN GRID */}
       <div
         style={{
@@ -1448,6 +1485,8 @@ export function QuoteDetailClient({
           ) : null}
         </div>
       </div>
+      </>
+      )}
 
       {/* MODAL: LOG FOLLOW-UP */}
       {followUpModalOpen ? (

@@ -255,6 +255,11 @@ export const ACTION_PERMISSIONS = {
     key: { anyOf: ['matter:edit', 'task:edit', 'risk:view'] },
     enforcedBy: 'service',
   },
+  issueCorrespondenceAttachmentDownloadAction: {
+    kind: 'permission',
+    key: { anyOf: ['document:download', 'document:view'] },
+    enforcedBy: 'service',
+  },
 
   // Tasks — claiming a task checks canUserTakeTask / task:edit (1)
   takeTaskAction: {
@@ -1133,6 +1138,11 @@ export const ROUTE_PERMISSIONS = {
     kind: 'permission',
     key: 'quote:view',
     enforcedBy: 'action',
+  },
+  'GET /api/correspondence/download': {
+    kind: 'permission',
+    key: { anyOf: ['document:download', 'document:view'] },
+    enforcedBy: 'service',
   },
 } as const satisfies Record<string, ActionPolicy>;
 

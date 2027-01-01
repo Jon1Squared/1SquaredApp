@@ -23,6 +23,7 @@ import {
   type ClientRateOverrideRecord,
   type CommunicationChaseEventRecord,
   type CommunicationChaseRecord,
+  type CorrespondenceEntryRecord,
   type EngagementConfiguration,
   type EngagementDispatchRecord,
   type MatterNumberingConfig,
@@ -44,6 +45,7 @@ import {
   type MatterOpenBlockersBannerSummary,
 } from './matterClosureServices';
 import { listMatterHandoversForMatterRecord } from './matterHandoverServices';
+import { listVisibleCorrespondenceForParent } from './correspondenceServices';
 import {
   loadLeaverHandoverConfirmationSummary,
   loadLeaverHandoverPreviewForViewer,
@@ -2953,6 +2955,8 @@ export async function loadMatterDetailPageData(
       canRecordMoneyOnAccountReceipt: boolean;
       canMatchPmsClientLedgerReceipt: boolean;
       emailProviderDisabled: boolean;
+      correspondenceEntries: CorrespondenceEntryRecord[];
+      canDownloadCorrespondenceAttachments: boolean;
     }
   | null
 > {
@@ -3500,6 +3504,17 @@ export async function loadMatterDetailPageData(
     canMatchPmsClientLedgerReceipt,
     emailProviderDisabled:
       shell.activeTenantCfg.integrations.email?.provider === 'disabled',
+    ...(await (async () => {
+      const corr = await listVisibleCorrespondenceForParent(ctx, currentUserId, {
+        parentType: 'matter',
+        parentId: matter.id,
+        tenantConfig: shell.activeTenantCfg,
+      });
+      return {
+        correspondenceEntries: [...corr.entries],
+        canDownloadCorrespondenceAttachments: corr.canDownloadAttachments,
+      };
+    })()),
   };
   });
 }
@@ -4144,6 +4159,8 @@ export async function loadEnquiryDetailPageData(
   nonEngagementDispatches: EngagementDispatchRecord[];
   emailProviderDisabled: boolean;
   canSendNonEngagement: boolean;
+  correspondenceEntries: CorrespondenceEntryRecord[];
+  canDownloadCorrespondenceAttachments: boolean;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess } = shell;
@@ -4248,6 +4265,17 @@ export async function loadEnquiryDetailPageData(
     canSendNonEngagement: shell.currentUserPermissions.some(
       (p) => p === 'enquiry:edit' || p === 'enquiry:close' || p === 'matter:edit',
     ),
+    ...(await (async () => {
+      const corr = await listVisibleCorrespondenceForParent(ctx, currentUserId, {
+        parentType: 'enquiry',
+        parentId: enquiry.id,
+        tenantConfig: shell.activeTenantCfg,
+      });
+      return {
+        correspondenceEntries: [...corr.entries],
+        canDownloadCorrespondenceAttachments: corr.canDownloadAttachments,
+      };
+    })()),
   };
   });
 }
@@ -4283,6 +4311,8 @@ export async function loadQuoteDetailPageData(
     events: import('@platform/core').CommunicationChaseEventRecord[];
   }>;
   emailProviderDisabled: boolean;
+  correspondenceEntries: CorrespondenceEntryRecord[];
+  canDownloadCorrespondenceAttachments: boolean;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   if (!shell.canViewQuotes) return null;
@@ -4369,6 +4399,17 @@ export async function loadQuoteDetailPageData(
     })),
     emailProviderDisabled:
       shell.activeTenantCfg.integrations.email?.provider === 'disabled',
+    ...(await (async () => {
+      const corr = await listVisibleCorrespondenceForParent(ctx, currentUserId, {
+        parentType: 'quote',
+        parentId: quote.id,
+        tenantConfig: shell.activeTenantCfg,
+      });
+      return {
+        correspondenceEntries: [...corr.entries],
+        canDownloadCorrespondenceAttachments: corr.canDownloadAttachments,
+      };
+    })()),
   };
   });
 }

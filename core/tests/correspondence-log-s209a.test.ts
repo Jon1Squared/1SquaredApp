@@ -1,0 +1,1376 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  CORE_TENANT_MIGRATIONS,
+  LocalTenantStorageProvider,
+  SYSTEM_CHASE_ACTOR_ID,
+  TenantCorrespondenceRepository,
+  TenantDocumentRepository,
+  TenantMigrationRunner,
+  TenantOutboxRepository,
+  resolveTenantFromVerifiedToken,
+  type CorrespondenceEntryRecord,
+  type DocumentPdfConverter,
+  type DocumentStorageProvider,
+  type TenantConfiguration,
+  type TenantContext,
+} from '../src/index';
+import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
+import {
+  getActiveTenantConfiguration,
+  getEngagementRepository,
+  getIntakeQuoteRepository,
+  getMatterRepository,
+  getOutboxRepository,
+  getPartyRepository,
+  setActiveTenantConfigForTesting,
+} from '@/platform/tenantRuntime';
+import { createSeedStore } from '@/seed/seedStoreBuilder';
+import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
+import { runAsTestActor, setTestActorSession } from '@/server/testSupport/auditTestSupport';
+import {
+  drainPendingCorrespondenceBlobDeletions,
+  enqueueClientEmailWithCorrespondenceInTx,
+  issueCorrespondenceAttachmentDownloadToken,
+  listVisibleCorrespondenceForParent,
+  resolveCorrespondenceAttachmentDownload,
+  storeCorrespondencePdfBeforeTx,
+} from '@/server/correspondenceServices';
+import {
+  runEnquiryRetentionAnonymisationForTenant,
+  saveQuoteRecord,
+  sendEnquiryEmailRecord,
+  sendQuoteEmailRecord,
+} from '@/server/services';
+import { sendNonEngagementLetterRecord } from '@/server/engagementServices';
+import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
+import { GET as correspondenceDownloadGET } from '@/app/api/correspondence/download/route';
+import { getCorrespondenceDeliveryStatusLabel } from '@/domain/correspondenceLabels';
+import type { Enquiry, Matter, Person } from '@/domain/types';
+
+function makeCtx(
+  tenantId: string,
+  actorId: string,
+  roles: readonly string[] = ['partner', 'admin'],
+  mfaVerified = true,
+): TenantContext {
+  return resolveTenantFromVerifiedToken({
+    verifiedToken: {
+      __verifiedByOidcMiddleware: true,
+      sub: actorId,
+      name: `Test ${actorId}`,
+      email: `${actorId.replace(/[^a-z0-9]/gi, '_')}@${tenantId}.example`,
+      tenantId,
+      roles,
+      mfaVerified,
+    },
+    hostingMode: 'multi_tenant',
+    environment: 'test',
+    correlationId: `corr-s209a-${tenantId}-${actorId}`,
+  });
+}
+
+const dummyPdfConverter: DocumentPdfConverter = {
+  converterId: 's209a-dummy-pdf',
+  async convertDocxToPdf() {
+    return new Uint8Array(Buffer.from('%PDF-1.4\n% S2-09a test PDF\n%%EOF\n'));
+  },
+};
+
+function makeTenantConfigWithEmailDisabled(tenantId: string): TenantConfiguration {
+  const base = getActiveTenantConfiguration();
+  return {
+    ...base,
+    tenantId,
+    integrations: {
+      ...base.integrations,
+      email: { provider: 'disabled' as const },
+    },
+    engagement: {
+      ...base.engagement,
+      clientCareIntroductoryParagraph: 'Thank you for instructing our firm.',
+      clientCareTermsSummary: 'Standard terms summary.',
+      clientCareSignatureInstruction: 'Please sign and return.',
+    },
+    moneyOnAccount: {
+      ...base.moneyOnAccount,
+      enabled: true,
+      paymentReferencePrefix: 'MOA',
+      clientAccount: {
+        accountName: 'Test Client Account',
+        bankName: 'Test Bank',
+        sortCode: '12-34-56',
+        accountNumber: '12345678',
+        iban: '',
+        bic: '',
+        allowDemoPlaceholderDetails: true,
+      },
+    },
+  } as TenantConfiguration;
+}
+
+function setCfg(cfg: TenantConfiguration) {
+  setActiveTenantConfigForTesting(cfg as unknown as Record<string, unknown>);
+}
+
+async function seedIsolatedTenant(tenantId: string) {
+  await provisionPostgresClusterRolesAndDatabases({
+    tenants: [{ tenantId, environment: 'test' }],
+  });
+  const cfg = makeTenantConfigWithEmailDisabled(tenantId);
+  setCfg(cfg);
+  const ctx = makeCtx(tenantId, 'P-000001', ['partner', 'admin'], true);
+  const runner = new TenantMigrationRunner();
+  await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
+  const store = createSeedStore(new Date(), { includeSyntheticEntraOids: true });
+  await importFirmStoreModulesToPostgres({
+    ctx,
+    store,
+    clearFirst: true,
+    tenantConfig: cfg,
+  });
+  return { ctx, cfg, store };
+}
+
+describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R1178)', () => {
+  const tenantA = 's209a-alpha';
+  const tenantB = 's209a-bravo';
+  let ctxA: TenantContext;
+  let ctxB: TenantContext;
+  let cfgA: TenantConfiguration;
+  let cfgB: TenantConfiguration;
+  let tmpStorageDir: string;
+
+  beforeAll(async () => {
+    const a = await seedIsolatedTenant(tenantA);
+    const b = await seedIsolatedTenant(tenantB);
+    ctxA = a.ctx;
+    ctxB = b.ctx;
+    cfgA = a.cfg;
+    cfgB = b.cfg;
+    tmpStorageDir = fs.mkdtempSync(path.join(os.tmpdir(), 's209a-blobs-'));
+  }, 60_000);
+
+  afterEach(() => {
+    setTestActorSession(null);
+    setCfg(cfgA);
+  });
+
+  it('1. Enforces two-tenant isolation, forged tenant claims ({ ...ctxA, tenantId: ctxB.tenantId }) across all repository methods, tampered IDs, and uniform 404 on GET /api/correspondence/download', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const outboxRepo = new TenantOutboxRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA))[0]!;
+    const matterB = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxB))[0]!;
+
+    const storageA = new LocalTenantStorageProvider({
+      inMemoryOnly: true,
+      environment: 'test',
+      tokenSigningKey: 's209a-test-key-alpha',
+    });
+    const storedPdf = await storeCorrespondencePdfBeforeTx(ctxA, storageA, {
+      objectId: 'iso-att-a',
+      fileName: 'quote-a.pdf',
+      pdfBytes: new Uint8Array(Buffer.from('%PDF-1.4\n% Alpha\n%%EOF\n')),
+    });
+    expect(storedPdf.ok).toBe(true);
+    if (!storedPdf.ok) return;
+
+    const entryA = await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const res = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `s209a-iso-a-${Date.now()}`,
+          templateKey: 'enquiry.email',
+          recipients: { to: ['client-a@example.test'] },
+          subject: 'Alpha Confidential',
+          htmlBody: '<p>Alpha body</p>',
+          textBody: 'Alpha body',
+          matterId: matterA.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'general',
+          matterId: matterA.id,
+          subject: 'Alpha Confidential',
+          bodyText: 'Alpha body',
+          senderDisplay: 'Partner Alpha',
+          recipients: ['client-a@example.test'],
+          attachments: [storedPdf.stored.attachmentInput],
+        },
+      });
+      return res.correspondence;
+    });
+    const attAId = entryA.attachments[0]!.id;
+
+    const allPerms = {
+      viewerPersonId: 'P-000001',
+      hasRestrictedAccess: true,
+      canViewQuotes: true,
+      canViewMoneyOnAccount: true,
+      canViewFinanceMatter: true,
+    };
+
+    // Tenant B cannot see Tenant A's entry even with matterA.id
+    expect(
+      await corrRepo.listVisibleEntriesForParent(ctxB, {
+        parentType: 'matter',
+        parentId: matterA.id,
+        visibility: allPerms,
+      }),
+    ).toEqual([]);
+
+    // Forged claim pattern: { ...ctxA, tenantId: ctxB.tenantId } across EVERY repository method
+    const forgedCtx = { ...ctxA, tenantId: ctxB.tenantId };
+    await expect(
+      corrRepo.listVisibleEntriesForParent(forgedCtx, {
+        parentType: 'matter',
+        parentId: matterB.id,
+        visibility: allPerms,
+      }),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.listVisibleEntryIds(forgedCtx, [entryA.id], allPerms),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.getVisibleAttachmentById(forgedCtx, {
+        attachmentId: attAId,
+        visibility: allPerms,
+      }),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.getEntriesForAuditBatch(forgedCtx, [entryA.id]),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(corrRepo.listPendingBlobDeletions(forgedCtx)).rejects.toThrow(
+      /TENANCY|MISMATCH|INVALID|CROSS/i,
+    );
+    await expect(
+      corrRepo.markBlobDeletionOutcome(forgedCtx, {
+        id: 'CORBLOB-fake',
+        status: 'deleted',
+      }),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.withTenantTransaction(forgedCtx, (tx) =>
+        corrRepo.insertAutoOutboxEntryInTx(forgedCtx, tx, {
+          outboxId: 'OUT-FORGED',
+          outboxTemplateKey: 'enquiry.email',
+          category: 'general',
+          matterId: matterB.id,
+          subject: 'Forged',
+          bodyText: 'Forged',
+          senderDisplay: 'Forged',
+          recipients: ['forged@example.test'],
+          loggedById: 'P-000001',
+        }),
+      ),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.withTenantTransaction(forgedCtx, (tx) =>
+        corrRepo.backfillMatterIdForEnquiryInTx(forgedCtx, tx, 'ENQ-FAKE', matterB.id),
+      ),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.withTenantTransaction(forgedCtx, (tx) =>
+        corrRepo.backfillMatterIdForQuoteInTx(forgedCtx, tx, 'QT-FAKE', matterB.id),
+      ),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.withTenantTransaction(forgedCtx, (tx) =>
+        corrRepo.repointMergedPartyInTx(forgedCtx, tx, {
+          recordType: 'person',
+          mergedId: 'P-1',
+          survivorId: 'P-2',
+        }),
+      ),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(
+      corrRepo.withTenantTransaction(forgedCtx, (tx) =>
+        corrRepo.anonymiseEnquiryCorrespondenceInTx(forgedCtx, tx, {
+          enquiryId: 'ENQ-FAKE',
+        }),
+      ),
+    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
+    await expect(corrRepo.resetNonLiveCorrespondenceLog(forgedCtx)).rejects.toThrow(
+      /TENANCY|MISMATCH|INVALID|CROSS/i,
+    );
+
+    // Tampered attachment ID on Tenant B returns null
+    expect(
+      await corrRepo.getVisibleAttachmentById(ctxB, {
+        attachmentId: attAId,
+        visibility: allPerms,
+      }),
+    ).toBeNull();
+
+    // Download route returns uniform 404 for missing, invalid token, and cross-tenant token
+    const tokenRes = await issueCorrespondenceAttachmentDownloadToken(
+      { attachmentId: attAId },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA, storageProvider: storageA },
+    );
+    expect(tokenRes.ok).toBe(true);
+    if (!tokenRes.ok) return;
+
+    setTestActorSession('P-000001', {
+      tenantId: tenantA,
+      roles: ['partner', 'admin'],
+      mfaVerified: true,
+    });
+    const dlMissing = await correspondenceDownloadGET(
+      new NextRequest('http://localhost/api/correspondence/download'),
+      { params: Promise.resolve({}) },
+    );
+    const dlInvalid = await correspondenceDownloadGET(
+      new NextRequest(
+        'http://localhost/api/correspondence/download?token=tampered-token',
+      ),
+      { params: Promise.resolve({}) },
+    );
+    setTestActorSession(null);
+    const crossTenantResolve = await resolveCorrespondenceAttachmentDownload(
+      { token: tokenRes.token },
+      'P-000001',
+      { tenantCtx: ctxB, tenantConfig: cfgB, storageProvider: storageA },
+    );
+    expect(dlMissing.status).toBe(404);
+    expect(dlInvalid.status).toBe(404);
+    expect(await dlMissing.json()).toEqual(await dlInvalid.json());
+    expect(crossTenantResolve.ok).toBe(false);
+
+    // Outbox still works cleanly for Tenant A
+    expect(await outboxRepo.getOutboxRecordById(ctxA, entryA.outboxId!)).toBeTruthy();
+  });
+
+  it('2. R1172: database trigger syncs all 7 email_outbox status transitions, retries with error code, clears error on sent, and survives content scrub', async () => {
+    setCfg(cfgA);
+    const outboxRepo = new TenantOutboxRepository();
+    const corrRepo = new TenantCorrespondenceRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA))[0]!;
+
+    const makeLinkedEmail = async (suffix: string) =>
+      outboxRepo.withTenantTransaction(ctxA, async (tx) => {
+        const res = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+          outbox: {
+            idempotencyKey: `s209a-r1172-${suffix}-${Date.now()}`,
+            templateKey: 'enquiry.email',
+            recipients: { to: ['sync@example.test'] },
+            subject: `Sync ${suffix}`,
+            htmlBody: '<p>Sync body</p>',
+            textBody: 'Sync body text',
+            matterId: matterA.id,
+            createdByPersonId: 'P-000001',
+            correlationId: ctxA.correlationId,
+          },
+          correspondence: {
+            category: 'general',
+            matterId: matterA.id,
+            subject: `Sync ${suffix}`,
+            bodyText: 'Sync body text',
+            senderDisplay: 'Partner',
+            recipients: ['sync@example.test'],
+          },
+        });
+        return res;
+      });
+
+    const getStatus = async (entryId: string) => {
+      const list = await corrRepo.listVisibleEntriesForParent(ctxA, {
+        parentType: 'matter',
+        parentId: matterA.id,
+        visibility: {
+          viewerPersonId: 'P-000001',
+          hasRestrictedAccess: true,
+          canViewQuotes: true,
+          canViewMoneyOnAccount: true,
+          canViewFinanceMatter: true,
+        },
+        limit: 500,
+      });
+      return list.find((e) => e.id === entryId) ?? null;
+    };
+
+    // Case A: pending -> sending -> pending (retry w/ error code) -> sending -> sent (error code cleared)
+    const a = await makeLinkedEmail('retry-sent');
+    expect(a.correspondence.deliveryStatus).toBe('queued');
+    expect(getCorrespondenceDeliveryStatusLabel('queued')).toBe('Waiting to be sent');
+
+    const claim1 = await outboxRepo.claimDueOutboxBatch(ctxA, { limit: 50 });
+    const rowA1 = claim1.find((r) => r.id === a.outbox.record.id)!;
+    expect(rowA1).toBeTruthy();
+    expect((await getStatus(a.correspondence.id))?.deliveryStatus).toBe('sending');
+
+    await outboxRepo.markOutboxAttemptFailed(ctxA, {
+      id: rowA1.id,
+      claimToken: rowA1.claimToken!,
+      error: Object.assign(new Error('SMTP timeout'), { code: 'SMTP_TEMP_TIMEOUT' }),
+      maxAttempts: 3,
+      failedAt: new Date(Date.now() - 10_000),
+    });
+    await outboxRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query(
+        `UPDATE public.email_outbox SET next_attempt_at = NOW() - INTERVAL '1 minute' WHERE tenant_id = $1 AND id = $2`,
+        [ctxA.tenantId, rowA1.id],
+      );
+    });
+    const afterRetry = await getStatus(a.correspondence.id);
+    expect(afterRetry?.deliveryStatus).toBe('queued');
+    expect(afterRetry?.deliveryFailureCode).toBe('SMTP_TEMP_TIMEOUT');
+
+    const claim2 = await outboxRepo.claimDueOutboxBatch(ctxA, { limit: 50 });
+    const rowA2 = claim2.find((r) => r.id === a.outbox.record.id)!;
+    await outboxRepo.markOutboxSent(ctxA, {
+      id: rowA2.id,
+      claimToken: rowA2.claimToken!,
+      providerMessageId: 'msg-final-ok',
+    });
+    const afterSent = await getStatus(a.correspondence.id);
+    expect(afterSent?.deliveryStatus).toBe('sent');
+    expect(afterSent?.deliveryFailureCode).toBeNull();
+
+    // Case B: dropped_allowlist, dropped_barrier, dropped_chase_stopped, failed_permanent
+    const bAllow = await makeLinkedEmail('allow');
+    const bBarrier = await makeLinkedEmail('barrier');
+    const bChase = await makeLinkedEmail('chase');
+    const bFail = await makeLinkedEmail('fail');
+    const claims = await outboxRepo.claimDueOutboxBatch(ctxA, { limit: 50 });
+    const byId = new Map(claims.map((c) => [c.id, c]));
+
+    await outboxRepo.markOutboxDroppedAllowlist(ctxA, {
+      id: bAllow.outbox.record.id,
+      claimToken: byId.get(bAllow.outbox.record.id)!.claimToken!,
+      reasonCode: 'ALLOWLIST_BLOCKED',
+    });
+    await outboxRepo.markOutboxDroppedBarrier(ctxA, {
+      id: bBarrier.outbox.record.id,
+      claimToken: byId.get(bBarrier.outbox.record.id)!.claimToken!,
+      reasonCode: 'BARRIER_BLOCKED',
+    });
+    await outboxRepo.markOutboxDroppedChaseStopped(ctxA, {
+      id: bChase.outbox.record.id,
+      claimToken: byId.get(bChase.outbox.record.id)!.claimToken!,
+      reasonCode: 'CHASE_STOPPED',
+    });
+    await outboxRepo.markOutboxAttemptFailed(ctxA, {
+      id: bFail.outbox.record.id,
+      claimToken: byId.get(bFail.outbox.record.id)!.claimToken!,
+      error: Object.assign(new Error('Permanent reject'), { code: 'SMTP_PERM_REJECT' }),
+      maxAttempts: 3,
+      forcePermanent: true,
+    });
+
+    expect((await getStatus(bAllow.correspondence.id))?.deliveryStatus).toBe('dropped_allowlist');
+    expect((await getStatus(bBarrier.correspondence.id))?.deliveryStatus).toBe('dropped_barrier');
+    expect((await getStatus(bChase.correspondence.id))?.deliveryStatus).toBe('dropped_chase_stopped');
+    expect((await getStatus(bFail.correspondence.id))?.deliveryStatus).toBe('failed_permanent');
+    expect((await getStatus(bFail.correspondence.id))?.deliveryFailureCode).toBe('SMTP_PERM_REJECT');
+
+    // Outbox content scrub must leave the correspondence log intact
+    await outboxRepo.scrubExpiredOutboxContent(ctxA, {
+      retentionDays: 0,
+      now: new Date(Date.now() + 86_400_000),
+    });
+    const afterScrub = await getStatus(a.correspondence.id);
+    expect(afterScrub?.subject).toBe('Sync retry-sent');
+    expect(afterScrub?.bodyText).toBe('Sync body text');
+    expect(afterScrub?.deliveryStatus).toBe('sent');
+  });
+
+  it('3. R1157 & R1178: enforces real legal_secretary RBAC (sees quote & MOA, not costs_update), category matrix, and all 4 barrier/restriction types with positive+negative checks', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const matterRepo = getMatterRepository();
+    const allMatters = await matterRepo.listAllMattersUnfiltered<Matter>(ctxA);
+    const openMatter = allMatters.find((m) => !m.isStaffMatter && !m.hasEthicalWall)!;
+
+    const seedCat = async (
+      category: CorrespondenceEntryRecord['category'],
+      opts?: { matterId?: string; linkedPersonIds?: string[]; attachment?: CorrespondenceEntryRecord['attachments'][number] },
+    ) =>
+      corrRepo.withTenantTransaction(ctxA, async (tx) => {
+        const res = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+          outbox: {
+            idempotencyKey: `s209a-cat-${category}-${Date.now()}-${Math.random()}`,
+            templateKey: 'enquiry.email',
+            recipients: { to: ['cat@example.test'] },
+            subject: `Cat ${category}`,
+            htmlBody: '<p>body</p>',
+            textBody: 'body',
+            matterId: opts?.matterId ?? openMatter.id,
+            createdByPersonId: 'P-000001',
+            correlationId: ctxA.correlationId,
+          },
+          correspondence: {
+            category,
+            matterId: opts?.matterId ?? openMatter.id,
+            subject: `Cat ${category}`,
+            bodyText: 'body',
+            senderDisplay: 'Partner',
+            recipients: ['cat@example.test'],
+            linkedPersonIds: opts?.linkedPersonIds ?? [],
+            ...(opts?.attachment ? { attachments: [opts.attachment] } : {}),
+          },
+        });
+        return res.correspondence;
+      });
+
+    const eGeneral = await seedCat('general');
+    const eQuote = await seedCat('quote');
+    const eMoa = await seedCat('money_on_account');
+    const eCosts = await seedCat('costs_update');
+
+    // Real legal secretary (P-000010) sees quote & MOA, NOT costs_update
+    const secCtx = makeCtx(tenantA, 'P-000010', ['legal_secretary', 'enquiries_coordinator'], false);
+    const realSec = await listVisibleCorrespondenceForParent(ctxA, 'P-000010', {
+      parentType: 'matter',
+      parentId: openMatter.id,
+      tenantConfig: cfgA,
+      limit: 500,
+    });
+    void secCtx;
+    const realSecIds = new Set(realSec.entries.map((e) => e.id));
+    expect(realSecIds.has(eGeneral.id)).toBe(true);
+    expect(realSecIds.has(eQuote.id)).toBe(true);
+    expect(realSecIds.has(eMoa.id)).toBe(true);
+    expect(realSecIds.has(eCosts.id)).toBe(false);
+
+    // Allowed partner sees all 4
+    const partnerIds = new Set(
+      (
+        await corrRepo.listVisibleEntriesForParent(ctxA, {
+          parentType: 'matter',
+          parentId: openMatter.id,
+          visibility: {
+            viewerPersonId: 'P-000001',
+            hasRestrictedAccess: true,
+            canViewQuotes: true,
+            canViewMoneyOnAccount: true,
+            canViewFinanceMatter: true,
+          },
+          limit: 500,
+        })
+      ).map((e) => e.id),
+    );
+    expect(partnerIds.has(eGeneral.id)).toBe(true);
+    expect(partnerIds.has(eQuote.id)).toBe(true);
+    expect(partnerIds.has(eMoa.id)).toBe(true);
+    expect(partnerIds.has(eCosts.id)).toBe(true);
+
+    // User without quote:view / money_on_account:view sees only general
+    const minIds = new Set(
+      (
+        await corrRepo.listVisibleEntriesForParent(ctxA, {
+          parentType: 'matter',
+          parentId: openMatter.id,
+          visibility: {
+            viewerPersonId: 'P-000005',
+            hasRestrictedAccess: false,
+            canViewQuotes: false,
+            canViewMoneyOnAccount: false,
+            canViewFinanceMatter: false,
+          },
+          limit: 500,
+        })
+      ).map((e) => e.id),
+    );
+    expect(minIds.has(eGeneral.id)).toBe(true);
+    expect(minIds.has(eQuote.id)).toBe(false);
+    expect(minIds.has(eMoa.id)).toBe(false);
+    expect(minIds.has(eCosts.id)).toBe(false);
+
+    // (a) Barred matter: allowed principal CAN see, denied principal CANNOT
+    const matterForBarrier = allMatters.find(
+      (m) => m.id !== openMatter.id && !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+    const eBarredMatter = await seedCat('general', { matterId: matterForBarrier.id });
+    const rcCtx = makeCtx(tenantA, 'P-000003', ['risk_compliance'], true);
+    const bmRes = await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'S2-09a Matter Barrier',
+            reason: 'Conflict screening',
+            targets: [{ targetType: 'matter', targetId: matterForBarrier.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx },
+        ),
+      rcCtx,
+    );
+    expect(bmRes.ok).toBe(true);
+    expect(
+      (
+        await listVisibleCorrespondenceForParent(ctxA, 'P-000001', {
+          parentType: 'matter',
+          parentId: matterForBarrier.id,
+          tenantConfig: cfgA,
+        })
+      ).entries.some((e) => e.id === eBarredMatter.id),
+    ).toBe(true);
+    expect(
+      (
+        await listVisibleCorrespondenceForParent(ctxA, 'P-000002', {
+          parentType: 'matter',
+          parentId: matterForBarrier.id,
+          tenantConfig: cfgA,
+        })
+      ).entries.some((e) => e.id === eBarredMatter.id),
+    ).toBe(false);
+
+    // (b) Staff matter with NO barrier: allow-listed member CAN see, non-member CANNOT
+    const staffMatterBase = allMatters.find(
+      (m) => m.id !== openMatter.id && m.id !== matterForBarrier.id && !m.hasEthicalWall,
+    )!;
+    await matterRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query(
+        `UPDATE public.matters
+            SET is_staff_matter = TRUE,
+                has_ethical_wall = FALSE,
+                restricted_access_user_ids_json = '["P-000001"]'::jsonb,
+                opening_record_json = COALESCE(opening_record_json, '{}'::jsonb) || '{"hasRestrictedAccessUserIds": true}'::jsonb
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, staffMatterBase.id],
+      );
+    });
+    const eStaff = await seedCat('general', { matterId: staffMatterBase.id });
+    expect(
+      (
+        await corrRepo.listVisibleEntriesForParent(ctxA, {
+          parentType: 'matter',
+          parentId: staffMatterBase.id,
+          visibility: {
+            viewerPersonId: 'P-000001',
+            hasRestrictedAccess: false,
+            canViewQuotes: true,
+            canViewMoneyOnAccount: true,
+            canViewFinanceMatter: true,
+          },
+        })
+      ).some((e) => e.id === eStaff.id),
+    ).toBe(true);
+    expect(
+      (
+        await corrRepo.listVisibleEntriesForParent(ctxA, {
+          parentType: 'matter',
+          parentId: staffMatterBase.id,
+          visibility: {
+            viewerPersonId: 'P-000002',
+            hasRestrictedAccess: false,
+            canViewQuotes: true,
+            canViewMoneyOnAccount: true,
+            canViewFinanceMatter: true,
+          },
+        })
+      ).some((e) => e.id === eStaff.id),
+    ).toBe(false);
+
+    // (c) Direct client barrier hides entry via linked_person_ids_json
+    const nonEmpPerson = (await getPartyRepository().listAllPeople<Person>(ctxA)).find(
+      (p) => !p.isEmployee && !p.mergedIntoId,
+    )!;
+    const eLinkedClient = await seedCat('general', { linkedPersonIds: [nonEmpPerson.id] });
+    const cbRes = await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'S2-09a Client Barrier',
+            reason: 'Conflict screening',
+            targets: [{ targetType: 'person', targetId: nonEmpPerson.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx },
+        ),
+      rcCtx,
+    );
+    expect(cbRes.ok).toBe(true);
+    expect(
+      (
+        await listVisibleCorrespondenceForParent(ctxA, 'P-000001', {
+          parentType: 'matter',
+          parentId: openMatter.id,
+          tenantConfig: cfgA,
+          limit: 500,
+        })
+      ).entries.some((e) => e.id === eLinkedClient.id),
+    ).toBe(true);
+    expect(
+      (
+        await listVisibleCorrespondenceForParent(ctxA, 'P-000002', {
+          parentType: 'matter',
+          parentId: openMatter.id,
+          tenantConfig: cfgA,
+          limit: 500,
+        })
+      ).entries.some((e) => e.id === eLinkedClient.id),
+    ).toBe(false);
+
+    // (d) Barred document_ref attachment: allowed principal sees & downloads, denied principal does NOT
+    const docRepo = new TenantDocumentRepository();
+    const docId = `DOC-S209A-BAR-${Date.now()}`;
+    const docStorage = new LocalTenantStorageProvider({
+      inMemoryOnly: true,
+      environment: 'test',
+      tokenSigningKey: 's209a-doc-bar-key',
+    });
+    const docBlob = await docStorage.putObject(ctxA, {
+      category: 'documents',
+      objectId: docId,
+      fileName: 'barred-letter.pdf',
+      contentType: 'application/pdf',
+      bytes: new Uint8Array(Buffer.from('%PDF-1.4\n% Barred doc\n%%EOF\n')),
+    });
+    const nowIso = new Date().toISOString();
+    await docRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.document_templates (
+           id, tenant_id, code, name, description, category, tags, output_document_type,
+           status, created_by_user_id, created_at, updated_at
+         ) VALUES ($1, $2, $3, 'Test Tpl', '', 'General', '[]'::jsonb, 'letter', 'Active', 'P-000001', $4::timestamptz, $4::timestamptz)
+         ON CONFLICT (id) DO NOTHING`,
+        [`TPL-S209A-${docId}`, tenantA, `S209A-${Date.now()}`, nowIso],
+      );
+      await tx.query(
+        `INSERT INTO public.document_template_versions (
+           id, tenant_id, template_id, version_number, status, storage_provider, blob_key,
+           file_name, file_sha256, file_size_bytes, scan_status, created_by_user_id, created_at
+         ) VALUES ($1, $2, $3, 1, 'Active', 'local-fs', 'tpl-key', 'tpl.docx', repeat('a', 64), 10, 'clean', 'P-000001', $4::timestamptz)
+         ON CONFLICT (id) DO NOTHING`,
+        [`TPLV-S209A-${docId}`, tenantA, `TPL-S209A-${docId}`, nowIso],
+      );
+      await docRepo.putDocumentInTx(tx, ctxA, {
+        id: docId,
+        tenantId: tenantA,
+        title: 'Barred Letter',
+        fileName: 'barred-letter.pdf',
+        documentType: 'letter',
+        outputFormat: 'pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: docBlob.sizeBytes,
+        fileSha256: docBlob.sha256,
+        templateId: `TPL-S209A-${docId}`,
+        templateName: 'Test Tpl',
+        templateVersionId: `TPLV-S209A-${docId}`,
+        templateVersionNumber: 1,
+        storageProvider: docBlob.storageProvider,
+        storageKey: docBlob.blobKey,
+        generatedByUserId: 'P-000001',
+        generatedByName: 'Partner',
+        generatedAt: nowIso,
+        primaryMatterId: openMatter.id,
+        primaryClientId: openMatter.clientId,
+        isDeleted: false,
+      });
+    });
+    const eDocRef = await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const res = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `s209a-docref-${Date.now()}`,
+          templateKey: 'engagement.client_care',
+          recipients: { to: ['docref@example.test'] },
+          subject: 'Doc Ref Entry',
+          htmlBody: '<p>doc</p>',
+          textBody: 'doc',
+          matterId: openMatter.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'client_care',
+          matterId: openMatter.id,
+          subject: 'Doc Ref Entry',
+          bodyText: 'doc',
+          senderDisplay: 'Partner',
+          recipients: ['docref@example.test'],
+          attachments: [
+            {
+              storageMode: 'document_ref',
+              documentId: docId,
+              fileName: 'barred-letter.pdf',
+              mimeType: 'application/pdf',
+              sizeBytes: docBlob.sizeBytes,
+              sha256: docBlob.sha256,
+              scanStatus: 'clean',
+            },
+          ],
+        },
+      });
+      return res.correspondence;
+    });
+    const docAttId = eDocRef.attachments[0]!.id;
+    const dbRes = await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'S2-09a Doc Barrier',
+            reason: 'Privilege restriction',
+            targets: [{ targetType: 'document', targetId: docId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: 'P-000002', effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx },
+        ),
+      rcCtx,
+    );
+    expect(dbRes.ok).toBe(true);
+
+    const allowedDocList = await listVisibleCorrespondenceForParent(ctxA, 'P-000001', {
+      parentType: 'matter',
+      parentId: openMatter.id,
+      tenantConfig: cfgA,
+      limit: 500,
+    });
+    const deniedDocList = await listVisibleCorrespondenceForParent(ctxA, 'P-000002', {
+      parentType: 'matter',
+      parentId: openMatter.id,
+      tenantConfig: cfgA,
+      limit: 500,
+    });
+    expect(
+      allowedDocList.entries.find((e) => e.id === eDocRef.id)?.attachments.map((a) => a.id),
+    ).toEqual([docAttId]);
+    expect(deniedDocList.entries.find((e) => e.id === eDocRef.id)?.attachments).toEqual([]);
+    const deniedTok = await issueCorrespondenceAttachmentDownloadToken(
+      { attachmentId: docAttId },
+      'P-000002',
+      { tenantCtx: makeCtx(tenantA, 'P-000002', ['fee_earner'], false), tenantConfig: cfgA, storageProvider: docStorage },
+    );
+    expect(deniedTok.ok).toBe(false);
+  });
+
+  it('4. R1156 & R1177: permanence triggers block direct UPDATE/DELETE on BOTH entries and attachments as role_tenant_*, rollback refuses with rows, previous-version outbox works with 0036, and live reset refuses', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const outboxRepo = new TenantOutboxRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA))[0]!;
+
+    const entry = await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const res = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `s209a-perm-${Date.now()}`,
+          templateKey: 'enquiry.email',
+          recipients: { to: ['perm@example.test'] },
+          subject: 'Permanent Subject',
+          htmlBody: '<p>Permanent</p>',
+          textBody: 'Permanent',
+          matterId: matterA.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'general',
+          matterId: matterA.id,
+          subject: 'Permanent Subject',
+          bodyText: 'Permanent',
+          senderDisplay: 'Partner',
+          recipients: ['perm@example.test'],
+          attachments: [
+            {
+              storageMode: 'correspondence_blob',
+              storageProvider: 'local-fs',
+              storageKey: `tenants/${tenantA}/correspondence/perm/test.pdf`,
+              fileName: 'perm.pdf',
+              mimeType: 'application/pdf',
+              sizeBytes: 32,
+              sha256: 'a'.repeat(64),
+              scanStatus: 'clean',
+            },
+          ],
+        },
+      });
+      return res.correspondence;
+    });
+    const attId = entry.attachments[0]!.id;
+
+    // Direct UPDATE and DELETE on BOTH tables as role_tenant_* must be refused
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_entries SET subject = 'Tampered' WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, entry.id],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_IMMUTABLE|42501/i);
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_entries SET delivery_status = 'sent' WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, entry.id],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_IMMUTABLE|42501/i);
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `DELETE FROM public.correspondence_entries WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, entry.id],
+        ),
+      ),
+    ).rejects.toThrow(/permission denied|CORRESPONDENCE_DELETE_FORBIDDEN|42501/i);
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `UPDATE public.correspondence_attachments SET file_name = 'tampered.pdf' WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, attId],
+        ),
+      ),
+    ).rejects.toThrow(/CORRESPONDENCE_ATTACHMENT_IMMUTABLE|42501/i);
+    await expect(
+      corrRepo.withTenantTransaction(ctxA, (tx) =>
+        tx.query(
+          `DELETE FROM public.correspondence_attachments WHERE tenant_id = $1 AND id = $2`,
+          [tenantA, attId],
+        ),
+      ),
+    ).rejects.toThrow(/permission denied|CORRESPONDENCE_ATTACHMENT_DELETE_FORBIDDEN|42501/i);
+
+    // Previous-version compatibility: unlinked email_outbox enqueue/claim/sent works with 0036 in place
+    const legacyOut = await outboxRepo.enqueueEmail(ctxA, {
+      idempotencyKey: `s209a-legacy-${Date.now()}`,
+      templateKey: 'enquiry.email',
+      recipients: { to: ['legacy@example.test'] },
+      subject: 'Legacy App Version Email',
+      htmlBody: '<p>Legacy</p>',
+      textBody: 'Legacy',
+      createdByPersonId: 'P-000001',
+      correlationId: ctxA.correlationId,
+    });
+    const legacyClaim = (await outboxRepo.claimDueOutboxBatch(ctxA, { limit: 50 })).find(
+      (r) => r.id === legacyOut.record.id,
+    )!;
+    expect(legacyClaim).toBeTruthy();
+    const legacySent = await outboxRepo.markOutboxSent(ctxA, {
+      id: legacyClaim.id,
+      claimToken: legacyClaim.claimToken!,
+      providerMessageId: 'legacy-ok',
+    });
+    expect(legacySent.updated).toBe(true);
+
+    // 0036 rollback refuses while rows exist, then non-live reset + down -> up succeeds
+    const runner = new TenantMigrationRunner();
+    await expect(runner.rollbackVersion(ctxA, '0036')).rejects.toThrow(
+      /SQLSTATE P0001|ROLLBACK_BLOCKED/i,
+    );
+    await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+    expect(await runner.rollbackVersion(ctxA, '0036')).toBe(true);
+    expect((await runner.applyUp(ctxA, CORE_TENANT_MIGRATIONS)).map((m) => m.version)).toEqual([
+      '0036',
+    ]);
+
+    // Live context refused at repository boundary
+    const liveCtx = resolveTenantFromVerifiedToken({
+      verifiedToken: {
+        __verifiedByOidcMiddleware: true,
+        sub: 'P-000001',
+        name: 'Live Test',
+        email: 'live@example.test',
+        tenantId: tenantA,
+        roles: ['admin'],
+        mfaVerified: true,
+      },
+      hostingMode: 'multi_tenant',
+      environment: 'live',
+      correlationId: 'corr-live-guard',
+    });
+    await expect(corrRepo.resetNonLiveCorrespondenceLog(liveCtx)).rejects.toThrow(
+      /LIVE_CORRESPONDENCE_RESET_FORBIDDEN/,
+    );
+  });
+
+  it('5. R1174, R1175, R1179: anonymisation leaves non-engagement document & dispatch intact, handles local-fs missing vs existing honestly, and isolates per-row delete failures', async () => {
+    setCfg(cfgA);
+    const diskStorage = new LocalTenantStorageProvider({
+      rootDir: tmpStorageDir,
+      inMemoryOnly: false,
+      environment: 'test',
+      tokenSigningKey: 's209a-disk-test-key',
+    });
+    const intakeRepo = getIntakeQuoteRepository();
+    const corrRepo = new TenantCorrespondenceRepository();
+    const allEnqs = await intakeRepo.listAllEnquiriesUnfiltered<Enquiry>(ctxA);
+    const baseEnq = allEnqs.find((e) => !e.convertedMatterId && e.status !== 'Draft')!;
+    const oldDate = '2020-01-10T10:00:00.000Z';
+    const closeReasons = await getOutboxRepository().withTenantReadTransaction(ctxA, (tx) =>
+      tx.query<{ id: string }>(
+        `SELECT id FROM public.choice_values WHERE tenant_id = $1 AND list_key = 'enquiry_close_reason' AND label = 'Conflict' LIMIT 1`,
+        [tenantA],
+      ),
+    );
+    const closedEnq: Enquiry = {
+      ...baseEnq,
+      status: 'Declined',
+      closeReasonId: closeReasons.rows[0]?.id ?? null,
+      receivedAt: oldDate,
+      convertedMatterId: null,
+      anonymisedAt: null,
+      updatedAt: oldDate,
+    };
+    await intakeRepo.putEnquiry(ctxA, closedEnq);
+
+    // Ensure non-engagement letter works on closedEnq by checking its exact error if refused
+    const nonEngRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        sendNonEngagementLetterRecord(
+          {
+            enquiryId: closedEnq.id,
+            recipientEmail: 'declined@example.test',
+            recipientName: 'Declined Enquirer',
+          },
+          'P-000001',
+          {
+            tenantCtx: ctxA,
+            tenantConfig: cfgA,
+            pdfConverter: dummyPdfConverter,
+            storageProvider: diskStorage,
+            drainAfterCommit: false,
+          },
+        ),
+      ctxA,
+    );
+    expect(nonEngRes.ok, JSON.stringify(nonEngRes)).toBe(true);
+    if (!nonEngRes.ok) return;
+    const nonEngDocId = nonEngRes.documentId;
+
+    const blobExists = await storeCorrespondencePdfBeforeTx(ctxA, diskStorage, {
+      objectId: 'anon-exists',
+      fileName: 'exists.pdf',
+      pdfBytes: new Uint8Array(Buffer.from('%PDF-1.4\n% Exists\n%%EOF\n')),
+    });
+    const blobMissing = await storeCorrespondencePdfBeforeTx(ctxA, diskStorage, {
+      objectId: 'anon-missing',
+      fileName: 'missing.pdf',
+      pdfBytes: new Uint8Array(Buffer.from('%PDF-1.4\n% Missing\n%%EOF\n')),
+    });
+    expect(blobExists.ok && blobMissing.ok).toBe(true);
+    if (!blobExists.ok || !blobMissing.ok) return;
+    fs.unlinkSync(path.join(tmpStorageDir, ...blobMissing.stored.storageKey.split('/')));
+
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `s209a-anon-1-${Date.now()}`,
+          templateKey: 'enquiry.email',
+          recipients: { to: ['enq@example.test'] },
+          subject: 'Enquirer Personal Name',
+          htmlBody: '<p>Sensitive</p>',
+          textBody: 'Sensitive',
+          enquiryId: closedEnq.id,
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'enquiry',
+          enquiryId: closedEnq.id,
+          subject: 'Enquirer Personal Name',
+          bodyText: 'Sensitive',
+          senderDisplay: 'Partner',
+          recipients: ['enq@example.test'],
+          attachments: [blobExists.stored.attachmentInput, blobMissing.stored.attachmentInput],
+        },
+      });
+    });
+
+    await corrRepo.anonymiseEnquiryCorrespondenceForEnquiry(ctxA, {
+      enquiryId: closedEnq.id,
+      nowIso: new Date().toISOString(),
+    });
+
+    // R1174: non-engagement public.documents row, its file, AND engagement_dispatches stay intact!
+    const docAfter = await new TenantDocumentRepository().getDocumentById(ctxA, nonEngDocId, {
+      viewerId: 'P-000001',
+      hasRestrictedMatterAccess: true,
+    });
+    expect(docAfter).toBeTruthy();
+    expect(await diskStorage.objectExists(ctxA, { blobKey: docAfter!.storageKey })).toBe(true);
+    const dispatchesAfter = await getEngagementRepository().listDispatchesForEnquiry(
+      ctxA,
+      closedEnq.id,
+    );
+    expect(dispatchesAfter.length).toBeGreaterThanOrEqual(1);
+
+    // Log entries and attachment file names are scrubbed
+    const scrubbedEntries = await corrRepo.listVisibleEntriesForParent(ctxA, {
+      parentType: 'enquiry',
+      parentId: closedEnq.id,
+      visibility: {
+        viewerPersonId: 'P-000001',
+        hasRestrictedAccess: true,
+        canViewQuotes: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+      },
+    });
+    expect(scrubbedEntries.every((e) => e.subject === 'Anonymised correspondence')).toBe(true);
+    expect(
+      scrubbedEntries.every((e) => e.attachments.every((a) => a.fileName === 'anonymised-attachment')),
+    ).toBe(true);
+
+    // Single-row deleteObject failure must not stop sibling deletions
+    const flakyStorage: DocumentStorageProvider = {
+      providerId: 'local-fs',
+      putObject: (c, i) => diskStorage.putObject(c, i),
+      getObjectBytes: (c, r) => diskStorage.getObjectBytes(c, r),
+      issueScopedDownloadToken: (c, r, t) => diskStorage.issueScopedDownloadToken(c, r, t),
+      verifyScopedDownloadToken: (c, t) => diskStorage.verifyScopedDownloadToken(c, t),
+      getMalwareScanStatus: (c, k) => diskStorage.getMalwareScanStatus(c, k),
+      objectExists: async (c, r) => diskStorage.objectExists(c, r),
+      deleteObject: async (c, r) => {
+        if (r.blobKey === blobExists.stored.storageKey) {
+          throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+        }
+        return diskStorage.deleteObject(c, r);
+      },
+    };
+    const flakyDrain = await drainPendingCorrespondenceBlobDeletions(ctxA, {
+      storage: flakyStorage,
+      tenantConfig: cfgA,
+    });
+    expect(flakyDrain.failed).toBe(1);
+    expect(flakyDrain.unavailableLocalFs).toBe(1);
+
+    // Retry with real diskStorage succeeds on blobExists and keeps blobMissing as unavailable_local_fs
+    const realDrain = await drainPendingCorrespondenceBlobDeletions(ctxA, {
+      storage: diskStorage,
+      tenantConfig: cfgA,
+    });
+    expect(realDrain.deleted).toBe(1);
+    expect(realDrain.unavailableLocalFs).toBe(1);
+    expect(
+      await diskStorage.objectExists(ctxA, { blobKey: blobExists.stored.storageKey }),
+    ).toBe(false);
+
+    const adminAnonCtx = makeCtx(tenantA, 'P-000004', ['admin'], true);
+    const runOutcome = await runEnquiryRetentionAnonymisationForTenant(adminAnonCtx, {
+      triggerSource: 'manual',
+      actorId: 'P-000004',
+      specificEnquiryId: closedEnq.id,
+      tenantConfig: cfgA,
+      storageProvider: diskStorage,
+    });
+    expect(runOutcome.outcome).toBe('executed');
+  });
+
+  it('6. R1173: quote storage failure refuses send; repeat send deletes pre-stored duplicate blob', async () => {
+    setCfg(cfgA);
+    const feeCtx = makeCtx(tenantA, 'P-000002', ['fee_earner'], false);
+    const draftRes = await runAsTestActor(
+      'P-000002',
+      () =>
+        saveQuoteRecord(
+          {
+            clientType: 'prospect',
+            prospectName: 'Storage Test',
+            prospectEmail: 'storage-test@example.test',
+            practiceAreaId: 'work_type.corporate_and_commercial',
+            scope: 'Test quote',
+            feeBasis: 'Fixed fee',
+            feeAmountExVat: 950,
+            validUntil: '2027-12-31',
+            feeEarnerId: 'P-000002',
+            followUpAfterDays: 7,
+          },
+          { byId: 'P-000002' },
+          { tenantCtx: feeCtx, tenantConfig: cfgA },
+        ),
+      feeCtx,
+    );
+    expect(draftRes.quote?.id).toBeTruthy();
+
+    const failingStorage: DocumentStorageProvider = {
+      providerId: 'local-fs',
+      async putObject() {
+        throw new Error('DISK_FULL');
+      },
+      async getObjectBytes() {
+        throw new Error('DISK_FULL');
+      },
+      async issueScopedDownloadToken() {
+        throw new Error('DISK_FULL');
+      },
+      async verifyScopedDownloadToken() {
+        throw new Error('DISK_FULL');
+      },
+      async deleteObject() {},
+      async getMalwareScanStatus() {
+        return 'pending';
+      },
+      async objectExists() {
+        return false;
+      },
+    };
+    const failSend = await runAsTestActor(
+      'P-000002',
+      () =>
+        sendQuoteEmailRecord(
+          { quoteId: draftRes.quote!.id, idempotencyKey: 'storage-fail-1' },
+          'P-000002',
+          { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: failingStorage },
+        ),
+      feeCtx,
+    );
+    expect(failSend.ok).toBe(false);
+    if (!failSend.ok && 'code' in failSend) {
+      expect(failSend.code).toBe('CORRESPONDENCE_PDF_STORAGE_FAILED');
+    }
+
+    // Repeat send deletes pre-stored duplicate blob
+    const putKeys: string[] = [];
+    const deletedKeys: string[] = [];
+    const memStorage = new LocalTenantStorageProvider({
+      inMemoryOnly: true,
+      environment: 'test',
+      tokenSigningKey: 's209a-spy-signing-key-long',
+    });
+    const spyStorage: DocumentStorageProvider = {
+      providerId: 'local-fs',
+      putObject: async (c, i) => {
+        const res = await memStorage.putObject(c, i);
+        putKeys.push(res.blobKey);
+        return res;
+      },
+      getObjectBytes: (c, r) => memStorage.getObjectBytes(c, r),
+      issueScopedDownloadToken: (c, r, t) => memStorage.issueScopedDownloadToken(c, r, t),
+      verifyScopedDownloadToken: (c, t) => memStorage.verifyScopedDownloadToken(c, t),
+      deleteObject: async (c, r) => {
+        deletedKeys.push(r.blobKey);
+        return memStorage.deleteObject(c, r);
+      },
+      getMalwareScanStatus: (c, k) => memStorage.getMalwareScanStatus(c, k),
+      objectExists: (c, r) => memStorage.objectExists(c, r),
+    };
+    const first = await runAsTestActor(
+      'P-000002',
+      () =>
+        sendQuoteEmailRecord(
+          { quoteId: draftRes.quote!.id, idempotencyKey: 'repeat-key-1' },
+          'P-000002',
+          { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spyStorage },
+        ),
+      feeCtx,
+    );
+    const second = await runAsTestActor(
+      'P-000002',
+      () =>
+        sendQuoteEmailRecord(
+          { quoteId: draftRes.quote!.id, idempotencyKey: 'repeat-key-1' },
+          'P-000002',
+          { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spyStorage },
+        ),
+      feeCtx,
+    );
+    expect(first.ok && second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+    expect(first.outboxRecord.id).toBe(second.outboxRecord.id);
+    // Repeat send short-circuits before storing a second blob OR deletes any duplicate pre-stored blob
+    if (putKeys.length === 2) {
+      expect(deletedKeys).toContain(putKeys[1]);
+    } else {
+      expect(putKeys.length).toBe(1);
+    }
+  });
+
+  it('7. R1178: enquiryId fix, system chase actor, conversion backfill, and party merge repointing', async () => {
+    setCfg(cfgA);
+    const intakeRepo = getIntakeQuoteRepository();
+    const corrRepo = new TenantCorrespondenceRepository();
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA))[0]!;
+    const enq = (await intakeRepo.listAllEnquiriesUnfiltered<Enquiry>(ctxA)).find(
+      (e) => !e.convertedMatterId && e.status !== 'Draft',
+    )!;
+    const emailRes = await runAsTestActor(
+      'P-000001',
+      () =>
+        sendEnquiryEmailRecord(
+          enq.id,
+          {
+            to: 'enq-link@example.test',
+            subject: 'Enquiry Link Check',
+            bodyHtml: '<p>Hello enquiry</p>',
+            bodyText: 'Hello enquiry',
+          },
+          'P-000001',
+        ),
+      ctxA,
+    );
+    expect(emailRes.error).toBeUndefined();
+
+    const enqEntries = await corrRepo.listVisibleEntriesForParent(ctxA, {
+      parentType: 'enquiry',
+      parentId: enq.id,
+      visibility: {
+        viewerPersonId: 'P-000001',
+        hasRestrictedAccess: true,
+        canViewQuotes: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+      },
+    });
+    const linked = enqEntries.find((e) => e.subject === 'Enquiry Link Check')!;
+    expect(linked.enquiryId).toBe(enq.id);
+    const outboxRec = await getOutboxRepository().getOutboxRecordById(ctxA, linked.outboxId!);
+    expect(outboxRec?.enquiryId).toBe(enq.id);
+
+    // System chase actor (no FK to people) + firm name sender + backfill + party merge
+    const backfillAndMerge = await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const chaseEntry = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          idempotencyKey: `s209a-chase-sys-${Date.now()}`,
+          templateKey: 'quote.chase',
+          recipients: { to: ['chase@example.test'] },
+          subject: 'Automated Quote Follow-up',
+          htmlBody: '<p>Follow up</p>',
+          textBody: 'Follow up',
+          enquiryId: enq.id,
+          createdByPersonId: null,
+          correlationId: ctxA.correlationId,
+        },
+        correspondence: {
+          category: 'quote_chase',
+          enquiryId: enq.id,
+          subject: 'Automated Quote Follow-up',
+          bodyText: 'Follow up',
+          senderDisplay: cfgA.displayName || 'Law Firm',
+          recipients: ['chase@example.test'],
+          loggedById: SYSTEM_CHASE_ACTOR_ID,
+          linkedPersonIds: ['P-MERGE-OLD'],
+        },
+      });
+      const backfilled = await corrRepo.backfillMatterIdForEnquiryInTx(
+        ctxA,
+        tx,
+        enq.id,
+        matterA.id,
+      );
+      const repointed = await corrRepo.repointMergedPartyInTx(ctxA, tx, {
+        recordType: 'person',
+        mergedId: 'P-MERGE-OLD',
+        survivorId: 'P-MERGE-NEW',
+      });
+      return { chaseEntry: chaseEntry.correspondence, backfilled, repointed };
+    });
+    expect(backfillAndMerge.chaseEntry.loggedById).toBe(SYSTEM_CHASE_ACTOR_ID);
+    expect(backfillAndMerge.chaseEntry.senderDisplay).toBe(cfgA.displayName || 'Law Firm');
+    expect(backfillAndMerge.backfilled).toBeGreaterThanOrEqual(1);
+    expect(backfillAndMerge.repointed).toBe(1);
+  });
+});
