@@ -142,7 +142,7 @@ One pull request each, on branch `s2-NN-short-name`. **S** is up to a day, **M**
 | Package | Slices | Estimate |
 |---|---|---|
 | WP1 Foundations | S2-01, S2-02, S2-03, S2-04a, S2-04b-1, S2-04b-2 | 6–8 days (Complete: 29–31 December 2026, 3 calendar days, PRs #99–#104) |
-| WP2 Controls | S2-05, S2-06a, S2-06b | 4–5 days |
+| WP2 Controls | S2-05, S2-06a, S2-06b | 4–5 days (Complete: 31 December 2026 – 1 January 2027, 2 calendar days, PRs #105, #107 and #108) |
 | WP3 Planning, costs and correspondence | S2-07, S2-08, S2-09, S2-10 | 6–8 days |
 | WP4 Third parties, diary and versions | S2-11, S2-12, S2-13 | 5–7 days |
 | WP5 Microsoft 365 | S2-14, S2-15, S2-16a, S2-16b | 6–8 days, once licences and consent are in place |
@@ -185,7 +185,7 @@ Everything else in the Stage 1 process stays: slice plans first, one review per 
 Note: WP5 may need a deployed site to test Microsoft 365; settle this when WP5 is planned.
 
 ## 10. Notes for slice plans
-- **IDs:** the next free fix ID is R1151 and the next free backlog ID is B50.
+- **IDs:** the next free fix ID is R1153 and the next free backlog ID is B50.
 - **Reserved settings:** `tenant-config-usage.test.ts:518` only accepts `S0-*` or `backlog` markers. Extend it if a slice reserves a setting.
 - **In-app setting:** The plan review's suggestion to check in-app preferences on write isn't needed. The page loader already respects it (`pageLoaders.ts:948`).
 - **Permissions:** The plan review's slice sizing table lists the likely new permissions and migrations. Each slice plan confirms its own.
