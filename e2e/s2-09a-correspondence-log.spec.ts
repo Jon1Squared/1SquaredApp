@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { expect, test } from '@playwright/test';
 import { LocalTenantStorageProvider } from '../core/src/tenancy/blobStorage';
 import { resolveTenantFromVerifiedToken } from '../core/src/tenancy/index';
@@ -259,6 +260,40 @@ test.describe('S2-09a: Read-only Correspondence tabs on Matter, Enquiry, and Quo
     await expect(secPanel).toContainText(`E2E Matter MOA ${suffix}`);
     await expect(secPanel).not.toContainText(`E2E Hidden Costs Update ${suffix}`);
     await secContext.close();
+
+    // R1192: Send one real quote through the UI and download its PDF from the Correspondence tab
+    const draftQuote = (await intakeRepo.listAllQuotesUnfiltered<Quote>(ctx)).find(
+      (q) => q.status === 'Draft',
+    )!;
+    expect(draftQuote).toBeTruthy();
+    const feContext = await browser.newContext({
+      storageState: storageStatePathFor('fee_earner'),
+      acceptDownloads: true,
+    });
+    const fePage = await feContext.newPage();
+    await fePage.goto(`/quotes/${draftQuote.id}`);
+    await fePage.getByTestId('quote-send-email-open-btn').click();
+    const emailInput = fePage.getByTestId('quote-send-email-input');
+    if (!(await emailInput.inputValue()).trim()) {
+      await emailInput.fill(`e2e-quote-send-${suffix}@example.test`);
+    }
+    await fePage.getByTestId('quote-send-email-submit-btn').click();
+    await expect(fePage.getByTestId('quote-outbox-queued-banner')).toBeVisible({
+      timeout: 15_000,
+    });
+    await fePage.getByTestId('quote-tab-correspondence').click();
+    const corrPanel = fePage.getByTestId('correspondence-log-panel');
+    const dlBtn = corrPanel.locator('[data-testid^="correspondence-download-"]').first();
+    await expect(dlBtn).toBeVisible({ timeout: 15_000 });
+    const [download] = await Promise.all([
+      fePage.waitForEvent('download'),
+      dlBtn.click(),
+    ]);
+    const dlPath = await download.path();
+    expect(dlPath).toBeTruthy();
+    const dlBytes = fs.readFileSync(dlPath!);
+    expect(dlBytes.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+    await feContext.close();
 
     await getGlobalTenantPostgresPoolManager().closeAllPools();
   });

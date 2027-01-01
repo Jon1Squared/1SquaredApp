@@ -11,6 +11,7 @@ import {
   TenantDocumentRepository,
   TenantMigrationRunner,
   TenantOutboxRepository,
+  createDirectMigrationClient,
   resolveTenantFromVerifiedToken,
   type CorrespondenceEntryRecord,
   type DocumentPdfConverter,
@@ -40,6 +41,7 @@ import {
   storeCorrespondencePdfBeforeTx,
 } from '@/server/correspondenceServices';
 import {
+  reviseQuoteRecord,
   runEnquiryRetentionAnonymisationForTenant,
   saveQuoteRecord,
   sendEnquiryEmailRecord,
@@ -251,9 +253,6 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
         visibility: allPerms,
       }),
     ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
-    await expect(
-      corrRepo.getEntriesForAuditBatch(forgedCtx, [entryA.id]),
-    ).rejects.toThrow(/TENANCY|MISMATCH|INVALID|CROSS/i);
     await expect(corrRepo.listPendingBlobDeletions(forgedCtx)).rejects.toThrow(
       /TENANCY|MISMATCH|INVALID|CROSS/i,
     );
@@ -340,7 +339,61 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
       ),
       { params: Promise.resolve({}) },
     );
-    setTestActorSession(null);
+    // R1192: Successful download via GET /api/correspondence/download checks bytes + safe headers
+    // and second authorised user gets 404 when reusing User 1's token (STORAGE_TOKEN_ACTOR_MISMATCH).
+    const dlStorageSpy = vi
+      .spyOn(docGenServices, 'getDocumentStorage')
+      .mockReturnValue(storageA);
+    try {
+      const dlOk = await correspondenceDownloadGET(
+        new NextRequest(
+          `http://localhost/api/correspondence/download?token=${encodeURIComponent(tokenRes.token)}`,
+        ),
+        { params: Promise.resolve({}) },
+      );
+      expect(dlOk.status).toBe(200);
+      expect(dlOk.headers.get('content-type')).toBe('application/pdf');
+      expect(dlOk.headers.get('content-disposition')).toContain('attachment; filename=');
+      expect(dlOk.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(dlOk.headers.get('cache-control')).toBe('no-store, max-age=0');
+      const dlOkText = Buffer.from(await dlOk.arrayBuffer()).toString('utf8');
+      expect(dlOkText).toContain('%PDF-1.4');
+
+      // R1192: Second authorised user who CAN see the entry gets 404 when reusing User 1's token
+      const p2Ctx = makeCtx(tenantA, 'P-000002', ['fee_earner', 'partner'], false);
+      const p2CanSee = await corrRepo.listVisibleEntriesForParent(p2Ctx, {
+        parentType: 'matter',
+        parentId: matterA.id,
+        visibility: {
+          viewerPersonId: 'P-000002',
+          hasRestrictedAccess: false,
+          canViewQuotes: true,
+          canViewMoneyOnAccount: true,
+          canViewFinanceMatter: true,
+        },
+      });
+      expect(p2CanSee.some((e) => e.id === entryA.id)).toBe(true);
+      setTestActorSession('P-000002', {
+        tenantId: tenantA,
+        roles: ['fee_earner', 'partner'],
+        mfaVerified: false,
+      });
+      const dlOtherActor = await correspondenceDownloadGET(
+        new NextRequest(
+          `http://localhost/api/correspondence/download?token=${encodeURIComponent(tokenRes.token)}`,
+        ),
+        { params: Promise.resolve({}) },
+      );
+      expect(dlOtherActor.status).toBe(404);
+      expect(await dlOtherActor.json()).toEqual({
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Attachment not found.',
+      });
+    } finally {
+      dlStorageSpy.mockRestore();
+      setTestActorSession(null);
+    }
     const crossTenantResolve = await resolveCorrespondenceAttachmentDownload(
       { token: tokenRes.token },
       'P-000001',
@@ -2446,6 +2499,240 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
       expect(entry.bodyText, `${label} masked acct`).toContain('Account number: ******21');
       expect(entry.bodyText, `${label} masked iban`).toContain('IBAN: ********************19');
       expect(entry.bodyText, `${label} redacted bic`).toContain('BIC: [redacted]');
+    }
+  });
+
+  it('15. R1192: saveQuote (create+send, edit+send), reviseQuote, and MOA all attach openable PDFs, clean up orphan blobs on failed TX, and refuse send on storage failure', async () => {
+    setCfg(cfgA);
+    const corrRepo = new TenantCorrespondenceRepository();
+    const feeCtx = makeCtx(tenantA, 'P-000002', ['fee_earner'], false);
+    const matterA = (await getMatterRepository().listAllMattersUnfiltered<Matter>(ctxA)).find(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    )!;
+    const failingStorage: DocumentStorageProvider = {
+      providerId: 'local-fs',
+      async putObject() { throw new Error('DISK_FULL'); },
+      async getObjectBytes() { throw new Error('DISK_FULL'); },
+      async issueScopedDownloadToken() { throw new Error('DISK_FULL'); },
+      async verifyScopedDownloadToken() { throw new Error('DISK_FULL'); },
+      async deleteObject() {},
+      async getMalwareScanStatus() { return 'pending'; },
+      async objectExists() { return false; },
+    };
+    const makeSpyStorage = () => {
+      const putKeys: string[] = [];
+      const deletedKeys: string[] = [];
+      const mem = new LocalTenantStorageProvider({
+        inMemoryOnly: true,
+        environment: 'test',
+        tokenSigningKey: `s209a-r1192-${Date.now()}-key`,
+      });
+      const spy: DocumentStorageProvider = {
+        providerId: 'local-fs',
+        putObject: async (c, i) => { const r = await mem.putObject(c, i); putKeys.push(r.blobKey); return r; },
+        getObjectBytes: (c, r) => mem.getObjectBytes(c, r),
+        issueScopedDownloadToken: (c, r, t) => mem.issueScopedDownloadToken(c, r, t),
+        verifyScopedDownloadToken: (c, t) => mem.verifyScopedDownloadToken(c, t),
+        deleteObject: async (c, r) => { deletedKeys.push(r.blobKey); return mem.deleteObject(c, r); },
+        getMalwareScanStatus: (c, k) => mem.getMalwareScanStatus(c, k),
+        objectExists: (c, r) => mem.objectExists(c, r),
+      };
+      return { mem, spy, putKeys, deletedKeys };
+    };
+    const fullVis = {
+      viewerPersonId: 'P-000002',
+      hasRestrictedAccess: false,
+      canViewQuotes: true,
+      canViewMoneyOnAccount: true,
+      canViewFinanceMatter: true,
+    };
+    const assertPdfReadable = async (attId: string, storage: DocumentStorageProvider) => {
+      const tok = await issueCorrespondenceAttachmentDownloadToken(
+        { attachmentId: attId },
+        'P-000002',
+        { tenantCtx: feeCtx, tenantConfig: cfgA, storageProvider: storage },
+      );
+      expect(tok.ok).toBe(true);
+      if (!tok.ok) return;
+      const dl = await resolveCorrespondenceAttachmentDownload(
+        { token: tok.token },
+        'P-000002',
+        { tenantCtx: feeCtx, tenantConfig: cfgA, storageProvider: storage },
+      );
+      expect(dl.ok).toBe(true);
+      if (!dl.ok) return;
+      expect(Buffer.from(dl.bytes).toString('utf8')).toContain('%PDF-1.4');
+    };
+    const suffix = Date.now();
+    const baseQuoteInput = {
+      clientType: 'prospect' as const,
+      prospectName: 'R1192 Quote Client',
+      prospectEmail: 'r1192-quote@example.test',
+      practiceAreaId: 'work_type.corporate_and_commercial',
+      scope: 'R1192 scope',
+      feeBasis: 'Fixed fee' as const,
+      feeAmountExVat: 1100,
+      validUntil: '2027-12-31',
+      feeEarnerId: 'P-000002',
+      followUpAfterDays: 7,
+    };
+
+    // (a) saveQuoteRecord create + send
+    {
+      const { mem, spy, putKeys, deletedKeys } = makeSpyStorage();
+      const sf = await runAsTestActor('P-000002', () => saveQuoteRecord(baseQuoteInput, { byId: 'P-000002', markAsSent: true, sendMode: 'email', recipientEmail: 'r1192-cs@example.test', idempotencyKey: `r1192-cs-sf-${suffix}` }, { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: failingStorage }), feeCtx);
+      expect(sf.code).toBe('CORRESPONDENCE_PDF_STORAGE_FAILED');
+
+      const failSpy = vi.spyOn(getOutboxRepository(), 'enqueueEmailInTx').mockRejectedValueOnce(new Error('SIM_TX_CS'));
+      try {
+        await expect(runAsTestActor('P-000002', () => saveQuoteRecord(baseQuoteInput, { byId: 'P-000002', markAsSent: true, sendMode: 'email', recipientEmail: 'r1192-cs@example.test', idempotencyKey: `r1192-cs-tx-${suffix}` }, { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx)).rejects.toThrow('SIM_TX_CS');
+      } finally { failSpy.mockRestore(); }
+      expect(putKeys.length).toBe(1);
+      expect(deletedKeys).toContain(putKeys[0]);
+      expect(await mem.objectExists(feeCtx, { blobKey: putKeys[0]! })).toBe(false);
+
+      const ok = await runAsTestActor('P-000002', () => saveQuoteRecord(baseQuoteInput, { byId: 'P-000002', markAsSent: true, sendMode: 'email', recipientEmail: 'r1192-cs@example.test', idempotencyKey: `r1192-cs-ok-${suffix}` }, { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx);
+      expect(ok.quote?.id).toBeTruthy();
+      const entries = await corrRepo.listVisibleEntriesForParent(feeCtx, { parentType: 'quote', parentId: ok.quote!.id, visibility: fullVis });
+      expect(entries[0]?.attachments[0]?.id).toBeTruthy();
+      await assertPdfReadable(entries[0]!.attachments[0]!.id, spy);
+    }
+
+    // (b) saveQuoteRecord edit + send
+    {
+      const draft = await runAsTestActor('P-000002', () => saveQuoteRecord(baseQuoteInput, { byId: 'P-000002' }, { tenantCtx: feeCtx, tenantConfig: cfgA }), feeCtx);
+      expect(draft.quote?.id).toBeTruthy();
+      const { mem, spy, putKeys, deletedKeys } = makeSpyStorage();
+      const sf = await runAsTestActor('P-000002', () => saveQuoteRecord({ ...baseQuoteInput, scope: 'Edited sf' }, { id: draft.quote!.id, byId: 'P-000002', markAsSent: true, sendMode: 'email', recipientEmail: 'r1192-es@example.test', idempotencyKey: `r1192-es-sf-${suffix}` }, { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: failingStorage }), feeCtx);
+      expect(sf.code).toBe('CORRESPONDENCE_PDF_STORAGE_FAILED');
+
+      const failSpy = vi.spyOn(getOutboxRepository(), 'enqueueEmailInTx').mockRejectedValueOnce(new Error('SIM_TX_ES'));
+      try {
+        await expect(runAsTestActor('P-000002', () => saveQuoteRecord({ ...baseQuoteInput, scope: 'Edited tx' }, { id: draft.quote!.id, byId: 'P-000002', markAsSent: true, sendMode: 'email', recipientEmail: 'r1192-es@example.test', idempotencyKey: `r1192-es-tx-${suffix}` }, { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx)).rejects.toThrow('SIM_TX_ES');
+      } finally { failSpy.mockRestore(); }
+      expect(putKeys.length).toBe(1);
+      expect(deletedKeys).toContain(putKeys[0]);
+      expect(await mem.objectExists(feeCtx, { blobKey: putKeys[0]! })).toBe(false);
+
+      const ok = await runAsTestActor('P-000002', () => saveQuoteRecord({ ...baseQuoteInput, scope: 'Edited ok' }, { id: draft.quote!.id, byId: 'P-000002', markAsSent: true, sendMode: 'email', recipientEmail: 'r1192-es@example.test', idempotencyKey: `r1192-es-ok-${suffix}` }, { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx);
+      expect(ok.quote?.id).toBe(draft.quote!.id);
+      const entries = await corrRepo.listVisibleEntriesForParent(feeCtx, { parentType: 'quote', parentId: draft.quote!.id, visibility: fullVis });
+      expect(entries[0]?.attachments[0]?.id).toBeTruthy();
+      await assertPdfReadable(entries[0]!.attachments[0]!.id, spy);
+    }
+
+    // (c) reviseQuoteRecord
+    {
+      const sentDraft = await runAsTestActor('P-000002', () => saveQuoteRecord(baseQuoteInput, { byId: 'P-000002', markAsSent: true, sendMode: 'offline' }, { tenantCtx: feeCtx, tenantConfig: cfgA }), feeCtx);
+      expect(sentDraft.quote?.id).toBeTruthy();
+      const { mem, spy, putKeys, deletedKeys } = makeSpyStorage();
+      const revInput = { feeBasis: 'Fixed fee' as const, feeAmountExVat: 1250, scope: 'Revised R1192', validUntil: '2027-12-31', followUpAfterDays: 7, revisionNote: 'Updated scope', markAsSent: true, sendMode: 'email' as const, recipientEmail: 'r1192-rv@example.test' };
+      const sf = await runAsTestActor('P-000002', () => reviseQuoteRecord(sentDraft.quote!.id, { ...revInput, idempotencyKey: `r1192-rv-sf-${suffix}` }, 'P-000002', { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: failingStorage }), feeCtx);
+      expect(sf.code).toBe('CORRESPONDENCE_PDF_STORAGE_FAILED');
+
+      const failSpy = vi.spyOn(getOutboxRepository(), 'enqueueEmailInTx').mockRejectedValueOnce(new Error('SIM_TX_RV'));
+      try {
+        await expect(runAsTestActor('P-000002', () => reviseQuoteRecord(sentDraft.quote!.id, { ...revInput, idempotencyKey: `r1192-rv-tx-${suffix}` }, 'P-000002', { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx)).rejects.toThrow('SIM_TX_RV');
+      } finally { failSpy.mockRestore(); }
+      expect(putKeys.length).toBe(1);
+      expect(deletedKeys).toContain(putKeys[0]);
+      expect(await mem.objectExists(feeCtx, { blobKey: putKeys[0]! })).toBe(false);
+
+      const ok = await runAsTestActor('P-000002', () => reviseQuoteRecord(sentDraft.quote!.id, { ...revInput, idempotencyKey: `r1192-rv-ok-${suffix}` }, 'P-000002', { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx);
+      expect(ok.quote?.id).toBe(sentDraft.quote!.id);
+      const entries = await corrRepo.listVisibleEntriesForParent(feeCtx, { parentType: 'quote', parentId: sentDraft.quote!.id, visibility: fullVis });
+      expect(entries[0]?.attachments[0]?.id).toBeTruthy();
+      await assertPdfReadable(entries[0]!.attachments[0]!.id, spy);
+    }
+
+    // (d) createAndSendMoneyOnAccountRequestRecord
+    {
+      const { mem, spy, putKeys, deletedKeys } = makeSpyStorage();
+      const sf = await runAsTestActor('P-000002', () => createAndSendMoneyOnAccountRequestRecord({ matterId: matterA.id, requestedAmountPence: 25_000, recipientEmail: 'r1192-moa@example.test', recipientName: 'MOA Test', idempotencyKey: `r1192-moa-sf-${suffix}` }, 'P-000002', { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: failingStorage }), feeCtx);
+      expect(sf.ok).toBe(false);
+      if (!sf.ok && 'code' in sf) expect(sf.code).toBe('CORRESPONDENCE_PDF_STORAGE_FAILED');
+
+      const failSpy = vi.spyOn(getOutboxRepository(), 'enqueueEmailInTx').mockRejectedValueOnce(new Error('SIM_TX_MOA'));
+      try {
+        const txFail = await runAsTestActor('P-000002', () => createAndSendMoneyOnAccountRequestRecord({ matterId: matterA.id, requestedAmountPence: 25_000, recipientEmail: 'r1192-moa@example.test', recipientName: 'MOA Test', idempotencyKey: `r1192-moa-tx-${suffix}` }, 'P-000002', { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx);
+        expect(txFail.ok).toBe(false);
+      } finally { failSpy.mockRestore(); }
+      expect(putKeys.length).toBeGreaterThanOrEqual(1);
+      for (const k of putKeys) {
+        expect(deletedKeys).toContain(k);
+        expect(await mem.objectExists(feeCtx, { blobKey: k })).toBe(false);
+      }
+
+      const ok = await runAsTestActor('P-000002', () => createAndSendMoneyOnAccountRequestRecord({ matterId: matterA.id, requestedAmountPence: 25_000, recipientEmail: 'r1192-moa@example.test', recipientName: 'MOA Test', idempotencyKey: `r1192-moa-ok-${suffix}` }, 'P-000002', { tenantCtx: feeCtx, tenantConfig: cfgA, pdfConverter: dummyPdfConverter, storageProvider: spy }), feeCtx);
+      expect(ok.ok, JSON.stringify(ok)).toBe(true);
+      const entries = await corrRepo.listVisibleEntriesForParent(feeCtx, { parentType: 'matter', parentId: matterA.id, visibility: fullVis, limit: 200 });
+      const moaEntry = entries.find((e) => e.category === 'money_on_account' && e.recipients.includes('r1192-moa@example.test'));
+      expect(moaEntry?.attachments[0]?.id).toBeTruthy();
+      await assertPdfReadable(moaEntry!.attachments[0]!.id, spy);
+    }
+  });
+
+  it('16. R1192: _live database refuses DELETE on correspondence_entries and correspondence_attachments even for a non-tenant role', async () => {
+    const liveTenantId = 's209a-live-perm';
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [{ tenantId: liveTenantId, environment: 'live' }],
+    });
+    const liveCtx = resolveTenantFromVerifiedToken({
+      verifiedToken: {
+        __verifiedByOidcMiddleware: true,
+        sub: 'P-000001',
+        name: 'Live Test',
+        email: 'live-test@example.test',
+        tenantId: liveTenantId,
+        roles: ['partner', 'admin'],
+        mfaVerified: true,
+      },
+      hostingMode: 'multi_tenant',
+      environment: 'live',
+      correlationId: `corr-${liveTenantId}`,
+    });
+    await new TenantMigrationRunner().applyUp(liveCtx, CORE_TENANT_MIGRATIONS);
+
+    const suffix = Date.now();
+    const entryId = `COR-LIVE-${suffix}`;
+    const attId = `CORATT-LIVE-${suffix}`;
+    const client = await createDirectMigrationClient({ ctx: liveCtx });
+    try {
+      await client.query(
+        `INSERT INTO public.enquiries (
+           tenant_id, id, reference, status, first_name, last_name, received_at
+         ) VALUES ($1, $2, $2, 'New', 'Live', 'Enq', NOW())
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+        [liveTenantId, `ENQ-LIVE-${suffix}`],
+      );
+      await client.query(
+        `INSERT INTO public.correspondence_entries (
+           tenant_id, id, entry_source, channel, direction, category, enquiry_id,
+           subject, summary, body_text, sender_display, recipients_json,
+           linked_person_ids_json, linked_organisation_ids_json,
+           occurred_at, logged_by_id, delivery_status
+         ) VALUES ($1, $2, 'manual', 'email', 'outbound', 'enquiry', $3,
+           'Live entry', '', 'Live body', 'Firm', '["live@example.test"]'::jsonb,
+           '[]'::jsonb, '[]'::jsonb, NOW(), 'P-000001', 'logged')`,
+        [liveTenantId, entryId, `ENQ-LIVE-${suffix}`],
+      );
+      await client.query(
+        `INSERT INTO public.correspondence_attachments (
+           tenant_id, id, entry_id, storage_mode, storage_provider, storage_key,
+           file_name, mime_type, size_bytes, sha256, scan_status
+         ) VALUES ($1, $2, $3, 'correspondence_blob', 'azure-blob', $4,
+           'live.pdf', 'application/pdf', 10, $5, 'clean')`,
+        [liveTenantId, attId, entryId, `tenant-${liveTenantId}-live/correspondence/live.pdf`, 'd'.repeat(64)],
+      );
+
+      await expect(
+        client.query(`DELETE FROM public.correspondence_attachments WHERE tenant_id = $1 AND id = $2`, [liveTenantId, attId]),
+      ).rejects.toThrow(/CORRESPONDENCE_ATTACHMENT_DELETE_FORBIDDEN/i);
+      await expect(
+        client.query(`DELETE FROM public.correspondence_entries WHERE tenant_id = $1 AND id = $2`, [liveTenantId, entryId]),
+      ).rejects.toThrow(/CORRESPONDENCE_DELETE_FORBIDDEN/i);
+    } finally {
+      await client.end();
     }
   });
 });

@@ -84,16 +84,6 @@ export interface CorrespondenceVisibilityContext {
   readonly canViewFinanceMatter: boolean;
 }
 
-export interface CorrespondenceAuditBatchRow {
-  readonly id: string;
-  readonly matterId: string | null;
-  readonly enquiryId: string | null;
-  readonly quoteId: string | null;
-  readonly category: CorrespondenceCategory;
-  readonly linkedPersonIds: readonly string[];
-  readonly linkedOrganisationIds: readonly string[];
-}
-
 export interface CorrespondenceVisibleAttachmentLookupResult {
   readonly entry: CorrespondenceEntryRecord;
   readonly attachment: CorrespondenceAttachmentRecord;
@@ -977,49 +967,6 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
       return mapPendingBlobDeletionRow(
         this.checkRow(ctx, res.rows[0], 'correspondence.markBlobDeletionOutcome'),
       );
-    });
-  }
-
-  public async getEntriesForAuditBatch(
-    ctx: TenantContext,
-    entryIds: readonly string[],
-  ): Promise<CorrespondenceAuditBatchRow[]> {
-    const ids = toStringArray(entryIds);
-    if (ids.length === 0) return [];
-    return this.withTenantReadTransaction(ctx, async (tx) => {
-      const res = await tx.query<{
-        tenant_id: string;
-        id: string;
-        matter_id: string | null;
-        enquiry_id: string | null;
-        quote_id: string | null;
-        category: string;
-        linked_person_ids_json: unknown;
-        linked_organisation_ids_json: unknown;
-      }>(
-        `SELECT tenant_id, id, matter_id, enquiry_id, quote_id, category,
-                linked_person_ids_json, linked_organisation_ids_json
-           FROM public.correspondence_entries
-          WHERE tenant_id = $1
-            AND id = ANY($2::text[])`,
-        [ctx.tenantId, ids],
-      );
-      return res.rows.map((r) => {
-        const row = this.checkRow(
-          ctx,
-          r,
-          'correspondence.getEntriesForAuditBatch',
-        );
-        return {
-          id: row.id,
-          matterId: row.matter_id ?? null,
-          enquiryId: row.enquiry_id ?? null,
-          quoteId: row.quote_id ?? null,
-          category: row.category as CorrespondenceCategory,
-          linkedPersonIds: toStringArray(row.linked_person_ids_json),
-          linkedOrganisationIds: toStringArray(row.linked_organisation_ids_json),
-        };
-      });
     });
   }
 

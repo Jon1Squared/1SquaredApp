@@ -953,34 +953,3 @@ export async function resolveCorrespondenceAttachmentDownload(
     return notFound;
   }
 }
-
-export async function addHiddenCorrespondenceAuditKeysInBatch(
-  ctx: TenantContext,
-  params: {
-    readonly entryIds: readonly string[];
-    readonly viewerPersonId: string;
-    readonly hasRestrictedAccess: boolean;
-    readonly canViewQuotes: boolean;
-    readonly canViewMoneyOnAccount: boolean;
-    readonly canViewFinanceMatter: boolean;
-    readonly hiddenKeys: Set<string>;
-  },
-): Promise<void> {
-  if (params.entryIds.length === 0) return;
-  const visible = await getCorrespondenceRepository().listVisibleEntryIds(
-    ctx,
-    params.entryIds,
-    {
-      viewerPersonId: params.viewerPersonId,
-      hasRestrictedAccess: params.hasRestrictedAccess,
-      canViewQuotes: params.canViewQuotes,
-      canViewMoneyOnAccount: params.canViewMoneyOnAccount,
-      canViewFinanceMatter: params.canViewFinanceMatter,
-    },
-  );
-  for (const id of params.entryIds) {
-    if (!visible.has(id)) {
-      params.hiddenKeys.add(`correspondence:${id}`);
-    }
-  }
-}

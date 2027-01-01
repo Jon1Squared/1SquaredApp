@@ -41,8 +41,8 @@ Sequence `'COR'` allocates IDs formatted `COR-000001`.
 
 #### 2.3 Server-enforced permanence on both tables (`R1156`, `R1162`)
 
-- `trg_correspondence_entries_permanent` rejects deletes and historical edits, allowing only: (1) outbox delivery-status sync, (2) one-time `matter_id` backfill on conversion, (3) party-merge ID repointing, (4) one-time misfiled flag + optional `refiled_to_entry_id`, and (5) enquiry retention anonymisation scrub.
-- **`trg_correspondence_attachments_permanent` (`R1156`):** rejects all deletes and edits on `public.correspondence_attachments`, allowing only enquiry retention anonymisation (`file_name` scrub and `anonymised_at`).
+- `trg_correspondence_entries_permanent` rejects deletes and historical edits, allowing only: (1) outbox delivery-status sync, (2) one-time `matter_id` backfill on conversion, (3) party-merge ID repointing, (4) one-time misfiled flag + optional `refiled_to_entry_id`, and (5) enquiry retention anonymisation scrub (only on non-matter entries where `OLD.matter_id IS NULL` and the new values are exactly the fixed scrubbed strings and empty summary/body/recipient/linked-party fields, `R1185`).
+- **`trg_correspondence_attachments_permanent` (`R1156`, `R1185`):** rejects all deletes and edits on `public.correspondence_attachments`, allowing only enquiry retention anonymisation (`file_name = 'anonymised-attachment'` and `anonymised_at`, only once the parent entry has `anonymised_at IS NOT NULL`).
 - **Non-live reset (`R1162`, `R1177`):** Following `reset_non_live_audit_log` in `0008`, `0036` creates `SECURITY DEFINER` `public.reset_non_live_correspondence_log(TEXT)` only in non-live databases (no public access, fixed `search_path`, raising `42501` in `_live`). No session variable bypass.
 
 #### 2.4 Shared transactional writer, real delivery status & attachments (`R1155`)
@@ -61,7 +61,8 @@ Zero new user permissions (`mergeRbacConfigOverlay` safety). `buildCorrespondenc
   - `costs_update` → `finance:view_matter`.
   - All other categories (`general`, `enquiry`, `client_care`, `non_engagement`, `chase`, `third_party`) → parent visibility only.
   - Manual entries follow the exact same permission rule for their chosen category.
-- `document_ref` attachments also check per-document barriers; downloads require `document:download` or `document:view` (uniform `404 NOT_FOUND`).
+- `document_ref` attachments also check per-document barriers; downloads require `document:download` or `document:view` (uniform `404 NOT_FOUND`). Downloading a correspondence attachment is intentionally **not** audited, matching generated document downloads. Download tokens are bound to the requesting user (`STORAGE_TOKEN_ACTOR_MISMATCH`).
+- **Bank details masking (`R1191`):** In `money_on_account` and `money_on_account_chase` correspondence entries, `body_text` masks sort code, account number, and IBAN using `maskBankDetailForAudit` (last two characters visible) and keeps BIC as `[redacted]`. Outbound emails and attached PDFs retain full details for users allowed to see money on account.
 
 #### 2.6 Exact enquiry anonymisation scope (`R1158`, `R1155`)
 
