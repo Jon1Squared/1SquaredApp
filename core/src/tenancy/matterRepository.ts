@@ -45,7 +45,10 @@ import {
   type TenantSqlClient,
 } from './tenantScopedRepository';
 import { TenantAuditRepository } from './auditRepository';
-import type { TenantPostgresPoolManager } from './postgresPoolManager';
+import {
+  assertValidPostgresTenantContext,
+  type TenantPostgresPoolManager,
+} from './postgresPoolManager';
 import {
   buildCteMatterVisibleSql,
   buildMatterExplicitAllowJsonSql,
@@ -2687,6 +2690,17 @@ export class TenantMatterRepository extends TenantScopedRepository {
       activeStatusIds?: readonly string[];
     },
   ): Promise<TMatter | null> {
+    assertValidPostgresTenantContext(ctx);
+    const activeTx = getActiveTenantTransactionState();
+    if (
+      activeTx &&
+      (activeTx.tenantId !== ctx.tenantId ||
+        activeTx.databaseName !== ctx.postgresDatabaseName)
+    ) {
+      throw new Error(
+        'TENANCY_ISOLATION_ERROR: Active transaction tenant does not match TenantContext.',
+      );
+    }
     const res = await tx.query<DbMatterRow>(
       `SELECT * FROM public.matters
         WHERE tenant_id = $1 AND id = $2 AND client_id <> 'O-KEYDATE-STUB'

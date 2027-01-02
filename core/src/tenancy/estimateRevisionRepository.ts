@@ -6,10 +6,26 @@ import type {
   TenantContext,
 } from '../api/index';
 import type { MatterEstimateWorkBasis } from '../domain/costs/estimateBudget';
+import { assertValidPostgresTenantContext } from './postgresPoolManager';
 import {
+  getActiveTenantTransactionState,
   TenantScopedRepository,
   type TenantSqlClient,
 } from './tenantScopedRepository';
+
+function assertTxTenantMatches(ctx: TenantContext): void {
+  assertValidPostgresTenantContext(ctx);
+  const activeTx = getActiveTenantTransactionState();
+  if (
+    activeTx &&
+    (activeTx.tenantId !== ctx.tenantId ||
+      activeTx.databaseName !== ctx.postgresDatabaseName)
+  ) {
+    throw new Error(
+      'TENANCY_ISOLATION_ERROR: Active transaction tenant does not match TenantContext.',
+    );
+  }
+}
 
 export interface MatterEstimateRevisionRecord {
   readonly tenantId: string;
@@ -176,6 +192,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     ctx: TenantContext,
     tx: TenantSqlClient,
   ): Promise<string> {
+    assertTxTenantMatches(ctx);
     const seqRes = await tx.query<{ last_value: string | number }>(
       `INSERT INTO public.tenant_record_sequences (tenant_id, counter_key, last_value)
        VALUES ($1, 'EST', 1)
@@ -193,6 +210,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     matterId: string,
   ): Promise<number> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<{ next_ver: string | number }>(
       `SELECT COALESCE(MAX(version_number), 0) + 1 AS next_ver
          FROM public.matter_estimate_revisions
@@ -207,6 +225,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     matterId: string,
   ): Promise<MatterEstimateRevisionRecord[]> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `SELECT *
          FROM public.matter_estimate_revisions
@@ -234,6 +253,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     revisionId: string,
     options?: { readonly forUpdate?: boolean },
   ): Promise<MatterEstimateRevisionRecord | null> {
+    assertTxTenantMatches(ctx);
     const lock = options?.forUpdate ? 'FOR UPDATE' : '';
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `SELECT *
@@ -253,6 +273,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     matterIds: readonly string[],
   ): Promise<Map<string, MatterEstimateRevisionRecord>> {
+    assertTxTenantMatches(ctx);
     const map = new Map<string, MatterEstimateRevisionRecord>();
     const ids = [...new Set(matterIds.filter(Boolean))];
     if (ids.length === 0) return map;
@@ -289,6 +310,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     input: InsertMatterEstimateRevisionInput,
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const id = input.id ?? (await this.allocateRevisionIdInTx(ctx, tx));
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `INSERT INTO public.matter_estimate_revisions (
@@ -371,6 +393,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
       readonly totalIncVatPence: bigint | null;
     },
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET work_basis = COALESCE(work_basis, $3),
@@ -409,6 +432,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
       readonly supersededByRevisionId: string;
     },
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET status = 'superseded',
@@ -429,6 +453,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     revisionId: string,
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET status = 'withdrawn'
@@ -455,6 +480,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
       readonly clientAcceptanceStatus?: EstimateRevisionClientAcceptanceStatus;
     },
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET status = $3,
@@ -490,6 +516,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
       readonly approvalNote: string;
     },
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET status = 'rejected',
@@ -522,6 +549,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
       readonly approvalNote: string | null;
     },
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET approval_status = 'approved',
@@ -558,6 +586,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
       readonly note: string | null;
     },
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET status = $3,
@@ -594,6 +623,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
       readonly note: string | null;
     },
   ): Promise<MatterEstimateRevisionRecord> {
+    assertTxTenantMatches(ctx);
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `UPDATE public.matter_estimate_revisions
           SET client_acceptance_status = $3,

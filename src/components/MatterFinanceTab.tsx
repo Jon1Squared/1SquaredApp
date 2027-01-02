@@ -305,8 +305,18 @@ export function MatterFinanceTab({
 
   const isCappedFee = fin.billing_basis === 'Capped Fee';
   const isRetainer = fin.billing_basis === 'Retainer / Subscription';
+  const effectiveCapForCallout =
+    oneSquaredBudget !== null
+      ? (oneSquaredBudget.agreedCapExVatGbp ?? oneSquaredBudget.budgetExVatGbp ?? 0)
+      : fin.fixed_fee_amount;
+  const effectiveCapForCalloutPence =
+    oneSquaredBudget !== null
+      ? Math.round(effectiveCapForCallout * 100)
+      : resolvePmsPence(fin.fixed_fee_amount_pence, fin.fixed_fee_amount);
   const capExceeded =
-    isCappedFee && fin.fixed_fee_amount > 0 && fin.time_value_recorded > fin.fixed_fee_amount;
+    isCappedFee &&
+    effectiveCapForCallout > 0 &&
+    fin.time_value_recorded > effectiveCapForCallout;
 
   // Stacked bar widths against max(currentEst, fees_billed + unbilled_wip)
   const feesAndWipTotal = minorUnitsToPounds(
@@ -427,7 +437,7 @@ export function MatterFinanceTab({
             <div style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
               {currentEst !== null
                 ? formatGbp(currentEst)
-                : fin.fixed_fee_amount > 0
+                : oneSquaredBudget === null && fin.fixed_fee_amount > 0
                   ? formatGbp(fin.fixed_fee_amount)
                   : '—'}
             </div>
@@ -530,7 +540,7 @@ export function MatterFinanceTab({
         </div>
 
         {/* Capped fee callout */}
-        {isCappedFee && fin.fixed_fee_amount > 0 && (
+        {isCappedFee && effectiveCapForCallout > 0 && (
           <div
             className={`banner ${capExceeded ? 'banner--alert' : 'banner--warning'}`}
             style={{ marginBottom: 14 }}
@@ -538,7 +548,7 @@ export function MatterFinanceTab({
             <div>
               <strong>Capped fee matter:</strong> Time recorded at standard rates is{' '}
               <strong>{formatGbp(fin.time_value_recorded)}</strong> against the{' '}
-              <strong>{formatGbp(fin.fixed_fee_amount)}</strong> agreed cap
+              <strong>{formatGbp(effectiveCapForCallout)}</strong> agreed cap
               {capExceeded
                 ? ` — ${formatGbp(
                     minorUnitsToPounds(
@@ -547,10 +557,7 @@ export function MatterFinanceTab({
                           fin.time_value_recorded_pence,
                           fin.time_value_recorded,
                         ),
-                        resolvePmsPence(
-                          fin.fixed_fee_amount_pence,
-                          fin.fixed_fee_amount,
-                        ),
+                        effectiveCapForCalloutPence,
                       ),
                     ),
                   )} over the cap.`
@@ -560,14 +567,26 @@ export function MatterFinanceTab({
         )}
 
         {/* Annual retainer callout */}
-        {isRetainer && fin.fee_estimate > 0 && (
+        {isRetainer &&
+          (oneSquaredBudget !== null
+            ? currentEst !== null && currentEst > 0
+            : fin.fee_estimate > 0) && (
           <div className="subcard" style={{ marginBottom: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap' }}>
               <div>
                 <strong>Retainer / subscription:</strong> Billed so far{' '}
                 <strong>{formatGbp(fin.fees_billed)}</strong> against annual retainer value of{' '}
-                <strong>{formatGbp(fin.fee_estimate)}</strong> (
-                {formatWholePct(fin.fees_billed / fin.fee_estimate)} billed).
+                <strong>
+                  {formatGbp(
+                    oneSquaredBudget !== null ? (currentEst as number) : fin.fee_estimate,
+                  )}
+                </strong>{' '}
+                (
+                {formatWholePct(
+                  fin.fees_billed /
+                    (oneSquaredBudget !== null ? (currentEst as number) : fin.fee_estimate),
+                )}{' '}
+                billed).
               </div>
               <span className="muted" style={{ fontSize: 13 }}>
                 Time recorded against retainer: {formatGbp(fin.time_value_recorded)} (

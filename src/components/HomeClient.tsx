@@ -2257,7 +2257,14 @@ export function HomeClient({
                             {m.billing_basis === 'Fixed Fee' ? (
                               <>
                                 <div style={{ fontSize: 12 }}>
-                                  Fixed fee <strong>{formatGbp(m.fixed_fee_amount)}</strong>
+                                  Fixed fee{' '}
+                                  <strong>
+                                    {osB !== undefined
+                                      ? osB.budgetExVatGbp !== null
+                                        ? formatGbp(osB.budgetExVatGbp)
+                                        : '—'
+                                      : formatGbp(m.fixed_fee_amount)}
+                                  </strong>
                                 </div>
                                 <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                                   Time recorded {formatGbp(m.time_value_recorded)}
@@ -4907,10 +4914,12 @@ export function HomeClient({
                       const effPct = osB !== undefined ? osB.budgetUsedPct : m.estimate_used_pct;
                       const pct = effPct ? Math.round(effPct * 100) : null;
                       const isOverCap = m.billing_basis === 'Capped Fee' && (pct ?? 0) > 100;
+                      const effectiveFixedFee =
+                        osB !== undefined ? (osB.budgetExVatGbp ?? 0) : m.fixed_fee_amount;
                       const isOverFixed =
                         m.billing_basis === 'Fixed Fee' &&
-                        m.fixed_fee_amount > 0 &&
-                        m.time_value_recorded > m.fixed_fee_amount;
+                        effectiveFixedFee > 0 &&
+                        m.time_value_recorded > effectiveFixedFee;
                       return (
                         <tr key={m.matter_code}>
                           <td>
@@ -4942,7 +4951,7 @@ export function HomeClient({
                               />
                             ) : isOverFixed ? (
                               <StatusPill
-                                label={`+£${(m.time_value_recorded - m.fixed_fee_amount).toFixed(0)} over fixed fee`}
+                                label={`+£${(m.time_value_recorded - effectiveFixedFee).toFixed(0)} over fixed fee`}
                                 tone="warning"
                               />
                             ) : pct !== null ? (

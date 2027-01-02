@@ -23,9 +23,11 @@ import {
   getActiveTenantConfiguration,
   getEstimateRevisionRepository,
   getInformationBarrierRepository,
+  getIntakeQuoteRepository,
   getOutboxRepository,
   getPartyRepository,
   getPlatformExtensionHost,
+  getTaskWorkflowRepository,
   setActiveTenantConfigForTesting,
 } from '@/platform/tenantRuntime';
 import { createSeedStore } from '@/seed/seedStoreBuilder';
@@ -65,7 +67,7 @@ import {
   isMatterFeeAuditEntry,
 } from '@/server/matterCddBoundary';
 import { reconcilePmsInboundMatterCommercials } from '@/domain/pms';
-import type { Matter, Person } from '@/domain/types';
+import type { Matter, NotificationItem, Person, Quote } from '@/domain/types';
 
 function makeCtx(
   tenantId: string,
@@ -2130,6 +2132,719 @@ describe('S2-07: Estimate history, approvals, client agreement, redaction, DocGe
         );
       }
     } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1232 matrix: pending_approval + title-only save and all 4 activation routes keep matter and revision aligned', async () => {
+    const govCfg: TenantConfiguration = {
+      ...baseCfg,
+      tenantId: tenantA,
+      featureFlags: { ...baseCfg.featureFlags, enableMatterCostsGovernance: true },
+    };
+    setActiveTenantConfigForTesting(govCfg as unknown as Record<string, unknown>);
+    try {
+      const template = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000009'))!;
+      const makeSyntheticActive = async (id: string, matterNumber: string, estGbp: number, capGbp: number | null) => {
+        const syn: Matter = {
+          ...template,
+          id,
+          matterNumber,
+          title: `Synthetic ${id}`,
+          billingBasisId: capGbp !== null ? 'billing_basis.capped_fee' : 'billing_basis.hourly_rate',
+          feeEstimateGbp: estGbp,
+          agreedFeeCapGbp: capGbp,
+          responsiblePartnerId: 'P-000001',
+          leadFeeEarnerId: 'P-000002',
+          fieldValues: {
+            ...(template.fieldValues ?? {}),
+            matterCosts: {
+              workBasis: capGbp !== null ? 'capped' : 'hourly_rates',
+              totalEstimateGbp: estGbp,
+              agreedCapGbp: capGbp,
+              vatRatePercent: 20,
+              disbursements: [],
+              disbursementsTotalGbp: 0,
+            },
+          },
+        };
+        await matterRepo.putMatter(ctxA, syn);
+        const created = (await matterRepo.getMatterById<Matter>(ctxA, id))!;
+        await revRepo.withTenantTransaction(ctxA, async (tx) => {
+          const estPence = BigInt(Math.round(estGbp * 100));
+          const capPence = capGbp !== null ? BigInt(Math.round(capGbp * 100)) : null;
+          const feeVat = (estPence * BigInt(2000) + BigInt(5000)) / BigInt(10000);
+          await revRepo.insertRevisionInTx(ctxA, tx, {
+            matterId: id,
+            versionNumber: 1,
+            status: 'active',
+            sourceKind: 'initial',
+            workBasis: capGbp !== null ? 'capped' : 'hourly_rates',
+            feeEstimateExVatPence: estPence,
+            agreedCapExVatPence: capPence,
+            disbursementsExVatPence: BigInt(0),
+            vatRateBps: 2000,
+            feeVatPence: feeVat,
+            disbursementsVatPence: BigInt(0),
+            totalIncVatPence: estPence + feeVat,
+            disbursementsSnapshot: [],
+            approvalStatus: 'not_required',
+            clientAcceptanceStatus: 'not_sent',
+          });
+        });
+        return created;
+      };
+
+      // (a) pending_approval: fee earner adds estimate > threshold + £3,000 disbursement -> waits; title-only save succeeds with no leak
+      const mWaitApp = await makeSyntheticActive('M-R1232-APP', 'SYN001-0001', 15000, null);
+      const waitAppSave = await runAsTestActor(
+        'P-000002',
+        () =>
+          saveMatterRecord(
+            {
+              ...mWaitApp,
+              feeEstimateGbp: 90000,
+              fieldValues: {
+                ...(mWaitApp.fieldValues ?? {}),
+                matterCosts: {
+                  workBasis: 'hourly_rates',
+                  totalEstimateGbp: 90000,
+                  agreedCapGbp: null,
+                  vatRatePercent: 20,
+                  disbursementsTotalGbp: 3000,
+                  disbursements: [
+                    { id: 'D-APP', description: 'Counsel advice', amountGbp: 3000, vatApplicable: true },
+                  ],
+                },
+              },
+            },
+            {
+              id: mWaitApp.id,
+              byId: 'P-000002',
+              estimateChangeReason: 'Raising estimate and adding counsel advice for approval',
+            },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(waitAppSave.errors).toBeUndefined();
+      const mWaitAppReloaded = (await matterRepo.getMatterById<Matter>(ctxA, mWaitApp.id))!;
+      const mcWaitApp = mWaitAppReloaded.fieldValues?.['matterCosts'] as Record<string, unknown> | undefined;
+      expect(mcWaitApp?.disbursementsTotalGbp ?? 0).toBe(0);
+      expect(Array.isArray(mcWaitApp?.disbursements) ? mcWaitApp!.disbursements.length : 0).toBe(0);
+      const titleSaveWhileAppWait = await runAsTestActor(
+        'P-000001',
+        () =>
+          saveMatterRecord(
+            { ...mWaitAppReloaded, title: `${mWaitAppReloaded.title} (while waiting approval)` },
+            { id: mWaitApp.id, byId: 'P-000001' },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(titleSaveWhileAppWait.errors).toBeUndefined();
+
+      // Activate via approveMatterEstimateRevisionRecord -> disbursement/VAT copied, title-only save succeeds
+      const pendingRevApp = (await revRepo.listRevisionsForMatter(ctxA, mWaitApp.id)).find(
+        (r) => r.status === 'pending_approval',
+      )!;
+      expect(pendingRevApp).toBeTruthy();
+      const approveRes = await runAsTestActor(
+        'P-000001',
+        () =>
+          approveMatterEstimateRevisionRecord(
+            { matterId: mWaitApp.id, expectedRevisionId: pendingRevApp.id, note: 'Approved counsel advice' },
+            'P-000001',
+            { tenantCtx: ctxA, tenantConfig: govCfg },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(approveRes.ok).toBe(true);
+      const mAfterApprove = (await matterRepo.getMatterById<Matter>(ctxA, mWaitApp.id))!;
+      const mcAfterApprove = mAfterApprove.fieldValues?.['matterCosts'] as Record<string, unknown>;
+      expect(mcAfterApprove?.disbursementsTotalGbp).toBe(3000);
+      expect((mcAfterApprove?.disbursements as unknown[])?.length).toBe(1);
+      expect(
+        (
+          await runAsTestActor(
+            'P-000001',
+            () => saveMatterRecord({ ...mAfterApprove, title: 'After approve title' }, { id: mWaitApp.id, byId: 'P-000001' }),
+            { roles: ['partner'] },
+          )
+        ).errors,
+      ).toBeUndefined();
+
+      // (b) Activate via direct saveMatterRecord -> title-only save succeeds
+      const mDirectSave = await makeSyntheticActive('M-R1232-SAVE', 'SYN001-0002', 20000, null);
+      const directSaveRes = await runAsTestActor(
+        'P-000001',
+        () =>
+          saveMatterRecord(
+            {
+              ...mDirectSave,
+              feeEstimateGbp: 25000,
+              fieldValues: {
+                ...(mDirectSave.fieldValues ?? {}),
+                matterCosts: {
+                  workBasis: 'hourly_rates',
+                  totalEstimateGbp: 25000,
+                  agreedCapGbp: null,
+                  vatRatePercent: 20,
+                  disbursementsTotalGbp: 750,
+                  disbursements: [
+                    { id: 'D-DIR', description: 'Court fee', amountGbp: 750, vatApplicable: false },
+                  ],
+                },
+              },
+            },
+            { id: mDirectSave.id, byId: 'P-000001', estimateChangeReason: 'Direct save with court fee' },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(directSaveRes.errors).toBeUndefined();
+      const mAfterDirectSave = (await matterRepo.getMatterById<Matter>(ctxA, mDirectSave.id))!;
+      expect((mAfterDirectSave.fieldValues?.['matterCosts'] as Record<string, unknown>)?.disbursementsTotalGbp).toBe(750);
+      const afterDirectTitleSave = await runAsTestActor(
+        'P-000001',
+        () => saveMatterRecord({ ...mAfterDirectSave, title: 'After direct save' }, { id: mDirectSave.id, byId: 'P-000001' }),
+        { roles: ['partner'] },
+      );
+      expect(afterDirectTitleSave.errors).toBeUndefined();
+
+      // (c) Activate via direct reviseMatterEstimateRecord (lowering estimate + clearing disbursements) -> empty fields cleared, title-only save succeeds
+      const mBeforeRevClear = (await matterRepo.getMatterById<Matter>(ctxA, mDirectSave.id))!;
+      const revClearRes = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: mDirectSave.id,
+              expectedRowVersion: mBeforeRevClear.rowVersion ?? 1,
+              feeEstimateGbp: 18000,
+              disbursementsTotalGbp: 0,
+              reason: 'Lowering estimate and removing disbursement',
+            },
+            'P-000001',
+            { tenantCtx: ctxA, tenantConfig: govCfg },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(revClearRes.ok).toBe(true);
+      const mAfterRevClear = (await matterRepo.getMatterById<Matter>(ctxA, mDirectSave.id))!;
+      const mcCleared = mAfterRevClear.fieldValues?.['matterCosts'] as Record<string, unknown>;
+      expect(mcCleared?.disbursements).toEqual([]);
+      expect(mcCleared?.disbursementsTotalGbp ?? 0).toBe(0);
+      expect(
+        (
+          await runAsTestActor(
+            'P-000001',
+            () => saveMatterRecord({ ...mAfterRevClear, title: 'After direct revise clear' }, { id: mDirectSave.id, byId: 'P-000001' }),
+            { roles: ['partner'] },
+          )
+        ).errors,
+      ).toBeUndefined();
+
+      // (d) Activate via signOffMatterCostsRecord -> disbursement/VAT copied, title-only save succeeds
+      const mSignOff = await makeSyntheticActive('M-R1232-SO', 'SYN001-0003', 15000, null);
+      const waitSoSave = await runAsTestActor(
+        'P-000002',
+        () =>
+          saveMatterRecord(
+            {
+              ...mSignOff,
+              feeEstimateGbp: 82000,
+              fieldValues: {
+                ...(mSignOff.fieldValues ?? {}),
+                matterCosts: {
+                  workBasis: 'hourly_rates',
+                  totalEstimateGbp: 82000,
+                  agreedCapGbp: null,
+                  vatRatePercent: 20,
+                  disbursementsTotalGbp: 1200,
+                  disbursements: [
+                    { id: 'D-SO', description: 'Surveyor report', amountGbp: 1200, vatApplicable: true },
+                  ],
+                },
+              },
+            },
+            { id: mSignOff.id, byId: 'P-000002', estimateChangeReason: 'Pending sign-off with surveyor disbursement' },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(waitSoSave.errors).toBeUndefined();
+      const pendingSoRev = (await revRepo.listRevisionsForMatter(ctxA, mSignOff.id)).find(
+        (r) => r.status === 'pending_approval',
+      )!;
+      const soRes = await runAsTestActor(
+        'P-000001',
+        () => signOffMatterCostsRecord(mSignOff.id, 'P-000001', 'Signed off with surveyor', pendingSoRev.id),
+        { roles: ['partner'] },
+      );
+      expect(soRes.errors).toBeUndefined();
+      const mAfterSo = (await matterRepo.getMatterById<Matter>(ctxA, mSignOff.id))!;
+      const mcAfterSo = mAfterSo.fieldValues?.['matterCosts'] as Record<string, unknown>;
+      expect(mcAfterSo?.disbursementsTotalGbp).toBe(1200);
+      expect((mcAfterSo?.disbursements as unknown[])?.length).toBe(1);
+      expect(
+        (
+          await runAsTestActor(
+            'P-000001',
+            () => saveMatterRecord({ ...mAfterSo, title: 'After sign-off title' }, { id: mSignOff.id, byId: 'P-000001' }),
+            { roles: ['partner'] },
+          )
+        ).errors,
+      ).toBeUndefined();
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1234 approve: approveMatterEstimateRevisionRecord without expectedRowVersion preserves concurrent field edits', async () => {
+    const govCfg: TenantConfiguration = {
+      ...baseCfg,
+      tenantId: tenantA,
+      featureFlags: { ...baseCfg.featureFlags, enableMatterCostsGovernance: true },
+    };
+    setActiveTenantConfigForTesting(govCfg as unknown as Record<string, unknown>);
+    try {
+      const template = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000009'))!;
+      await matterRepo.putMatter(ctxA, {
+        ...template,
+        id: 'M-R1234-APP',
+        matterNumber: 'SYN001-0004',
+        title: 'Synthetic R1234 Approve',
+        billingBasisId: 'billing_basis.hourly_rate',
+        feeEstimateGbp: 15000,
+        agreedFeeCapGbp: null,
+        responsiblePartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000002',
+        fieldValues: {
+          ...(template.fieldValues ?? {}),
+          matterCosts: {
+            workBasis: 'hourly_rates',
+            totalEstimateGbp: 15000,
+            agreedCapGbp: null,
+            vatRatePercent: 20,
+            disbursements: [],
+            disbursementsTotalGbp: 0,
+          },
+        },
+      });
+      const syn = (await matterRepo.getMatterById<Matter>(ctxA, 'M-R1234-APP'))!;
+      const feRev = await runAsTestActor(
+        'P-000002',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: syn.id,
+              expectedRowVersion: syn.rowVersion ?? 1,
+              feeEstimateGbp: 84000,
+              reason: 'Fee earner raising estimate for R1234 approve lock test',
+            },
+            'P-000002',
+            { tenantCtx: makeCtx(tenantA, 'P-000002', ['fee_earner']), tenantConfig: govCfg },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(feRev.ok).toBe(true);
+      const revId = (feRev as { ok: true; revisionId: string }).revisionId;
+
+      let lockAcquired!: () => void;
+      const lockedPromise = new Promise<void>((resolve) => { lockAcquired = resolve; });
+      let releaseLock!: () => void;
+      const releasePromise = new Promise<void>((resolve) => { releaseLock = resolve; });
+      const holder = matterRepo.withTenantTransaction(ctxA, async (tx) => {
+        const res = await tx.query<{ fields_json: Record<string, unknown> }>(
+          'SELECT fields_json FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
+          [ctxA.tenantId, syn.id],
+        );
+        lockAcquired();
+        await releasePromise;
+        const updatedFields = { ...(res.rows[0]?.fields_json ?? {}), r1234ApproveMarker: 'preserved' };
+        await tx.query(
+          'UPDATE public.matters SET fields_json = $3::jsonb, row_version = row_version + 1 WHERE tenant_id = $1 AND id = $2',
+          [ctxA.tenantId, syn.id, JSON.stringify(updatedFields)],
+        );
+      });
+      await lockedPromise;
+      const approvePromise = runAsTestActor(
+        'P-000001',
+        () =>
+          approveMatterEstimateRevisionRecord(
+            {
+              matterId: syn.id,
+              expectedRevisionId: revId,
+              note: 'Approved without expectedRowVersion during concurrent edit',
+            },
+            'P-000001',
+            { tenantCtx: ctxA, tenantConfig: govCfg },
+          ),
+        { roles: ['partner'] },
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      releaseLock();
+      await holder;
+      const approveOutcome = await approvePromise;
+      expect(approveOutcome.ok).toBe(true);
+
+      const after = (await matterRepo.getMatterById<Matter>(ctxA, syn.id))!;
+      expect(after.fieldValues?.['r1234ApproveMarker']).toBe('preserved');
+      expect(after.feeEstimateGbp).toBe(84000);
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1243 complete: exact notification, quote conversions (EC & LS), intake quote fees & blocked save, staff matter uniformity, all 18 repo forged-tenant checks & synthetic migration/import column parity', async () => {
+    const govCfg: TenantConfiguration = {
+      ...baseCfg,
+      tenantId: tenantA,
+      featureFlags: { ...baseCfg.featureFlags, enableMatterCostsGovernance: true },
+    };
+    setActiveTenantConfigForTesting(govCfg as unknown as Record<string, unknown>);
+    const baseIntakePerson = (await getPartyRepository().getPersonById<Person>(ctxA, 'P-000042'))!;
+    try {
+      // 1. Exact approval_requested notification count = 1 to supervising partner, 0 to actor, zero amount/reason
+      const secretReason = 'TOP_SECRET_R1243_NOTIF_REASON';
+      const m15 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000015'))!;
+      const partnerId = m15.responsiblePartnerId!;
+      expect(partnerId).toBeTruthy();
+      expect(partnerId).not.toBe('P-000002');
+      const notifRes = await runAsTestActor(
+        'P-000002',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000015',
+              expectedRowVersion: m15.rowVersion ?? 1,
+              feeEstimateGbp: 97531,
+              reason: secretReason,
+            },
+            'P-000002',
+            { tenantCtx: makeCtx(tenantA, 'P-000002', ['fee_earner']), tenantConfig: govCfg },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(notifRes.ok).toBe(true);
+      const revNotifId = (notifRes as { ok: true; revisionId: string }).revisionId;
+      const taskRepo = getTaskWorkflowRepository();
+      const partnerNotifs = await taskRepo.listNotificationsForUser<NotificationItem>(ctxA, partnerId, { limit: 100 });
+      const matchingPartner = partnerNotifs.filter((n) => n.kind === 'approval_requested' && n.recordId === revNotifId);
+      expect(matchingPartner.length).toBe(1);
+      const notifText = `${matchingPartner[0]!.title} ${matchingPartner[0]!.detail}`;
+      expect(notifText).not.toContain(secretReason);
+      expect(notifText).not.toContain('97,531');
+      expect(notifText).not.toContain('97531');
+      const actorNotifs = await taskRepo.listNotificationsForUser<NotificationItem>(ctxA, 'P-000002', { limit: 100 });
+      expect(actorNotifs.filter((n) => n.recordId === revNotifId).length).toBe(0);
+      await runAsTestActor(
+        'P-000001',
+        () =>
+          withdrawMatterEstimateRevisionRecord(
+            { matterId: 'M-000015', expectedRevisionId: revNotifId },
+            'P-000001',
+            { tenantCtx: ctxA, tenantConfig: govCfg },
+          ),
+        { roles: ['partner'] },
+      );
+
+      // 2. Quote detail page as intake preserves actual quote fee figures
+      await getPartyRepository().putPerson(ctxA, { ...baseIntakePerson, roles: ['intake'] });
+      const firstQuote = seedA.quotes[0]!;
+      const qDetail = await runAsTestActor(
+        'P-000042',
+        () => loadQuoteDetailPageData('P-000042', firstQuote.id, { tenantCtx: makeCtx(tenantA, 'P-000042', ['intake']) }),
+        { roles: ['intake'] },
+      );
+      expect((qDetail as { quote?: Quote } | null)?.quote?.feeAmountExVat).toBe(firstQuote.feeAmountExVat);
+
+      // 3. Stale/edited save from intake (no fee-term access) is refused and changes no figure or revision
+      const m3BeforeIntake = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000003'))!;
+      const m3RevsBeforeIntake = (await revRepo.listRevisionsForMatter(ctxA, 'M-000003')).length;
+      const intakeSaveAttempt = await runAsTestActor(
+        'P-000042',
+        () =>
+          saveMatterRecord(
+            {
+              ...m3BeforeIntake,
+              feeEstimateGbp: 1,
+              agreedFeeCapGbp: null,
+              fieldValues: { ...(m3BeforeIntake.fieldValues ?? {}), matterCosts: {} },
+            },
+            { id: 'M-000003', byId: 'P-000042', estimateChangeReason: 'Attempted blank by intake' },
+          ),
+        { roles: ['intake'] },
+      );
+      expect(Boolean(intakeSaveAttempt.errors || intakeSaveAttempt.code || !intakeSaveAttempt.matter)).toBe(true);
+      const m3AfterIntake = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000003'))!;
+      expect(m3AfterIntake.feeEstimateGbp).toBe(m3BeforeIntake.feeEstimateGbp);
+      expect(m3AfterIntake.agreedFeeCapGbp).toBe(m3BeforeIntake.agreedFeeCapGbp);
+      expect((await revRepo.listRevisionsForMatter(ctxA, 'M-000003')).length).toBe(m3RevsBeforeIntake);
+      await getPartyRepository().putPerson(ctxA, baseIntakePerson);
+
+      // 4. Quote conversion by BOTH enquiries_coordinator (P-000008) AND legal_secretary (P-000010) preserves estimate
+      const intakeRepo = getIntakeQuoteRepository();
+      const baseQuote = seedA.quotes[0]!;
+      const synthQuotes: Array<{ quoteId: string; byId: string; role: string; fee: number; matterId: string }> = [
+        { quoteId: 'QTE-R1243-EC', byId: 'P-000008', role: 'enquiries_coordinator', fee: 4200, matterId: 'M-R1243-QEC' },
+        { quoteId: 'QTE-R1243-LS', byId: 'P-000010', role: 'legal_secretary', fee: 6300, matterId: 'M-R1243-QLS' },
+      ];
+      const basePersonEc = (await getPartyRepository().getPersonById<Person>(ctxA, 'P-000008'))!;
+      const basePersonLs = (await getPartyRepository().getPersonById<Person>(ctxA, 'P-000010'))!;
+      await getPartyRepository().putPerson(ctxA, { ...basePersonEc, roles: ['enquiries_coordinator'] });
+      await getPartyRepository().putPerson(ctxA, { ...basePersonLs, roles: ['legal_secretary'] });
+      try {
+        for (const sq of synthQuotes) {
+          await intakeRepo.putQuote(ctxA, {
+            ...baseQuote,
+            id: sq.quoteId,
+            reference: sq.quoteId,
+            status: 'Sent',
+            linkedEnquiryId: null,
+            linkedOrganisationId: null,
+            linkedPersonId: null,
+            convertedMatterId: null,
+            prospectName: `Invented ${sq.quoteId}`,
+            prospectOrganisationName: `Synthetic Co ${sq.quoteId} Ltd`,
+            prospectEmail: `${sq.quoteId.toLowerCase()}@example.invalid`,
+            prospectPhone: '029 2000 0000',
+            feeAmountExVat: sq.fee,
+            vatAmount: Math.round(sq.fee * 0.2),
+            disbursements: [],
+            totalIncVat: Math.round(sq.fee * 1.2),
+            versionHistory: [],
+            followUps: [],
+          });
+          const conv = await runAsTestActor(
+            sq.byId,
+            () => prepareQuoteConversionRecord(sq.quoteId, sq.byId),
+            { roles: [sq.role] },
+          );
+          expect(conv.ok).toBe(true);
+          if (conv.ok) {
+            const tmpl = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000009'))!;
+            const draftSaved = await runAsTestActor(
+              sq.byId,
+              () =>
+                saveMatterRecord(
+                  {
+                    ...tmpl,
+                    id: '',
+                    matterNumber: `SYNQ-${sq.fee}`,
+                    title: `Converted from ${sq.quoteId}`,
+                    clientId: conv.clientId ?? tmpl.clientId,
+                    instructingContactId: conv.instructingContactId ?? null,
+                    sourceQuoteId: sq.quoteId,
+                    engagementLetterStatus: 'Drafting',
+                    engagementLetterSentAt: null,
+                    engagementLetterSignedAt: null,
+                    billingBasisId: 'billing_basis.fixed_fee',
+                    feeEstimateGbp: sq.fee,
+                    agreedFeeCapGbp: sq.fee,
+                    fieldValues: {
+                      matterCosts: {
+                        workBasis: 'fixed_fee',
+                        totalEstimateGbp: sq.fee,
+                        agreedCapGbp: sq.fee,
+                        vatRatePercent: 20,
+                        disbursements: [],
+                        disbursementsTotalGbp: 0,
+                      },
+                    },
+                  },
+                  { byId: sq.byId },
+                ),
+              { roles: [sq.role] },
+            );
+            expect(draftSaved.errors).toBeUndefined();
+            expect(draftSaved.matter?.feeEstimateGbp).toBe(sq.fee);
+            const savedId = draftSaved.matter?.id ?? sq.matterId;
+            const convRevs = await revRepo.listRevisionsForMatter(ctxA, savedId);
+            expect(convRevs.length).toBe(1);
+            expect(convRevs[0]!.feeEstimateExVatPence).toBe(BigInt(sq.fee * 100));
+          }
+        }
+      } finally {
+        await getPartyRepository().putPerson(ctxA, basePersonEc);
+        await getPartyRepository().putPerson(ctxA, basePersonLs);
+      }
+
+      // 5. Staff matter: all 5 actions return exact uniform NOT_FOUND for excluded actor, allowed person succeeds
+      const tmplStaff = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000009'))!;
+      await matterRepo.putMatter(ctxA, {
+        ...tmplStaff,
+        id: 'M-R1243-STAFF',
+        matterNumber: 'SYN001-STAFF',
+        title: 'Synthetic Staff Matter',
+        isStaffMatter: true,
+        restrictedAccessUserIds: ['P-000001'],
+        responsiblePartnerId: 'P-000001',
+        leadFeeEarnerId: 'P-000001',
+        feeEstimateGbp: 10000,
+        agreedFeeCapGbp: null,
+      });
+      const expectedStaffNf = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
+      const feStaffCtx = makeCtx(tenantA, 'P-000002', ['fee_earner']);
+      expect(await runAsTestActor('P-000002', () => reviseMatterEstimateRecord({ matterId: 'M-R1243-STAFF', expectedRowVersion: 1, feeEstimateGbp: 20000, reason: 'Blocked staff revise' }, 'P-000002', { tenantCtx: feStaffCtx, tenantConfig: govCfg }), { roles: ['fee_earner'] })).toEqual(expectedStaffNf);
+      expect(await runAsTestActor('P-000002', () => approveMatterEstimateRevisionRecord({ matterId: 'M-R1243-STAFF', expectedRevisionId: 'EST-000001' }, 'P-000002', { tenantCtx: feStaffCtx, tenantConfig: govCfg }), { roles: ['fee_earner'] })).toEqual(expectedStaffNf);
+      expect(await runAsTestActor('P-000002', () => rejectMatterEstimateRevisionRecord({ matterId: 'M-R1243-STAFF', expectedRevisionId: 'EST-000001', reason: 'Blocked staff reject' }, 'P-000002', { tenantCtx: feStaffCtx, tenantConfig: govCfg }), { roles: ['fee_earner'] })).toEqual(expectedStaffNf);
+      expect(await runAsTestActor('P-000002', () => recordMatterEstimateClientResponseRecord({ matterId: 'M-R1243-STAFF', expectedRevisionId: 'EST-000001', decision: 'accepted' }, 'P-000002', { tenantCtx: feStaffCtx, tenantConfig: govCfg }), { roles: ['fee_earner'] })).toEqual(expectedStaffNf);
+      expect(await runAsTestActor('P-000002', () => withdrawMatterEstimateRevisionRecord({ matterId: 'M-R1243-STAFF', expectedRevisionId: 'EST-000001' }, 'P-000002', { tenantCtx: feStaffCtx, tenantConfig: govCfg }), { roles: ['fee_earner'] })).toEqual(expectedStaffNf);
+      const staffLoaded = (await matterRepo.getMatterById<Matter>(ctxA, 'M-R1243-STAFF', { includeRestricted: true }))!;
+      const allowedStaffRes = await runAsTestActor(
+        'P-000001',
+        () => reviseMatterEstimateRecord({ matterId: 'M-R1243-STAFF', expectedRowVersion: staffLoaded.rowVersion ?? 1, feeEstimateGbp: 12000, reason: 'Allowed partner staff revision' }, 'P-000001', { tenantCtx: ctxA, tenantConfig: govCfg }),
+        { roles: ['partner'] },
+      );
+      expect(allowedStaffRes.ok).toBe(true);
+
+      // 6. Forged tenant claim on all 17 EstimateRevisionRepository methods + lockAndGetMatterByIdInTx
+      const forgedCtx = { ...ctxA, tenantId: ctxB.tenantId };
+      await expect(revRepo.listRevisionsForMatter(forgedCtx, 'M-000001')).rejects.toThrow();
+      await expect(revRepo.getActiveRevisionsForMatterIds(forgedCtx, ['M-000001'])).rejects.toThrow();
+      await expect(revRepo.resetNonLiveEstimateRevisions(forgedCtx)).rejects.toThrow();
+      const [aRev] = await revRepo.listRevisionsForMatter(ctxA, 'M-000001');
+      await revRepo.withTenantTransaction(ctxA, async (tx) => {
+        await expect(revRepo.listRevisionsForMatterInTx(forgedCtx, tx, 'M-000001')).rejects.toThrow();
+        await expect(revRepo.getRevisionByIdInTx(forgedCtx, tx, aRev!.id)).rejects.toThrow();
+        await expect(revRepo.getActiveRevisionsForMatterIdsInTx(forgedCtx, tx, ['M-000001'])).rejects.toThrow();
+        await expect(revRepo.nextVersionNumberInTx(forgedCtx, tx, 'M-000001')).rejects.toThrow();
+        await expect(matterRepo.lockAndGetMatterByIdInTx(tx, forgedCtx, 'M-000001')).rejects.toThrow();
+        await expect(revRepo.fillMigratedMetadataInTx(forgedCtx, tx, { revisionId: aRev!.id, workBasis: 'fixed_fee', vatRateBps: 2000, feeVatPence: null, disbursementsVatPence: null, totalIncVatPence: null })).rejects.toThrow();
+        await expect(revRepo.supersedeActiveRevisionInTx(forgedCtx, tx, { revisionId: aRev!.id, supersededByRevisionId: 'EST-999999' })).rejects.toThrow();
+        await expect(revRepo.withdrawWaitingRevisionInTx(forgedCtx, tx, aRev!.id)).rejects.toThrow();
+        await expect(revRepo.approvePendingRevisionInTx(forgedCtx, tx, { revisionId: aRev!.id, nextStatus: 'active', approvedById: 'P-000001', approvedAtIso: new Date().toISOString(), approvalNote: null })).rejects.toThrow();
+        await expect(revRepo.rejectPendingRevisionInTx(forgedCtx, tx, { revisionId: aRev!.id, approvedById: 'P-000001', approvedAtIso: new Date().toISOString(), approvalNote: 'x' })).rejects.toThrow();
+        await expect(revRepo.approveActiveRevisionOnceInTx(forgedCtx, tx, { revisionId: aRev!.id, approvedById: 'P-000001', approvedAtIso: new Date().toISOString(), approvalNote: null })).rejects.toThrow();
+        await expect(revRepo.recordClientDecisionOnPendingInTx(forgedCtx, tx, { revisionId: aRev!.id, accepted: true, respondedAtIso: new Date().toISOString(), note: null })).rejects.toThrow();
+        await expect(revRepo.recordClientResponseOnActiveInTx(forgedCtx, tx, { revisionId: aRev!.id, status: 'accepted', respondedAtIso: new Date().toISOString(), note: null })).rejects.toThrow();
+        await expect(revRepo.insertRevisionInTx(forgedCtx, tx, {
+          matterId: 'M-000001', versionNumber: 99, status: 'active', sourceKind: 'revision',
+          workBasis: 'hourly_rates', feeEstimateExVatPence: BigInt(100), agreedCapExVatPence: null,
+          disbursementsExVatPence: null, vatRateBps: 2000, feeVatPence: BigInt(20),
+          disbursementsVatPence: null, totalIncVatPence: BigInt(120), disbursementsSnapshot: [],
+          approvalStatus: 'not_required',
+        })).rejects.toThrow();
+        await expect(revRepo.allocateRevisionIdInTx(forgedCtx, tx)).rejects.toThrow();
+      });
+
+      // 7. Full column-by-column migration 0038 vs importMatters parity including synthetic disbursements+VAT+sign-off & invalid estimate
+      const synColA = 'est0038-col-a';
+      const synColB = 'est0038-col-b';
+      await provisionPostgresClusterRolesAndDatabases({
+        tenants: [
+          { tenantId: synColA, environment: 'test' },
+          { tenantId: synColB, environment: 'test' },
+        ],
+      });
+      const cA = makeCtx(synColA, 'P-000001');
+      const cB = makeCtx(synColB, 'P-000001');
+      const runner = new TenantMigrationRunner();
+      await runner.applyUp(cA, CORE_TENANT_MIGRATIONS);
+      await runner.applyUp(cB, CORE_TENANT_MIGRATIONS);
+      const baseSeedA = createSeedStore(new Date('2027-01-02T10:00:00.000Z'), {
+        includeSyntheticEntraOids: true,
+      });
+      const baseSeedB = createSeedStore(new Date('2027-01-02T10:00:00.000Z'), {
+        includeSyntheticEntraOids: true,
+      });
+      const baseMatter = baseSeedA.matters[0]!;
+      const synDisbSignOff: Matter = {
+        ...baseMatter,
+        id: 'M-SYN-DISB',
+        matterNumber: 'SYN-DISB-001',
+        title: 'Synthetic disb VAT sign-off',
+        billingBasisId: 'billing_basis.fixed_fee',
+        feeEstimateGbp: 10000,
+        agreedFeeCapGbp: 10000,
+        fieldValues: {
+          matterCosts: {
+            workBasis: 'fixed_fee',
+            totalEstimateGbp: 10000,
+            agreedCapGbp: 10000,
+            vatRatePercent: 20,
+            disbursementsTotalGbp: 1500,
+            disbursements: [
+              { id: 'D1', description: 'Non-VAT fee', amountGbp: 1000, vatApplicable: false },
+              { id: 'D2', description: 'VAT fee', amountGbp: 500, vatApplicable: true },
+            ],
+          },
+          partnerCostSignOffCompleted: true,
+          partnerCostSignOff: {
+            signedOffEstimateGbp: 10000,
+            byId: 'P-000001',
+            at: '2026-11-10T10:00:00.000Z',
+            note: 'Approved baseline',
+          },
+        },
+      };
+      const synInvalid: Matter = {
+        ...baseMatter,
+        id: 'M-SYN-BAD',
+        matterNumber: 'SYN-BAD-001',
+        title: 'Synthetic invalid estimate',
+        billingBasisId: 'billing_basis.capped_fee',
+        feeEstimateGbp: null,
+        agreedFeeCapGbp: 5000,
+        fieldValues: {
+          matterCosts: {
+            workBasis: 'capped',
+            totalEstimateGbp: 'not-a-number' as unknown as number,
+            agreedCapGbp: 5000,
+          },
+        },
+      };
+      baseSeedA.matters.push(structuredClone(synDisbSignOff), structuredClone(synInvalid));
+      baseSeedB.matters.push(structuredClone(synDisbSignOff), structuredClone(synInvalid));
+      await importFirmStoreModulesToPostgres({ ctx: cA, store: baseSeedA, clearFirst: true, tenantConfig: { ...baseCfg, tenantId: synColA } });
+      await importFirmStoreModulesToPostgres({ ctx: cB, store: baseSeedB, clearFirst: true, tenantConfig: { ...baseCfg, tenantId: synColB } });
+      const migClient = await createDirectMigrationClient({ ctx: cB });
+      try {
+        await migClient.query('BEGIN');
+        await migClient.query(MATTER_ESTIMATE_REVISIONS_MIGRATION_0038.downSql);
+        await migClient.query(MATTER_ESTIMATE_REVISIONS_MIGRATION_0038.upSql);
+        await migClient.query('COMMIT');
+      } finally {
+        await migClient.end();
+      }
+      const serializeCols = (r: Awaited<ReturnType<typeof revRepo.listRevisionsForMatter>>[number]) => ({
+        matterId: r.matterId,
+        versionNumber: r.versionNumber,
+        status: r.status,
+        sourceKind: r.sourceKind,
+        workBasis: r.workBasis,
+        feeEstimateExVatPence: r.feeEstimateExVatPence?.toString() ?? null,
+        agreedCapExVatPence: r.agreedCapExVatPence?.toString() ?? null,
+        disbursementsExVatPence: r.disbursementsExVatPence?.toString() ?? null,
+        vatRateBps: r.vatRateBps,
+        feeVatPence: r.feeVatPence?.toString() ?? null,
+        disbursementsVatPence: r.disbursementsVatPence?.toString() ?? null,
+        totalIncVatPence: r.totalIncVatPence?.toString() ?? null,
+        disbursementsSnapshot: r.disbursementsSnapshot,
+        reason: r.reason,
+        reasonCategory: r.reasonCategory,
+        migrationNote: r.migrationNote,
+        recordedById: r.recordedById,
+        approvalStatus: r.approvalStatus,
+        approvedById: r.approvedById,
+        approvedAt: r.approvedAt,
+        approvalNote: r.approvalNote,
+        supersededByRevisionId: r.supersededByRevisionId,
+        clientAcceptanceStatus: r.clientAcceptanceStatus,
+        clientCommunicatedAt: r.clientCommunicatedAt,
+        clientRespondedAt: r.clientRespondedAt,
+        clientResponseNote: r.clientResponseNote,
+      });
+      for (const m of baseSeedA.matters) {
+        const [imp] = await revRepo.listRevisionsForMatter(cA, m.id);
+        const [mig] = await revRepo.listRevisionsForMatter(cB, m.id);
+        expect(imp, `missing import revision for ${m.id} (${m.matterNumber})`).toBeTruthy();
+        expect(mig, `missing migration revision for ${m.id} (${m.matterNumber})`).toBeTruthy();
+        expect(serializeCols(imp!), `mismatch on ${m.id}`).toEqual(serializeCols(mig!));
+      }
+      const [badImp] = await revRepo.listRevisionsForMatter(cA, 'M-SYN-BAD');
+      expect(badImp?.migrationNote).toBeTruthy();
+      expect(badImp?.migrationNote).not.toContain('not-a-number');
+    } finally {
+      await getPartyRepository().putPerson(ctxA, baseIntakePerson);
       setActiveTenantConfigForTesting(null);
     }
   });
