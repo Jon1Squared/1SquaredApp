@@ -40,6 +40,7 @@ import type {
   ClientPmsViewBundle,
   InheritedParentRateOverrideView,
 } from '@/server/services';
+import type { OneSquaredMatterBudgetMetrics } from '@/server/financeServices';
 import { ClientFinanceSection } from './ClientFinanceSection';
 import { CddChecklistCard } from './CddChecklistCard';
 import { ClientRateOverridesPanel } from './ClientRateOverridesPanel';
@@ -87,6 +88,7 @@ interface Props {
   canTakeByTaskId?: Record<string, boolean>;
   canViewFinance?: boolean;
   pmsView?: ClientPmsViewBundle;
+  oneSquaredBudgetByMatterId?: Record<string, OneSquaredMatterBudgetMetrics>;
   canViewNegotiatedRates?: boolean;
   canManageNegotiatedRates?: boolean;
   clientRateOverrides?: ClientRateOverrideRecord[];
@@ -290,6 +292,7 @@ export function OrganisationProfileClient({
   canTakeByTaskId,
   canViewFinance = false,
   pmsView,
+  oneSquaredBudgetByMatterId,
   canViewNegotiatedRates = false,
   canManageNegotiatedRates = false,
   clientRateOverrides = [],
@@ -1699,6 +1702,7 @@ export function OrganisationProfileClient({
           recordType="organisation"
           recordName={organisation.legalName}
           pmsView={pmsView}
+          oneSquaredBudgetByMatterId={oneSquaredBudgetByMatterId}
           currentUserRole={currentUserRole}
         />
       )}

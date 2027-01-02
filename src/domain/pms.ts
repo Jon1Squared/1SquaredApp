@@ -539,26 +539,29 @@ export function reconcilePmsInboundMatterCommercials(
     const isDifferent = String(currentVal ?? '') !== String(extVal ?? '');
     if (!isDifferent) continue;
 
-    if (mapping.ownership === 'onesquared_master') {
+    if (
+      mapping.ownership === 'onesquared_master' ||
+      mapping.onesquaredFieldKey === 'feeEstimateGbp' ||
+      mapping.onesquaredFieldKey === 'agreedFeeCapGbp'
+    ) {
+      // S2-D5 / ADR 0047: feeEstimateGbp and agreedFeeCapGbp are always 1Squared-mastered.
+      // Inbound PMS values never overwrite them; record a discrepancy instead.
       discrepancies.push({
         onesquaredFieldKey: mapping.onesquaredFieldKey,
         externalFieldKey: mapping.externalFieldKey,
         onesquaredValue: currentVal,
         externalValue: extVal,
-        ownership: mapping.ownership,
+        ownership:
+          mapping.onesquaredFieldKey === 'feeEstimateGbp' ||
+          mapping.onesquaredFieldKey === 'agreedFeeCapGbp'
+            ? 'onesquared_master'
+            : mapping.ownership,
       });
       continue;
     }
 
     // ownership is 'pms_master' or 'bidirectional' -> accept inbound update
-    if (mapping.onesquaredFieldKey === 'feeEstimateGbp' && typeof extVal === 'number') {
-      updatedMatterFields.feeEstimateGbp = extVal;
-    } else if (
-      mapping.onesquaredFieldKey === 'agreedFeeCapGbp' &&
-      typeof extVal === 'number'
-    ) {
-      updatedMatterFields.agreedFeeCapGbp = extVal;
-    } else if (mapping.onesquaredFieldKey === 'title' && typeof extVal === 'string') {
+    if (mapping.onesquaredFieldKey === 'title' && typeof extVal === 'string') {
       updatedMatterFields.title = extVal;
     } else if (mapping.onesquaredFieldKey.startsWith('CORE-') || mapping.onesquaredFieldKey.startsWith('FG')) {
       updatedFieldValues[mapping.onesquaredFieldKey] = extVal;

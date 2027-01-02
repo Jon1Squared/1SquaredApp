@@ -49,6 +49,10 @@ interface MattersListClientProps {
   currentUserId?: string;
   canViewFinance?: boolean;
   pmsSummaryByMatterId?: Record<string, PmsMatterFinancials>;
+  oneSquaredBudgetByMatterId?: Record<
+    string,
+    { readonly budgetExVatGbp: number | null; readonly budgetUsedPct: number | null }
+  >;
   pmsAsAtDate: string | undefined;
   pagination?: ListPaginationMeta;
   initialFilters?: {
@@ -107,6 +111,7 @@ export function MattersListClient({
   currentUserId = '',
   canViewFinance = false,
   pmsSummaryByMatterId = {},
+  oneSquaredBudgetByMatterId = {},
   pmsAsAtDate,
   pagination,
   initialFilters,
@@ -551,22 +556,38 @@ export function MattersListClient({
             },
             renderSecondary: (m) => {
               const pmsFin = pmsSummaryByMatterId[m.id];
+              const osB = oneSquaredBudgetByMatterId[m.id];
               if (pmsFin) {
                 if (pmsFin.outstanding_debt > 0) {
                   return `Debt ${formatGbp(pmsFin.outstanding_debt)}`;
                 }
+                if (osB) {
+                  if (osB.budgetUsedPct !== null) {
+                    return `${formatWholePct(osB.budgetUsedPct)} est. used`;
+                  }
+                  if (pmsFin.fee_estimate > 0) {
+                    return `— (PMS est. ${formatGbp(pmsFin.fee_estimate)})`;
+                  }
+                  return '—';
+                }
                 if (pmsFin.estimate_used_pct > 0) {
-                  return `${formatWholePct(pmsFin.estimate_used_pct)} est. used`;
+                  return `${formatWholePct(pmsFin.estimate_used_pct)} PMS est. used`;
                 }
               }
               return resolveLabel(values, m.billingBasisId) || undefined;
             },
             tooltip: (m) => {
               const pmsFin = pmsSummaryByMatterId[m.id];
+              const osB = oneSquaredBudgetByMatterId[m.id];
               if (!pmsFin) return resolveLabel(values, m.billingBasisId) || undefined;
+              const pctText = osB
+                ? osB.budgetUsedPct !== null
+                  ? formatWholePct(osB.budgetUsedPct)
+                  : '—'
+                : `${formatWholePct(pmsFin.estimate_used_pct)} (PMS estimate)`;
               return `WIP: ${formatGbp(pmsFin.unbilled_wip)} · Outstanding: ${formatGbp(
                 pmsFin.outstanding_debt,
-              )} · Estimate used: ${formatWholePct(pmsFin.estimate_used_pct)}`;
+              )} · Estimate used: ${pctText}`;
             },
           }
         : {

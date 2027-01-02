@@ -37,7 +37,11 @@ import {
   evaluateTargetBarrierAccess,
   type ViewerBarrierContext,
 } from '../rbac/index';
-import { resolveCatalogueValues } from './fieldCatalogue';
+import {
+  canActorReadFinancialCatalogueKey,
+  getRequiredPermissionForFinancialCatalogueKey,
+  resolveCatalogueValues,
+} from './fieldCatalogue';
 import { selectDocumentPdfConverter } from './pdfConverter';
 import {
   canActorAccessGeneratedDocument,
@@ -59,6 +63,7 @@ export function isTemplateAvailableInContext(params: {
   practiceAreaKey?: string | null;
   matterTypeKey?: string | null;
   clientType?: 'Organisation' | 'Person' | null;
+  actorHasMatterFeeTermsPermission?: boolean;
 }): { available: boolean; reason?: string } {
   const {
     template,
@@ -133,19 +138,23 @@ export function isTemplateAvailableInContext(params: {
   }
 
   if (version) {
-    const usesFinancialField = Object.values(version.fieldMappings).some(
+    const blockedFinancialKey = Object.values(version.fieldMappings).find(
       (m) =>
         m.sourceType === 'catalogue' &&
-        m.catalogueKey?.startsWith('financial.'),
-    );
-    if (
-      usesFinancialField &&
-      !hasDocumentPermission(actor, 'finance:view', config)
-    ) {
+        Boolean(m.catalogueKey?.startsWith('financial.')) &&
+        !canActorReadFinancialCatalogueKey({
+          catalogueKey: m.catalogueKey!,
+          actor,
+          config,
+          sourceEntityType: params.sourceEntityType,
+          actorHasMatterFeeTermsPermission: params.actorHasMatterFeeTermsPermission,
+        }),
+    )?.catalogueKey;
+    if (blockedFinancialKey) {
+      const req = getRequiredPermissionForFinancialCatalogueKey(blockedFinancialKey);
       return {
         available: false,
-        reason:
-          'Template includes financial fields requiring "finance:view" permission.',
+        reason: `Template includes financial fields requiring "${req}" permission.`,
       };
     }
   }
@@ -200,6 +209,8 @@ export async function previewTemplateVersion(params: {
     readonly targetId: string;
   } | null;
   outputFormat?: DocumentOutputFormat;
+  sourceEntityType?: 'matter' | 'client' | 'quote';
+  actorHasMatterFeeTermsPermission?: boolean;
 }): Promise<{
   outputBytes: Uint8Array;
   fileName: string;
@@ -299,6 +310,10 @@ export async function previewTemplateVersion(params: {
     catalogue,
     actor,
     config,
+    {
+      sourceEntityType: params.sourceEntityType,
+      actorHasMatterFeeTermsPermission: params.actorHasMatterFeeTermsPermission,
+    },
   );
 
   const rendered = await engine.render({
@@ -384,6 +399,7 @@ export async function generateDocumentFromTemplate(params: {
   matterTypeId?: string | null;
   teamId?: string | null;
   outputFormat?: DocumentOutputFormat;
+  actorHasMatterFeeTermsPermission?: boolean;
   resolutionContext: FieldResolutionContext;
   barrierContext: ViewerBarrierContext;
 }): Promise<{
@@ -501,6 +517,7 @@ export async function generateDocumentFromTemplate(params: {
     sourceEntityType,
     practiceAreaKey: params.practiceAreaId,
     matterTypeKey: params.matterTypeId,
+    actorHasMatterFeeTermsPermission: params.actorHasMatterFeeTermsPermission,
     clientType:
       params.primaryClientEntityType === 'organisation'
         ? 'Organisation'
@@ -533,6 +550,10 @@ export async function generateDocumentFromTemplate(params: {
     catalogue,
     actor,
     config,
+    {
+      sourceEntityType: params.sourceEntityType,
+      actorHasMatterFeeTermsPermission: params.actorHasMatterFeeTermsPermission,
+    },
   );
 
   // Check required prompted fields before rendering

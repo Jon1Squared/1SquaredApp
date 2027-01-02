@@ -426,7 +426,12 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               agreedFeeCapGbp: 5000,
               feeEstimateGbp: 5000,
             },
-            { id: baseMatter.id, byId: carys.id, saveMode: 'submit_referred' },
+            {
+              id: baseMatter.id,
+              byId: carys.id,
+              saveMode: 'submit_referred',
+              estimateChangeReason: 'Adjusted estimate for conflict review test.',
+            },
           ),
       );
       expect(unconfiguredRes.errors).toBeUndefined();
@@ -3105,7 +3110,12 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               feeEstimateGbp: 75000,
               agreedFeeCapGbp: 75000,
             },
-            { id: matterId, byId: feeEarner.id, saveMode: 'draft' },
+            {
+              id: matterId,
+              byId: feeEarner.id,
+              saveMode: 'draft',
+              estimateChangeReason: 'Updated estimate above threshold for R173 test.',
+            },
           ),
       );
       expect(draftHighRes.errors).toBeUndefined();
@@ -3138,7 +3148,13 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
         /partner cost sign-off/i,
       );
 
-      // 4. Once a partner signs off the £75,000 estimate, the matter transitions to Active
+      // 4. S2-07 (R1233 / R1235): Pass expectedRevisionId of the waiting revision.
+      //    Unopened matter whose engagement letter has NOT been sent skips client agreement,
+      //    so partner sign-off activates v2 and opens the matter directly.
+      const { getEstimateRevisionRepository: getRevRepoR173 } = await import('@/platform/tenantRuntime');
+      const r173Revs = await getRevRepoR173().listRevisionsForMatter(testTenantCtx(partner.id), matterId);
+      const r173Pending = r173Revs.find((r) => r.status === 'pending_approval') ?? r173Revs.find((r) => r.status === 'active' && !r.approvedById);
+      expect(r173Pending).toBeDefined();
       const partnerSignOffRes = await runWithActiveActorSession(
         partnerSession,
         async () =>
@@ -3146,10 +3162,16 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
             matterId,
             partner.id,
             'Approved £75,000 estimate',
+            r173Pending!.id,
           ),
       );
       expect(partnerSignOffRes.errors).toBeUndefined();
-      expect(partnerSignOffRes.matter?.matterStatusId).toBe(activeStatusId);
+      expect(partnerSignOffRes.matter?.matterStatusId).not.toBe(prospectiveStatusId);
+      const openRes = { ok: true as const, matter: partnerSignOffRes.matter! };
+      expect(
+        (openRes as { ok: true; matter: { matterStatusId: string } }).matter
+          .matterStatusId,
+      ).toBe(activeStatusId);
     } finally {
       setTestEntraSessionOverride(undefined);
       await resetAllDemoData('P-000001', testDataResetContext());
@@ -3872,6 +3894,10 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
           ),
         ).toBe(true);
 
+        // S2-07 (R1233): Pass expectedRevisionId of the approvable revision.
+        const { getEstimateRevisionRepository: getRevRepoR178 } = await import('@/platform/tenantRuntime');
+        const r178Revs = await getRevRepoR178().listRevisionsForMatter(testTenantCtx(partner.id), matterId);
+        const r178Pending = r178Revs.find((r) => r.status === 'pending_approval') ?? r178Revs.find((r) => r.status === 'active' && !r.approvedById);
         const signOffUnderLoadErr = await runWithActiveActorSession(
           partnerSession,
           async () =>
@@ -3879,6 +3905,7 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               matterId,
               partner.id,
               'Attempt sign-off while beforeMatterOpen extension failed to load',
+              r178Pending?.id,
             ),
         );
         expect(signOffUnderLoadErr.errors).toBeUndefined();
@@ -4316,7 +4343,12 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               feeEstimateGbp: 75000,
               agreedFeeCapGbp: 75000,
             },
-            { id: referredId, byId: feeEarner.id, saveMode: 'draft' },
+            {
+              id: referredId,
+              byId: feeEarner.id,
+              saveMode: 'draft',
+              estimateChangeReason: 'Updated estimate above threshold for R181 test.',
+            },
           ),
       );
       expect(highEstimateDraftRes.errors).toBeUndefined();
@@ -4356,7 +4388,11 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               agreedFeeCapGbp: 75000,
               stageId: alternateStageId,
             },
-            { id: fixtureM6.id, byId: feeEarner.id },
+            {
+              id: fixtureM6.id,
+              byId: feeEarner.id,
+              estimateChangeReason: 'Updated M-000006 estimate for R181 test.',
+            },
           ),
       );
       expect(fixtureM6StageRes.errors).toBeUndefined();
@@ -4913,7 +4949,11 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               conflictCheckStatus: 'Clear',
               conflictCheckRecord: null,
             } as unknown as Parameters<typeof saveMatterRecord>[0],
-            { id: fixtureM6.id, byId: feeEarner.id },
+            {
+              id: fixtureM6.id,
+              byId: feeEarner.id,
+              estimateChangeReason: 'Updated estimate for R185 legacy conflict test.',
+            },
           ),
       );
       expect(m6Save1Res.errors).toBeUndefined();

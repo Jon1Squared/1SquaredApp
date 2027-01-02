@@ -738,7 +738,12 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               agreedFeeCapGbp: 30000,
               feeEstimateGbp: 30000,
             },
-            { id: baseMatter.id, byId: 'P-000001', saveMode: 'draft' },
+            {
+              id: baseMatter.id,
+              byId: 'P-000001',
+              saveMode: 'draft',
+              estimateChangeReason: 'Raised estimate for extension hook governance test.',
+            },
           ),
       );
       expect(preOpenRes.errors).toBeUndefined();

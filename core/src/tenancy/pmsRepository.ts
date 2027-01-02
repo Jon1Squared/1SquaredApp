@@ -2969,6 +2969,22 @@ export class TenantPmsRepository extends TenantScopedRepository {
     });
   }
 
+  /** Batch-loads PMS fee estimate rows for multiple matters in one query (`S2-07`, `R1225`). */
+  public async listFeeEstimatesByMatterCodes(
+    ctx: TenantContext,
+    matterCodes: readonly string[],
+  ): Promise<TenantPmsFeeEstimate[]> {
+    const codes = Array.from(new Set(matterCodes.map((c) => c.trim()).filter(Boolean)));
+    if (codes.length === 0) return [];
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const estRes = await tx.query<DbGenericPayloadRow>(
+        `SELECT ${PMS_FEE_ESTIMATES_SELECT} FROM public.pms_fee_estimates WHERE tenant_id = $1 AND matter_code = ANY($2::text[]) ORDER BY estimate_date ASC, estimate_id ASC`,
+        [ctx.tenantId, codes],
+      );
+      return this.mapFeeEstimateRows(ctx, estRes.rows, new Map());
+    });
+  }
+
   public async getTimeEntries(
     ctx: TenantContext,
     matterCode: string,

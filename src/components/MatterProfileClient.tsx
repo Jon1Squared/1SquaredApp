@@ -136,7 +136,10 @@ import { DocumentGenerationModal } from './DocumentGenerationModal';
 import { DocumentListSection } from './DocumentListSection';
 import { KeyDatesPanel } from './KeyDatesPanel';
 import { MatterDocumentStoreSection } from './MatterDocumentStoreSection';
+import { MatterEstimateHistoryPanel } from './MatterEstimateHistoryPanel';
 import { MatterFinanceTab } from './MatterFinanceTab';
+import type { MatterEstimateHistoryView } from '@/server/estimateRevisionServices';
+import type { OneSquaredMatterBudgetMetrics } from '@/server/financeServices';
 import {
   MatterMoneyOnAccountPanel,
   useMatterMoneyOnAccountPanelState,
@@ -193,6 +196,9 @@ interface MatterProfileClientProps {
     readonly items: readonly MatterHandoverItemRecord[];
   })[];
   pmsView?: MatterPmsViewBundle;
+  canViewFeeTerms?: boolean;
+  estimateHistory?: MatterEstimateHistoryView | null;
+  oneSquaredBudget?: OneSquaredMatterBudgetMetrics | null;
   engagementDispatches?: EngagementDispatchRecord[];
   engagementChases?: Array<{
     chase: CommunicationChaseRecord;
@@ -453,6 +459,9 @@ export function MatterProfileClient({
   supervisingPartnerByEmployeeId,
   matterHandovers = [],
   pmsView,
+  canViewFeeTerms = false,
+  estimateHistory = null,
+  oneSquaredBudget = null,
   engagementDispatches = [],
   engagementChases = [],
   signedEngagementDownloadUrl = null,
@@ -974,14 +983,22 @@ export function MatterProfileClient({
       };
     }
 
+    const osBudgetGbp =
+      oneSquaredBudget !== null
+        ? oneSquaredBudget.budgetExVatGbp
+        : estimateHistory?.activeRevision?.authoritativeBudgetExVatPence
+          ? Number(estimateHistory.activeRevision.authoritativeBudgetExVatPence) / 100
+          : null;
     const budgetPence =
-      pmsFin.fee_estimate && pmsFin.fee_estimate > 0
-        ? resolvePmsPence(pmsFin.fee_estimate_pence, pmsFin.fee_estimate)
-        : matter.agreedFeeCapGbp !== null && matter.agreedFeeCapGbp !== undefined
-          ? poundsToMinorUnits(matter.agreedFeeCapGbp)
-          : matter.feeEstimateGbp !== null && matter.feeEstimateGbp !== undefined
-            ? poundsToMinorUnits(matter.feeEstimateGbp)
-            : 0;
+      osBudgetGbp !== null && osBudgetGbp > 0
+        ? poundsToMinorUnits(osBudgetGbp)
+        : oneSquaredBudget === null && pmsFin.fee_estimate && pmsFin.fee_estimate > 0
+          ? resolvePmsPence(pmsFin.fee_estimate_pence, pmsFin.fee_estimate)
+          : matter.agreedFeeCapGbp !== null && matter.agreedFeeCapGbp !== undefined
+            ? poundsToMinorUnits(matter.agreedFeeCapGbp)
+            : matter.feeEstimateGbp !== null && matter.feeEstimateGbp !== undefined
+              ? poundsToMinorUnits(matter.feeEstimateGbp)
+              : 0;
     const budget = minorUnitsToPounds(budgetPence);
     const totalBilledPence = resolvePmsPence(pmsFin.fees_billed_pence, pmsFin.fees_billed);
     const billedUnpaidPence = resolvePmsPence(
@@ -1037,6 +1054,8 @@ export function MatterProfileClient({
   }, [
     canViewFinance,
     pmsFin,
+    oneSquaredBudget,
+    estimateHistory,
     matter.agreedFeeCapGbp,
     matter.feeEstimateGbp,
     matter.retainerMoniesOnAccountGbp,
@@ -4261,6 +4280,16 @@ export function MatterProfileClient({
               </div>
             </section>
           </div>
+          {canViewFeeTerms && estimateHistory ? (
+            <div style={{ marginTop: 16 }}>
+              <MatterEstimateHistoryPanel
+                matterId={matter.id}
+                rowVersion={matter.rowVersion ?? 1}
+                history={estimateHistory}
+                showToast={showToast}
+              />
+            </div>
+          ) : null}
         </div>
         </>
       ) : null}
@@ -4448,13 +4477,22 @@ export function MatterProfileClient({
 
       {/* ===================== TAB: TIME & BILLING ===================== */}
       {tab === 'finance' && canViewFinance ? (
-        <div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+          {canViewFeeTerms && estimateHistory ? (
+            <MatterEstimateHistoryPanel
+              matterId={matter.id}
+              rowVersion={matter.rowVersion ?? 1}
+              history={estimateHistory}
+              showToast={showToast}
+            />
+          ) : null}
           {pmsView ? (
             <MatterFinanceTab
               matterId={matter.id}
               matterNumber={matter.matterNumber}
               pmsView={pmsView}
               currentUserRole={currentUserRole}
+              oneSquaredBudget={oneSquaredBudget}
               moaSummary={{
                 agreedPence: moneyOnAccountAgreedPence ?? null,
                 requestedPence: moaSummaryMetrics.requestedPence,

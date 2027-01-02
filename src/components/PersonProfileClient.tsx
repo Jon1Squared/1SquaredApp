@@ -60,6 +60,7 @@ import {
   type ClientRateOverrideRecord,
   type UserNotificationPreference,
 } from '@platform/core-api';
+import type { OneSquaredMatterBudgetMetrics } from '@/server/financeServices';
 import type { ClientPmsViewBundle } from '@/server/services';
 import { ClientFinanceSection } from './ClientFinanceSection';
 import { CddChecklistCard } from './CddChecklistCard';
@@ -112,6 +113,7 @@ interface Props {
   canTakeByTaskId?: Record<string, boolean>;
   canViewFinance?: boolean;
   pmsView?: ClientPmsViewBundle;
+  oneSquaredBudgetByMatterId?: Record<string, OneSquaredMatterBudgetMetrics>;
   canViewNegotiatedRates?: boolean;
   canManageNegotiatedRates?: boolean;
   clientRateOverrides?: ClientRateOverrideRecord[];
@@ -221,6 +223,7 @@ export function PersonProfileClient({
   canTakeByTaskId,
   canViewFinance = false,
   pmsView,
+  oneSquaredBudgetByMatterId,
   canViewNegotiatedRates = false,
   canManageNegotiatedRates = false,
   clientRateOverrides = [],
@@ -1676,6 +1679,7 @@ export function PersonProfileClient({
             recordType="person"
             recordName={personDisplayName(person)}
             pmsView={pmsView}
+            oneSquaredBudgetByMatterId={oneSquaredBudgetByMatterId}
             currentUserRole={currentUserRole}
           />
         )}
@@ -2350,6 +2354,7 @@ export function PersonProfileClient({
           recordType="person"
           recordName={personDisplayName(person)}
           pmsView={pmsView}
+          oneSquaredBudgetByMatterId={oneSquaredBudgetByMatterId}
           currentUserRole={currentUserRole}
         />
       )}

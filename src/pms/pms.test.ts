@@ -831,7 +831,8 @@ describe('PMS Demo Database Import & Derived Views vs check_ sheets', () => {
       snap.values,
     );
 
-    expect(reconciled.updatedMatterFields.feeEstimateGbp).toBe(24500);
+    // S2-D5 / ADR 0047: feeEstimateGbp is always 1Squared-mastered; inbound PMS never overwrites it.
+    expect(reconciled.updatedMatterFields.feeEstimateGbp).toBeUndefined();
     expect(reconciled.updatedMatterFields.title).toBeUndefined();
     expect(
       reconciled.discrepancies.some(

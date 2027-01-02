@@ -59,6 +59,7 @@ import {
 } from '@platform/core';
 import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
 import { isLeaverPerson, isWorkingAtFirm } from '@/domain/employment';
+import { isMatterFeeAuditEntry } from './matterCddBoundary';
 import { personDisplayName } from '@/domain/names';
 import type { DuplicateMatch } from '@/domain/duplicates';
 import type {
@@ -4327,6 +4328,7 @@ export async function listAuditEntriesForRecord(
     mfaVerified: ctx.mfaVerified,
   });
   const hasRestrictedAccess = permSet.permissions.has('matter:restricted:access');
+  const canViewMatterFeeTerms = permSet.permissions.has('matter:create') || permSet.permissions.has('matter:edit') || permSet.permissions.has('finance:view_matter');
 
   if (recordType === 'matter') {
     const [[m], matterBarrierCtx] = await Promise.all([
@@ -4508,9 +4510,7 @@ export async function listAuditEntriesForRecord(
     );
   const canViewStaffMatterReview =
     hasRestrictedAccess || permSet.permissions.has('barrier:manage');
-  const visibleRows = canViewStaffMatterReview
-    ? rows
-    : rows.filter((row) => row.action !== 'staff_matter_review');
+  const visibleRows = rows.filter((row) => (canViewStaffMatterReview || row.action !== 'staff_matter_review') && (canViewMatterFeeTerms || !isMatterFeeAuditEntry(row)));
   const enquiryHiddenTargets =
     await intakeRepo.loadHiddenConflictTargetsForAuditRows(ctx, viewer.id, visibleRows, {
       hasRestrictedMatterAccess: hasRestrictedAccess,
@@ -4601,6 +4601,7 @@ export async function listFirmAuditEntriesPage(
   }
 
   const hasRestrictedAccess = permSet.permissions.has('matter:restricted:access');
+  const canViewFirmAuditMatterFees = permSet.permissions.has('matter:create') || permSet.permissions.has('matter:edit') || permSet.permissions.has('finance:view_matter');
   const [
     hiddenMatterIdList,
     hiddenEnquiryIdList,
@@ -4737,6 +4738,7 @@ export async function listFirmAuditEntriesPage(
     for (let i = 0; i < page.entries.length; i++) {
       const a = page.entries[i]!;
       if (!isVisibleBaseAuditRow(a, pageHiddenLinkedKeys)) continue;
+      if (!canViewFirmAuditMatterFees && isMatterFeeAuditEntry(a)) continue;
       if (collected.length < targetLimit) {
         collected.push(a);
       } else {

@@ -6242,6 +6242,595 @@ ALTER TABLE public.correspondence_entries
 `.trim(),
 };
 
+export const MATTER_ESTIMATE_REVISIONS_MIGRATION_0038: TenantMigrationDefinition = {
+  version: '0038',
+  name: 'matter_estimate_revisions_expand',
+  description:
+    'Adds nullable integer-pence fee_estimate_pence and agreed_fee_cap_pence columns to public.matters, creates immutable public.matter_estimate_revisions with partial unique active/pending indexes, backfills v1 for existing non-draft matters via numeric text conversion without guessing basis/VAT (R1219, R1221, R1226), installs immutability trigger and non-live reset function.',
+  dependsOn: ['0037'],
+  tablesChanged: ['matters', 'matter_estimate_revisions', 'tenant_record_sequences'],
+  upSql: `
+ALTER TABLE public.matters
+  ADD COLUMN IF NOT EXISTS fee_estimate_pence BIGINT NULL,
+  ADD COLUMN IF NOT EXISTS agreed_fee_cap_pence BIGINT NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_matters_fee_estimate_pence_non_negative'
+       AND conrelid = 'public.matters'::regclass
+  ) THEN
+    ALTER TABLE public.matters
+      ADD CONSTRAINT chk_matters_fee_estimate_pence_non_negative
+      CHECK (fee_estimate_pence IS NULL OR fee_estimate_pence >= 0);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_matters_agreed_fee_cap_pence_non_negative'
+       AND conrelid = 'public.matters'::regclass
+  ) THEN
+    ALTER TABLE public.matters
+      ADD CONSTRAINT chk_matters_agreed_fee_cap_pence_non_negative
+      CHECK (agreed_fee_cap_pence IS NULL OR agreed_fee_cap_pence >= 0);
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS public.matter_estimate_revisions (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  matter_id TEXT NOT NULL,
+  version_number INTEGER NOT NULL CHECK (version_number >= 1),
+  status TEXT NOT NULL CHECK (status IN ('active', 'pending_approval', 'pending_client_agreement', 'superseded', 'withdrawn', 'rejected')),
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('initial', 'revision', 'migrated', 'reconciled_from_matter')),
+  work_basis TEXT NULL,
+  fee_estimate_ex_vat_pence BIGINT NULL CHECK (fee_estimate_ex_vat_pence IS NULL OR fee_estimate_ex_vat_pence >= 0),
+  agreed_cap_ex_vat_pence BIGINT NULL CHECK (agreed_cap_ex_vat_pence IS NULL OR agreed_cap_ex_vat_pence >= 0),
+  disbursements_ex_vat_pence BIGINT NULL CHECK (disbursements_ex_vat_pence IS NULL OR disbursements_ex_vat_pence >= 0),
+  vat_rate_bps INTEGER NULL CHECK (vat_rate_bps IS NULL OR (vat_rate_bps >= 0 AND vat_rate_bps <= 10000)),
+  fee_vat_pence BIGINT NULL,
+  disbursements_vat_pence BIGINT NULL,
+  total_inc_vat_pence BIGINT NULL,
+  disbursements_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  reason TEXT NULL,
+  reason_category TEXT NULL,
+  migration_note TEXT NULL,
+  recorded_by_id TEXT NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  approval_status TEXT NOT NULL CHECK (approval_status IN ('not_required', 'pending', 'approved', 'rejected')),
+  approved_by_id TEXT NULL,
+  approved_at TIMESTAMPTZ NULL,
+  approval_note TEXT NULL,
+  superseded_by_revision_id TEXT NULL,
+  client_acceptance_status TEXT NOT NULL DEFAULT 'not_sent' CHECK (client_acceptance_status IN ('not_sent', 'pending', 'accepted', 'declined')),
+  client_communicated_at TIMESTAMPTZ NULL,
+  client_responded_at TIMESTAMPTZ NULL,
+  client_response_note TEXT NULL,
+  PRIMARY KEY (tenant_id, id),
+  CONSTRAINT fk_matter_estimate_revisions_matter
+    FOREIGN KEY (tenant_id, matter_id)
+    REFERENCES public.matters (tenant_id, id)
+    ON DELETE RESTRICT,
+  CONSTRAINT chk_matter_estimate_revisions_amount_present
+    CHECK (fee_estimate_ex_vat_pence IS NOT NULL OR agreed_cap_ex_vat_pence IS NOT NULL),
+  CONSTRAINT uq_matter_estimate_revisions_version
+    UNIQUE (tenant_id, matter_id, version_number)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_matter_estimate_revisions_one_active
+  ON public.matter_estimate_revisions (tenant_id, matter_id)
+  WHERE status = 'active';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_matter_estimate_revisions_one_pending_approval
+  ON public.matter_estimate_revisions (tenant_id, matter_id)
+  WHERE status = 'pending_approval';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_matter_estimate_revisions_one_pending_client
+  ON public.matter_estimate_revisions (tenant_id, matter_id)
+  WHERE status = 'pending_client_agreement';
+
+CREATE INDEX IF NOT EXISTS idx_matter_estimate_revisions_lookup
+  ON public.matter_estimate_revisions (tenant_id, matter_id, status, version_number DESC);
+
+-- Backfill v1 for existing non-draft matters using numeric text conversion (R1219, R1226).
+DO $backfill$
+DECLARE
+  r RECORD;
+  v_mc JSONB;
+  v_est_mc_text TEXT;
+  v_est_costs_text TEXT;
+  v_est_open_text TEXT;
+  v_est_mc_pence BIGINT;
+  v_est_costs_pence BIGINT;
+  v_est_open_pence BIGINT;
+  v_est_pence BIGINT;
+  v_cap_mc_text TEXT;
+  v_cap_costs_text TEXT;
+  v_cap_open_text TEXT;
+  v_cap_pence BIGINT;
+  v_work_basis TEXT;
+  v_vat_text TEXT;
+  v_vat_bps INTEGER;
+  v_disb_arr JSONB;
+  v_disb_item JSONB;
+  v_disb_amt_text TEXT;
+  v_disb_amt_pence BIGINT;
+  v_disb_total_text TEXT;
+  v_disb_ex_vat_pence BIGINT;
+  v_disb_vat_pence BIGINT;
+  v_disb_vat_known BOOLEAN;
+  v_item_vat_rate_text TEXT;
+  v_item_vat_bps INTEGER;
+  v_fee_vat_pence BIGINT;
+  v_total_inc_vat_pence BIGINT;
+  v_notes TEXT[];
+  v_signoff_done BOOLEAN;
+  v_signoff_obj JSONB;
+  v_signoff_est_text TEXT;
+  v_signoff_est_pence BIGINT;
+  v_approval_status TEXT;
+  v_approved_by TEXT;
+  v_approved_at TIMESTAMPTZ;
+  v_approval_note TEXT;
+  v_rev_id TEXT;
+  v_seq BIGINT;
+  v_re_dec CONSTANT TEXT := '^[0-9]+(\\.[0-9]+)?$';
+  v_max_gbp CONSTANT NUMERIC := 90071992547409.91;
+BEGIN
+  FOR r IN
+    SELECT m.*
+      FROM public.matters m
+     WHERE COALESCE(btrim(m.matter_number), '') <> ''
+       AND upper(btrim(m.matter_number)) NOT LIKE 'DRAFT%'
+       AND NOT EXISTS (
+         SELECT 1
+           FROM public.matter_estimate_revisions er
+          WHERE er.tenant_id = m.tenant_id
+            AND er.matter_id = m.id
+       )
+     ORDER BY m.tenant_id, m.id
+  LOOP
+    v_notes := ARRAY[]::TEXT[];
+    v_mc := CASE WHEN jsonb_typeof(r.fields_json->'matterCosts') = 'object' THEN r.fields_json->'matterCosts' ELSE NULL END;
+
+    -- Parse estimate texts via numeric only (no floating point).
+    v_est_mc_text := NULLIF(btrim(COALESCE(v_mc->>'totalEstimateGbp', '')), '');
+    v_est_costs_text := NULLIF(btrim(COALESCE(r.costs_json->>'feeEstimateGbp', '')), '');
+    v_est_open_text := NULLIF(btrim(COALESCE(r.opening_record_json->>'feeEstimateGbp', '')), '');
+
+    v_est_mc_pence := NULL;
+    IF v_est_mc_text IS NOT NULL THEN
+      IF v_est_mc_text ~ v_re_dec AND (v_est_mc_text::numeric) <= v_max_gbp THEN
+        v_est_mc_pence := ROUND((v_est_mc_text::numeric) * 100)::bigint;
+      ELSE
+        v_notes := array_append(v_notes, 'invalid_matter_costs_estimate');
+      END IF;
+    END IF;
+
+    v_est_costs_pence := NULL;
+    IF v_est_costs_text IS NOT NULL THEN
+      IF v_est_costs_text ~ v_re_dec AND (v_est_costs_text::numeric) <= v_max_gbp THEN
+        v_est_costs_pence := ROUND((v_est_costs_text::numeric) * 100)::bigint;
+      ELSE
+        v_notes := array_append(v_notes, 'invalid_costs_json_estimate');
+      END IF;
+    END IF;
+
+    v_est_open_pence := NULL;
+    IF v_est_open_text IS NOT NULL THEN
+      IF v_est_open_text ~ v_re_dec AND (v_est_open_text::numeric) <= v_max_gbp THEN
+        v_est_open_pence := ROUND((v_est_open_text::numeric) * 100)::bigint;
+      ELSE
+        v_notes := array_append(v_notes, 'invalid_opening_estimate');
+      END IF;
+    END IF;
+
+    IF v_est_mc_pence IS NOT NULL AND v_est_costs_pence IS NOT NULL AND v_est_mc_pence <> v_est_costs_pence THEN
+      v_notes := array_append(v_notes, 'json_estimate_mismatch');
+    END IF;
+    v_est_pence := COALESCE(v_est_mc_pence, v_est_costs_pence, v_est_open_pence);
+
+    -- Parse agreed cap texts via numeric only.
+    v_cap_mc_text := NULLIF(btrim(COALESCE(v_mc->>'agreedCapGbp', '')), '');
+    v_cap_costs_text := NULLIF(btrim(COALESCE(r.costs_json->>'agreedFeeCapGbp', '')), '');
+    v_cap_open_text := NULLIF(btrim(COALESCE(r.opening_record_json->>'agreedFeeCapGbp', '')), '');
+    v_cap_pence := NULL;
+
+    IF v_cap_mc_text IS NOT NULL THEN
+      IF v_cap_mc_text ~ v_re_dec AND (v_cap_mc_text::numeric) <= v_max_gbp THEN
+        v_cap_pence := ROUND((v_cap_mc_text::numeric) * 100)::bigint;
+      ELSE
+        v_notes := array_append(v_notes, 'invalid_matter_costs_cap');
+      END IF;
+    ELSIF v_cap_costs_text IS NOT NULL THEN
+      IF v_cap_costs_text ~ v_re_dec AND (v_cap_costs_text::numeric) <= v_max_gbp THEN
+        v_cap_pence := ROUND((v_cap_costs_text::numeric) * 100)::bigint;
+      ELSE
+        v_notes := array_append(v_notes, 'invalid_costs_json_cap');
+      END IF;
+    ELSIF v_cap_open_text IS NOT NULL THEN
+      IF v_cap_open_text ~ v_re_dec AND (v_cap_open_text::numeric) <= v_max_gbp THEN
+        v_cap_pence := ROUND((v_cap_open_text::numeric) * 100)::bigint;
+      ELSE
+        v_notes := array_append(v_notes, 'invalid_opening_cap');
+      END IF;
+    END IF;
+
+    IF v_est_pence IS NULL AND v_cap_pence IS NULL THEN
+      CONTINUE;
+    END IF;
+
+    -- Keep work_basis NULL when matterCosts.workBasis is empty (R1219).
+    v_work_basis := NULLIF(btrim(COALESCE(v_mc->>'workBasis', '')), '');
+    IF v_work_basis IS NOT NULL AND v_work_basis NOT IN ('hourly_rates', 'fixed_fee', 'capped', 'conditional_fee_agreement', 'damages_based_agreement') THEN
+      v_work_basis := NULL;
+      v_notes := array_append(v_notes, 'invalid_work_basis');
+    END IF;
+
+    -- Keep vat_rate_bps NULL when matterCosts.vatRatePercent is empty.
+    v_vat_text := NULLIF(btrim(COALESCE(v_mc->>'vatRatePercent', '')), '');
+    v_vat_bps := NULL;
+    IF v_vat_text IS NOT NULL THEN
+      IF v_vat_text ~ v_re_dec AND (v_vat_text::numeric) <= 100 THEN
+        v_vat_bps := ROUND((v_vat_text::numeric) * 100)::int;
+      ELSE
+        v_notes := array_append(v_notes, 'invalid_vat_rate');
+      END IF;
+    END IF;
+
+    -- Disbursements & per-line VAT overrides.
+    v_disb_ex_vat_pence := NULL;
+    v_disb_vat_pence := NULL;
+    v_disb_vat_known := FALSE;
+    v_disb_arr := CASE WHEN v_mc IS NOT NULL AND jsonb_typeof(v_mc->'disbursements') = 'array' THEN v_mc->'disbursements' ELSE '[]'::jsonb END;
+
+    IF jsonb_array_length(v_disb_arr) > 0 THEN
+      v_disb_ex_vat_pence := 0;
+      v_disb_vat_pence := 0;
+      v_disb_vat_known := TRUE;
+      FOR v_disb_item IN SELECT value FROM jsonb_array_elements(v_disb_arr)
+      LOOP
+        v_disb_amt_text := NULLIF(btrim(COALESCE(v_disb_item->>'amountGbp', '')), '');
+        IF v_disb_amt_text IS NULL OR NOT (v_disb_amt_text ~ v_re_dec) OR (v_disb_amt_text::numeric) > v_max_gbp THEN
+          v_disb_ex_vat_pence := NULL;
+          v_disb_vat_pence := NULL;
+          v_disb_vat_known := FALSE;
+          v_notes := array_append(v_notes, 'invalid_disbursement_value');
+          EXIT;
+        END IF;
+        v_disb_amt_pence := ROUND((v_disb_amt_text::numeric) * 100)::bigint;
+        v_disb_ex_vat_pence := v_disb_ex_vat_pence + v_disb_amt_pence;
+
+        IF v_disb_vat_known THEN
+          IF COALESCE(v_disb_item->>'vatApplicable', 'true') = 'false' THEN
+            v_item_vat_bps := 0;
+          ELSE
+            v_item_vat_rate_text := NULLIF(btrim(COALESCE(v_disb_item->>'vatRateOverridePercent', '')), '');
+            IF v_item_vat_rate_text IS NOT NULL THEN
+              IF v_item_vat_rate_text ~ v_re_dec AND (v_item_vat_rate_text::numeric) <= 100 THEN
+                v_item_vat_bps := ROUND((v_item_vat_rate_text::numeric) * 100)::int;
+              ELSE
+                v_item_vat_bps := NULL;
+                v_disb_vat_known := FALSE;
+                v_disb_vat_pence := NULL;
+              END IF;
+            ELSE
+              v_item_vat_bps := v_vat_bps;
+              IF v_item_vat_bps IS NULL THEN
+                v_disb_vat_known := FALSE;
+                v_disb_vat_pence := NULL;
+              END IF;
+            END IF;
+          END IF;
+          IF v_disb_vat_known AND v_item_vat_bps IS NOT NULL THEN
+            v_disb_vat_pence := v_disb_vat_pence + FLOOR(((v_disb_amt_pence::numeric * v_item_vat_bps::numeric) + 5000) / 10000)::bigint;
+          END IF;
+        END IF;
+      END LOOP;
+    ELSIF v_mc IS NOT NULL THEN
+      v_disb_total_text := NULLIF(btrim(COALESCE(v_mc->>'disbursementsTotalGbp', '')), '');
+      IF v_disb_total_text IS NOT NULL THEN
+        IF v_disb_total_text ~ v_re_dec AND (v_disb_total_text::numeric) <= v_max_gbp THEN
+          v_disb_ex_vat_pence := ROUND((v_disb_total_text::numeric) * 100)::bigint;
+          IF v_vat_bps IS NOT NULL THEN
+            v_disb_vat_pence := FLOOR(((v_disb_ex_vat_pence::numeric * v_vat_bps::numeric) + 5000) / 10000)::bigint;
+            v_disb_vat_known := TRUE;
+          END IF;
+        ELSE
+          v_notes := array_append(v_notes, 'invalid_disbursement_value');
+        END IF;
+      END IF;
+    END IF;
+
+    -- Exact half-away-from-zero fee VAT and total when all parts known (else NULL).
+    v_fee_vat_pence := NULL;
+    v_total_inc_vat_pence := NULL;
+    IF v_est_pence IS NOT NULL AND v_vat_bps IS NOT NULL THEN
+      v_fee_vat_pence := FLOOR(((v_est_pence::numeric * v_vat_bps::numeric) + 5000) / 10000)::bigint;
+      IF v_disb_ex_vat_pence IS NULL THEN
+        v_total_inc_vat_pence := v_est_pence + v_fee_vat_pence;
+      ELSIF v_disb_vat_known AND v_disb_vat_pence IS NOT NULL THEN
+        v_total_inc_vat_pence := v_est_pence + v_fee_vat_pence + v_disb_ex_vat_pence + v_disb_vat_pence;
+      END IF;
+    END IF;
+
+    -- Carried partner sign-off (R1154).
+    v_approval_status := 'not_required';
+    v_approved_by := NULL;
+    v_approved_at := NULL;
+    v_approval_note := NULL;
+    v_signoff_done := (r.fields_json->>'partnerCostSignOffCompleted') = 'true';
+    v_signoff_obj := CASE WHEN jsonb_typeof(r.fields_json->'partnerCostSignOff') = 'object' THEN r.fields_json->'partnerCostSignOff' ELSE NULL END;
+    IF v_signoff_done AND v_signoff_obj IS NOT NULL THEN
+      v_signoff_est_text := NULLIF(btrim(COALESCE(v_signoff_obj->>'signedOffEstimateGbp', '')), '');
+      v_signoff_est_pence := NULL;
+      IF v_signoff_est_text IS NOT NULL AND v_signoff_est_text ~ v_re_dec AND (v_signoff_est_text::numeric) <= v_max_gbp THEN
+        v_signoff_est_pence := ROUND((v_signoff_est_text::numeric) * 100)::bigint;
+      END IF;
+      IF v_signoff_est_pence IS NOT NULL AND v_signoff_est_pence = COALESCE(v_est_pence, v_cap_pence) THEN
+        v_approval_status := 'approved';
+        v_approved_by := NULLIF(btrim(COALESCE(v_signoff_obj->>'byId', '')), '');
+        BEGIN
+          v_approved_at := NULLIF(btrim(COALESCE(v_signoff_obj->>'at', '')), '')::timestamptz;
+        EXCEPTION WHEN others THEN
+          v_approved_at := NULL;
+        END;
+        v_approval_note := NULLIF(btrim(COALESCE(v_signoff_obj->>'note', '')), '');
+      END IF;
+    END IF;
+
+    INSERT INTO public.tenant_record_sequences (tenant_id, counter_key, last_value)
+    VALUES (r.tenant_id, 'EST', 1)
+    ON CONFLICT (tenant_id, counter_key)
+    DO UPDATE SET last_value = public.tenant_record_sequences.last_value + 1
+    RETURNING last_value INTO v_seq;
+    v_rev_id := 'EST-' || lpad(v_seq::text, 6, '0');
+
+    INSERT INTO public.matter_estimate_revisions (
+      tenant_id, id, matter_id, version_number, status, source_kind,
+      work_basis,
+      fee_estimate_ex_vat_pence, agreed_cap_ex_vat_pence, disbursements_ex_vat_pence,
+      vat_rate_bps, fee_vat_pence, disbursements_vat_pence, total_inc_vat_pence,
+      disbursements_snapshot_json,
+      migration_note, recorded_by_id, recorded_at,
+      approval_status, approved_by_id, approved_at, approval_note,
+      client_acceptance_status
+    ) VALUES (
+      r.tenant_id, v_rev_id, r.id, 1, 'active', 'migrated',
+      v_work_basis,
+      v_est_pence, v_cap_pence, v_disb_ex_vat_pence,
+      v_vat_bps, v_fee_vat_pence, v_disb_vat_pence, v_total_inc_vat_pence,
+      v_disb_arr,
+      CASE WHEN array_length(v_notes, 1) > 0 THEN array_to_string(v_notes, ',') ELSE NULL END,
+      NULL,
+      COALESCE(r.created_at, NOW()),
+      v_approval_status, v_approved_by, v_approved_at, v_approval_note,
+      'not_sent'
+    );
+
+    UPDATE public.matters
+       SET fee_estimate_pence = v_est_pence,
+           agreed_fee_cap_pence = v_cap_pence
+     WHERE tenant_id = r.tenant_id
+       AND id = r.id;
+  END LOOP;
+END $backfill$;
+
+CREATE OR REPLACE FUNCTION public.fn_matter_estimate_revisions_immutable()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $body$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF current_user NOT LIKE 'role_tenant_%' AND right(current_database(), 5) <> '_live' THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'ESTIMATE_REVISION_DELETE_FORBIDDEN: Estimate revisions are permanent and cannot be deleted.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- Permanently immutable columns across every update branch.
+  IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+     OR NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.matter_id IS DISTINCT FROM OLD.matter_id
+     OR NEW.version_number IS DISTINCT FROM OLD.version_number
+     OR NEW.source_kind IS DISTINCT FROM OLD.source_kind
+     OR NEW.fee_estimate_ex_vat_pence IS DISTINCT FROM OLD.fee_estimate_ex_vat_pence
+     OR NEW.agreed_cap_ex_vat_pence IS DISTINCT FROM OLD.agreed_cap_ex_vat_pence
+     OR NEW.disbursements_ex_vat_pence IS DISTINCT FROM OLD.disbursements_ex_vat_pence
+     OR NEW.disbursements_snapshot_json IS DISTINCT FROM OLD.disbursements_snapshot_json
+     OR NEW.reason IS DISTINCT FROM OLD.reason
+     OR NEW.reason_category IS DISTINCT FROM OLD.reason_category
+     OR NEW.migration_note IS DISTINCT FROM OLD.migration_note
+     OR NEW.recorded_by_id IS DISTINCT FROM OLD.recorded_by_id
+     OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at
+  THEN
+    RAISE EXCEPTION 'ESTIMATE_REVISION_IMMUTABLE: Estimate revision financial and audit fields cannot be modified.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- Branch 1: One-time NULL -> value metadata fill on migrated v1.
+  IF OLD.status = 'active'
+     AND OLD.source_kind = 'migrated'
+     AND OLD.version_number = 1
+     AND NEW.status = 'active'
+     AND NEW.approval_status IS NOT DISTINCT FROM OLD.approval_status
+     AND NEW.approved_by_id IS NOT DISTINCT FROM OLD.approved_by_id
+     AND NEW.approved_at IS NOT DISTINCT FROM OLD.approved_at
+     AND NEW.approval_note IS NOT DISTINCT FROM OLD.approval_note
+     AND NEW.superseded_by_revision_id IS NOT DISTINCT FROM OLD.superseded_by_revision_id
+     AND NEW.client_acceptance_status IS NOT DISTINCT FROM OLD.client_acceptance_status
+     AND NEW.client_communicated_at IS NOT DISTINCT FROM OLD.client_communicated_at
+     AND NEW.client_responded_at IS NOT DISTINCT FROM OLD.client_responded_at
+     AND NEW.client_response_note IS NOT DISTINCT FROM OLD.client_response_note
+     AND (OLD.work_basis IS NULL OR NEW.work_basis IS NOT DISTINCT FROM OLD.work_basis)
+     AND (OLD.vat_rate_bps IS NULL OR NEW.vat_rate_bps IS NOT DISTINCT FROM OLD.vat_rate_bps)
+     AND (OLD.fee_vat_pence IS NULL OR NEW.fee_vat_pence IS NOT DISTINCT FROM OLD.fee_vat_pence)
+     AND (OLD.disbursements_vat_pence IS NULL OR NEW.disbursements_vat_pence IS NOT DISTINCT FROM OLD.disbursements_vat_pence)
+     AND (OLD.total_inc_vat_pence IS NULL OR NEW.total_inc_vat_pence IS NOT DISTINCT FROM OLD.total_inc_vat_pence)
+  THEN
+    RETURN NEW;
+  END IF;
+
+  -- Branch 2: pending_approval -> active | pending_client_agreement | withdrawn | rejected.
+  IF OLD.status = 'pending_approval'
+     AND NEW.status IN ('active', 'pending_client_agreement', 'withdrawn', 'rejected')
+     AND NEW.work_basis IS NOT DISTINCT FROM OLD.work_basis
+     AND NEW.vat_rate_bps IS NOT DISTINCT FROM OLD.vat_rate_bps
+     AND NEW.fee_vat_pence IS NOT DISTINCT FROM OLD.fee_vat_pence
+     AND NEW.disbursements_vat_pence IS NOT DISTINCT FROM OLD.disbursements_vat_pence
+     AND NEW.total_inc_vat_pence IS NOT DISTINCT FROM OLD.total_inc_vat_pence
+     AND NEW.superseded_by_revision_id IS NOT DISTINCT FROM OLD.superseded_by_revision_id
+     AND (
+       (NEW.status IN ('active', 'pending_client_agreement')
+         AND NEW.approval_status = 'approved'
+         AND NEW.approved_by_id IS NOT NULL
+         AND NEW.approved_at IS NOT NULL)
+       OR (NEW.status = 'rejected'
+         AND NEW.approval_status = 'rejected'
+         AND NEW.approved_by_id IS NOT NULL
+         AND NEW.approved_at IS NOT NULL)
+       OR (NEW.status = 'withdrawn'
+         AND NEW.approval_status IS NOT DISTINCT FROM OLD.approval_status
+         AND NEW.approved_by_id IS NOT DISTINCT FROM OLD.approved_by_id
+         AND NEW.approved_at IS NOT DISTINCT FROM OLD.approved_at
+         AND NEW.approval_note IS NOT DISTINCT FROM OLD.approval_note)
+     )
+  THEN
+    RETURN NEW;
+  END IF;
+
+  -- Branch 3: pending_client_agreement -> active | withdrawn | rejected.
+  IF OLD.status = 'pending_client_agreement'
+     AND NEW.status IN ('active', 'withdrawn', 'rejected')
+     AND NEW.work_basis IS NOT DISTINCT FROM OLD.work_basis
+     AND NEW.vat_rate_bps IS NOT DISTINCT FROM OLD.vat_rate_bps
+     AND NEW.fee_vat_pence IS NOT DISTINCT FROM OLD.fee_vat_pence
+     AND NEW.disbursements_vat_pence IS NOT DISTINCT FROM OLD.disbursements_vat_pence
+     AND NEW.total_inc_vat_pence IS NOT DISTINCT FROM OLD.total_inc_vat_pence
+     AND NEW.approval_status IS NOT DISTINCT FROM OLD.approval_status
+     AND NEW.approved_by_id IS NOT DISTINCT FROM OLD.approved_by_id
+     AND NEW.approved_at IS NOT DISTINCT FROM OLD.approved_at
+     AND NEW.approval_note IS NOT DISTINCT FROM OLD.approval_note
+     AND NEW.superseded_by_revision_id IS NOT DISTINCT FROM OLD.superseded_by_revision_id
+  THEN
+    RETURN NEW;
+  END IF;
+
+  -- Branch 4: Active version with no approval can be approved once (R1221).
+  IF OLD.status = 'active'
+     AND OLD.approval_status IN ('not_required', 'pending')
+     AND OLD.approved_by_id IS NULL
+     AND OLD.approved_at IS NULL
+     AND NEW.status = 'active'
+     AND NEW.approval_status = 'approved'
+     AND NEW.approved_by_id IS NOT NULL
+     AND NEW.approved_at IS NOT NULL
+     AND NEW.work_basis IS NOT DISTINCT FROM OLD.work_basis
+     AND NEW.vat_rate_bps IS NOT DISTINCT FROM OLD.vat_rate_bps
+     AND NEW.fee_vat_pence IS NOT DISTINCT FROM OLD.fee_vat_pence
+     AND NEW.disbursements_vat_pence IS NOT DISTINCT FROM OLD.disbursements_vat_pence
+     AND NEW.total_inc_vat_pence IS NOT DISTINCT FROM OLD.total_inc_vat_pence
+     AND NEW.superseded_by_revision_id IS NOT DISTINCT FROM OLD.superseded_by_revision_id
+     AND NEW.client_acceptance_status IS NOT DISTINCT FROM OLD.client_acceptance_status
+     AND NEW.client_communicated_at IS NOT DISTINCT FROM OLD.client_communicated_at
+     AND NEW.client_responded_at IS NOT DISTINCT FROM OLD.client_responded_at
+     AND NEW.client_response_note IS NOT DISTINCT FROM OLD.client_response_note
+  THEN
+    RETURN NEW;
+  END IF;
+
+  -- Branch 5: Active version -> superseded OR client-acceptance metadata update.
+  IF OLD.status = 'active'
+     AND NEW.work_basis IS NOT DISTINCT FROM OLD.work_basis
+     AND NEW.vat_rate_bps IS NOT DISTINCT FROM OLD.vat_rate_bps
+     AND NEW.fee_vat_pence IS NOT DISTINCT FROM OLD.fee_vat_pence
+     AND NEW.disbursements_vat_pence IS NOT DISTINCT FROM OLD.disbursements_vat_pence
+     AND NEW.total_inc_vat_pence IS NOT DISTINCT FROM OLD.total_inc_vat_pence
+     AND NEW.approval_status IS NOT DISTINCT FROM OLD.approval_status
+     AND NEW.approved_by_id IS NOT DISTINCT FROM OLD.approved_by_id
+     AND NEW.approved_at IS NOT DISTINCT FROM OLD.approved_at
+     AND NEW.approval_note IS NOT DISTINCT FROM OLD.approval_note
+  THEN
+    IF NEW.status = 'superseded'
+       AND NEW.superseded_by_revision_id IS NOT NULL
+       AND NEW.client_acceptance_status IS NOT DISTINCT FROM OLD.client_acceptance_status
+       AND NEW.client_communicated_at IS NOT DISTINCT FROM OLD.client_communicated_at
+       AND NEW.client_responded_at IS NOT DISTINCT FROM OLD.client_responded_at
+       AND NEW.client_response_note IS NOT DISTINCT FROM OLD.client_response_note
+    THEN
+      RETURN NEW;
+    END IF;
+    IF NEW.status = 'active'
+       AND NEW.superseded_by_revision_id IS NOT DISTINCT FROM OLD.superseded_by_revision_id
+    THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+
+  RAISE EXCEPTION 'ESTIMATE_REVISION_IMMUTABLE: Modification of estimate revision is not permitted from status %.', OLD.status
+    USING ERRCODE = '42501';
+END
+$body$;
+
+DROP TRIGGER IF EXISTS trg_matter_estimate_revisions_immutable ON public.matter_estimate_revisions;
+CREATE TRIGGER trg_matter_estimate_revisions_immutable
+  BEFORE UPDATE OR DELETE ON public.matter_estimate_revisions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fn_matter_estimate_revisions_immutable();
+
+DO $do$
+DECLARE
+  v_suffix TEXT := substring(current_database() from '^pg_tenant_(.+)$');
+  v_role TEXT := 'role_tenant_' || substring(current_database() from '^pg_tenant_(.+)$');
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+    EXECUTE format('REVOKE ALL ON TABLE public.matter_estimate_revisions FROM %I', v_role);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.matter_estimate_revisions TO %I', v_role);
+  END IF;
+  IF v_suffix IS NULL OR right(v_suffix, 5) = '_live' THEN
+    RETURN;
+  END IF;
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.reset_non_live_estimate_revisions(p_tenant_id TEXT)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = pg_catalog, public
+    AS $body$
+    BEGIN
+      IF right(current_database(), 5) = '_live' THEN
+        RAISE EXCEPTION 'LIVE_ESTIMATE_REVISION_RESET_FORBIDDEN: Estimate revisions cannot be cleared in the live environment.'
+          USING ERRCODE = '42501';
+      END IF;
+      DELETE FROM public.matter_estimate_revisions WHERE tenant_id = p_tenant_id;
+      UPDATE public.tenant_record_sequences
+         SET last_value = 0
+       WHERE tenant_id = p_tenant_id
+         AND counter_key = 'EST';
+    END
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.reset_non_live_estimate_revisions(TEXT) FROM PUBLIC';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.reset_non_live_estimate_revisions(TEXT) TO %I', v_role);
+  END IF;
+END
+$do$;
+`.trim(),
+  downSql: `
+DROP FUNCTION IF EXISTS public.reset_non_live_estimate_revisions(TEXT);
+DROP TRIGGER IF EXISTS trg_matter_estimate_revisions_immutable ON public.matter_estimate_revisions;
+DROP FUNCTION IF EXISTS public.fn_matter_estimate_revisions_immutable();
+DROP TABLE IF EXISTS public.matter_estimate_revisions;
+DELETE FROM public.tenant_record_sequences WHERE counter_key = 'EST';
+ALTER TABLE public.matters
+  DROP COLUMN IF EXISTS agreed_fee_cap_pence,
+  DROP COLUMN IF EXISTS fee_estimate_pence;
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -6280,6 +6869,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   MATTER_HANDOVERS_MIGRATION_0035,
   CORRESPONDENCE_LOG_MIGRATION_0036,
   CORRESPONDENCE_MANUAL_AND_SEARCH_MIGRATION_0037,
+  MATTER_ESTIMATE_REVISIONS_MIGRATION_0038,
 ];
 
 export function validateMigrationCatalogueOrder(

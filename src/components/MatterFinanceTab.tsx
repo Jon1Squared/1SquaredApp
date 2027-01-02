@@ -18,6 +18,7 @@ import {
 } from '@/domain/pms';
 import type { AppRole } from '@/domain/types';
 import type { MatterPmsViewBundle } from '@/server/services';
+import type { OneSquaredMatterBudgetMetrics } from '@/server/financeServices';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
 
@@ -35,6 +36,7 @@ interface Props {
   pmsView: MatterPmsViewBundle;
   currentUserRole: AppRole;
   moaSummary?: MatterMoneyOnAccountFinanceSummary;
+  oneSquaredBudget?: OneSquaredMatterBudgetMetrics | null;
 }
 
 export function MatterFinanceTab({
@@ -43,6 +45,7 @@ export function MatterFinanceTab({
   pmsView,
   currentUserRole,
   moaSummary,
+  oneSquaredBudget = null,
 }: Props) {
   const { showToast } = useToast();
   const [pending, startTransition] = useTransition();
@@ -283,17 +286,37 @@ export function MatterFinanceTab({
     );
   }
 
-  // Linked state
-  const currentEst = fin.fee_estimate > 0 ? fin.fee_estimate : null;
-  const pctUsed = fin.estimate_used_pct > 0 ? fin.estimate_used_pct : null;
+  // Linked state (S2-07 R1225: prefer server-computed 1Squared budget/used % when present; keep PMS labelled)
+  const currentEst =
+    oneSquaredBudget !== null
+      ? oneSquaredBudget.budgetExVatGbp
+      : fin.fee_estimate > 0
+        ? fin.fee_estimate
+        : null;
+  const pctUsed =
+    oneSquaredBudget !== null
+      ? oneSquaredBudget.budgetUsedPct
+      : fin.estimate_used_pct > 0
+        ? fin.estimate_used_pct
+        : null;
   const alertPct = fin.estimate_alert_pct > 0 ? fin.estimate_alert_pct : 0.8;
   const isOver100 = pctUsed !== null && pctUsed > 1;
   const isOverAlert = pctUsed !== null && pctUsed >= alertPct;
 
   const isCappedFee = fin.billing_basis === 'Capped Fee';
   const isRetainer = fin.billing_basis === 'Retainer / Subscription';
+  const effectiveCapForCallout =
+    oneSquaredBudget !== null
+      ? (oneSquaredBudget.agreedCapExVatGbp ?? oneSquaredBudget.budgetExVatGbp ?? 0)
+      : fin.fixed_fee_amount;
+  const effectiveCapForCalloutPence =
+    oneSquaredBudget !== null
+      ? Math.round(effectiveCapForCallout * 100)
+      : resolvePmsPence(fin.fixed_fee_amount_pence, fin.fixed_fee_amount);
   const capExceeded =
-    isCappedFee && fin.fixed_fee_amount > 0 && fin.time_value_recorded > fin.fixed_fee_amount;
+    isCappedFee &&
+    effectiveCapForCallout > 0 &&
+    fin.time_value_recorded > effectiveCapForCallout;
 
   // Stacked bar widths against max(currentEst, fees_billed + unbilled_wip)
   const feesAndWipTotal = minorUnitsToPounds(
@@ -321,6 +344,38 @@ export function MatterFinanceTab({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      {oneSquaredBudget && (oneSquaredBudget.driftedFromHistory || oneSquaredBudget.comparison.status === 'differs' || oneSquaredBudget.comparison.unacceptedPmsEstimateNotice || oneSquaredBudget.comparison.isPmsStale) && (
+        <div
+          className="subcard"
+          style={{
+            padding: '10px 14px',
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 10,
+            alignItems: 'center',
+            fontSize: 12.5,
+          }}
+        >
+          {oneSquaredBudget.driftedFromHistory && oneSquaredBudget.driftNotice && (
+            <StatusPill label={oneSquaredBudget.driftNotice} tone="warning" />
+          )}
+          {oneSquaredBudget.comparison.status === 'differs' && oneSquaredBudget.comparison.pmsAcceptedEstimateExVatGbp !== null && (
+            <StatusPill
+              label={`1Squared ${formatGbp(oneSquaredBudget.budgetExVatGbp ?? 0)} vs PMS accepted estimate ${formatGbp(oneSquaredBudget.comparison.pmsAcceptedEstimateExVatGbp)}`}
+              tone="warning"
+            />
+          )}
+          {oneSquaredBudget.comparison.unacceptedPmsEstimateNotice && (
+            <StatusPill label={oneSquaredBudget.comparison.unacceptedPmsEstimateNotice} tone="neutral" />
+          )}
+          {oneSquaredBudget.comparison.isPmsStale && (
+            <StatusPill
+              label={`PMS extract may be out of date${oneSquaredBudget.comparison.pmsAsAtDate ? ` (as at ${oneSquaredBudget.comparison.pmsAsAtDate})` : ''}`}
+              tone="neutral"
+            />
+          )}
+        </div>
+      )}
       {moaSummaryBanner}
       {/* Top source attribution bar */}
       <div
@@ -382,7 +437,7 @@ export function MatterFinanceTab({
             <div style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
               {currentEst !== null
                 ? formatGbp(currentEst)
-                : fin.fixed_fee_amount > 0
+                : oneSquaredBudget === null && fin.fixed_fee_amount > 0
                   ? formatGbp(fin.fixed_fee_amount)
                   : '—'}
             </div>
@@ -485,7 +540,7 @@ export function MatterFinanceTab({
         </div>
 
         {/* Capped fee callout */}
-        {isCappedFee && fin.fixed_fee_amount > 0 && (
+        {isCappedFee && effectiveCapForCallout > 0 && (
           <div
             className={`banner ${capExceeded ? 'banner--alert' : 'banner--warning'}`}
             style={{ marginBottom: 14 }}
@@ -493,7 +548,7 @@ export function MatterFinanceTab({
             <div>
               <strong>Capped fee matter:</strong> Time recorded at standard rates is{' '}
               <strong>{formatGbp(fin.time_value_recorded)}</strong> against the{' '}
-              <strong>{formatGbp(fin.fixed_fee_amount)}</strong> agreed cap
+              <strong>{formatGbp(effectiveCapForCallout)}</strong> agreed cap
               {capExceeded
                 ? ` — ${formatGbp(
                     minorUnitsToPounds(
@@ -502,10 +557,7 @@ export function MatterFinanceTab({
                           fin.time_value_recorded_pence,
                           fin.time_value_recorded,
                         ),
-                        resolvePmsPence(
-                          fin.fixed_fee_amount_pence,
-                          fin.fixed_fee_amount,
-                        ),
+                        effectiveCapForCalloutPence,
                       ),
                     ),
                   )} over the cap.`
@@ -515,14 +567,26 @@ export function MatterFinanceTab({
         )}
 
         {/* Annual retainer callout */}
-        {isRetainer && fin.fee_estimate > 0 && (
+        {isRetainer &&
+          (oneSquaredBudget !== null
+            ? currentEst !== null && currentEst > 0
+            : fin.fee_estimate > 0) && (
           <div className="subcard" style={{ marginBottom: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap' }}>
               <div>
                 <strong>Retainer / subscription:</strong> Billed so far{' '}
                 <strong>{formatGbp(fin.fees_billed)}</strong> against annual retainer value of{' '}
-                <strong>{formatGbp(fin.fee_estimate)}</strong> (
-                {formatWholePct(fin.fees_billed / fin.fee_estimate)} billed).
+                <strong>
+                  {formatGbp(
+                    oneSquaredBudget !== null ? (currentEst as number) : fin.fee_estimate,
+                  )}
+                </strong>{' '}
+                (
+                {formatWholePct(
+                  fin.fees_billed /
+                    (oneSquaredBudget !== null ? (currentEst as number) : fin.fee_estimate),
+                )}{' '}
+                billed).
               </div>
               <span className="muted" style={{ fontSize: 13 }}>
                 Time recorded against retainer: {formatGbp(fin.time_value_recorded)} (

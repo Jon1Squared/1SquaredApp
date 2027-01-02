@@ -43,6 +43,7 @@ export default async function HomePage({
           matterFinance?.pmsExtractInfo.asAtDate ?? firmFinance?.pmsExtractInfo.asAtDate
         }
         pmsSummaryByMatterId={matterFinance?.pmsSummaryByMatterId}
+        oneSquaredBudgetByMatterId={matterFinance?.oneSquaredBudgetByMatterId}
         pmsSummaryByClientId={firmFinance?.pmsSummaryByClientId}
         allMatterFins={matterFinance?.allMatterFins}
         allClientFins={firmFinance?.allClientFins}

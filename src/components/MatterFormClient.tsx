@@ -235,6 +235,14 @@ interface MatterFormClientProps {
   canSignOffCosts?: boolean;
   canManageMatterRateOverrides?: boolean;
   initialSignOffEstimateGbp?: number | null;
+  approvableEstimateRevision?: {
+    readonly id: string;
+    readonly versionNumber: number;
+    readonly status: 'pending_approval' | 'active';
+    readonly feeEstimateGbp: number | null;
+    readonly agreedCapGbp: number | null;
+    readonly authoritativeBudgetExVatGbp: number | null;
+  } | null;
   suggestedMatterGovernanceAssignees?: {
     riskReviewerId: string | null;
     practiceManagerId: string | null;
@@ -363,6 +371,7 @@ export function MatterFormClient({
   canSignOffCosts = false,
   canManageMatterRateOverrides = false,
   initialSignOffEstimateGbp = null,
+  approvableEstimateRevision = null,
   suggestedMatterGovernanceAssignees,
   eligibleBarrierApprovers,
   canManageBarriers = false,
@@ -1293,6 +1302,8 @@ export function MatterFormClient({
     }
     return '';
   });
+  const [estimateChangeReason, setEstimateChangeReason] = useState<string>('');
+  const [estimateChangeReasonCategory, setEstimateChangeReasonCategory] = useState<string>('scope_change');
   const [openedAt, setOpenedAt] = useState<string | null>(existing?.openedAt ?? null);
   const [targetCompletionAt, setTargetCompletionAt] = useState<string | null>(
     existing?.targetCompletionAt ?? initialEnquiry?.keyDate ?? null,
@@ -4685,6 +4696,7 @@ export function MatterFormClient({
     }
     if (sectionCostsOpen) {
       keys.add('matterCosts');
+      keys.add('estimateReason');
     }
     return keys;
   }, [section1Open, sectionCostsOpen]);
@@ -4718,6 +4730,14 @@ export function MatterFormClient({
           | undefined) ?? null,
     );
   const [savedEstimateGbp, setSavedEstimateGbp] = useState<number | null>(() => {
+    if (approvableEstimateRevision) {
+      return (
+        approvableEstimateRevision.feeEstimateGbp ??
+        approvableEstimateRevision.agreedCapGbp ??
+        approvableEstimateRevision.authoritativeBudgetExVatGbp ??
+        0
+      );
+    }
     if (initialSignOffEstimateGbp != null) return initialSignOffEstimateGbp;
     if (!existing) return null;
     return Number(
@@ -4756,6 +4776,7 @@ export function MatterFormClient({
       const res = await signOffMatterCostsAction(
         targetId,
         signOffNote.trim() || undefined,
+        approvableEstimateRevision?.id,
       );
       setSigningOffCosts(false);
       if (isActionDenied(res)) {
@@ -5302,7 +5323,12 @@ export function MatterFormClient({
             : undefined,
           fieldValues: updatedFieldValues,
         },
-        { id: existing.id, expectedRowVersion: savedMatterRowVersion },
+        {
+          id: existing.id,
+          expectedRowVersion: savedMatterRowVersion,
+          estimateChangeReason: estimateChangeReason.trim() || undefined,
+          estimateChangeReasonCategory: estimateChangeReasonCategory || undefined,
+        },
       );
       setSaving(false);
       if (res.errors && Object.keys(res.errors).length > 0) {
@@ -5317,10 +5343,16 @@ export function MatterFormClient({
           'lifecycleWarning' in res && typeof res.lifecycleWarning === 'string' && res.lifecycleWarning
             ? res.lifecycleWarning
             : null;
+        const waitingMsg =
+          'estimatePendingApproval' in res && res.estimatePendingApproval
+            ? ' The new estimate is awaiting partner approval and is not in use yet.'
+            : 'estimatePendingClientAgreement' in res && res.estimatePendingClientAgreement
+              ? ' The new figure is awaiting client agreement and is not in use yet.'
+              : '';
         showToast(
           warning
-            ? `Saved changes to ${res.matter.matterNumber}. ${warning}`
-            : `Saved changes to ${res.matter.matterNumber}`,
+            ? `Saved changes to ${res.matter.matterNumber}.${waitingMsg} ${warning}`
+            : `Saved changes to ${res.matter.matterNumber}.${waitingMsg}`,
         );
         router.push(
           warning
@@ -8873,6 +8905,95 @@ export function MatterFormClient({
                       </span>
                     </div>
                   ) : null}
+                  {(() => {
+                    if (!existing || !existing.matterNumber || existing.matterNumber.startsWith('DRAFT')) {
+                      return null;
+                    }
+                    const feeChanged =
+                      (feeEstimateGbp ? Number(feeEstimateGbp) : null) !==
+                        (existing.feeEstimateGbp ?? null) ||
+                      (agreedFeeCapGbp ? Number(agreedFeeCapGbp) : null) !==
+                        (existing.agreedFeeCapGbp ?? null);
+                    const basisChanged =
+                      costWorkBasis !== initialMatterCosts.workBasis;
+                    const vatChanged =
+                      matterVatRatePercent !==
+                      (initialMatterCosts.vatRatePercent ?? costsConfig.vatRatePercent ?? 20);
+                    const disbChanged =
+                      JSON.stringify(
+                        costDisbursements.map((d) => ({
+                          d: d.description,
+                          a: d.amountGbp,
+                          v: d.vatApplicable,
+                          va: d.vatAmountGbp ?? null,
+                          vo: d.vatOverridden ?? null,
+                        })),
+                      ) !==
+                      JSON.stringify(
+                        initialMatterCosts.disbursements.map((d) => ({
+                          d: d.description,
+                          a: d.amountGbp,
+                          v: d.vatApplicable,
+                          va: d.vatAmountGbp ?? null,
+                          vo: d.vatOverridden ?? null,
+                        })),
+                      );
+                    const serverNeedsReason = Boolean(serverSaveErrors.estimateReason);
+                    if (!feeChanged && !basisChanged && !vatChanged && !disbChanged && !serverNeedsReason) {
+                      return null;
+                    }
+                    return (
+                    <div
+                      style={{
+                        gridColumn: '1 / -1',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        border: '1px solid #f29900',
+                        backgroundColor: '#fef7e0',
+                      }}
+                    >
+                      <label htmlFor="nm-estimate-change-category" className="field-label">
+                        Reason category for estimate change
+                      </label>
+                      <select
+                        id="nm-estimate-change-category"
+                        className="field-input"
+                        value={estimateChangeReasonCategory}
+                        onChange={(e) => setEstimateChangeReasonCategory(e.target.value)}
+                      >
+                        <option value="scope_change">Scope change</option>
+                        <option value="complexity">Complexity</option>
+                        <option value="court_or_tribunal">Court or tribunal directions</option>
+                        <option value="counterparty_conduct">Counterparty conduct</option>
+                        <option value="client_instruction">Client instruction</option>
+                        <option value="correction">Correction</option>
+                        <option value="other">Other</option>
+                      </select>
+                      <label htmlFor="nm-estimate-change-reason" className="field-label">
+                        Reason for estimate change (required, at least 5 characters)
+                      </label>
+                      <textarea
+                        id="nm-estimate-change-reason"
+                        className="field-input"
+                        rows={2}
+                        value={estimateChangeReason}
+                        onChange={(e) => setEstimateChangeReason(e.target.value)}
+                        placeholder="Explain why the fee estimate, cap, basis, disbursements or VAT is changing"
+                      />
+                      {serverSaveErrors.estimateReason ? (
+                        <span className="field-error" role="alert">
+                          {serverSaveErrors.estimateReason}
+                        </span>
+                      ) : null}
+                      <span className="field-hint">
+                        Everyone who can view this matter&apos;s fee terms can read this reason.
+                      </span>
+                    </div>
+                    );
+                  })()}
                 </div>
 
                 {/* 4. Disbursements Costs (Description + Amount, multiple allowed) */}
@@ -9364,9 +9485,16 @@ export function MatterFormClient({
                       )}
                       {canSignOffCosts && (savedDraftMatterId || existing?.id) ? (
                         <span>
-                          {hasUnsavedEstimateChanges
-                            ? 'Save your changes before signing off'
-                            : `You're signing off ${formatGbp(savedEstimateGbp ?? 0)}`}
+                          {approvableEstimateRevision
+                            ? `You're signing off v${approvableEstimateRevision.versionNumber}: ${formatGbp(
+                                approvableEstimateRevision.authoritativeBudgetExVatGbp ??
+                                  approvableEstimateRevision.feeEstimateGbp ??
+                                  approvableEstimateRevision.agreedCapGbp ??
+                                  0,
+                              )}`
+                            : hasUnsavedEstimateChanges
+                              ? 'Save your changes before signing off'
+                              : `You're signing off ${formatGbp(savedEstimateGbp ?? 0)}`}
                         </span>
                       ) : null}
                     </div>

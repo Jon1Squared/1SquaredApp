@@ -1,7 +1,7 @@
 # ADR 0047: Estimate History and Phase Budgets (`S2-07`, `S2-08`)
 
 - **Date:** 2027-01-01
-- **Status:** Accepted (1 January 2027; incorporates `R1153`, `R1154`, `R1160`–`R1163`, and `R1165`)
+- **Status:** Accepted (1 January 2027; incorporates `R1153`, `R1154`, `R1160`–`R1163`, `R1165`, and `R1218`–`R1229` approved 2 January 2027)
 - **Roadmap:** Stage 2 Work Package 3, slices `S2-07` ([docs/roadmap/slices/s2-07-estimate-history.md](../roadmap/slices/s2-07-estimate-history.md)) and `S2-08` ([docs/roadmap/slices/s2-08-phase-plan-and-budget.md](../roadmap/slices/s2-08-phase-plan-and-budget.md)); Stage 2 decisions `S2-D5` and `S2-D6`; backlog items `7` (*Matter planning and budget*) and `14` (*Costs updates*)
 - **Builds on:** [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0029](./0029-finance-data-delivery.md) (finance data delivery and `finance:view_matter`), [ADR 0034](./0034-fee-arrangements-and-caps.md) (fee arrangements, caps and integer-pence money handling), [ADR 0041](./0041-pms-money-as-integer-pence.md) (PMS money as integer pence), [ADR 0044](./0044-information-barriers.md) (information barriers and staff matters)
 
@@ -51,10 +51,11 @@ Constraints and indexes:
 - **`importMatters` backfill (`R1162`):** Demo and test data are loaded via `storePostgresImport.ts:488` *after* migrations run. `importMatters` creates `v1` (`source_kind = 'migrated'`) for every imported non-draft matter carrying an estimate or cap (plus matching `partnerCostSignOff` when present).
 - **Rolling-deploy / post-rollback drift (`R1162`, `R1180`):** If an older build writes JSON figures directly, the next **save** detects `matters` JSON differing from the `'active'` revision and records a `source_kind = 'reconciled_from_matter'` revision preserving the JSON figure rather than silently overwriting it. A page load **never** writes — it displays the matter's current figure with a notice that it is not in the revision history yet.
 
-#### 2.3 Comparable ex-VAT fee basis & zero/missing budgets (`R1154`)
+#### 2.3 Comparable ex-VAT fee basis, effective basis & zero/missing budgets (`R1154`, `R1219`)
 
-- **Authoritative budget:** `agreed_cap_ex_vat_pence` when `work_basis === 'capped'` (or when `fee_estimate_ex_vat_pence IS NULL`), else `fee_estimate_ex_vat_pence` (legal fees ex-VAT).
-- **Actual fee spend:** `fees_billed_pence + unbilled_wip_pence` (legal fees ex-VAT), fixing `MatterProfileClient.tsx:951-965` (which mixed inc-VAT `outstanding_debt` into spend). Disbursements and VAT stay separate.
+- **Effective basis (`R1219`):** Migrated rows keep `work_basis = NULL` when `matterCosts.workBasis` is empty (never guess). One shared helper resolves the effective basis: stored `work_basis` when present, otherwise derived from stable `billingBasisId` (never display labels) and whether a cap is present, matching `mapBillingBasisLabelToWorkBasis` (including treating an hourly matter with a cap as `'capped'`). Saving the form later fills in that same basis so the budget never shifts.
+- **Authoritative budget:** `agreed_cap_ex_vat_pence` when effective basis is `'capped'` (or when `fee_estimate_ex_vat_pence IS NULL`), else `fee_estimate_ex_vat_pence` (legal fees ex-VAT).
+- **Actual fee spend:** `fees_billed_pence + unbilled_wip_pence` (legal fees ex-VAT), fixing `MatterProfileClient.tsx` (which mixed inc-VAT `outstanding_debt` into spend). Disbursements and VAT stay separate.
 - **Missing or zero budget (`R1154`):** `"Estimate used"` is `null` (displayed as `"—"`) whenever budget is `NULL` or `<= 0` — never `Infinity`, `NaN`, or `0%`.
 
 #### 2.4 Drafts, creation, reason, single approval & client agreement (`R1154`, `R1161`, Decision 3)
@@ -62,13 +63,27 @@ Constraints and indexes:
 - **`Draft` matters:** Hold working figures on `public.matters` only (`0` revisions). Leaving `Draft` creates immutable `v1` (`source_kind = 'initial'`).
 - **No-op saves & metadata completion (`R1154`):** Saving without changing monetary fields never creates a revision. Filling in a missing `work_basis` or `vat_rate_bps` on a `'migrated'` `v1` without changing price updates cleanly without demanding a price-change reason.
 - **Reason requirement:** Price-changing revisions `v2+` require `reason_category` and a trimmed `reason` of at least 5 characters.
-- **Single partner approval (`R1161`):** When `enableMatterCostsGovernance` is on and the proposed figure meets or exceeds `matterCosts.partnerSignOffThresholdGbp`:
-  - If the actor holds `matter:costs:sign_off`, record the revision immediately with `approval_status = 'approved'`, `approved_by_id = actor`, `approved_at = NOW()`, and update `partnerCostSignOff` in-TX (never asked twice).
-  - Otherwise, insert as `status = 'pending_approval'` without displacing `'active'`. If an earlier `'pending_approval'` revision already exists, mark the earlier row `status = 'withdrawn'` before inserting the new one (never raising a raw unique-index error). When other matter fields save alongside a pending estimate, return a clear banner stating the estimate is awaiting approval.
-  - Approving a pending revision atomically promotes it and updates `partnerCostSignOff` in the same transaction; rejecting marks it `'rejected'` and leaves `'active'` unchanged.
-- **Client agreement rule (Decision 3, `R1161`):**
-  - A new **estimate** (once approved if required) becomes `'active'` straight away with an `"Awaiting client confirmation"` badge until client acceptance or decline is recorded.
-  - A higher **agreed cap** or higher **fixed fee** (once approved if required) waits as `status = 'pending_client_agreement'` until client agreement is recorded (`client_acceptance_status = 'accepted'`). Until then, spend continues measuring against the previous `'active'` figure.
+- **Single partner approval on the version (`R1161`, `R1221`):** Whether approval is required comes from the existing `beforeMatterCostsCalculate` hook (`requiresPartnerSignOff`), run outside the transaction (`R1227`) with figures re-checked inside it; if the hook fails, approval is treated as required.
+  - If the actor holds `matter:costs:sign_off`, record the revision with `approval_status = 'approved'`, `approved_by_id = actor`, `approved_at = NOW()`, and copy `partnerCostSignOff` to the matter only when the version becomes active (never asked twice).
+  - Otherwise, insert as `status = 'pending_approval'` without displacing `'active'`. Any earlier `'pending_approval'` revision is marked `status = 'withdrawn'` first. Send one `approval_requested` notification to the responsible partner linked to the matter (no amount, no reason, no self-notification).
+  - **New matters:** if v1 needs approval, save it as `pending_approval` with no active version; the matter keeps the proposed figure so opening checks, opening record, and engagement letter work, and cannot open until signed off.
+  - **Open matters:** the matter, every mirrored field, and existing `partnerCostSignOff` keep the active figure until the waiting version becomes active.
+  - Approving and rejecting require `matter:costs:sign_off` and `expectedRevisionId` (refusing if changed since loaded). Rejecting requires a reason. Approving promotes the version (including one-time approval of an unapproved `active` v1) and copies `partnerCostSignOff` only when active. CFA/DBA cap checks run on every save, approval, and activation.
+- **Client agreement table (`R1220`, updated for `R1231` and `R1235`, approved by the product owner 2 January 2027):**
+
+| Change | Takes effect |
+|---|---|
+| Unopened matter while the engagement letter has **not** been sent (`R1235`) | Once approved, if approval is needed. It never waits for the client before the letter is sent, because the letter will carry the new figure |
+| First version on a matter | Once approved, if approval is needed. It never waits for the client here, because the engagement letter covers it |
+| New estimate on a **capped or hourly** matter, with the cap and basis unchanged (`R1231`) | Straight away, with `"Awaiting client confirmation"` |
+| Fixed-fee matter where **either** the estimate **or** the agreed fixed fee goes up (`R1231`) | Waits for the client's agreement |
+| Lower cap or lower fixed fee (or lowering estimate/agreed fee on a fixed-fee matter) | Straight away, with the same badge |
+| First cap or fixed fee on a matter that had only an estimate | Straight away if it is no higher than the current budget. Otherwise it waits |
+| Higher cap or higher fixed fee | Waits for the client's agreement |
+| Removing a cap or fixed fee, or changing to a basis without that limit | Waits for the client's agreement |
+
+  Disbursements and VAT do not affect this. Anyone with `matter:edit` and access to the matter can record the client's agreement or refusal (with date and note); a refusal rejects a waiting version, and on an active estimate records the refusal while leaving the figure in place. The client response audit entry uses the server time, while the typed date is stored on the revision (`R1240`).
+- **Submitted comparison & drift (`R1222`):** Compare submitted estimate, cap, basis, disbursements, and VAT rate in pence/bps (never defaults added by `resolveMatterCostsSnapshot`, and never saves that omit costs). Missing reasons return a typed error and keep form contents. Every fee-changing route uses the same function (`createRecordFromPms` sets no estimate so those matters start with no version). Non-cost saves preserve active figures. Older-app JSON drift is read via one resolver with a `"not in the history yet"` notice and recorded as `reconciled_from_matter` before the next estimate change or matter form save.
 - **Migrated sign-off (`R1154`):** If a migrated matter has `partnerCostSignOffCompleted === true` and `partnerCostSignOff.signedOffEstimateGbp` matches the migrated `v1` figure, carry `approval_status = 'approved'`, `approved_by_id`, `approved_at`, and `approval_note` onto `v1`.
 
 #### 2.5 Server-enforced immutability, non-live reset & concurrency (`R1162`, `R1181`)
@@ -80,6 +95,7 @@ Constraints and indexes:
 | `migrated` (`v1`) | One-time fill of `NULL` `work_basis` or `vat_rate_bps` to a value, plus derived `fee_vat_pence`, `disbursements_vat_pence`, and `total_inc_vat_pence` |
 | `pending_approval` | Transition to `active`, `pending_client_agreement`, `withdrawn`, or `rejected` (recording approver/timestamp/note when decided) |
 | `pending_client_agreement` | Transition to `active`, `withdrawn`, or `rejected` (recording client response metadata) |
+| `active` | One-time approval when `OLD.approval_status IN ('not_required', 'pending')` (`R1221`: status, approver, timestamp, note only) |
 | `active` | Transition to `superseded` (setting `superseded_by_revision_id`) or update client-acceptance metadata (`client_acceptance_status`, `client_communicated_at`, `client_responded_at`, `client_response_note`) |
 
   If another estimate/cap change is submitted while a row sits in `pending_client_agreement`, mark the waiting row `status = 'withdrawn'` before inserting the new revision (never leaving two waiting rows or triggering a unique-index error).
@@ -97,9 +113,9 @@ Constraints and indexes:
 | **Group 1: Fee terms** | `feeEstimateGbp`/`Pence`, `agreedFeeCapGbp`/`Pence`, `workBasis`, `disbursementsTotalGbp`/estimate, `vatRatePercent`, `totalIncVatGbp`, `retainerMoniesOnAccount*`/POA, `matter_estimate_revisions` history & reason, `partnerCostSignOff*`, `matterOpeningSnapshot.billingAndFinancials` & PDF, Client Care letters, quotes, quote conversion, AI extraction | Matter access + `matter:create` / `matter:edit` (or `finance:view_matter`) | `admin`, `managing_partner`, `partner`, `risk_compliance`, `fee_earner`, `supervisor`, `legal_secretary`, `enquiries_coordinator` *(create/edit scope)*, `finance` *(view)* — **not** `intake` |
 | **Group 2: Financial performance** | Unbilled WIP, billed totals, write-offs, `%` used, client/office balances, aged debt, PMS figures & comparison warning, phase budgets/actuals/variance, costs updates | Matter access + `finance:view_matter` | `admin`, `managing_partner`, `partner`, `risk_compliance`, `finance`, `fee_earner`, `supervisor` — **not** `legal_secretary`, `enquiries_coordinator`, `intake` |
 
-- **Single-point redaction (`R1160`, `R1182`):** Enforced as a separate unconditional step at the same single browser boundary as `redactMatterCddInBrowserPayload` (`src/server/authorize.ts:403, 451` and `src/server/pageLoaders.ts:1100`), covering every page loader (`loadMatterDetailPageData`, `loadMattersListPageData`, `loadMatterFormPageData`, person, organisation, enquiry, quote, task, and key-date pages) and server action. Group 2 fields are stripped whenever `!finance:view_matter`; Group 1 fee terms are also stripped whenever the actor holds **none** of `matter:create`, `matter:edit`, or `finance:view_matter` (such as `intake`).
-- **Audit entries:** Fee-term audit entries remain visible to Group 1 roles (without WIP, billed, or `%` used figures).
-- **Document generation (`R1163`, `R1182`):** In `core/src/domain/document-generation/fieldCatalogue.ts:470-575`, only fee-term fields (`financial.feeEstimate`, `financial.agreedFeeCap`, `financial.retainerAmount`) move to `document:generate`, **and `generationService.ts` is updated to allow those three `financial.*` fields without `finance:view`**. Every other `financial.*` field (`hourlyRate`, `wipBalance`, `unbilledDisbursements`, `billedTotal`, `unpaidInvoiceBalance`, `clientAccountBalance`, `officeAccountBalance`) keeps `finance:view` in both `fieldCatalogue.ts` and `generationService.ts`.
+- **Single-point redaction (`R1160`, `R1182`, `R1223`, `R1242`, `R1244`):** Enforced as a separate unconditional step in `guardedAction` (`src/server/authorize.ts`) and `withPageShell` (`src/server/pageLoaders.ts`), covering every page loader and server action. `guardedRoute` does **not** run payload redaction (none of the 16 API routes returns a `Matter` record). Group 2 fields are stripped whenever `!finance:view_matter`; Group 1 fee terms are stripped on **matters only** (never quotes, which keep following `quote:view`; matters detected by stable fields, not `amlStatus`) including `retainerMoniesOnAccountGbp`/`Pence`, opening-gate `funds_on_account` agreed amounts, `matterOpeningSnapshot`, `matterCosts`, `matterCostsGovernance`, `matterOpeningGate`, `partnerCostSignOff*`, and matter/money-on-account fee audit entries whenever the actor holds **none** of `matter:create`, `matter:edit`, or `finance:view_matter` (such as `intake`). Users without fee-term access cannot blank figures by saving.
+- **Audit entries:** Fee-term audit entries remain visible to Group 1 roles (without WIP, billed, or `%` used figures) and hidden from actors lacking Group 1 access (`R1223`).
+- **Document generation (`R1163`, `R1182`, `R1224`):** One shared helper governs `fieldCatalogue.ts`, `generationService.ts`, `approvalWorkflow.ts`, and `isTemplateAvailableInContext` (`src/domain/documentGeneration.ts`): only `financial.feeEstimate`, `financial.agreedFeeCap`, and `financial.retainerAmount` require `document:generate` (and for matters, at least one of `matter:create`, `matter:edit`, or `finance:view_matter`); every other or unknown `financial.*` key requires `finance:view`. Open matters render active figures only (never waiting figures). Existing saved templates are not altered (explained in Help).
 - Saved quotes, frozen `matterOpeningSnapshot`, and already-generated Client Care PDFs keep the exact figures they were created with.
 
 ---

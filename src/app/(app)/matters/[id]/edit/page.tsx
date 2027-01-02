@@ -53,6 +53,7 @@ export default async function EditMatterPage({
           ),
         )}
         initialSignOffEstimateGbp={data.initialSignOffEstimateGbp}
+        approvableEstimateRevision={data.approvableEstimateRevision}
         suggestedMatterGovernanceAssignees={data.suggestedMatterGovernanceAssignees}
         eligibleBarrierApprovers={data.eligibleBarrierApprovers}
         canManageBarriers={shell.currentUserPermissions.includes('barrier:manage')}

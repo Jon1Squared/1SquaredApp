@@ -9,6 +9,7 @@ import {
   TenantAuditRepository,
   TenantCorrespondenceRepository,
   TenantDirectoryRepository,
+  TenantEstimateRevisionRepository,
   TenantInformationBarrierRepository,
   TenantKeyDateRepository,
   TenantMatterRepository,
@@ -727,15 +728,27 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
       expect(w4.errors).toBeUndefined();
       expect(w4.matter?.rowVersion).toBe((m6BeforeW4.rowVersion ?? 1) + 1);
 
-      // Writer (5): signOffMatterCostsRecord
+      // Writer (5): signOffMatterCostsRecord (R1233: pass expectedRevisionId when an approvable revision exists)
       const m6BeforeW5 = (
         await freshMatterRepo.getMatterById(ctx, 'M-000006', {
           viewerUserId: 'P-000001',
           hasRestrictedMatterAccess: true,
         })
       )!;
+      const m6RevsW5 = await new TenantEstimateRevisionRepository({
+        poolManager: freshPoolMgr,
+      }).listRevisionsForMatter(ctx, 'M-000006');
+      const m6ApprovableRev =
+        m6RevsW5.find((r) => r.status === 'pending_approval') ??
+        m6RevsW5.find((r) => r.status === 'active' && !r.approvedById) ??
+        null;
       const w5 = await runWithActiveActorSession(carysSession, () =>
-        signOffMatterCostsRecord('M-000006', 'P-000001', 'Approved estimate for W5'),
+        signOffMatterCostsRecord(
+          'M-000006',
+          'P-000001',
+          'Approved estimate for W5',
+          m6ApprovableRev?.id,
+        ),
       );
       expect(w5.errors).toBeUndefined();
       expect(w5.matter?.rowVersion).toBe((m6BeforeW5.rowVersion ?? 1) + 1);

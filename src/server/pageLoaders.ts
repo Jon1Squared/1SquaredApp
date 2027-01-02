@@ -45,6 +45,7 @@ import {
 } from './matterClosureServices';
 import { listMatterHandoversForMatterRecord } from './matterHandoverServices';
 import { loadCorrespondencePanelDataForParent } from './correspondenceServices';
+import { loadMatterEstimateHistoryView } from './estimateRevisionServices';
 import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import {
   loadLeaverHandoverConfirmationSummary,
@@ -117,16 +118,84 @@ import { getEntraEnvStatus, getEntraSession } from './entraAuth';
 import {
   redactMatterCddForUnpermittedViewer,
   redactMatterCddInBrowserPayload,
+  redactMatterFinancialsInBrowserPayload,
   stripExcludedPersonIdsInBrowserPayload,
 } from './matterCddBoundary';
 import {
+  computeOneSquaredBudgetsForMatterLinks,
   getFirmFinance,
   getMatterFinanceRows,
   getMyFinanceFigures,
   type FirmFinanceResult,
   type MatterFinanceRowsResult,
   type MyFinanceFiguresResult,
+  type OneSquaredMatterBudgetMetrics,
 } from './financeServices';
+import { getEstimateRevisionRepository } from '@/platform/tenantRuntime';
+
+export interface ApprovableEstimateRevisionSummary {
+  readonly id: string;
+  readonly versionNumber: number;
+  readonly status: 'pending_approval' | 'active';
+  readonly feeEstimateGbp: number | null;
+  readonly agreedCapGbp: number | null;
+  readonly authoritativeBudgetExVatGbp: number | null;
+}
+
+async function loadApprovableEstimateRevisionSummary(
+  ctx: TenantContext,
+  matterId: string,
+  canViewFeeTerms: boolean,
+): Promise<ApprovableEstimateRevisionSummary | null> {
+  if (!canViewFeeTerms) return null;
+  const revs = await getEstimateRevisionRepository().listRevisionsForMatter(ctx, matterId);
+  const pending = revs.find((r) => r.status === 'pending_approval') ?? null;
+  const active = revs.find((r) => r.status === 'active') ?? null;
+  const target = pending ?? (active && !active.approvedById ? active : null);
+  if (!target) return null;
+  const estGbp =
+    target.feeEstimateExVatPence !== null
+      ? Number(target.feeEstimateExVatPence) / 100
+      : null;
+  const capGbp =
+    target.agreedCapExVatPence !== null
+      ? Number(target.agreedCapExVatPence) / 100
+      : null;
+  const budgetGbp =
+    target.workBasis === 'capped' ? (capGbp ?? estGbp) : (estGbp ?? capGbp);
+  return {
+    id: target.id,
+    versionNumber: target.versionNumber,
+    status: target.status === 'pending_approval' ? 'pending_approval' : 'active',
+    feeEstimateGbp: estGbp,
+    agreedCapGbp: capGbp,
+    authoritativeBudgetExVatGbp: budgetGbp,
+  };
+}
+
+async function computeClientOneSquaredBudgetByMatterId(
+  ctx: TenantContext,
+  matters: readonly Matter[],
+  pmsView: ClientPmsViewBundle | undefined,
+): Promise<Record<string, OneSquaredMatterBudgetMetrics>> {
+  if (!pmsView?.clientBundle) return {};
+  const pmsSummaryByMatterId: Record<string, PmsMatterFinancials> = {};
+  const pmsLinks: Array<{ entityType: 'matter'; onesquaredId: string; pmsCode: string }> = [];
+  for (const mf of pmsView.clientBundle.matters) {
+    const oneSqId = pmsView.oneSquaredMatterIdByPmsCode[mf.matter_code];
+    if (!oneSqId) continue;
+    pmsSummaryByMatterId[oneSqId] = mf;
+    pmsLinks.push({ entityType: 'matter', onesquaredId: oneSqId, pmsCode: mf.matter_code });
+  }
+  if (pmsLinks.length === 0) return {};
+  return computeOneSquaredBudgetsForMatterLinks({
+    ctx,
+    matters,
+    pmsLinks,
+    pmsSummaryByMatterId,
+    pmsExtractInfo: pmsView.extractInfo,
+  });
+}
 import {
   AuthorisationError,
   canPersonAccessMatter,
@@ -961,6 +1030,7 @@ async function loadShellContextUncached(
   ]);
 
   let pmsSummaryByMatterIdForAttention: Record<string, PmsMatterFinancials> = {};
+  let oneSquaredBudgetByMatterIdForAttention: Record<string, OneSquaredMatterBudgetMetrics> = {};
   if (finance.canViewMatter && ownAttentionMatters.length > 0 && attentionPmsLinks.length > 0) {
     const ownMatterIds = new Set(ownAttentionMatters.map((m) => m.id));
     const relevantLinks = attentionPmsLinks.filter(
@@ -968,7 +1038,10 @@ async function loadShellContextUncached(
     );
     const pmsCodes = Array.from(new Set(relevantLinks.map((l) => l.pmsCode)));
     if (pmsCodes.length > 0) {
-      const finRows = await getPmsRepository().getMatterFinanceSummaryRows(ctx, pmsCodes);
+      const [finRows, extractInfo] = await Promise.all([
+        getPmsRepository().getMatterFinanceSummaryRows(ctx, pmsCodes),
+        getPmsRepository().getExtractInfo(ctx),
+      ]);
       const finByCode = new Map(finRows.map((f) => [f.matter_code, f]));
       pmsSummaryByMatterIdForAttention = {};
       for (const link of relevantLinks) {
@@ -977,6 +1050,16 @@ async function loadShellContextUncached(
           pmsSummaryByMatterIdForAttention[link.onesquaredId] = fin as unknown as PmsMatterFinancials;
         }
       }
+      oneSquaredBudgetByMatterIdForAttention = await computeOneSquaredBudgetsForMatterLinks({
+        ctx,
+        matters: ownAttentionMatters,
+        pmsLinks: relevantLinks,
+        pmsSummaryByMatterId: pmsSummaryByMatterIdForAttention,
+        pmsExtractInfo: {
+          asAtDate: extractInfo?.asAtDate ?? null,
+          importedAt: extractInfo?.importedAt ?? null,
+        },
+      });
     }
   }
 
@@ -1016,6 +1099,7 @@ async function loadShellContextUncached(
       teams,
       matters: ownAttentionMatters,
       pmsSummaryByMatterId: pmsSummaryByMatterIdForAttention,
+      oneSquaredBudgetByMatterId: oneSquaredBudgetByMatterIdForAttention,
       canViewFinance: finance.canViewMatter,
     },
   );
@@ -1101,8 +1185,17 @@ async function withPageShell<T>(
 ): Promise<T> {
   const shell = await loadShellContext(actorId, options);
   const data = await build(shell);
+  const perms = shell.currentUserPermissions ?? [];
+  const canViewFinanceMatter = perms.includes('finance:view_matter');
+  const canViewFeeTerms =
+    perms.includes('matter:create') ||
+    perms.includes('matter:edit') ||
+    canViewFinanceMatter;
   return stripExcludedPersonIdsInBrowserPayload(
-    redactMatterCddInBrowserPayload(data, shell.canViewCdd),
+    redactMatterFinancialsInBrowserPayload(
+      redactMatterCddInBrowserPayload(data, shell.canViewCdd),
+      { canViewFeeTerms, canViewFinanceMatter },
+    ),
   );
 }
 
@@ -1258,6 +1351,7 @@ export async function loadHomePageData(
     pmsAllDisbursements: okMatterFinance?.pmsAllDisbursements ?? [],
     pmsAgedDebt: okMatterFinance?.pmsAgedDebt ?? [],
     pmsLinks: okMatterFinance?.pmsLinks ?? [],
+    oneSquaredBudgetByMatterId: okMatterFinance?.oneSquaredBudgetByMatterId,
     registerTypes: registersMeta.registerTypes,
     registerRecords,
   });
@@ -1602,6 +1696,7 @@ export async function loadPersonDetailPageData(
       duplicateCandidates: Person[];
       restrictedDuplicateWarning: string | null;
       pmsView?: ClientPmsViewBundle;
+      oneSquaredBudgetByMatterId?: Record<string, OneSquaredMatterBudgetMetrics>;
       canViewNegotiatedRates: boolean;
       canManageNegotiatedRates: boolean;
       clientRateOverrides: ClientRateOverrideRecord[];
@@ -1947,6 +2042,11 @@ export async function loadPersonDetailPageData(
     duplicateCandidates,
     restrictedDuplicateWarning,
     pmsView,
+    oneSquaredBudgetByMatterId: await computeClientOneSquaredBudgetByMatterId(
+      ctx,
+      matters,
+      pmsView,
+    ),
     canViewNegotiatedRates,
     canManageNegotiatedRates,
     clientRateOverrides:
@@ -2330,6 +2430,7 @@ export async function loadOrganisationDetailPageData(
       duplicateCandidates: Organisation[];
       restrictedDuplicateWarning: string | null;
       pmsView?: ClientPmsViewBundle;
+      oneSquaredBudgetByMatterId?: Record<string, OneSquaredMatterBudgetMetrics>;
       canViewNegotiatedRates: boolean;
       canManageNegotiatedRates: boolean;
       clientRateOverrides: ClientRateOverrideRecord[];
@@ -2557,6 +2658,11 @@ export async function loadOrganisationDetailPageData(
     duplicateCandidates,
     restrictedDuplicateWarning,
     pmsView,
+    oneSquaredBudgetByMatterId: await computeClientOneSquaredBudgetByMatterId(
+      ctx,
+      matters,
+      pmsView,
+    ),
     canViewNegotiatedRates,
     canManageNegotiatedRates,
     clientRateOverrides:
@@ -2891,6 +2997,7 @@ export async function loadMatterDetailPageData(
       canManageMatterRateOverrides: boolean;
       canViewClientCdd: boolean;
       initialSignOffEstimateGbp: number;
+      approvableEstimateRevision: ApprovableEstimateRevisionSummary | null;
       suggestedMatterGovernanceAssignees: {
         riskReviewerId: string | null;
         practiceManagerId: string | null;
@@ -2956,6 +3063,9 @@ export async function loadMatterDetailPageData(
       canRecordMoneyOnAccountReceipt: boolean;
       canMatchPmsClientLedgerReceipt: boolean;
       emailProviderDisabled: boolean;
+    canViewFeeTerms: boolean;
+    estimateHistory: import('./estimateRevisionServices').MatterEstimateHistoryView | null;
+    oneSquaredBudget: OneSquaredMatterBudgetMetrics | null;
       correspondenceEntries: CorrespondencePanelEntry[];
       correspondenceHasMore: boolean;
       canDownloadCorrespondenceAttachments: boolean;
@@ -3180,6 +3290,13 @@ export async function loadMatterDetailPageData(
         shell.activeTenantCfg,
         matter,
       ).estimatedFeeGbp,
+      approvableEstimateRevision: await loadApprovableEstimateRevisionSummary(
+        ctx,
+        matter.id,
+        shell.currentUserPermissions.includes('matter:create') ||
+          shell.currentUserPermissions.includes('matter:edit') ||
+          shell.currentUserPermissions.includes('finance:view_matter'),
+      ),
       suggestedMatterGovernanceAssignees: {
         riskReviewerId: riskReviewer?.id ?? null,
         practiceManagerId: practiceManager?.id ?? null,
@@ -3510,6 +3627,35 @@ export async function loadMatterDetailPageData(
     canMatchPmsClientLedgerReceipt,
     emailProviderDisabled:
       shell.activeTenantCfg.integrations.email?.provider === 'disabled',
+    canViewFeeTerms:
+      shell.currentUserPermissions.includes('matter:create') ||
+      shell.currentUserPermissions.includes('matter:edit') ||
+      shell.currentUserPermissions.includes('finance:view_matter'),
+    estimateHistory:
+      shell.currentUserPermissions.includes('matter:create') ||
+      shell.currentUserPermissions.includes('matter:edit') ||
+      shell.currentUserPermissions.includes('finance:view_matter')
+        ? await loadMatterEstimateHistoryView(ctx, matter.id, currentUserId, {
+            tenantConfig: shell.activeTenantCfg,
+          })
+        : null,
+    oneSquaredBudget:
+      pmsViewRes &&
+      !isActionDenied(pmsViewRes) &&
+      pmsViewRes.link &&
+      pmsViewRes.matterBundle?.summary
+        ? (
+            await computeOneSquaredBudgetsForMatterLinks({
+              ctx,
+              matters: [matter],
+              pmsLinks: [pmsViewRes.link],
+              pmsSummaryByMatterId: {
+                [matter.id]: pmsViewRes.matterBundle.summary,
+              },
+              pmsExtractInfo: pmsViewRes.extractInfo,
+            })
+          )[matter.id] ?? null
+        : null,
     ...(await loadCorrespondencePanelDataForParent(ctx, currentUserId, {
       parentType: 'matter',
       parentId: matter.id,
@@ -3576,6 +3722,7 @@ export async function loadMatterFormPageData(
   initialCddSummaries: Record<string, ClientCddCompactSummary>;
   canSignOffCosts: boolean;
   initialSignOffEstimateGbp: number | null;
+  approvableEstimateRevision: ApprovableEstimateRevisionSummary | null;
   suggestedMatterGovernanceAssignees: {
     riskReviewerId: string | null;
     practiceManagerId: string | null;
@@ -3761,6 +3908,15 @@ export async function loadMatterFormPageData(
     ? resolveMatterSignOffEstimateGbp(shell.store, shell.activeTenantCfg, existingMatter)
         .estimatedFeeGbp
     : null;
+  const approvableEstimateRevision = existingMatter
+    ? await loadApprovableEstimateRevisionSummary(
+        ctx,
+        existingMatter.id,
+        shell.currentUserPermissions.includes('matter:create') ||
+          shell.currentUserPermissions.includes('matter:edit') ||
+          shell.currentUserPermissions.includes('finance:view_matter'),
+      )
+    : null;
 
   const canViewExistingCdd =
     shell.currentUserPermissions.includes('cdd:view') &&
@@ -3798,6 +3954,7 @@ export async function loadMatterFormPageData(
     initialCddSummaries,
     canSignOffCosts,
     initialSignOffEstimateGbp,
+    approvableEstimateRevision,
     suggestedMatterGovernanceAssignees: {
       riskReviewerId: riskReviewer?.id ?? null,
       practiceManagerId: practiceManager?.id ?? null,

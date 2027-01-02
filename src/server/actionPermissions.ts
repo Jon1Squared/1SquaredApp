@@ -154,6 +154,31 @@ export const ACTION_PERMISSIONS = {
     key: 'matter:costs:sign_off',
     enforcedBy: 'service',
   },
+  reviseMatterEstimateAction: {
+    kind: 'permission',
+    key: 'matter:edit',
+    enforcedBy: 'service',
+  },
+  approveMatterEstimateRevisionAction: {
+    kind: 'permission',
+    key: 'matter:costs:sign_off',
+    enforcedBy: 'service',
+  },
+  rejectMatterEstimateRevisionAction: {
+    kind: 'permission',
+    key: 'matter:costs:sign_off',
+    enforcedBy: 'service',
+  },
+  recordMatterEstimateClientResponseAction: {
+    kind: 'permission',
+    key: 'matter:edit',
+    enforcedBy: 'service',
+  },
+  withdrawMatterEstimateRevisionAction: {
+    kind: 'permission',
+    key: 'matter:edit',
+    enforcedBy: 'service',
+  },
   liftMatterRestrictionAction: {
     kind: 'permission',
     key: 'matter:restriction:lift',

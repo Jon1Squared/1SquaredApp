@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.12.0';
+export const CORE_API_VERSION = '2.13.0';
 
 import type {
   FeeArrangementCapEntry,
@@ -14,6 +14,32 @@ import type {
 
 export type HostingMode = 'single_tenant' | 'multi_tenant';
 export type PlatformEnvironment = 'dev' | 'test' | 'training' | 'demo' | 'live';
+
+// Additive S2-07 (@platform/core-api 2.13.0) estimate-history public types.
+export type { MatterEstimateWorkBasis } from '../domain/costs/estimateBudget';
+export type { EstimateComparisonStatus } from '../domain/costs/estimateComparison';
+export type EstimateRevisionStatus =
+  | 'active'
+  | 'pending_approval'
+  | 'pending_client_agreement'
+  | 'superseded'
+  | 'withdrawn'
+  | 'rejected';
+export type EstimateRevisionSourceKind =
+  | 'initial'
+  | 'revision'
+  | 'migrated'
+  | 'reconciled_from_matter';
+export type EstimateRevisionApprovalStatus =
+  | 'not_required'
+  | 'pending'
+  | 'approved'
+  | 'rejected';
+export type EstimateRevisionClientAcceptanceStatus =
+  | 'not_sent'
+  | 'pending'
+  | 'accepted'
+  | 'declined';
 
 export type HomeRoleKey =
   | 'fee_earner'
@@ -926,6 +952,7 @@ export interface TenantConfiguration {
     allowMatterRateOverrides: boolean;
     partnerSignOffThresholdGbp: number;
     vatRatePercent: number;
+    pmsStaleWarningDays?: number;
     rateCards: RateCardConfigEntry[];
     disbursementPresets: DisbursementPresetConfigEntry[];
     feeArrangementCaps: FeeArrangementCapEntry[];

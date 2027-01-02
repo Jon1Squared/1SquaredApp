@@ -515,13 +515,22 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
       ),
     ).toBe(false);
 
-    // Readable catalogue fields exclude Financial group for secretaryActor
+    // S2-07 (R1224): Readable catalogue fields for secretaryActor allow ONLY the 3 fee-term keys
+    // (requiredPermission: document:generate) and exclude all other Financial fields (finance:view).
     const secretaryFields = getReadableCatalogueFieldsForActor(
       secretaryActor,
       CORE_FIELD_CATALOGUE,
       baseTenantConfig,
     );
-    expect(secretaryFields.some((f) => f.group === 'Financial')).toBe(false);
+    const secretaryFinancialKeys = secretaryFields
+      .filter((f) => f.group === 'Financial')
+      .map((f) => f.key)
+      .sort();
+    expect(secretaryFinancialKeys).toEqual([
+      'financial.agreedFeeCap',
+      'financial.feeEstimate',
+      'financial.retainerAmount',
+    ]);
 
     const partnerFields = getReadableCatalogueFieldsForActor(
       partnerViewingAsSecretary,

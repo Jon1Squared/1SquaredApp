@@ -123,6 +123,10 @@ export interface HomeClientProps extends HomeSnapshotBaseProps {
   pmsLinks?: PmsLink[];
   pmsAsAtDate?: string;
   pmsSummaryByMatterId?: Record<string, PmsMatterFinancials>;
+  oneSquaredBudgetByMatterId?: Record<
+    string,
+    { readonly budgetExVatGbp: number | null; readonly budgetUsedPct: number | null }
+  >;
   pmsSummaryByClientId?: Record<string, PmsClientFinancials>;
   allMatterFins?: PmsMatterFinancials[];
   allClientFins?: PmsClientFinancials[];
@@ -216,6 +220,7 @@ export function HomeClient({
   pmsLinks = [],
   pmsAsAtDate,
   pmsSummaryByMatterId = {},
+  oneSquaredBudgetByMatterId = {},
   allMatterFins = [],
   allClientFins = [],
   allFeeEarnerPerformance = [],
@@ -2223,7 +2228,13 @@ export function HomeClient({
                   ) : rows.length > 0 ? (
                     rows.map((m) => {
                       const href = matterHrefForCode(m.matter_code);
-                      const pct = m.estimate_used_pct ? Math.round(m.estimate_used_pct * 100) : null;
+                      const linkedId =
+                        findOneSquaredIdForPmsCode(pmsLinks, 'matter', m.matter_code) ??
+                        matterIdByNumber.get(m.matter_code) ??
+                        null;
+                      const osB = linkedId ? oneSquaredBudgetByMatterId[linkedId] : undefined;
+                      const effPct = osB !== undefined ? osB.budgetUsedPct : m.estimate_used_pct;
+                      const pct = effPct ? Math.round(effPct * 100) : null;
                       const barClass =
                         pct && pct >= 100 ? 'coral' : pct && pct >= 75 ? 'amber' : '';
                       return (
@@ -2246,7 +2257,14 @@ export function HomeClient({
                             {m.billing_basis === 'Fixed Fee' ? (
                               <>
                                 <div style={{ fontSize: 12 }}>
-                                  Fixed fee <strong>{formatGbp(m.fixed_fee_amount)}</strong>
+                                  Fixed fee{' '}
+                                  <strong>
+                                    {osB !== undefined
+                                      ? osB.budgetExVatGbp !== null
+                                        ? formatGbp(osB.budgetExVatGbp)
+                                        : '—'
+                                      : formatGbp(m.fixed_fee_amount)}
+                                  </strong>
                                 </div>
                                 <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                                   Time recorded {formatGbp(m.time_value_recorded)}
@@ -2263,7 +2281,12 @@ export function HomeClient({
                                   }}
                                 >
                                   <span>
-                                    {formatGbp(m.time_value_recorded)} of {formatGbp(m.fee_estimate)}
+                                    {formatGbp(m.time_value_recorded)} of{' '}
+                                    {osB !== undefined
+                                      ? osB.budgetExVatGbp !== null
+                                        ? formatGbp(osB.budgetExVatGbp)
+                                        : '—'
+                                      : formatGbp(m.fee_estimate)}
                                   </span>
                                   {pct !== null ? <strong>{pct}%</strong> : null}
                                 </div>
@@ -3826,7 +3849,13 @@ export function HomeClient({
         };
         for (const mf of allMatterFins) {
           const overdueDays = mf.max_invoice_days_past_due ?? 0;
-          const estPct = mf.estimate_used_pct ? Math.round(mf.estimate_used_pct * 100) : 0;
+          const linkedId =
+            findOneSquaredIdForPmsCode(pmsLinks, 'matter', mf.matter_code) ??
+            matterIdByNumber.get(mf.matter_code) ??
+            null;
+          const osB = linkedId ? oneSquaredBudgetByMatterId[linkedId] : undefined;
+          const effPct = osB !== undefined ? osB.budgetUsedPct : mf.estimate_used_pct;
+          const estPct = effPct ? Math.round(effPct * 100) : 0;
           if (overdueDays > 60 && mf.outstanding_debt > 0) {
             const matchingInv = pmsAgedDebt.find(
               (inv) => inv.matter_code === mf.matter_code && (inv.days_past_due ?? 0) > 60,
@@ -3853,7 +3882,13 @@ export function HomeClient({
               title: `${mf.matter_description} (${mf.client_name})`,
               pillLabel: `At ${estPct}% of estimate`,
               pillTone: estPct >= 100 ? 'alert' : 'warning',
-              meta: `Lead: ${mf.fee_earner_name} · Time recorded ${formatGbp(mf.time_value_recorded)} of ${formatGbp(mf.fee_estimate)} · Unbilled WIP ${formatGbp(mf.unbilled_wip)}`,
+              meta: `Lead: ${mf.fee_earner_name} · Time recorded ${formatGbp(mf.time_value_recorded)} of ${
+                osB !== undefined
+                  ? osB.budgetExVatGbp !== null
+                    ? formatGbp(osB.budgetExVatGbp)
+                    : '—'
+                  : formatGbp(mf.fee_estimate)
+              } · Unbilled WIP ${formatGbp(mf.unbilled_wip)}`,
               wip: mf.unbilled_wip,
               invoiceNumber: null,
               clientCode: mf.client_code,
@@ -4869,12 +4904,22 @@ export function HomeClient({
                   </thead>
                   <tbody>
                     {wipMatters.map((m) => {
-                      const pct = m.estimate_used_pct ? Math.round(m.estimate_used_pct * 100) : null;
+                      const linkedId =
+                        findOneSquaredIdForPmsCode(pmsLinks, 'matter', m.matter_code) ??
+                        matterIdByNumber.get(m.matter_code) ??
+                        null;
+                      const osB = linkedId ? oneSquaredBudgetByMatterId[linkedId] : undefined;
+                      const effectiveBudget =
+                        osB !== undefined ? (osB.budgetExVatGbp ?? 0) : m.fee_estimate;
+                      const effPct = osB !== undefined ? osB.budgetUsedPct : m.estimate_used_pct;
+                      const pct = effPct ? Math.round(effPct * 100) : null;
                       const isOverCap = m.billing_basis === 'Capped Fee' && (pct ?? 0) > 100;
+                      const effectiveFixedFee =
+                        osB !== undefined ? (osB.budgetExVatGbp ?? 0) : m.fixed_fee_amount;
                       const isOverFixed =
                         m.billing_basis === 'Fixed Fee' &&
-                        m.fixed_fee_amount > 0 &&
-                        m.time_value_recorded > m.fixed_fee_amount;
+                        effectiveFixedFee > 0 &&
+                        m.time_value_recorded > effectiveFixedFee;
                       return (
                         <tr key={m.matter_code}>
                           <td>
@@ -4901,12 +4946,12 @@ export function HomeClient({
                           <td>
                             {isOverCap ? (
                               <StatusPill
-                                label={`${pct}% of £${(m.fee_estimate / 1000).toFixed(0)}k cap`}
+                                label={`${pct}% of £${(effectiveBudget / 1000).toFixed(0)}k cap`}
                                 tone="alert"
                               />
                             ) : isOverFixed ? (
                               <StatusPill
-                                label={`+£${(m.time_value_recorded - m.fixed_fee_amount).toFixed(0)} over fixed fee`}
+                                label={`+£${(m.time_value_recorded - effectiveFixedFee).toFixed(0)} over fixed fee`}
                                 tone="warning"
                               />
                             ) : pct !== null ? (
@@ -4928,7 +4973,7 @@ export function HomeClient({
                                 onClick={async () => {
                                   const res = await flagMatterWriteOffAction(
                                     m.matter_code,
-                                    Math.max(m.time_value_recorded - m.fee_estimate, m.unbilled_wip),
+                                    Math.max(m.time_value_recorded - effectiveBudget, m.unbilled_wip),
                                   );
                                   if (isActionDenied(res)) {
                                     showToast(res.message);

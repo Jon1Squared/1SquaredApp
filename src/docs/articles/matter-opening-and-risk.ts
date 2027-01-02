@@ -6,7 +6,7 @@ export const matterOpeningAndRiskArticle: DocArticle = {
   section: 'getting-started',
   summary:
     'How the five-step Matter Opening wizard works, how the seven-section risk questionnaire is scored, and how the server validates answers and derives the matter risk rating.',
-  updated: '2026-12-03',
+  updated: '2027-01-02',
   body: `
 This guide explains the **Matter Opening wizard** (\`/matters/new\` and \`/matters/[id]/edit\`), how the **Matter Risk Assessment** questionnaire is structured and completed, how the server validates answers, calculates the risk snapshot, and sets the matter's risk rating, and how monotonic matter numbering and optimistic concurrency (\`rowVersion\`) are enforced (\`S0-16\`).
 
@@ -94,5 +94,15 @@ The questionnaire is defined in \`MATTER_RISK_SECTIONS\` (\`src/domain/matterOpe
   - While the check is running, the window shows *"Checking for conflicts…"* and **Continue** stays disabled until the result comes back.
   - If the check cannot complete (including if many checks were run in a short time), an alert banner explains the problem and offers **Try again**, keeping **Continue** disabled until a clean check succeeds.
   - If an enquiry does not yet hold enough searchable name, contact or organisation detail, the window shows *"Not enough detail to run a conflict check"* so you can either go back and add more details or continue to the Matter Opening screen to run the full conflict check before opening.
+
+## Estimate revision history, approvals and client agreement (\`S2-07\`)
+
+Every non-draft matter maintains a permanent history of its fee estimate, agreed cap / fixed fee, fee basis, disbursements, and VAT rate in integer pence and basis points:
+
+- **Reason required from version 2:** Changing any fee figure, fee basis, disbursements total, or VAT rate on an existing numbered matter requires a reason of at least 5 characters. Because everyone who can view the matter’s fee terms can read that reason, avoid personal or sensitive commentary. Reasons are never placed in logs or notifications.
+- **Partner sign-off on waiting versions:** If the firm’s matter costs governance check requires partner approval (or if the check is unavailable), a new version is saved as **Awaiting approval**. Approving or rejecting requires \`matter:costs:sign_off\`; rejection requires a reason. Signing off requires the exact waiting version ID so a partner cannot approve a figure they did not see. On open matters, the active figure, billing basis, disbursements, VAT, and existing sign-off remain in use until the new version takes effect. On new matters, version 1 keeps the proposed figure on the opening record and engagement letter, but the matter cannot open until a partner approves it.
+- **When client agreement is required:** Unopened matters do not wait for the client while the engagement letter has not yet been sent. Once the engagement letter has been sent or the matter has opened, first versions take effect once approved (covered by the engagement letter). On capped or hourly matters, a new estimate with the cap and basis unchanged, a lower cap, or a first cap no higher than the current budget takes effect immediately with **Awaiting client confirmation** (which can be agreed or refused from the active summary card; a refusal leaves the active figure in place). On fixed-fee matters, raising **either** the estimate **or** the agreed fixed fee waits as **Awaiting client agreement**. Raising a cap, adding a first cap above the current budget, removing a cap, or changing to a basis without that limit also waits until recorded with a date and note by someone with \`matter:edit\`.
+- **Changes made outside the history:** If an older version of the app updates a matter’s JSON fee figures directly, the screen shows a notice and the next estimate change records the difference automatically as a reconciled version before applying your change.
+- **Hidden fee terms:** Users without fee-term access (such as \`intake\`) do not see matter fee terms or agreed money-on-account amounts in the matter opening checklist.
 `,
 };

@@ -83,6 +83,7 @@ import {
   canPersonAccessMatter,
   getActiveActorSession,
   hasPersonPermission,
+  resolvePersonPermissionSet,
 } from './rbacRuntime';
 import { hydrateViewerBarrierContextForRecords } from './informationBarrierServices';
 import { loadStaffPeople } from './serviceSupport';
@@ -1241,6 +1242,23 @@ export async function getDocumentGenerationSnapshotForUser(
 
   let permittedTemplateIds: string[] = [];
   if (canViewTemplates) {
+    const [snapshotPeople, snapshotTeams] = await Promise.all([
+      loadStaffPeople(ctx),
+      getHrAndRbacRepository().listAllTeams<Team>(ctx),
+    ]);
+    const actorPermSet = resolvePersonPermissionSet(user, {
+      allPeople: snapshotPeople,
+      teams: snapshotTeams,
+      tokenRoles: ctx.actorRoles,
+      tokenRolesActorId: user.id,
+      config,
+      context: ctx,
+      mfaVerified: ctx.mfaVerified,
+    });
+    const actorHasMatterFeeTermsPermission =
+      actorPermSet.permissions.has('matter:create') ||
+      actorPermSet.permissions.has('matter:edit') ||
+      actorPermSet.permissions.has('finance:view_matter');
     const versionById = new Map(versions.map((v) => [v.id, v]));
     permittedTemplateIds = templates
       .filter((t) => {
@@ -1252,6 +1270,11 @@ export async function getDocumentGenerationSnapshotForUser(
           version: activeVer,
           actor,
           config,
+          sourceEntityType:
+            t.availabilityRules.sourceContexts?.length === 1
+              ? t.availabilityRules.sourceContexts[0]
+              : undefined,
+          actorHasMatterFeeTermsPermission,
         }).available;
       })
       .map((t) => t.id);
@@ -1723,9 +1746,38 @@ export async function previewTemplateService(
     ? people.find((p) => p.id === input.personId)
     : undefined;
 
+  const permSetForFeeTerms = resolvePersonPermissionSet(user, {
+    allPeople: people,
+    teams,
+    tokenRoles: ctx.actorRoles,
+    tokenRolesActorId: user.id,
+    config,
+    context: ctx,
+    mfaVerified: ctx.mfaVerified,
+  });
+  const actorHasMatterFeeTermsPermission =
+    permSetForFeeTerms.permissions.has('matter:create') ||
+    permSetForFeeTerms.permissions.has('matter:edit') ||
+    permSetForFeeTerms.permissions.has('finance:view_matter');
+  let matterForResolution = matter;
+  if (matter && actorHasMatterFeeTermsPermission) {
+    const { getEstimateRevisionRepository } = await import('@/platform/tenantRuntime');
+    const { resolveEffectiveMatterFeeTerms } = await import('./estimateRevisionServices');
+    const activeMap = await getEstimateRevisionRepository().getActiveRevisionsForMatterIds(
+      ctx,
+      [matter.id],
+    );
+    const activeRev = activeMap.get(matter.id) ?? null;
+    const eff = resolveEffectiveMatterFeeTerms(matter, activeRev);
+    matterForResolution = {
+      ...matter,
+      feeEstimateGbp: eff.feeEstimateGbp,
+      agreedFeeCapGbp: eff.agreedFeeCapGbp,
+    };
+  }
   const resolutionContext = buildFieldResolutionContextForRecord({
     tenantId: ctx.tenantId,
-    matter,
+    matter: matterForResolution,
     organisation,
     person,
     currentUser: user,
@@ -1762,6 +1814,8 @@ export async function previewTemplateService(
           ? { targetType: 'person', targetId: input.personId.trim() }
           : null,
     outputFormat: input.outputFormat,
+    sourceEntityType: matter ? 'matter' : 'client',
+    actorHasMatterFeeTermsPermission,
   });
 
   return {
@@ -1854,9 +1908,38 @@ export async function generateDocumentService(
     (t) => t.memberIds.includes(user.id) || t.leadIds.includes(user.id),
   );
 
+  const permSetForFeeTerms = resolvePersonPermissionSet(user, {
+    allPeople: people,
+    teams,
+    tokenRoles: ctx.actorRoles,
+    tokenRolesActorId: user.id,
+    config,
+    context: ctx,
+    mfaVerified: ctx.mfaVerified,
+  });
+  const actorHasMatterFeeTermsPermission =
+    permSetForFeeTerms.permissions.has('matter:create') ||
+    permSetForFeeTerms.permissions.has('matter:edit') ||
+    permSetForFeeTerms.permissions.has('finance:view_matter');
+  let matterForResolution = matter;
+  if (matter && actorHasMatterFeeTermsPermission) {
+    const { getEstimateRevisionRepository } = await import('@/platform/tenantRuntime');
+    const { resolveEffectiveMatterFeeTerms } = await import('./estimateRevisionServices');
+    const activeMap = await getEstimateRevisionRepository().getActiveRevisionsForMatterIds(
+      ctx,
+      [matter.id],
+    );
+    const activeRev = activeMap.get(matter.id) ?? null;
+    const eff = resolveEffectiveMatterFeeTerms(matter, activeRev);
+    matterForResolution = {
+      ...matter,
+      feeEstimateGbp: eff.feeEstimateGbp,
+      agreedFeeCapGbp: eff.agreedFeeCapGbp,
+    };
+  }
   const resolutionContext = buildFieldResolutionContextForRecord({
     tenantId: ctx.tenantId,
-    matter,
+    matter: matterForResolution,
     organisation,
     person,
     currentUser: user,
@@ -1935,6 +2018,7 @@ export async function generateDocumentService(
         matterTypeId: matterTypeLabel,
         teamId: userTeam?.name ?? null,
         outputFormat: input.outputFormat,
+        actorHasMatterFeeTermsPermission,
         resolutionContext,
         barrierContext: generateBarrierContext,
       });

@@ -43,8 +43,10 @@ import {
   submitTemplateVersionForApproval,
   updateDraftTemplateVersion,
   buildFullFieldCatalogueForTenant,
+  canActorReadFinancialCatalogueKey,
   CORE_FIELD_CATALOGUE,
   getReadableCatalogueFieldsForActor,
+  getRequiredPermissionForFinancialCatalogueKey,
   resolveCatalogueValues,
   ALL_DOCUMENT_PERMISSIONS,
   canActorAccessGeneratedDocument,
@@ -95,6 +97,7 @@ export function isTemplateAvailableInContext(params: {
   practiceAreaKey?: string | null;
   matterTypeKey?: string | null;
   clientType?: 'Organisation' | 'Person' | null;
+  actorHasMatterFeeTermsPermission?: boolean;
 }): { available: boolean; reason?: string } {
   const {
     template,
@@ -106,6 +109,7 @@ export function isTemplateAvailableInContext(params: {
     practiceAreaKey,
     matterTypeKey,
     clientType,
+    actorHasMatterFeeTermsPermission,
   } = params;
 
   if (template.status !== 'Active' || !template.activeVersionId) {
@@ -182,19 +186,23 @@ export function isTemplateAvailableInContext(params: {
   }
 
   if (version) {
-    const usesFinancialField = Object.values(version.fieldMappings).some(
+    const blockedFinancialKey = Object.values(version.fieldMappings).find(
       (m) =>
         m.sourceType === 'catalogue' &&
-        m.catalogueKey?.startsWith('financial.'),
-    );
-    if (
-      usesFinancialField &&
-      !hasDocumentPermission(actor, 'finance:view', config)
-    ) {
+        Boolean(m.catalogueKey?.startsWith('financial.')) &&
+        !canActorReadFinancialCatalogueKey({
+          catalogueKey: m.catalogueKey!,
+          actor,
+          config,
+          sourceEntityType,
+          actorHasMatterFeeTermsPermission,
+        }),
+    )?.catalogueKey;
+    if (blockedFinancialKey) {
+      const req = getRequiredPermissionForFinancialCatalogueKey(blockedFinancialKey);
       return {
         available: false,
-        reason:
-          'Template includes financial fields requiring "finance:view" permission.',
+        reason: `Template includes financial fields requiring "${req}" permission.`,
       };
     }
   }

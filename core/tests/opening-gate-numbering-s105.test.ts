@@ -754,7 +754,12 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
             agreedFeeCapGbp: 30000,
             riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
           },
-          { id: mId, byId: 'P-000001', saveMode: 'draft' },
+          {
+            id: mId,
+            byId: 'P-000001',
+            saveMode: 'draft',
+            estimateChangeReason: 'Raised estimate above sign-off threshold for R742 opening gate test.',
+          },
         );
         expect(raisedEstimateDraft.matter).not.toBeNull();
 
@@ -1752,7 +1757,12 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
               agreedFeeCapGbp: 35000,
               riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
             },
-            { id: base.matter!.id, byId: 'P-000001', saveMode: 'draft' },
+            {
+              id: base.matter!.id,
+              byId: 'P-000001',
+              saveMode: 'draft',
+              estimateChangeReason: 'Raised estimate above sign-off threshold for conflict status gate test.',
+            },
           );
           expect(raised.matter).not.toBeNull();
           if (conflictStatus !== 'Referred') {
@@ -1831,7 +1841,12 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
             agreedFeeCapGbp: 35000,
             riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
           },
-          { id: signOffBase.matter!.id, byId: 'P-000001', saveMode: 'draft' },
+          {
+            id: signOffBase.matter!.id,
+            byId: 'P-000001',
+            saveMode: 'draft',
+            estimateChangeReason: 'Raised estimate above sign-off threshold for R762 race test.',
+          },
         );
         expect(signOffRaceSave.matter).not.toBeNull();
         const signOffRaceId = signOffRaceSave.matter!.id;
@@ -2438,7 +2453,12 @@ describe('S1-05 (ADRs 0039 & 0040): High-risk opening sign-off, transactional wo
             agreedFeeCapGbp: 35000,
             riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
           },
-          { id: jointMatterId, byId: 'P-000001', saveMode: 'draft' },
+          {
+            id: jointMatterId,
+            byId: 'P-000001',
+            saveMode: 'draft',
+            estimateChangeReason: 'Raised estimate above sign-off threshold for joint matter gate test.',
+          },
         );
         expect(raised.errors).toBeUndefined();
         expect(raised.matter).not.toBeNull();

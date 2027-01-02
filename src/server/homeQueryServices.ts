@@ -944,6 +944,9 @@ export interface LoadHomePostFinanceMatterLookupInput {
     readonly pmsCode: string;
     readonly onesquaredId: string;
   }>;
+  readonly oneSquaredBudgetByMatterId?: Readonly<
+    Record<string, { readonly budgetUsedPct: number | null }>
+  >;
   readonly registerTypes?: readonly RegisterTypeDefinition[];
   readonly registerRecords: ReadonlyArray<
     Pick<RegisterRecord, 'matterId' | 'registerTypeKey' | 'status'>
@@ -1007,9 +1010,22 @@ export async function loadHomePostFinanceMatterLookup(
     let partnerAttentionCdd: HomeBoundedList<Matter> = { items: [], totalCount: 0 };
     if (wantAttn) {
       const excludeMatterNumbers: string[] = [];
+      const linkIdByCode = new Map<string, string>();
+      for (const link of input.pmsLinks) {
+        if (link.entityType === 'matter' && link.onesquaredId) {
+          linkIdByCode.set(link.pmsCode, link.onesquaredId);
+        }
+      }
       for (const mf of input.allMatterFins) {
         const overdueDays = mf.max_invoice_days_past_due ?? 0;
-        const estPct = mf.estimate_used_pct ? Math.round(mf.estimate_used_pct * 100) : 0;
+        const linkedId = linkIdByCode.get(mf.matter_code);
+        const osPct =
+          linkedId && input.oneSquaredBudgetByMatterId
+            ? input.oneSquaredBudgetByMatterId[linkedId]?.budgetUsedPct
+            : undefined;
+        // R1225 / R1064: Linked matters use server-computed 1Squared %; unlinked use PMS %.
+        const effectivePct = linkedId && osPct !== undefined ? osPct : mf.estimate_used_pct;
+        const estPct = effectivePct ? Math.round(effectivePct * 100) : 0;
         if ((overdueDays > 60 && mf.outstanding_debt > 0) || estPct >= 85) {
           excludeMatterNumbers.push(mf.matter_code);
         }

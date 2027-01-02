@@ -42,9 +42,10 @@ function parseJsonStringArray(raw: FormDataEntryValue | null): string[] {
 }
 
 /**
- * Single-request manual correspondence + multi-file upload route (`R1197`, `R1198`, `R1201`).
- * Checks Content-Length before reading form data, verifies permission and parent access
- * before reading file bytes or storing any blob, and cleans up every stored blob on failure.
+ * Single-request manual correspondence + multi-file upload route (`R1197`, `R1198`, `R1201`, `R1218`).
+ * Coarse permission (`guardedRoute`) and declared `Content-Length` are checked before the form is read,
+ * access to the record is checked before any file is validated or stored, and every stored blob is
+ * cleaned up on failure.
  */
 export const POST = guardedRoute(
   'POST /api/correspondence/upload',
@@ -124,7 +125,8 @@ export const POST = guardedRoute(
         formData.get('linkedOrganisationIds'),
       );
 
-      // R1197: Check permission and parent access BEFORE reading file bytes or storing any file.
+      // R1197 / R1218: Coarse permission and Content-Length were checked before reading the form;
+      // check access to the record before any file is validated or stored.
       const precheck = await precheckManualCorrespondenceAccess(
         {
           parentType,
