@@ -72,7 +72,7 @@ describe('S2-06a Commit 2: Migration 0035, @platform/core-api 2.11.0, outbox can
 
   it('1. Bumps CORE_API_VERSION to 2.12.0, CORE_REQUIRED_SCHEMA_VERSION to 0036, and separates email vs Teams CHECK lists (R1115)', () => {
     expect(CORE_API_VERSION).toBe('2.12.0');
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0036');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0037');
     expect(CORE_TENANT_MIGRATIONS.find((m) => m.version === '0035')).toEqual(
       MATTER_HANDOVERS_MIGRATION_0035,
     );
@@ -151,6 +151,7 @@ describe('S2-06a Commit 2: Migration 0035, @platform/core-api 2.11.0, outbox can
       ).rejects.toThrow(/SQLSTATE 23514|check constraint/i);
 
       // Verify down rolls back cleanly and maps cancelled_handover -> dropped_allowlist in both tables
+      expect(await runner.rollbackVersion(ctx, '0037')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0036')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
 
@@ -181,7 +182,7 @@ describe('S2-06a Commit 2: Migration 0035, @platform/core-api 2.11.0, outbox can
 
       // Re-apply 0035 & 0036 cleanly
       const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-      expect(reapplied.map((m) => m.version)).toEqual(['0035', '0036']);
+      expect(reapplied.map((m) => m.version)).toEqual(['0035', '0036', '0037']);
     } finally {
       await direct.end();
     }

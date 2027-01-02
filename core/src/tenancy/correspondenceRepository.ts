@@ -42,6 +42,29 @@ export const MATTER_HAS_CORRESPONDENCE_RECORDS_CODE =
 export const CORRESPONDENCE_ANONYMISED_SUBJECT = 'Anonymised correspondence';
 export const CORRESPONDENCE_ANONYMISED_SENDER = 'Anonymised';
 export const CORRESPONDENCE_ANONYMISED_FILE_NAME = 'anonymised-attachment';
+export const CORRESPONDENCE_ANONYMISED_MISFILED_REASON = 'Anonymised';
+export const CORRESPONDENCE_REQUEST_KEY_CONFLICT_CODE =
+  'CORRESPONDENCE_REQUEST_KEY_CONFLICT';
+
+export interface InsertManualCorrespondenceInput {
+  readonly channel: CorrespondenceChannel;
+  readonly direction: CorrespondenceDirection;
+  readonly category: CorrespondenceCategory;
+  readonly matterId?: string | null;
+  readonly enquiryId?: string | null;
+  readonly quoteId?: string | null;
+  readonly subject: string;
+  readonly summary?: string;
+  readonly bodyText: string;
+  readonly senderDisplay: string;
+  readonly recipients?: readonly string[];
+  readonly linkedPersonIds?: readonly string[];
+  readonly linkedOrganisationIds?: readonly string[];
+  readonly occurredAt: string;
+  readonly loggedById: string;
+  readonly requestKey?: string | null;
+  readonly attachments?: readonly CreateCorrespondenceAttachmentInput[];
+}
 
 export interface CreateCorrespondenceAttachmentInput {
   readonly storageMode: CorrespondenceAttachmentStorageMode;
@@ -120,6 +143,7 @@ interface DbCorrespondenceEntryRow {
   misfiled_at: Date | string | null;
   refiled_to_entry_id: string | null;
   anonymised_at: Date | string | null;
+  request_key?: string | null;
 }
 
 interface DbCorrespondenceAttachmentRow {
@@ -477,6 +501,557 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
     };
   }
 
+  private createRequestKeyConflictError(): Error & { code: string } {
+    const err = new Error(
+      'This request could not be completed. Please refresh and try again.',
+    ) as Error & { code: string };
+    err.code = CORRESPONDENCE_REQUEST_KEY_CONFLICT_CODE;
+    return err;
+  }
+
+  /**
+   * Inserts a manual correspondence entry inside the caller's transaction (`R1196`, `R1197`, `R1203`).
+   * Deduplicates by `(tenant_id, request_key)`:
+   * - If the same actor replays the key, returns `{ entry, created: false }` so callers can discard
+   *   any newly uploaded blobs.
+   * - If a different actor already used the key, throws `CORRESPONDENCE_REQUEST_KEY_CONFLICT`
+   *   with a plain message revealing nothing about the existing entry.
+   */
+  public async insertManualEntryInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    input: InsertManualCorrespondenceInput,
+  ): Promise<{ entry: CorrespondenceEntryRecord; created: boolean }> {
+    const matterId = input.matterId?.trim() || null;
+    const enquiryId = input.enquiryId?.trim() || null;
+    const quoteId = input.quoteId?.trim() || null;
+    if (!matterId && !enquiryId && !quoteId) {
+      throw new Error(
+        'CORRESPONDENCE_PARENT_REQUIRED: A correspondence entry requires at least one matter, enquiry, or quote link.',
+      );
+    }
+
+    const requestKey = input.requestKey?.trim() || null;
+    if (requestKey) {
+      const existingRes = await tx.query<DbCorrespondenceEntryRow>(
+        `SELECT * FROM public.correspondence_entries
+          WHERE tenant_id = $1 AND request_key = $2
+          LIMIT 1`,
+        [ctx.tenantId, requestKey],
+      );
+      if (existingRes.rows[0]) {
+        const existingRow = this.checkRow(
+          ctx,
+          existingRes.rows[0],
+          'correspondence.getByRequestKey',
+        );
+        if (existingRow.logged_by_id !== input.loggedById) {
+          throw this.createRequestKeyConflictError();
+        }
+        const attRes = await tx.query<DbCorrespondenceAttachmentRow>(
+          `SELECT * FROM public.correspondence_attachments
+            WHERE tenant_id = $1 AND entry_id = $2
+            ORDER BY created_at ASC, id ASC`,
+          [ctx.tenantId, existingRow.id],
+        );
+        return {
+          entry: mapEntryRow(
+            existingRow,
+            attRes.rows.map((r) =>
+              mapAttachmentRow(
+                this.checkRow(ctx, r, 'correspondence.attachments.get'),
+              ),
+            ),
+          ),
+          created: false,
+        };
+      }
+    }
+
+    const entryId = await this.allocateEntryIdInTx(ctx, tx);
+    const recipients = toStringArray(input.recipients ?? []);
+    const linkedPersonIds = toStringArray(input.linkedPersonIds ?? []);
+    const linkedOrganisationIds = toStringArray(
+      input.linkedOrganisationIds ?? [],
+    );
+
+    const insertRes = await tx.query<DbCorrespondenceEntryRow>(
+      `INSERT INTO public.correspondence_entries (
+         tenant_id, id, entry_source, channel, direction, category,
+         matter_id, enquiry_id, quote_id,
+         subject, summary, body_text,
+         sender_display, recipients_json,
+         linked_person_ids_json, linked_organisation_ids_json,
+         occurred_at, logged_by_id,
+         delivery_status, request_key
+       )
+       VALUES (
+         $1, $2, 'manual', $3, $4, $5,
+         $6, $7, $8,
+         $9, $10, $11,
+         $12, $13::jsonb,
+         $14::jsonb, $15::jsonb,
+         $16::timestamptz, $17,
+         'logged', $18
+       )
+       ON CONFLICT (tenant_id, request_key) WHERE request_key IS NOT NULL AND request_key <> '' DO NOTHING
+       RETURNING *`,
+      [
+        ctx.tenantId,
+        entryId,
+        input.channel,
+        input.direction,
+        input.category,
+        matterId,
+        enquiryId,
+        quoteId,
+        input.subject,
+        input.summary ?? '',
+        input.bodyText,
+        input.senderDisplay,
+        JSON.stringify(recipients),
+        JSON.stringify(linkedPersonIds),
+        JSON.stringify(linkedOrganisationIds),
+        input.occurredAt,
+        input.loggedById,
+        requestKey,
+      ],
+    );
+
+    if (!insertRes.rows[0]) {
+      if (!requestKey) {
+        throw new Error(
+          'CORRESPONDENCE_CONFLICT: Failed to insert manual correspondence entry.',
+        );
+      }
+      const retryRes = await tx.query<DbCorrespondenceEntryRow>(
+        `SELECT * FROM public.correspondence_entries
+          WHERE tenant_id = $1 AND request_key = $2
+          LIMIT 1`,
+        [ctx.tenantId, requestKey],
+      );
+      if (!retryRes.rows[0]) {
+        throw this.createRequestKeyConflictError();
+      }
+      const existingRow = this.checkRow(
+        ctx,
+        retryRes.rows[0],
+        'correspondence.getByRequestKey',
+      );
+      if (existingRow.logged_by_id !== input.loggedById) {
+        throw this.createRequestKeyConflictError();
+      }
+      const attRes = await tx.query<DbCorrespondenceAttachmentRow>(
+        `SELECT * FROM public.correspondence_attachments
+          WHERE tenant_id = $1 AND entry_id = $2
+          ORDER BY created_at ASC, id ASC`,
+        [ctx.tenantId, existingRow.id],
+      );
+      return {
+        entry: mapEntryRow(
+          existingRow,
+          attRes.rows.map((r) =>
+            mapAttachmentRow(
+              this.checkRow(ctx, r, 'correspondence.attachments.get'),
+            ),
+          ),
+        ),
+        created: false,
+      };
+    }
+
+    const row = this.checkRow(
+      ctx,
+      insertRes.rows[0],
+      'correspondence.insertManual',
+    );
+    const createdAttachments: CorrespondenceAttachmentRecord[] = [];
+    for (const att of input.attachments ?? []) {
+      if (att.scanStatus !== 'clean') {
+        throw new Error(
+          'CORRESPONDENCE_ATTACHMENT_UNSAFE: Only malware-clean attachments may be recorded.',
+        );
+      }
+      const attachmentId = `CORATT-${randomUUID()}`;
+      const attRes = await tx.query<DbCorrespondenceAttachmentRow>(
+        `INSERT INTO public.correspondence_attachments (
+           tenant_id, id, entry_id, storage_mode,
+           document_id, storage_provider, storage_key,
+           file_name, mime_type, size_bytes, sha256, scan_status
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'clean')
+         RETURNING *`,
+        [
+          ctx.tenantId,
+          attachmentId,
+          row.id,
+          att.storageMode,
+          att.storageMode === 'document_ref' ? (att.documentId ?? null) : null,
+          att.storageMode === 'correspondence_blob'
+            ? (att.storageProvider ?? null)
+            : null,
+          att.storageMode === 'correspondence_blob'
+            ? (att.storageKey ?? null)
+            : null,
+          att.fileName,
+          att.mimeType,
+          att.sizeBytes,
+          att.sha256,
+        ],
+      );
+      if (attRes.rows[0]) {
+        createdAttachments.push(
+          mapAttachmentRow(
+            this.checkRow(
+              ctx,
+              attRes.rows[0],
+              'correspondence.attachments.insert',
+            ),
+          ),
+        );
+      }
+    }
+
+    return {
+      entry: mapEntryRow(row, createdAttachments),
+      created: true,
+    };
+  }
+
+  public async getEntryByIdInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    entryId: string,
+    options?: { readonly forUpdate?: boolean },
+  ): Promise<CorrespondenceEntryRecord | null> {
+    const lockClause = options?.forUpdate ? ' FOR UPDATE' : '';
+    const res = await tx.query<DbCorrespondenceEntryRow>(
+      `SELECT * FROM public.correspondence_entries
+        WHERE tenant_id = $1 AND id = $2
+        LIMIT 1${lockClause}`,
+      [ctx.tenantId, entryId],
+    );
+    if (!res.rows[0]) return null;
+    const row = this.checkRow(ctx, res.rows[0], 'correspondence.getByIdInTx');
+    const attRes = await tx.query<DbCorrespondenceAttachmentRow>(
+      `SELECT * FROM public.correspondence_attachments
+        WHERE tenant_id = $1 AND entry_id = $2
+        ORDER BY created_at ASC, id ASC`,
+      [ctx.tenantId, row.id],
+    );
+    const attachments = attRes.rows.map((r) =>
+      mapAttachmentRow(
+        this.checkRow(ctx, r, 'correspondence.attachments.getInTx'),
+      ),
+    );
+    return mapEntryRow(row, attachments);
+  }
+
+  public async getEntryByRequestKeyInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    requestKey: string,
+  ): Promise<CorrespondenceEntryRecord | null> {
+    const trimmed = requestKey.trim();
+    if (!trimmed) return null;
+    const res = await tx.query<DbCorrespondenceEntryRow>(
+      `SELECT * FROM public.correspondence_entries
+        WHERE tenant_id = $1 AND request_key = $2
+        LIMIT 1`,
+      [ctx.tenantId, trimmed],
+    );
+    if (!res.rows[0]) return null;
+    const row = this.checkRow(
+      ctx,
+      res.rows[0],
+      'correspondence.getByRequestKeyInTx',
+    );
+    const attRes = await tx.query<DbCorrespondenceAttachmentRow>(
+      `SELECT * FROM public.correspondence_attachments
+        WHERE tenant_id = $1 AND entry_id = $2
+        ORDER BY created_at ASC, id ASC`,
+      [ctx.tenantId, row.id],
+    );
+    const attachments = attRes.rows.map((r) =>
+      mapAttachmentRow(
+        this.checkRow(ctx, r, 'correspondence.attachments.getInTx'),
+      ),
+    );
+    return mapEntryRow(row, attachments);
+  }
+
+  public async isEntryVisibleInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    entryId: string,
+    visibility: CorrespondenceVisibilityContext,
+  ): Promise<boolean> {
+    const visibleEntrySql = buildCorrespondenceVisibleSql('ce', 2, 3, {
+      canViewQuotes: 4,
+      canViewMoneyOnAccount: 5,
+      canViewFinanceMatter: 6,
+    });
+    const res = await tx.query<{ tenant_id: string; id: string }>(
+      `SELECT ce.tenant_id, ce.id
+         FROM public.correspondence_entries ce
+        WHERE ce.tenant_id = $1
+          AND ce.id = $7
+          AND ${visibleEntrySql}
+        LIMIT 1`,
+      [
+        ctx.tenantId,
+        visibility.viewerPersonId ?? '',
+        visibility.hasRestrictedAccess,
+        visibility.canViewQuotes,
+        visibility.canViewMoneyOnAccount,
+        visibility.canViewFinanceMatter,
+        entryId,
+      ],
+    );
+    if (!res.rows[0]) return false;
+    this.checkRow(ctx, res.rows[0], 'correspondence.isEntryVisibleInTx');
+    return true;
+  }
+
+  public async filterVisibleEntryIdsInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    entryIds: readonly string[],
+    visibility: CorrespondenceVisibilityContext,
+  ): Promise<Set<string>> {
+    const ids = toStringArray(entryIds);
+    if (ids.length === 0) return new Set();
+    const visibleEntrySql = buildCorrespondenceVisibleSql('ce', 2, 3, {
+      canViewQuotes: 4,
+      canViewMoneyOnAccount: 5,
+      canViewFinanceMatter: 6,
+    });
+    const res = await tx.query<{ tenant_id: string; id: string }>(
+      `SELECT ce.tenant_id, ce.id
+         FROM public.correspondence_entries ce
+        WHERE ce.tenant_id = $1
+          AND ce.id = ANY($7::text[])
+          AND ${visibleEntrySql}`,
+      [
+        ctx.tenantId,
+        visibility.viewerPersonId ?? '',
+        visibility.hasRestrictedAccess,
+        visibility.canViewQuotes,
+        visibility.canViewMoneyOnAccount,
+        visibility.canViewFinanceMatter,
+        ids,
+      ],
+    );
+    const visible = new Set<string>();
+    for (const r of res.rows) {
+      visible.add(
+        this.checkRow(ctx, r, 'correspondence.filterVisibleEntryIdsInTx').id,
+      );
+    }
+    return visible;
+  }
+
+  public async listVisibleAttachmentsForEntryInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    entryId: string,
+    visibility: CorrespondenceVisibilityContext,
+  ): Promise<CorrespondenceAttachmentRecord[]> {
+    const attRes = await tx.query<DbCorrespondenceAttachmentRow>(
+      `SELECT ca.*
+         FROM public.correspondence_attachments ca
+        WHERE ca.tenant_id = $1
+          AND ca.entry_id = $4
+          AND (
+            ca.storage_mode <> 'document_ref'
+            OR EXISTS (
+              SELECT 1
+                FROM public.documents d_ca
+               WHERE d_ca.tenant_id = ca.tenant_id
+                 AND d_ca.id = ca.document_id
+                 AND ${buildDocumentVisibleSql('d_ca', 2, 3)}
+            )
+          )
+        ORDER BY ca.created_at ASC, ca.id ASC`,
+      [
+        ctx.tenantId,
+        visibility.viewerPersonId ?? '',
+        visibility.hasRestrictedAccess,
+        entryId,
+      ],
+    );
+    return attRes.rows.map((r) =>
+      mapAttachmentRow(
+        this.checkRow(ctx, r, 'correspondence.listVisibleAttachmentsInTx'),
+      ),
+    );
+  }
+
+  public async markEntryMisfiledInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    input: {
+      readonly entryId: string;
+      readonly reason: string;
+      readonly actorPersonId: string;
+      readonly nowIso?: string;
+      readonly refiledToEntryId?: string | null;
+    },
+  ): Promise<CorrespondenceEntryRecord> {
+    const reason = input.reason.trim();
+    if (reason.length < 5) {
+      throw new Error(
+        'CORRESPONDENCE_MISFILED_REASON_TOO_SHORT: Please provide a reason of at least 5 characters.',
+      );
+    }
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    const refiledToEntryId = input.refiledToEntryId?.trim() || null;
+    const res = await tx.query<DbCorrespondenceEntryRow>(
+      `UPDATE public.correspondence_entries
+          SET is_misfiled = TRUE,
+              misfiled_reason = $3,
+              misfiled_by_id = $4,
+              misfiled_at = $5::timestamptz,
+              refiled_to_entry_id = $6
+        WHERE tenant_id = $1
+          AND id = $2
+          AND is_misfiled = FALSE
+          AND anonymised_at IS NULL
+        RETURNING *`,
+      [
+        ctx.tenantId,
+        input.entryId,
+        reason,
+        input.actorPersonId,
+        nowIso,
+        refiledToEntryId,
+      ],
+    );
+    if (!res.rows[0]) {
+      const err = new Error(
+        'CORRESPONDENCE_MISFILED_CONFLICT: Entry is already marked misfiled, anonymised, or not found.',
+      ) as Error & { code: string };
+      err.code = 'CORRESPONDENCE_MISFILED_CONFLICT';
+      throw err;
+    }
+    const row = this.checkRow(ctx, res.rows[0], 'correspondence.markMisfiled');
+    return mapEntryRow(row, []);
+  }
+
+  public async linkRefiledEntryInTx(
+    ctx: TenantContext,
+    tx: TenantSqlClient,
+    input: {
+      readonly sourceEntryId: string;
+      readonly targetEntryId: string;
+      readonly reason?: string | null;
+      readonly actorPersonId: string;
+      readonly nowIso?: string;
+    },
+  ): Promise<CorrespondenceEntryRecord> {
+    if (input.sourceEntryId === input.targetEntryId) {
+      throw new Error(
+        'CORRESPONDENCE_SELF_REFILE_FORBIDDEN: An entry cannot be refiled to itself.',
+      );
+    }
+    const current = await this.getEntryByIdInTx(ctx, tx, input.sourceEntryId, {
+      forUpdate: true,
+    });
+    if (!current || current.anonymisedAt || current.refiledToEntryId) {
+      const err = new Error(
+        'CORRESPONDENCE_REFILE_CONFLICT: Entry cannot be refiled.',
+      ) as Error & { code: string };
+      err.code = 'CORRESPONDENCE_REFILE_CONFLICT';
+      throw err;
+    }
+
+    if (current.isMisfiled) {
+      const res = await tx.query<DbCorrespondenceEntryRow>(
+        `UPDATE public.correspondence_entries
+            SET refiled_to_entry_id = $3
+          WHERE tenant_id = $1
+            AND id = $2
+            AND is_misfiled = TRUE
+            AND anonymised_at IS NULL
+            AND refiled_to_entry_id IS NULL
+          RETURNING *`,
+        [ctx.tenantId, input.sourceEntryId, input.targetEntryId],
+      );
+      if (!res.rows[0]) {
+        const err = new Error(
+          'CORRESPONDENCE_REFILE_CONFLICT: Entry could not be linked to the refiled copy.',
+        ) as Error & { code: string };
+        err.code = 'CORRESPONDENCE_REFILE_CONFLICT';
+        throw err;
+      }
+      return mapEntryRow(
+        this.checkRow(ctx, res.rows[0], 'correspondence.linkRefiledEntry'),
+        current.attachments,
+      );
+    }
+
+    const reason = (input.reason ?? '').trim();
+    if (reason.length < 5) {
+      throw new Error(
+        'CORRESPONDENCE_MISFILED_REASON_TOO_SHORT: Please provide a reason of at least 5 characters.',
+      );
+    }
+    const updated = await this.markEntryMisfiledInTx(ctx, tx, {
+      entryId: input.sourceEntryId,
+      reason,
+      actorPersonId: input.actorPersonId,
+      nowIso: input.nowIso,
+      refiledToEntryId: input.targetEntryId,
+    });
+    return { ...updated, attachments: current.attachments };
+  }
+
+  public async getVisibleEntryById(
+    ctx: TenantContext,
+    input: {
+      readonly entryId: string;
+      readonly visibility: CorrespondenceVisibilityContext;
+    },
+  ): Promise<CorrespondenceEntryRecord | null> {
+    return this.withTenantReadTransaction(ctx, async (tx) => {
+      const visibleEntrySql = buildCorrespondenceVisibleSql('ce', 2, 3, {
+        canViewQuotes: 4,
+        canViewMoneyOnAccount: 5,
+        canViewFinanceMatter: 6,
+      });
+      const entryRes = await tx.query<DbCorrespondenceEntryRow>(
+        `SELECT ce.*
+           FROM public.correspondence_entries ce
+          WHERE ce.tenant_id = $1
+            AND ce.id = $7
+            AND ${visibleEntrySql}
+          LIMIT 1`,
+        [
+          ctx.tenantId,
+          input.visibility.viewerPersonId ?? '',
+          input.visibility.hasRestrictedAccess,
+          input.visibility.canViewQuotes,
+          input.visibility.canViewMoneyOnAccount,
+          input.visibility.canViewFinanceMatter,
+          input.entryId,
+        ],
+      );
+      if (!entryRes.rows[0]) return null;
+      const entryRow = this.checkRow(
+        ctx,
+        entryRes.rows[0],
+        'correspondence.getVisibleEntryById',
+      );
+      const attachments = await this.listVisibleAttachmentsForEntryInTx(
+        ctx,
+        tx,
+        entryRow.id,
+        input.visibility,
+      );
+      return mapEntryRow(entryRow, attachments);
+    });
+  }
+
   public async listVisibleEntriesForParent(
     ctx: TenantContext,
     input: {
@@ -757,6 +1332,7 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
               recipients_json = '[]'::jsonb,
               linked_person_ids_json = '[]'::jsonb,
               linked_organisation_ids_json = '[]'::jsonb,
+              misfiled_reason = CASE WHEN is_misfiled = TRUE THEN $7 ELSE misfiled_reason END,
               anonymised_at = $6::timestamptz
         WHERE tenant_id = $1
           AND anonymised_at IS NULL
@@ -780,6 +1356,7 @@ export class TenantCorrespondenceRepository extends TenantScopedRepository {
         CORRESPONDENCE_ANONYMISED_SUBJECT,
         CORRESPONDENCE_ANONYMISED_SENDER,
         nowIso,
+        CORRESPONDENCE_ANONYMISED_MISFILED_REASON,
       ],
     );
 
