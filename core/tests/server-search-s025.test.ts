@@ -514,7 +514,7 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
             subject: `${token} Correspondence Letter`,
             summary: `${token} correspondence summary`,
             bodyText: `Plain text body for ${token}.`,
-            senderDisplay: 'Not A Law Firm LLP',
+            senderDisplay: 'Test Firm LLP',
             occurredAt: '2026-12-01T10:00:00.000Z',
             loggedById: 'P-000004',
           });

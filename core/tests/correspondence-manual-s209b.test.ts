@@ -655,7 +655,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
           matterId: srcMatter.id,
           subject: 'Auto email later refiled',
           bodyText: 'Auto body text',
-          senderDisplay: 'Not A Law Firm LLP',
+          senderDisplay: 'Test Firm LLP',
         },
       });
       return res;

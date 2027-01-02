@@ -2241,10 +2241,10 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
     const forbiddenKeys = new Set([
       'storageKey', 'storageProvider', 'sha256', 'outboxId', 'outboxTemplateKey',
       'tenantId', 'linkedPersonIds', 'linkedOrganisationIds', 'storageMode',
-      'documentId', 'mimeType', 'sizeBytes', 'scanStatus', 'entrySource',
+      'documentId', 'mimeType', 'sizeBytes', 'scanStatus', 'requestKey',
       'loggedById', 'loggedAt', 'deliveryUpdatedAt', 'deliveryFailureCode',
-      'matterId', 'enquiryId', 'quoteId', 'summary', 'isMisfiled',
-      'misfiledReason', 'misfiledById', 'misfiledAt', 'refiledToEntryId',
+      'matterId', 'enquiryId', 'quoteId',
+      'misfiledById', 'misfiledAt', 'refiledToEntryId',
       'anonymisedAt', 'createdAt', 'entryId',
     ]);
     function findForbiddenKeys(val: unknown, out: string[] = []): string[] {

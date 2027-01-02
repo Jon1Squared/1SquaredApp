@@ -417,7 +417,7 @@ describe('Migration 0037: correspondence manual, search indexes, request_key and
         enquiryId: enquiryIdA,
         subject: 'Very long auto email',
         bodyText: longBody,
-        senderDisplay: 'Not A Law Firm LLP',
+        senderDisplay: 'Test Firm LLP',
         recipients: ['recipient@example.test'],
         loggedById: 'P-000001',
       }),
