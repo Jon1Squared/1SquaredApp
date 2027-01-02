@@ -155,6 +155,14 @@ import {
   sanitizeTemplateIdSuffix,
 } from './engagementServices';
 import {
+  approveRevisionDuringSignOffInTx,
+  ESTIMATE_REVISION_CONFLICT_CODE,
+  EstimateRevisionValidationRollbackError,
+  evaluateAndPersistMatterEstimateInTx,
+  evaluateHookRequiresPartnerSignOff,
+  notifyResponsiblePartnerIfNeeded,
+} from './estimateRevisionServices';
+import {
   appendTenantAuditEntries,
   flushStagedAuditEntries,
   getAuditRepository,
@@ -162,6 +170,7 @@ import {
   getChasingRepository,
   getCorrespondenceRepository,
   getEngagementRepository,
+  getEstimateRevisionRepository,
   getEvidenceArtifactRepository,
   getHrAndRbacRepository,
   getInformationBarrierRepository,
@@ -6114,6 +6123,8 @@ export async function saveMatterRecord(
     saveMode?: 'draft' | 'submit_cleared' | 'submit_referred';
     source?: 'pms_import';
     expectedRowVersion?: number;
+    estimateChangeReason?: string | null;
+    estimateChangeReasonCategory?: string | null;
     mfaVerified?: boolean;
   },
 ): Promise<{
@@ -6124,6 +6135,8 @@ export async function saveMatterRecord(
   warnings?: string[];
   lifecycleWarning?: string;
   openingGate?: OpeningGateEvaluation;
+  estimatePendingApproval?: boolean;
+  estimatePendingClientAgreement?: boolean;
 }> {
   let resolvedMatterCtx: TenantContext | null = null;
   let pendingLifecycleSync: {
@@ -7904,6 +7917,18 @@ export async function saveMatterRecord(
   const storedSignOff = matter.fieldValues['partnerCostSignOff'] as
     | PartnerCostSignOffRecord
     | undefined;
+  const savedPrevSignOff = storedSignOff ? structuredClone(storedSignOff) : undefined;
+  const savedPrevSignOffCompleted = Boolean(matter.fieldValues['partnerCostSignOffCompleted']);
+  const estimateHookEval = await evaluateHookRequiresPartnerSignOff({
+    ctx: extensionCtx,
+    tenantConfig: effectiveTenantCfg,
+    matterId: matter.id,
+    workBasis: resolvedCosts.workBasis,
+    estimatedFeeGbp,
+    disbursementsTotalGbp: resolvedCosts.disbursementsTotalGbp,
+    // R1221: Check the proposed figure against the threshold regardless of prior sign-off.
+    partnerSignOffCompleted: false,
+  });
   if (
     matter.fieldValues['partnerCostSignOffCompleted'] &&
     (!storedSignOff || storedSignOff.signedOffEstimateGbp !== estimatedFeeGbp)
@@ -7921,19 +7946,7 @@ export async function saveMatterRecord(
     disbursementsTotalGbp: resolvedCosts.disbursementsTotalGbp,
     partnerSignOffCompleted,
   };
-  const calcGovernance = effectiveTenantCfg.featureFlags?.enableMatterCostsGovernance
-    ? await host.executeMatterCostsHook(
-        'beforeMatterCostsCalculate',
-        extensionCtx,
-        effectiveTenantCfg,
-        costsHookInput,
-      )
-    : {
-        allowProceed: true,
-        requiresPartnerSignOff: false,
-        governanceWarnings: [],
-        appliedTransformations: [],
-      };
+  const calcGovernance = estimateHookEval.governance;
   const preTxActorPermSet = resolvePersonPermissionSet(actingUser, {
     allPeople: allPeopleWithPending, teams, tokenRoles: extensionCtx.actorRoles, tokenRolesActorId: actingUser.id,
     config: { rbac: matterRbacConfig }, context: extensionCtx, mfaVerified: opts.mfaVerified ?? extensionCtx.mfaVerified,
@@ -8033,6 +8046,9 @@ export async function saveMatterRecord(
   const saveBarrierAffectedMatterIds = new Set<string>();
   let postTxWarnings: string[] = [];
   let postTxOpeningGate: OpeningGateEvaluation | undefined;
+  let postTxEstimatePendingApproval = false;
+  let postTxEstimatePendingClientAgreement = false;
+  let postTxNotifyEstimateRevisionId: string | null = null;
   let txResult: {
     matter: null;
     code?: string;
@@ -8214,6 +8230,20 @@ export async function saveMatterRecord(
       const inTxMatterCosts = matter.fieldValues['matterCosts'] as
         | MatterCostsSnapshot
         | undefined;
+      if (
+        rawSubmittedMatterCosts &&
+        inTxMatterCosts &&
+        (inTxMatterCosts.totalEstimateGbp !== resolvedCosts.totalEstimateGbp ||
+          inTxMatterCosts.disbursementsTotalGbp !== resolvedCosts.disbursementsTotalGbp ||
+          inTxMatterCosts.workBasis !== resolvedCosts.workBasis)
+      ) {
+        return {
+          matter: null,
+          code: MATTER_CONCURRENCY_CONFLICT_CODE,
+          message: MATTER_CONCURRENCY_CONFLICT_MESSAGE,
+          errors: { conflict: MATTER_CONCURRENCY_CONFLICT_MESSAGE },
+        };
+      }
       const inTxArrangementBasis = mapMatterWorkBasisToArrangementBasis(
         inTxMatterCosts?.workBasis,
       );
@@ -8447,6 +8477,65 @@ export async function saveMatterRecord(
         expectedRowVersion: expectedRowVersionForPut,
       });
       matter = saved;
+      if (!isPmsImport) {
+        const submittedCostsObj = rawSubmittedMatterCosts && typeof rawSubmittedMatterCosts === 'object' ? rawSubmittedMatterCosts : undefined;
+        const prevMcObj = inTxExisting?.fieldValues?.['matterCosts'] as Partial<MatterCostsSnapshot> | undefined;
+        const estFromCosts = submittedCostsObj?.totalEstimateGbp !== undefined && submittedCostsObj.totalEstimateGbp !== prevMcObj?.totalEstimateGbp;
+        const capFromCosts = submittedCostsObj?.agreedCapGbp !== undefined && submittedCostsObj.agreedCapGbp !== prevMcObj?.agreedCapGbp;
+        const evalRes = await evaluateAndPersistMatterEstimateInTx({
+          tx,
+          ctx: extensionCtx,
+          matter,
+          existingMatter: inTxExisting,
+          submittedCostsProvided: Boolean(submittedCostsObj),
+          submittedFeeFieldsProvided:
+            input.feeEstimateGbp !== undefined || input.agreedFeeCapGbp !== undefined,
+          submittedWorkBasis: submittedCostsObj?.workBasis,
+          submittedVatRatePercent: submittedCostsObj?.vatRatePercent,
+          submittedFeeEstimateGbp: estFromCosts ? submittedCostsObj!.totalEstimateGbp : input.feeEstimateGbp !== undefined ? input.feeEstimateGbp : submittedCostsObj?.totalEstimateGbp,
+          submittedAgreedCapGbp: capFromCosts ? submittedCostsObj!.agreedCapGbp : input.agreedFeeCapGbp !== undefined ? input.agreedFeeCapGbp : submittedCostsObj?.agreedCapGbp,
+          submittedDisbursementsTotalGbp: submittedCostsObj?.disbursementsTotalGbp,
+          submittedDisbursementsSnapshot: submittedCostsObj?.disbursements as unknown as readonly Record<string, unknown>[] | undefined,
+          reason: opts.estimateChangeReason,
+          reasonCategory: opts.estimateChangeReasonCategory,
+          actorId: opts.byId,
+          actorName: actorDisplayName,
+          actorCanSignOff: saveActorPermSet.permissions.has('matter:costs:sign_off'),
+          hookRequiresPartnerSignOff: estimateHookEval.requiresPartnerSignOff,
+          nowIso: now,
+        });
+        if (!evalRes.ok) {
+          throw new EstimateRevisionValidationRollbackError(evalRes.code, evalRes.error);
+        }
+        postTxEstimatePendingApproval = evalRes.pendingApproval;
+        postTxEstimatePendingClientAgreement = evalRes.pendingClientAgreement;
+        postTxNotifyEstimateRevisionId = evalRes.notifyPartnerRevisionId;
+        if (
+          existingHasOpened &&
+          (evalRes.pendingApproval || evalRes.pendingClientAgreement) &&
+          savedPrevSignOffCompleted &&
+          savedPrevSignOff
+        ) {
+          await tx.query(
+            `UPDATE public.matters SET fields_json = jsonb_set(jsonb_set(fields_json, '{partnerCostSignOffCompleted}', 'true'::jsonb, true), '{partnerCostSignOff}', $3::jsonb, true) WHERE tenant_id = $1 AND id = $2`,
+            [extensionCtx.tenantId, matter.id, JSON.stringify(savedPrevSignOff)],
+          );
+        }
+        if (!existingHasOpened && evalRes.pendingApproval) {
+          await tx.query(
+            `UPDATE public.matters SET fields_json = jsonb_set(fields_json, '{matterOpeningGate,allowProceed}', 'false'::jsonb, true) WHERE tenant_id = $1 AND id = $2`,
+            [extensionCtx.tenantId, matter.id],
+          );
+          const curGate = (matter.fieldValues?.['matterOpeningGate'] ?? {}) as Record<string, unknown>;
+          matter.fieldValues = {
+            ...(matter.fieldValues ?? {}),
+            matterOpeningGate: { ...curGate, allowProceed: false },
+          };
+        }
+        if (evalRes.revisionCreated) {
+          matter = (await matterRepo.getMatterById<Matter>(extensionCtx, matter.id, { includeRestricted: true })) ?? matter;
+        }
+      }
       if (hasUnliftedBarrierCondition && saveBarrierAuth.writeMatchesToSync.length > 0) {
         const syncedIds = await syncConflictBarrierMatchesInTx({
           tx, ctx: { ...extensionCtx, mfaVerified: saveBarrierAuth.effectiveMfa }, matter,
@@ -8887,6 +8976,9 @@ export async function saveMatterRecord(
         },
       };
     }
+    if (err instanceof EstimateRevisionValidationRollbackError) {
+      return { matter: null, code: err.code, message: err.message, errors: { estimateReason: err.message } };
+    }
     if ((err as { code?: string })?.code === OPENING_GATE_KEY_DATES_ROLLBACK_CODE) {
       return { matter: null, errors: { keyDates: (err as Error).message } };
     }
@@ -8921,10 +9013,29 @@ export async function saveMatterRecord(
     };
   }
 
+  if (postTxNotifyEstimateRevisionId) {
+    const pushed = await notifyResponsiblePartnerIfNeeded({
+      ctx: extensionCtx,
+      tenantConfig: effectiveTenantCfg,
+      matter,
+      revisionId: postTxNotifyEstimateRevisionId,
+      actorId: opts.byId,
+      allPeople: allPeopleWithPending,
+      teams,
+      rbacConfig: matterRbacConfig,
+      nowIso: now,
+    });
+    if (pushed) {
+      await drainNotificationOutboxesBestEffort(extensionCtx, effectiveTenantCfg, opts.byId);
+    }
+  }
+
   return {
     matter,
     ...(postTxWarnings.length > 0 ? { warnings: postTxWarnings } : {}),
     ...(postTxOpeningGate ? { openingGate: postTxOpeningGate } : {}),
+    ...(postTxEstimatePendingApproval ? { estimatePendingApproval: true } : {}),
+    ...(postTxEstimatePendingClientAgreement ? { estimatePendingClientAgreement: true } : {}),
   };
   });
   let lifecycleWarning: string | undefined;
@@ -10252,6 +10363,7 @@ export async function signOffMatterCostsRecord(
   matterId: string,
   byId: string,
   note?: string,
+  expectedRevisionId?: string,
 ): Promise<
   {
     matter: Matter | null;
@@ -10262,7 +10374,8 @@ export async function signOffMatterCostsRecord(
       | ActionDenialCode
       | FeeCapErrorCode
       | typeof MATTER_CONCURRENCY_CONFLICT_CODE
-      | typeof OPENING_GATE_INCONSISTENT_CODE;
+      | typeof OPENING_GATE_INCONSISTENT_CODE
+      | typeof ESTIMATE_REVISION_CONFLICT_CODE;
   }
 > {
   const tenantCfg = getActiveTenantConfiguration();
@@ -10531,7 +10644,11 @@ export async function signOffMatterCostsRecord(
   type SignOffTxEarlyOutcome = {
     earlyError?: {
       matter: null;
-      code?: ActionDenialCode | FeeCapErrorCode | typeof MATTER_CONCURRENCY_CONFLICT_CODE;
+      code?:
+        | ActionDenialCode
+        | FeeCapErrorCode
+        | typeof MATTER_CONCURRENCY_CONFLICT_CODE
+        | typeof ESTIMATE_REVISION_CONFLICT_CODE;
       message?: string;
       errors?: Record<string, string>;
     };
@@ -10570,6 +10687,23 @@ export async function signOffMatterCostsRecord(
           await getCatalogueRepository().getMatterCostsConfig<MatterCostsConfig>(
             extensionCtx,
           );
+        const revRepo = getEstimateRevisionRepository();
+        const inTxRevs = await revRepo.listRevisionsForMatterInTx(extensionCtx, tx, freshMatter.id);
+        const inTxActiveRev = inTxRevs.find((r) => r.status === 'active') ?? null;
+        const targetRev = expectedRevisionId
+          ? inTxRevs.find((r) => r.id === expectedRevisionId) ?? null
+          : inTxRevs.find((r) => r.status === 'pending_approval') ??
+            (inTxActiveRev && !inTxActiveRev.approvedById ? inTxActiveRev : null);
+        if (expectedRevisionId && (!targetRev || (targetRev.status !== 'pending_approval' && !(targetRev.status === 'active' && !targetRev.approvedById)))) {
+          return {
+            earlyError: {
+              matter: null,
+              code: ESTIMATE_REVISION_CONFLICT_CODE,
+              message: 'The estimate awaiting approval has changed. Please refresh and review it again.',
+              errors: { estimate: 'The estimate awaiting approval has changed. Please refresh and review it again.' },
+            },
+          };
+        }
         const inTxCostsConfig = resolveEffectiveMatterCostsConfig(
           tenantCfg,
           inTxCostsOverride ?? store.matterCostsConfig,
@@ -10788,6 +10922,37 @@ export async function signOffMatterCostsRecord(
         const openedBySignOff =
           wasFreshProspectiveBeforeSignOff &&
           freshMatter.matterStatusId !== inTxProspectiveId;
+        let effectiveSignOffAuditGbp = signedOffEstimateGbp;
+        if (targetRev) {
+          const revRes = await approveRevisionDuringSignOffInTx({
+            tx, ctx: extensionCtx, tenantConfig: effectiveTenantCfg, freshMatter, targetRev, activeRev: inTxActiveRev,
+            byId, nowIso: now, note: signOffRecord.note || null,
+          });
+          if (!revRes.ok) {
+            return { earlyError: { matter: null, code: revRes.code, message: revRes.message, errors: { matterCosts: revRes.message } as Record<string, string> } };
+          }
+          if (revRes.outcome === 'waiting_client') {
+            saved = (await matterRepo.getMatterById<Matter>(extensionCtx, freshMatter.id, { includeRestricted: true })) ?? freshMatter;
+            await flushStagedAuditEntries(extensionCtx);
+            return null;
+          }
+          if (revRes.outcome === 'activated') {
+            effectiveSignOffAuditGbp = revRes.approvedEstimateGbp ?? revRes.approvedCapGbp ?? signedOffEstimateGbp;
+            freshMatter.feeEstimateGbp = revRes.approvedEstimateGbp;
+            freshMatter.agreedFeeCapGbp = revRes.approvedCapGbp;
+            const curSignMc = (freshMatter.fieldValues?.['matterCosts'] ?? {}) as Partial<MatterCostsSnapshot>;
+            freshMatter.fieldValues = {
+              ...(freshMatter.fieldValues ?? {}),
+              matterCosts: {
+                ...curSignMc,
+                ...(revRes.approvedWorkBasis ? { workBasis: revRes.approvedWorkBasis } : {}),
+                ...(revRes.approvedEstimateGbp !== null ? { totalEstimateGbp: revRes.approvedEstimateGbp } : {}),
+                ...(revRes.approvedCapGbp !== null ? { agreedCapGbp: revRes.approvedCapGbp } : {}),
+              },
+              partnerCostSignOff: { ...signOffRecord, signedOffEstimateGbp: effectiveSignOffAuditGbp },
+            };
+          }
+        }
         saved = await putMatterWithInTxRestrictions(extensionCtx, freshMatter, {
           expectedRowVersion: freshSignOffRowVersion,
         });
@@ -10797,7 +10962,7 @@ export async function signOffMatterCostsRecord(
           action: 'update',
           field: 'Partner cost sign-off',
           oldValue: null,
-          newValue: `Signed off £${signedOffEstimateGbp.toLocaleString('en-GB')} by ${signOffRecord.byName}${signOffRecord.note ? ` (${signOffRecord.note})` : ''}`,
+          newValue: `Signed off £${effectiveSignOffAuditGbp.toLocaleString('en-GB')} by ${signOffRecord.byName}${signOffRecord.note ? ` (${signOffRecord.note})` : ''}`,
           byId,
           at: now,
         });

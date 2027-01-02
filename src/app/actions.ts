@@ -447,6 +447,8 @@ export async function saveMatterAction(
     id?: string;
     saveMode?: 'draft' | 'submit_cleared' | 'submit_referred';
     expectedRowVersion?: number;
+    estimateChangeReason?: string | null;
+    estimateChangeReasonCategory?: string | null;
   } = {},
 ) {
   return guardedAction('saveMatterAction', async ({ personId: byId, mfaVerified }) => {
@@ -474,6 +476,8 @@ export async function saveMatterAction(
       id: opts.id,
       saveMode: opts.saveMode,
       expectedRowVersion,
+      estimateChangeReason: opts.estimateChangeReason,
+      estimateChangeReasonCategory: opts.estimateChangeReasonCategory,
       byId,
       mfaVerified,
     });
@@ -482,9 +486,105 @@ export async function saveMatterAction(
   });
 }
 
-export async function signOffMatterCostsAction(matterId: string, note?: string) {
+export async function signOffMatterCostsAction(
+  matterId: string,
+  note?: string,
+  expectedRevisionId?: string,
+) {
   return guardedAction('signOffMatterCostsAction', async (actor) => {
-    const res = await signOffMatterCostsRecord(matterId, actor.personId, note);
+    const res = await signOffMatterCostsRecord(
+      matterId,
+      actor.personId,
+      note,
+      expectedRevisionId,
+    );
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function reviseMatterEstimateAction(input: {
+  matterId: string;
+  expectedRowVersion: number;
+  workBasis?:
+    | 'hourly_rates'
+    | 'fixed_fee'
+    | 'capped'
+    | 'conditional_fee_agreement'
+    | 'damages_based_agreement'
+    | null;
+  feeEstimateGbp?: number | null;
+  agreedCapGbp?: number | null;
+  disbursementsTotalGbp?: number | null;
+  vatRatePercent?: number | null;
+  reason: string;
+  reasonCategory?: string | null;
+}) {
+  return guardedAction('reviseMatterEstimateAction', async (actor) => {
+    const { reviseMatterEstimateRecord } = await import('@/server/estimateRevisionServices');
+    const res = await reviseMatterEstimateRecord(input, actor.personId);
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function approveMatterEstimateRevisionAction(input: {
+  matterId: string;
+  expectedRevisionId: string;
+  expectedRowVersion?: number;
+  note?: string | null;
+}) {
+  return guardedAction('approveMatterEstimateRevisionAction', async (actor) => {
+    const { approveMatterEstimateRevisionRecord } = await import(
+      '@/server/estimateRevisionServices'
+    );
+    const res = await approveMatterEstimateRevisionRecord(input, actor.personId);
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function rejectMatterEstimateRevisionAction(input: {
+  matterId: string;
+  expectedRevisionId: string;
+  reason: string;
+}) {
+  return guardedAction('rejectMatterEstimateRevisionAction', async (actor) => {
+    const { rejectMatterEstimateRevisionRecord } = await import(
+      '@/server/estimateRevisionServices'
+    );
+    const res = await rejectMatterEstimateRevisionRecord(input, actor.personId);
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function recordMatterEstimateClientResponseAction(input: {
+  matterId: string;
+  expectedRevisionId: string;
+  decision: 'accepted' | 'declined';
+  respondedAt?: string | null;
+  note?: string | null;
+}) {
+  return guardedAction('recordMatterEstimateClientResponseAction', async (actor) => {
+    const { recordMatterEstimateClientResponseRecord } = await import(
+      '@/server/estimateRevisionServices'
+    );
+    const res = await recordMatterEstimateClientResponseRecord(input, actor.personId);
+    revalidateAll();
+    return res;
+  });
+}
+
+export async function withdrawMatterEstimateRevisionAction(input: {
+  matterId: string;
+  expectedRevisionId: string;
+}) {
+  return guardedAction('withdrawMatterEstimateRevisionAction', async (actor) => {
+    const { withdrawMatterEstimateRevisionRecord } = await import(
+      '@/server/estimateRevisionServices'
+    );
+    const res = await withdrawMatterEstimateRevisionRecord(input, actor.personId);
     revalidateAll();
     return res;
   });

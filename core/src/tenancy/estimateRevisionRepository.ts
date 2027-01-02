@@ -44,6 +44,7 @@ export interface MatterEstimateRevisionRecord {
 }
 
 export interface InsertMatterEstimateRevisionInput {
+  readonly id?: string;
   readonly matterId: string;
   readonly versionNumber: number;
   readonly status: EstimateRevisionStatus;
@@ -288,7 +289,7 @@ export class TenantEstimateRevisionRepository extends TenantScopedRepository {
     tx: TenantSqlClient,
     input: InsertMatterEstimateRevisionInput,
   ): Promise<MatterEstimateRevisionRecord> {
-    const id = await this.allocateRevisionIdInTx(ctx, tx);
+    const id = input.id ?? (await this.allocateRevisionIdInTx(ctx, tx));
     const res = await tx.query<DbMatterEstimateRevisionRow>(
       `INSERT INTO public.matter_estimate_revisions (
          tenant_id, id, matter_id, version_number, status, source_kind,
