@@ -529,15 +529,13 @@ describe('Migration 0037: correspondence manual, search indexes, request_key and
       ),
     ).rejects.toThrow();
 
-    // Reading tenant B's entry ID from tenant A never returns tenant B's data
-    // (if Alpha happens to share COR-000001, it is strictly Alpha's own row; request_key lookup is null).
+    // Reading tenant B's entry ID from tenant A never returns tenant B's data.
+    // Either null (no ID collision) or strictly Alpha's own row with Alpha's tenantId/subject.
     const crossRead = await corrRepo.withTenantReadTransaction(ctxA, (tx) =>
       corrRepo.getEntryByIdInTx(ctxA, tx, tenantBEntry.entry.id),
     );
-    if (crossRead !== null) {
-      expect(crossRead.tenantId).toBe(tenantA);
-      expect(crossRead.subject).not.toBe('Bravo entry with same key');
-    }
+    expect(crossRead === null || crossRead.tenantId === tenantA).toBe(true);
+    expect(crossRead?.subject).not.toBe('Bravo entry with same key');
     const crossUniqueKey = `rk-bravo-only-${randomUUID()}`;
     await corrRepo.withTenantTransaction(ctxB, (tx) =>
       corrRepo.insertManualEntryInTx(ctxB, tx, {

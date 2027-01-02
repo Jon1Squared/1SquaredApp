@@ -1402,6 +1402,37 @@ export type ManualCorrespondenceResult =
     }
   | ActionDenied;
 
+/**
+ * Browser-safe return shape for manual correspondence, misfiled, and refile
+ * actions (`R1207`, `R1189`). Never exposes the full record, attachments,
+ * tenant ID, hashes, or actor IDs to the client.
+ */
+export type ManualCorrespondenceActionResult =
+  | {
+      readonly ok: true;
+      readonly entryId: string;
+      readonly created: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code: ManualCorrespondenceFailureCode;
+      readonly error: string;
+    }
+  | ActionDenied;
+
+export function toManualCorrespondenceActionResult(
+  result: ManualCorrespondenceResult,
+): ManualCorrespondenceActionResult {
+  if (result.ok) {
+    return {
+      ok: true,
+      entryId: result.entry.id,
+      created: result.created,
+    };
+  }
+  return result;
+}
+
 const UNIFORM_RECORD_NOT_FOUND = {
   ok: false as const,
   code: 'NOT_FOUND' as const,
@@ -2152,6 +2183,14 @@ export async function markCorrespondenceMisfiledRecord(
         actorPersonId: byId,
       });
 
+      const visibleAttachments =
+        await corrRepo.listVisibleAttachmentsForEntryInTx(
+          ctx,
+          tx,
+          marked.id,
+          access.visibility,
+        );
+
       await auditRepo.appendAuditEntriesInTx(tx, ctx, [
         {
           recordType: 'correspondence',
@@ -2164,7 +2203,7 @@ export async function markCorrespondenceMisfiledRecord(
           at: new Date().toISOString(),
         },
       ]);
-      return { ...marked, attachments: current.attachments };
+      return { ...marked, attachments: visibleAttachments };
     });
 
     return { ok: true, entry: updated, created: false };

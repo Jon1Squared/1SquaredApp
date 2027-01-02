@@ -17,6 +17,7 @@ import {
   issueCorrespondenceAttachmentDownloadToken,
   markCorrespondenceMisfiledRecord,
   refileCorrespondenceEntryRecord,
+  toManualCorrespondenceActionResult,
   type CorrespondenceParentType,
   type ManualCorrespondenceInput,
 } from '@/server/correspondenceServices';
@@ -2862,9 +2863,10 @@ export async function logManualCorrespondenceAction(
   input: ManualCorrespondenceInput,
 ) {
   return guardedAction('logManualCorrespondenceAction', async (actor) => {
-    return createManualCorrespondenceRecord(input, actor.personId, {
+    const result = await createManualCorrespondenceRecord(input, actor.personId, {
       tenantCtx: actor.tenantContext,
     });
+    return toManualCorrespondenceActionResult(result);
   });
 }
 
@@ -2873,9 +2875,10 @@ export async function markCorrespondenceMisfiledAction(input: {
   readonly reason: string;
 }) {
   return guardedAction('markCorrespondenceMisfiledAction', async (actor) => {
-    return markCorrespondenceMisfiledRecord(input, actor.personId, {
+    const result = await markCorrespondenceMisfiledRecord(input, actor.personId, {
       tenantCtx: actor.tenantContext,
     });
+    return toManualCorrespondenceActionResult(result);
   });
 }
 
@@ -2887,9 +2890,10 @@ export async function refileCorrespondenceEntryAction(input: {
   readonly requestKey?: string | null;
 }) {
   return guardedAction('refileCorrespondenceEntryAction', async (actor) => {
-    return refileCorrespondenceEntryRecord(input, actor.personId, {
+    const result = await refileCorrespondenceEntryRecord(input, actor.personId, {
       tenantCtx: actor.tenantContext,
     });
+    return toManualCorrespondenceActionResult(result);
   });
 }
 
