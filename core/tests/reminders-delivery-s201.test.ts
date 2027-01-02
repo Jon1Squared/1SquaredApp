@@ -723,6 +723,7 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
   it('Point 6: migration 0033 up -> down -> up backfills key_date_approaching and leaves saved settings intact on down', async () => {
     const ctx = makeCtx('tenant-alpha', 'system:migrate');
     const runner = new TenantMigrationRunner();
+    await runner.rollbackVersion(ctx, '0036');
     await runner.rollbackVersion(ctx, '0035');
     await runner.rollbackVersion(ctx, '0034');
     await runner.rollbackVersion(ctx, '0033');
@@ -749,6 +750,7 @@ describe('S2-01: Reminders that arrive (B44, ADR 0035 amendment S2-D20)', () => 
       expect(afterUp.teamsEnabled).toBe(true);
       expect(afterUp.digestDayOfWeek).toBe(4);
 
+      expect(await runner.rollbackVersion(ctx, '0036')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0035')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
       expect(await runner.rollbackVersion(ctx, '0033')).toBe(true);

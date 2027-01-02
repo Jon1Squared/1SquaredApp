@@ -173,7 +173,23 @@ export function LeaverHandoverPanel({
             fontSize: 13,
           }}
         >
-          <strong>{preview.flaggedManualCount}</strong> visible record(s) from a previous handover are flagged for manual follow-up and are not included in the transferable counts above.
+          <div>
+            <strong>{preview.flaggedManualCount}</strong> visible record(s) from a previous handover are flagged for manual follow-up and are not included in the transferable counts above.
+          </div>
+          {preview.flaggedManualItems && preview.flaggedManualItems.length > 0 ? (
+            <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+              {preview.flaggedManualItems.slice(0, 10).map((item) => (
+                <li key={`${item.recordType}:${item.recordId}`}>
+                  {item.recordType === 'register_record'
+                    ? `Register record ${item.recordId}`
+                    : `${item.recordType.replace(/_/g, ' ')} ${item.recordId}`}
+                </li>
+              ))}
+              {preview.flaggedManualItems.length > 10 ? (
+                <li>and {preview.flaggedManualItems.length - 10} more</li>
+              ) : null}
+            </ul>
+          ) : null}
         </div>
       ) : null}
 

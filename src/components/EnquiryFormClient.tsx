@@ -16,7 +16,11 @@ import {
   sendEnquiryEmailAction,
   sendNonEngagementLetterAction,
 } from '@/app/actions';
-import type { EngagementDispatchRecord } from '@platform/core-api';
+import type {
+  EngagementDispatchRecord,
+} from '@platform/core-api';
+import { CorrespondenceLogPanel } from './CorrespondenceLogPanel';
+import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import { isActionDenied } from '@/domain/actionResult';
 import { enquiryStatusTone, urgencyTone } from '@/domain/badges';
 import {
@@ -132,6 +136,9 @@ interface Props {
   canAnonymise?: boolean;
   nonEngagementDispatches?: EngagementDispatchRecord[];
   emailProviderDisabled?: boolean;
+  correspondenceEntries?: readonly CorrespondencePanelEntry[];
+  correspondenceHasMore?: boolean;
+  canDownloadCorrespondenceAttachments?: boolean;
   canSendNonEngagement?: boolean;
   firmName?: string;
   tenantId: string;
@@ -159,6 +166,9 @@ export function EnquiryFormClient({
   canAnonymise = false,
   nonEngagementDispatches = [],
   emailProviderDisabled = false,
+  correspondenceEntries = [],
+  correspondenceHasMore = false,
+  canDownloadCorrespondenceAttachments = false,
   canSendNonEngagement = false,
   firmName = 'the firm',
   tenantId: _tenantId,
@@ -1651,7 +1661,7 @@ export function EnquiryFormClient({
     [tasks, enquiry],
   );
 
-  const [savedPanelTab, setSavedPanelTab] = useState<'contact' | 'tasks' | 'audit'>('contact');
+  const [savedPanelTab, setSavedPanelTab] = useState<'contact' | 'tasks' | 'audit' | 'correspondence'>('contact');
 
   const nextTask = useMemo(() => {
     const openTasks = enquiryTasks.filter(
@@ -3663,6 +3673,18 @@ export function EnquiryFormClient({
                     >
                       Audit trail ({displayAudit.length})
                     </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={savedPanelTab === 'correspondence'}
+                      className={`new-enquiry-tab ${
+                        savedPanelTab === 'correspondence' ? 'new-enquiry-tab--active' : ''
+                      }`}
+                      onClick={() => setSavedPanelTab('correspondence')}
+                      data-testid="enquiry-tab-correspondence"
+                    >
+                      Correspondence
+                    </button>
                   </div>
 
                   {savedPanelTab === 'contact' ? (
@@ -3908,6 +3930,14 @@ export function EnquiryFormClient({
                   </div>
                 )}
               </section>
+            ) : null}
+            {savedPanelTab === 'correspondence' ? (
+              <CorrespondenceLogPanel
+                entries={correspondenceEntries}
+                hasMore={correspondenceHasMore}
+                emailProviderDisabled={emailProviderDisabled}
+                canDownloadAttachments={canDownloadCorrespondenceAttachments}
+              />
             ) : null}
           </aside>
         </div>

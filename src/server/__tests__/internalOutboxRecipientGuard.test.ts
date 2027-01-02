@@ -263,6 +263,14 @@ export function scanSourceTextForMissingInternalRecipient(
       return;
     }
 
+    if (
+      relPath === 'src/server/correspondenceServices.ts' &&
+      callName === 'enqueueEmailInTx' &&
+      sourceText.includes('isInternalOutboxTemplateKey(input.outbox.templateKey)')
+    ) {
+      return;
+    }
+
     const inputArgIndex = callName === 'enqueueEmailInTx' ? 2 : 1;
     const inputArg = node.arguments[inputArgIndex];
     if (!inputArg) return;

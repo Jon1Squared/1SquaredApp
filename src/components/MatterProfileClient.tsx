@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { createSendIdempotencyController } from './sendIdempotency';
 import { MatterHandoverDrawer } from './MatterHandoverDrawer';
+import { CorrespondenceLogPanel } from './CorrespondenceLogPanel';
+import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import {
   MATTER_HANDOVER_ROLE_LABELS,
   MATTER_HANDOVER_STATUS_LABELS,
@@ -213,6 +215,9 @@ interface MatterProfileClientProps {
   canRecordMoneyOnAccountReceipt?: boolean;
   canMatchPmsClientLedgerReceipt?: boolean;
   emailProviderDisabled?: boolean;
+  correspondenceEntries?: readonly CorrespondencePanelEntry[];
+  correspondenceHasMore?: boolean;
+  canDownloadCorrespondenceAttachments?: boolean;
   firmName?: string;
   notes: Note[];
   audit: AuditEntry[];
@@ -224,6 +229,7 @@ type MatterTab =
   | 'overview'
   | 'parties'
   | 'documents'
+  | 'correspondence'
   | 'tasks'
   | 'finance'
   | 'compliance'
@@ -459,6 +465,9 @@ export function MatterProfileClient({
   canRecordMoneyOnAccountReceipt = false,
   canMatchPmsClientLedgerReceipt = false,
   emailProviderDisabled = false,
+  correspondenceEntries = [],
+  correspondenceHasMore = false,
+  canDownloadCorrespondenceAttachments = false,
   firmName,
   notes,
   audit,
@@ -472,6 +481,7 @@ export function MatterProfileClient({
       'overview',
       'parties',
       'documents',
+      'correspondence',
       'tasks',
       ...(canViewFinance ? (['finance'] as const) : []),
       'compliance',
@@ -2093,6 +2103,16 @@ export function MatterProfileClient({
           }}
         >
           Compliance
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'correspondence'}
+          className={`tab-btn ${tab === 'correspondence' ? 'tab-btn--active' : ''}`}
+          onClick={() => setTab('correspondence')}
+          data-testid="matter-tab-correspondence"
+        >
+          Correspondence
         </button>
         <button
           type="button"
@@ -6265,6 +6285,15 @@ export function MatterProfileClient({
             </div>
           </section>
         </div>
+      ) : null}
+
+      {tab === 'correspondence' ? (
+        <CorrespondenceLogPanel
+          entries={correspondenceEntries}
+          hasMore={correspondenceHasMore}
+          emailProviderDisabled={emailProviderDisabled}
+          canDownloadAttachments={canDownloadCorrespondenceAttachments}
+        />
       ) : null}
 
       <DocumentGenerationModal

@@ -5,7 +5,7 @@
  */
 
 export const CORE_VERSION = '1.1.0';
-export const CORE_API_VERSION = '2.11.0';
+export const CORE_API_VERSION = '2.12.0';
 
 import type {
   FeeArrangementCapEntry,
@@ -623,7 +623,7 @@ export interface DocumentStorageProvider {
   putObject(
     ctx: TenantContext,
     input: {
-      category: 'templates' | 'documents' | 'evidence';
+      category: 'templates' | 'documents' | 'evidence' | 'correspondence';
       objectId: string;
       fileName: string;
       contentType: string;
@@ -631,6 +631,10 @@ export interface DocumentStorageProvider {
       metadata?: Record<string, string>;
     },
   ): Promise<StoredBlobMetadata>;
+  objectExists?(
+    ctx: TenantContext,
+    ref: { blobKey: string; externalId?: string },
+  ): Promise<boolean>;
   getObjectBytes(
     ctx: TenantContext,
     ref: { blobKey: string; externalId?: string },
@@ -2201,6 +2205,121 @@ export type EmailOutboxStatus =
   | 'dropped_chase_stopped'
   | 'cancelled_handover'
   | 'failed_permanent';
+
+export type CorrespondenceEntrySource = 'auto_outbox' | 'manual';
+
+export type CorrespondenceChannel =
+  | 'email'
+  | 'letter'
+  | 'phone'
+  | 'meeting'
+  | 'portal'
+  | 'other';
+
+export type CorrespondenceDirection =
+  | 'outbound'
+  | 'inbound'
+  | 'internal_note';
+
+export type CorrespondenceCategory =
+  | 'general'
+  | 'enquiry'
+  | 'quote'
+  | 'quote_chase'
+  | 'client_care'
+  | 'non_engagement'
+  | 'money_on_account'
+  | 'money_on_account_chase'
+  | 'chase'
+  | 'costs_update'
+  | 'third_party';
+
+export type CorrespondenceDeliveryStatus =
+  | 'logged'
+  | 'queued'
+  | 'sending'
+  | 'sent'
+  | 'dropped_allowlist'
+  | 'dropped_barrier'
+  | 'dropped_chase_stopped'
+  | 'failed_permanent';
+
+export type CorrespondenceAttachmentStorageMode =
+  | 'document_ref'
+  | 'correspondence_blob';
+
+export type CorrespondenceBlobDeletionReason = 'enquiry_anonymisation';
+
+export type CorrespondenceBlobDeletionStatus =
+  | 'pending'
+  | 'deleted'
+  | 'unavailable_local_fs';
+
+export interface CorrespondenceAttachmentRecord {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly entryId: string;
+  readonly storageMode: CorrespondenceAttachmentStorageMode;
+  readonly documentId: string | null;
+  readonly storageProvider: StorageProviderId | null;
+  readonly storageKey: string | null;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly scanStatus: 'clean';
+  readonly createdAt: string;
+  readonly anonymisedAt: string | null;
+}
+
+export interface CorrespondenceEntryRecord {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly entrySource: CorrespondenceEntrySource;
+  readonly channel: CorrespondenceChannel;
+  readonly direction: CorrespondenceDirection;
+  readonly category: CorrespondenceCategory;
+  readonly matterId: string | null;
+  readonly enquiryId: string | null;
+  readonly quoteId: string | null;
+  readonly subject: string;
+  readonly summary: string;
+  readonly bodyText: string;
+  readonly senderDisplay: string;
+  readonly recipients: readonly string[];
+  readonly linkedPersonIds: readonly string[];
+  readonly linkedOrganisationIds: readonly string[];
+  readonly occurredAt: string;
+  readonly loggedById: string;
+  readonly loggedAt: string;
+  readonly outboxId: string | null;
+  readonly outboxTemplateKey: string | null;
+  readonly deliveryStatus: CorrespondenceDeliveryStatus;
+  readonly deliveryUpdatedAt: string | null;
+  readonly deliveryFailureCode: string | null;
+  readonly isMisfiled: boolean;
+  readonly misfiledReason: string | null;
+  readonly misfiledById: string | null;
+  readonly misfiledAt: string | null;
+  readonly refiledToEntryId: string | null;
+  readonly anonymisedAt: string | null;
+  readonly attachments: readonly CorrespondenceAttachmentRecord[];
+}
+
+export interface CorrespondencePendingBlobDeletionRecord {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly entryId: string;
+  readonly attachmentId: string;
+  readonly storageProvider: StorageProviderId;
+  readonly storageKey: string;
+  readonly reason: CorrespondenceBlobDeletionReason;
+  readonly status: CorrespondenceBlobDeletionStatus;
+  readonly attempts: number;
+  readonly lastErrorCode: string | null;
+  readonly createdAt: string;
+  readonly deletedAt: string | null;
+}
 
 export interface EmailOutboxRecord {
   readonly tenantId: string;

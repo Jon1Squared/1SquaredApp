@@ -41,6 +41,9 @@ export default async function EnquiryDetailPage({
           canAnonymise={data.canAnonymise}
           nonEngagementDispatches={data.nonEngagementDispatches}
           emailProviderDisabled={data.emailProviderDisabled}
+          correspondenceEntries={data.correspondenceEntries}
+          correspondenceHasMore={data.correspondenceHasMore}
+          canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
           canSendNonEngagement={data.canSendNonEngagement}
           firmName={shell.firm.name}
           tenantId={shell.tenantId}

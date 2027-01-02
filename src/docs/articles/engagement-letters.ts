@@ -20,6 +20,7 @@ On any **Prospective** or **Active** matter (**Overview** tab), the **Client Car
 4. 1Squared generates a Client Care PDF using your firm’s configured standard terms, scope of work, fee information, and complaints procedure (including escalation to the Legal Ombudsman), attaches the PDF to an outbound email, records the dispatch history on the matter, and moves the matter’s engagement letter status to **Sent** with a server-stamped sent date.
 
 - **Attachment size limit:** Outbound PDF attachments are capped at **3 MB** total per email so client mail servers accept them reliably.
+- **Permanent record & real delivery status:** Every sent Client Care and Non-Engagement letter is also recorded automatically in the **Correspondence** tab (linking directly to the stored PDF in **Documents** without duplicating it) with live delivery statuses that never show **Sent** while queued or turned off. See [Correspondence log (automatic email logging)](/docs/correspondence-log).
 - **No backwards movement:** Engagement letter status only moves forwards (from **Drafting** to **Drafted**, **Sent**, and **Signed & returned**). Once a letter is **Sent** or **Signed & returned**, editing the matter cannot move the status backwards.
 
 ## 2. Reviewing queued and sent emails in Email Outbox

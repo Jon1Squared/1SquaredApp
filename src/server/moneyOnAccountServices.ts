@@ -4,6 +4,13 @@ import 'server-only';
  * Money on Account configuration, requests, receipts, and PMS ledger matching services (S1-08 / S1-14).
  */
 
+import { randomUUID } from 'node:crypto';
+import {
+  collectMatterLinkedParties,
+  deleteOrphanCorrespondenceBlobBestEffort,
+  enqueueClientEmailWithCorrespondenceInTx,
+  storeCorrespondencePdfBeforeTx,
+} from './correspondenceServices';
 import { getDocumentStorage } from './documentGenerationServices';
 import {
   getActiveTenantConfiguration,
@@ -693,6 +700,16 @@ export async function createAndSendMoneyOnAccountRequestRecord(
         return registerServiceFailure(pdfRes.code, pdfRes.error);
       }
 
+      // R1173: store MOA PDF in correspondence storage BEFORE opening the DB transaction.
+      const storedMoaPdf = await storeCorrespondencePdfBeforeTx(ctx, storage, {
+        objectId: `moa-${matterPre.id}-${attempt}-${randomUUID().slice(0, 8)}`,
+        fileName: pdfRes.fileName,
+        pdfBytes: pdfRes.pdfBytes,
+      });
+      if (!storedMoaPdf.ok) {
+        return registerServiceFailure(storedMoaPdf.code, storedMoaPdf.error);
+      }
+
       const content = renderMoneyOnAccountRequestContent({
         config: effectiveMoa,
         paymentReference,
@@ -831,27 +848,46 @@ export async function createAndSendMoneyOnAccountRequestRecord(
 
           const nowIso = nextMonotonicIsoTimestamp(lockedMatter.updatedAt);
           const requestId = await moaRepo.allocateRequestIdInTx(tx);
+          const moaLinkedParties = collectMatterLinkedParties(lockedMatter);
 
-          const queued = await outboxRepo.enqueueEmailInTx(tx, ctx, {
-            idempotencyKey: `moa:request:${requestId}`,
-            templateKey: 'money_on_account.request',
-            recipients: { to: [resolvedEmail] },
-            subject: content.subject,
-            htmlBody,
-            textBody,
-            attachments: [
-              {
-                kind: 'inline',
-                fileName: pdfRes.fileName,
-                contentType: 'application/pdf',
-                contentBytes: pdfRes.pdfBytes,
+          const queued = (
+            await enqueueClientEmailWithCorrespondenceInTx(tx, ctx, {
+              outbox: {
+                idempotencyKey: `moa:request:${requestId}`,
+                templateKey: 'money_on_account.request',
+                recipients: { to: [resolvedEmail] },
+                subject: content.subject,
+                htmlBody,
+                textBody,
+                attachments: [
+                  {
+                    kind: 'inline',
+                    fileName: pdfRes.fileName,
+                    contentType: 'application/pdf',
+                    contentBytes: pdfRes.pdfBytes,
+                  },
+                ],
+                matterId: lockedMatter.id,
+                quoteId: resolvedQuoteId,
+                createdByPersonId: actor.id,
+                correlationId: ctx.correlationId,
               },
-            ],
-            matterId: lockedMatter.id,
-            quoteId: resolvedQuoteId,
-            createdByPersonId: actor.id,
-            correlationId: ctx.correlationId,
-          });
+              correspondence: {
+                category: 'money_on_account',
+                matterId: lockedMatter.id,
+                quoteId: resolvedQuoteId,
+                subject: content.subject,
+                bodyText: textBody,
+                senderDisplay: personDisplayName(actor),
+                recipients: [resolvedEmail],
+                linkedPersonIds: moaLinkedParties.personIds,
+                linkedOrganisationIds: moaLinkedParties.organisationIds,
+                occurredAt: nowIso,
+                loggedById: actor.id,
+                attachments: [storedMoaPdf.stored.attachmentInput],
+              },
+            })
+          ).outbox;
 
           const paymentCheck = await paymentProvider.recordCheckInTx!(tx, ctx, {
             subjectType: 'matter',
@@ -927,8 +963,22 @@ export async function createAndSendMoneyOnAccountRequestRecord(
             deduplicated: false,
           };
         });
+        if (!finalOutcome.ok || finalOutcome.deduplicated) {
+          await deleteOrphanCorrespondenceBlobBestEffort(
+            storage,
+            ctx,
+            storedMoaPdf.stored.ref,
+            { subjectKind: 'money_on_account', subjectId: matterPre.id },
+          );
+        }
         break;
       } catch (retryOrDbErr) {
+        await deleteOrphanCorrespondenceBlobBestEffort(
+          storage,
+          ctx,
+          storedMoaPdf.stored.ref,
+          { subjectKind: 'money_on_account', subjectId: matterPre.id },
+        );
         const errCode = (retryOrDbErr as { code?: string })?.code;
         if (errCode === 'MOA_REF_SEQ_RETRY' && attempt < 3) {
           continue;

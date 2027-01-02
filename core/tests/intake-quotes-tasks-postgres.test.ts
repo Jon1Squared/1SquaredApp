@@ -6,6 +6,7 @@ import {
   getActiveTenantTransactionState,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantCorrespondenceRepository,
   TenantDocumentRepository,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
@@ -352,6 +353,8 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
     const iqRepo = new TenantIntakeQuoteRepository();
     const twRepo = new TenantTaskWorkflowRepository();
 
+    await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxA);
+    await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxB);
     await twRepo.clearTenantData(ctxA);
     await iqRepo.clearTenantData(ctxA);
     await twRepo.clearTenantData(ctxB);
@@ -515,6 +518,7 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
     const iqRepo = new TenantIntakeQuoteRepository();
     const twRepo = new TenantTaskWorkflowRepository();
 
+    await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxAllowed);
     await twRepo.clearTenantData(ctxAllowed);
     await iqRepo.clearTenantData(ctxAllowed);
     await matterRepo.clearTenantData(ctxAllowed, { resetMatterNumberSequences: true });
@@ -1216,6 +1220,7 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
     const iqRepo = new TenantIntakeQuoteRepository();
     const twRepo = new TenantTaskWorkflowRepository();
 
+    await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctx);
     await twRepo.clearTenantData(ctx);
     await iqRepo.clearTenantData(ctx);
     await matterRepo.clearTenantData(ctx, { resetMatterNumberSequences: true });
@@ -1935,6 +1940,7 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
     const seedStore = loadCommittedSeedStore();
 
     try {
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxA);
       await getTaskWorkflowRepository().clearTenantData(ctxA);
       await getIntakeQuoteRepository().clearTenantData(ctxA);
       await getMatterRepository().clearTenantData(ctxA);
@@ -1947,6 +1953,7 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
         modules: ['parties', 'matters', 'intake', 'quotes', 'tasks'],
       });
 
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxB);
       await getTaskWorkflowRepository().clearTenantData(ctxB);
       await getIntakeQuoteRepository().clearTenantData(ctxB);
       await getMatterRepository().clearTenantData(ctxB);
@@ -2190,11 +2197,13 @@ describe('S0-17a: Intake (enquiries), quotes, tasks, notifications, sign-offs an
       ).toBe(false);
     } finally {
       setActiveTenantConfigForTesting(null);
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxA);
       await getTaskWorkflowRepository().clearTenantData(ctxA);
       await getIntakeQuoteRepository().clearTenantData(ctxA);
       await getMatterRepository().clearTenantData(ctxA);
       await getPartyRepository().clearTenantData(ctxA);
       await new TenantAuditRepository().resetNonLiveAuditLog(ctxA);
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxB);
       await getTaskWorkflowRepository().clearTenantData(ctxB);
       await getIntakeQuoteRepository().clearTenantData(ctxB);
       await getMatterRepository().clearTenantData(ctxB);

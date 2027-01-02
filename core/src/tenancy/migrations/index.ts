@@ -5413,6 +5413,474 @@ DELETE FROM public.tenant_record_sequences WHERE counter_key = 'HO';
 `.trim(),
 };
 
+export const CORRESPONDENCE_LOG_MIGRATION_0036: TenantMigrationDefinition = {
+  version: '0036',
+  name: '0036_correspondence_log_expand',
+  description:
+    'Expand-phase migration creating permanent correspondence_entries, correspondence_attachments, and correspondence_pending_blob_deletions tables, COR sequence counter, email_outbox delivery-status sync trigger, permanence triggers on entries and attachments, and non-live reset_non_live_correspondence_log(text) function (ADR 0048, S2-09a, R1155, R1156, R1162, R1172, R1177, R1178).',
+  dependsOn: ['0001', '0009', '0010', '0019', '0035'],
+  tablesChanged: [
+    'correspondence_entries',
+    'correspondence_attachments',
+    'correspondence_pending_blob_deletions',
+    'tenant_record_sequences',
+  ],
+  upSql: `
+CREATE TABLE IF NOT EXISTS public.correspondence_entries (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  entry_source TEXT NOT NULL CHECK (entry_source IN ('auto_outbox', 'manual')),
+  channel TEXT NOT NULL CHECK (channel IN ('email', 'letter', 'phone', 'meeting', 'portal', 'other')),
+  direction TEXT NOT NULL CHECK (direction IN ('outbound', 'inbound', 'internal_note')),
+  category TEXT NOT NULL CHECK (category IN ('general', 'enquiry', 'quote', 'quote_chase', 'client_care', 'non_engagement', 'money_on_account', 'money_on_account_chase', 'chase', 'costs_update', 'third_party')),
+  matter_id TEXT NULL,
+  enquiry_id TEXT NULL,
+  quote_id TEXT NULL,
+  subject TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  sender_display TEXT NOT NULL,
+  recipients_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  linked_person_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  linked_organisation_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  logged_by_id TEXT NOT NULL,
+  logged_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  outbox_id TEXT NULL,
+  outbox_template_key TEXT NULL,
+  delivery_status TEXT NOT NULL CHECK (delivery_status IN ('logged', 'queued', 'sending', 'sent', 'dropped_allowlist', 'dropped_barrier', 'dropped_chase_stopped', 'failed_permanent')),
+  delivery_updated_at TIMESTAMPTZ NULL,
+  delivery_failure_code TEXT NULL,
+  is_misfiled BOOLEAN NOT NULL DEFAULT FALSE,
+  misfiled_reason TEXT NULL,
+  misfiled_by_id TEXT NULL,
+  misfiled_at TIMESTAMPTZ NULL,
+  refiled_to_entry_id TEXT NULL,
+  anonymised_at TIMESTAMPTZ NULL,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, matter_id)
+    REFERENCES public.matters (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, enquiry_id)
+    REFERENCES public.enquiries (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, quote_id)
+    REFERENCES public.quotes (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, refiled_to_entry_id)
+    REFERENCES public.correspondence_entries (tenant_id, id)
+    ON DELETE RESTRICT,
+  CONSTRAINT chk_correspondence_entries_parent_required
+    CHECK (matter_id IS NOT NULL OR enquiry_id IS NOT NULL OR quote_id IS NOT NULL),
+  CONSTRAINT chk_correspondence_entries_source_outbox
+    CHECK ((entry_source = 'auto_outbox' AND outbox_id IS NOT NULL) OR (entry_source = 'manual' AND outbox_id IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_correspondence_entries_outbox
+  ON public.correspondence_entries (tenant_id, outbox_id)
+  WHERE outbox_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_correspondence_entries_matter
+  ON public.correspondence_entries (tenant_id, matter_id, occurred_at DESC, id DESC)
+  WHERE matter_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_correspondence_entries_enquiry
+  ON public.correspondence_entries (tenant_id, enquiry_id, occurred_at DESC, id DESC)
+  WHERE enquiry_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_correspondence_entries_quote
+  ON public.correspondence_entries (tenant_id, quote_id, occurred_at DESC, id DESC)
+  WHERE quote_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.correspondence_attachments (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  storage_mode TEXT NOT NULL CHECK (storage_mode IN ('document_ref', 'correspondence_blob')),
+  document_id TEXT NULL,
+  storage_provider TEXT NULL,
+  storage_key TEXT NULL,
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+  sha256 TEXT NOT NULL,
+  scan_status TEXT NOT NULL CHECK (scan_status = 'clean'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  anonymised_at TIMESTAMPTZ NULL,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, entry_id)
+    REFERENCES public.correspondence_entries (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (document_id)
+    REFERENCES public.documents (id)
+    ON DELETE RESTRICT,
+  CONSTRAINT chk_correspondence_attachments_storage
+    CHECK (
+      (storage_mode = 'document_ref' AND document_id IS NOT NULL AND storage_key IS NULL)
+      OR (storage_mode = 'correspondence_blob' AND document_id IS NULL AND storage_provider IS NOT NULL AND storage_key IS NOT NULL)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_correspondence_attachments_entry
+  ON public.correspondence_attachments (tenant_id, entry_id, created_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_correspondence_attachments_storage_key
+  ON public.correspondence_attachments (tenant_id, storage_key)
+  WHERE storage_key IS NOT NULL AND anonymised_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS public.correspondence_pending_blob_deletions (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  attachment_id TEXT NOT NULL,
+  storage_provider TEXT NOT NULL,
+  storage_key TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('enquiry_anonymisation')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'deleted', 'unavailable_local_fs')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  last_error_code TEXT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  deleted_at TIMESTAMPTZ NULL,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, entry_id)
+    REFERENCES public.correspondence_entries (tenant_id, id)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, attachment_id)
+    REFERENCES public.correspondence_attachments (tenant_id, id)
+    ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_correspondence_pending_blob_deletions_open
+  ON public.correspondence_pending_blob_deletions (tenant_id, status, created_at ASC)
+  WHERE status IN ('pending', 'unavailable_local_fs');
+
+DO $$
+DECLARE
+  v_tenant_id TEXT;
+  v_max_val BIGINT;
+BEGIN
+  FOR v_tenant_id IN
+    SELECT DISTINCT tenant_id FROM public.correspondence_entries
+    UNION
+    SELECT DISTINCT tenant_id FROM public.tenant_record_sequences
+  LOOP
+    SELECT COALESCE(MAX(substring(id FROM '^COR-([0-9]+)$')::bigint), 0)
+      INTO v_max_val
+      FROM public.correspondence_entries
+     WHERE tenant_id = v_tenant_id
+       AND id ~ '^COR-[0-9]+$';
+
+    INSERT INTO public.tenant_record_sequences (tenant_id, counter_key, last_value)
+    VALUES (v_tenant_id, 'COR', v_max_val)
+    ON CONFLICT (tenant_id, counter_key) DO UPDATE SET
+      last_value = GREATEST(public.tenant_record_sequences.last_value, EXCLUDED.last_value);
+  END LOOP;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.fn_correspondence_entries_permanent()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $body$
+DECLARE
+  v_identity_unchanged BOOLEAN;
+  v_content_unchanged BOOLEAN;
+  v_delivery_unchanged BOOLEAN;
+  v_misfiled_unchanged BOOLEAN;
+  v_parties_unchanged BOOLEAN;
+  v_matter_unchanged BOOLEAN;
+  v_anon_unchanged BOOLEAN;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF current_user NOT LIKE 'role_tenant_%' AND right(current_database(), 5) <> '_live' THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_DELETE_FORBIDDEN: Correspondence entries are permanent and cannot be deleted.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  v_identity_unchanged :=
+    NEW.tenant_id IS NOT DISTINCT FROM OLD.tenant_id
+    AND NEW.id IS NOT DISTINCT FROM OLD.id
+    AND NEW.entry_source IS NOT DISTINCT FROM OLD.entry_source
+    AND NEW.channel IS NOT DISTINCT FROM OLD.channel
+    AND NEW.direction IS NOT DISTINCT FROM OLD.direction
+    AND NEW.category IS NOT DISTINCT FROM OLD.category
+    AND NEW.enquiry_id IS NOT DISTINCT FROM OLD.enquiry_id
+    AND NEW.quote_id IS NOT DISTINCT FROM OLD.quote_id
+    AND NEW.occurred_at IS NOT DISTINCT FROM OLD.occurred_at
+    AND NEW.logged_by_id IS NOT DISTINCT FROM OLD.logged_by_id
+    AND NEW.logged_at IS NOT DISTINCT FROM OLD.logged_at
+    AND NEW.outbox_id IS NOT DISTINCT FROM OLD.outbox_id
+    AND NEW.outbox_template_key IS NOT DISTINCT FROM OLD.outbox_template_key;
+
+  IF NOT v_identity_unchanged THEN
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Core correspondence entry identity fields cannot be modified.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  v_content_unchanged :=
+    NEW.subject IS NOT DISTINCT FROM OLD.subject
+    AND NEW.summary IS NOT DISTINCT FROM OLD.summary
+    AND NEW.body_text IS NOT DISTINCT FROM OLD.body_text
+    AND NEW.sender_display IS NOT DISTINCT FROM OLD.sender_display
+    AND NEW.recipients_json IS NOT DISTINCT FROM OLD.recipients_json;
+
+  v_parties_unchanged :=
+    NEW.linked_person_ids_json IS NOT DISTINCT FROM OLD.linked_person_ids_json
+    AND NEW.linked_organisation_ids_json IS NOT DISTINCT FROM OLD.linked_organisation_ids_json;
+
+  v_matter_unchanged :=
+    NEW.matter_id IS NOT DISTINCT FROM OLD.matter_id;
+
+  v_delivery_unchanged :=
+    NEW.delivery_status IS NOT DISTINCT FROM OLD.delivery_status
+    AND NEW.delivery_updated_at IS NOT DISTINCT FROM OLD.delivery_updated_at
+    AND NEW.delivery_failure_code IS NOT DISTINCT FROM OLD.delivery_failure_code;
+
+  v_misfiled_unchanged :=
+    NEW.is_misfiled IS NOT DISTINCT FROM OLD.is_misfiled
+    AND NEW.misfiled_reason IS NOT DISTINCT FROM OLD.misfiled_reason
+    AND NEW.misfiled_by_id IS NOT DISTINCT FROM OLD.misfiled_by_id
+    AND NEW.misfiled_at IS NOT DISTINCT FROM OLD.misfiled_at
+    AND NEW.refiled_to_entry_id IS NOT DISTINCT FROM OLD.refiled_to_entry_id;
+
+  v_anon_unchanged :=
+    NEW.anonymised_at IS NOT DISTINCT FROM OLD.anonymised_at;
+
+  -- (1) Delivery-status sync fired by email_outbox trigger only (pg_trigger_depth() >= 2).
+  IF v_content_unchanged AND v_parties_unchanged AND v_matter_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF v_delivery_unchanged THEN
+      RETURN NEW;
+    END IF;
+    IF OLD.entry_source = 'auto_outbox' AND pg_trigger_depth() >= 2 THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Delivery status may only be updated by the email_outbox trigger.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (2) One-time matter_id backfill on enquiry/quote conversion.
+  IF v_content_unchanged AND v_parties_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF OLD.matter_id IS NULL AND NEW.matter_id IS NOT NULL THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: matter_id may only be backfilled once from NULL.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (3) Party-merge linked ID repointing (while not anonymised).
+  IF v_content_unchanged AND v_matter_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF OLD.anonymised_at IS NULL THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Linked party IDs cannot be changed after anonymisation.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (4) One-time misfiled flag (and optional refiled_to_entry_id for S2-09b).
+  IF v_content_unchanged AND v_parties_unchanged AND v_matter_unchanged AND v_delivery_unchanged AND v_anon_unchanged THEN
+    IF OLD.is_misfiled = FALSE AND NEW.is_misfiled = TRUE THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be marked misfiled once.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (5) One-time enquiry retention anonymisation scrub (R1185: non-matter entries and exact scrubbed values only).
+  IF v_matter_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged THEN
+    IF OLD.anonymised_at IS NULL
+       AND NEW.anonymised_at IS NOT NULL
+       AND OLD.matter_id IS NULL
+       AND NEW.subject = 'Anonymised correspondence'
+       AND NEW.summary = ''
+       AND NEW.body_text = ''
+       AND NEW.sender_display = 'Anonymised'
+       AND NEW.recipients_json = '[]'::jsonb
+       AND NEW.linked_person_ids_json = '[]'::jsonb
+       AND NEW.linked_organisation_ids_json = '[]'::jsonb
+    THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be anonymised once with scrubbed values on a non-matter record.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Modification of correspondence entry is not permitted.'
+    USING ERRCODE = '42501';
+END
+$body$;
+
+DROP TRIGGER IF EXISTS trg_correspondence_entries_permanent ON public.correspondence_entries;
+CREATE TRIGGER trg_correspondence_entries_permanent
+  BEFORE UPDATE OR DELETE ON public.correspondence_entries
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fn_correspondence_entries_permanent();
+
+CREATE OR REPLACE FUNCTION public.fn_correspondence_attachments_permanent()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $body$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF current_user NOT LIKE 'role_tenant_%' AND right(current_database(), 5) <> '_live' THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_ATTACHMENT_DELETE_FORBIDDEN: Correspondence attachments are permanent and cannot be deleted.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF NEW.tenant_id IS NOT DISTINCT FROM OLD.tenant_id
+     AND NEW.id IS NOT DISTINCT FROM OLD.id
+     AND NEW.entry_id IS NOT DISTINCT FROM OLD.entry_id
+     AND NEW.storage_mode IS NOT DISTINCT FROM OLD.storage_mode
+     AND NEW.document_id IS NOT DISTINCT FROM OLD.document_id
+     AND NEW.storage_provider IS NOT DISTINCT FROM OLD.storage_provider
+     AND NEW.storage_key IS NOT DISTINCT FROM OLD.storage_key
+     AND NEW.mime_type IS NOT DISTINCT FROM OLD.mime_type
+     AND NEW.size_bytes IS NOT DISTINCT FROM OLD.size_bytes
+     AND NEW.sha256 IS NOT DISTINCT FROM OLD.sha256
+     AND NEW.scan_status IS NOT DISTINCT FROM OLD.scan_status
+     AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at
+     AND OLD.anonymised_at IS NULL
+     AND NEW.anonymised_at IS NOT NULL
+     AND NEW.file_name = 'anonymised-attachment'
+     AND EXISTS (
+       SELECT 1
+         FROM public.correspondence_entries ce
+        WHERE ce.tenant_id = OLD.tenant_id
+          AND ce.id = OLD.entry_id
+          AND ce.anonymised_at IS NOT NULL
+     )
+  THEN
+    RETURN NEW;
+  END IF;
+
+  RAISE EXCEPTION 'CORRESPONDENCE_ATTACHMENT_IMMUTABLE: Only one-time anonymisation of file_name is allowed on correspondence attachments.'
+    USING ERRCODE = '42501';
+END
+$body$;
+
+DROP TRIGGER IF EXISTS trg_correspondence_attachments_permanent ON public.correspondence_attachments;
+CREATE TRIGGER trg_correspondence_attachments_permanent
+  BEFORE UPDATE OR DELETE ON public.correspondence_attachments
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fn_correspondence_attachments_permanent();
+
+CREATE OR REPLACE FUNCTION public.fn_email_outbox_sync_correspondence_status()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $body$
+DECLARE
+  v_mapped TEXT;
+BEGIN
+  IF NEW.status IS NOT DISTINCT FROM OLD.status THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.status = 'cancelled_handover' THEN
+    RETURN NEW;
+  END IF;
+
+  v_mapped := CASE NEW.status
+    WHEN 'pending' THEN 'queued'
+    WHEN 'sending' THEN 'sending'
+    WHEN 'sent' THEN 'sent'
+    WHEN 'dropped_allowlist' THEN 'dropped_allowlist'
+    WHEN 'dropped_barrier' THEN 'dropped_barrier'
+    WHEN 'dropped_chase_stopped' THEN 'dropped_chase_stopped'
+    WHEN 'failed_permanent' THEN 'failed_permanent'
+    ELSE NULL
+  END;
+
+  IF v_mapped IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  UPDATE public.correspondence_entries
+     SET delivery_status = v_mapped,
+         delivery_updated_at = NOW(),
+         delivery_failure_code = CASE WHEN v_mapped = 'sent' THEN NULL ELSE NEW.last_error_code END
+   WHERE tenant_id = NEW.tenant_id
+     AND outbox_id = NEW.id;
+
+  RETURN NEW;
+END
+$body$;
+
+DROP TRIGGER IF EXISTS trg_email_outbox_sync_correspondence_status ON public.email_outbox;
+CREATE TRIGGER trg_email_outbox_sync_correspondence_status
+  AFTER UPDATE OF status ON public.email_outbox
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fn_email_outbox_sync_correspondence_status();
+
+DO $do$
+DECLARE
+  v_suffix TEXT := substring(current_database() from '^pg_tenant_(.+)$');
+  v_role TEXT := 'role_tenant_' || substring(current_database() from '^pg_tenant_(.+)$');
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+    EXECUTE format('REVOKE ALL ON TABLE public.correspondence_entries FROM %I', v_role);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.correspondence_entries TO %I', v_role);
+    EXECUTE format('REVOKE ALL ON TABLE public.correspondence_attachments FROM %I', v_role);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.correspondence_attachments TO %I', v_role);
+  END IF;
+  IF v_suffix IS NULL OR right(v_suffix, 5) = '_live' THEN
+    RETURN;
+  END IF;
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.reset_non_live_correspondence_log(p_tenant_id TEXT)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = pg_catalog, public
+    AS $body$
+    BEGIN
+      IF right(current_database(), 5) = '_live' THEN
+        RAISE EXCEPTION 'LIVE_CORRESPONDENCE_RESET_FORBIDDEN: Permanent correspondence entries cannot be cleared in the live environment.'
+          USING ERRCODE = '42501';
+      END IF;
+      DELETE FROM public.correspondence_pending_blob_deletions WHERE tenant_id = p_tenant_id;
+      DELETE FROM public.correspondence_attachments WHERE tenant_id = p_tenant_id;
+      DELETE FROM public.correspondence_entries WHERE tenant_id = p_tenant_id;
+      UPDATE public.tenant_record_sequences
+         SET last_value = 0
+       WHERE tenant_id = p_tenant_id
+         AND counter_key = 'COR';
+    END
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.reset_non_live_correspondence_log(TEXT) FROM PUBLIC';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.reset_non_live_correspondence_log(TEXT) TO %I', v_role);
+  END IF;
+END
+$do$;
+`.trim(),
+  downSql: `
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+      FROM public.correspondence_entries
+  ) THEN
+    RAISE EXCEPTION 'MIGRATION_0036_ROLLBACK_BLOCKED: Cannot roll back migration 0036 while rows exist in public.correspondence_entries.';
+  END IF;
+END $$;
+
+DROP TRIGGER IF EXISTS trg_email_outbox_sync_correspondence_status ON public.email_outbox;
+DROP FUNCTION IF EXISTS public.fn_email_outbox_sync_correspondence_status();
+DROP FUNCTION IF EXISTS public.reset_non_live_correspondence_log(TEXT);
+DROP TABLE IF EXISTS public.correspondence_pending_blob_deletions;
+DROP TABLE IF EXISTS public.correspondence_attachments;
+DROP TABLE IF EXISTS public.correspondence_entries;
+DROP FUNCTION IF EXISTS public.fn_correspondence_attachments_permanent();
+DROP FUNCTION IF EXISTS public.fn_correspondence_entries_permanent();
+DELETE FROM public.tenant_record_sequences WHERE counter_key = 'COR';
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -5449,6 +5917,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   TASK_REMINDERS_AND_ROLLOUT_MIGRATION_0033,
   UNDERTAKING_EVIDENCE_AND_ROLLOUT_MIGRATION_0034,
   MATTER_HANDOVERS_MIGRATION_0035,
+  CORRESPONDENCE_LOG_MIGRATION_0036,
 ];
 
 export function validateMigrationCatalogueOrder(
@@ -5637,6 +6106,16 @@ export class TenantMigrationRunner {
                 await client.query(
                   `GRANT SELECT, INSERT ON TABLE ${tableIdent} TO ${tenantRoleIdent}`,
                 );
+              } else if (
+                tableName === 'correspondence_entries' ||
+                tableName === 'correspondence_attachments'
+              ) {
+                await client.query(
+                  `REVOKE ALL ON TABLE ${tableIdent} FROM ${tenantRoleIdent}`,
+                );
+                await client.query(
+                  `GRANT SELECT, INSERT, UPDATE ON TABLE ${tableIdent} TO ${tenantRoleIdent}`,
+                );
               } else {
                 await client.query(
                   `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${tableIdent} TO ${tenantRoleIdent}`,
@@ -5795,6 +6274,16 @@ export class TenantMigrationRunner {
               );
               await client.query(
                 `GRANT SELECT, INSERT ON TABLE ${tableIdent} TO ${tenantRoleIdent}`,
+              );
+            } else if (
+              tableName === 'correspondence_entries' ||
+              tableName === 'correspondence_attachments'
+            ) {
+              await client.query(
+                `REVOKE ALL ON TABLE ${tableIdent} FROM ${tenantRoleIdent}`,
+              );
+              await client.query(
+                `GRANT SELECT, INSERT, UPDATE ON TABLE ${tableIdent} TO ${tenantRoleIdent}`,
               );
             } else {
               await client.query(

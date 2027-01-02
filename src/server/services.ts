@@ -132,6 +132,18 @@ import {
   type CommunicationChaseEscalationCandidatesSpec,
 } from './communicationChaseServices';
 import {
+  collectEnquiryLinkedParties,
+  collectMatterLinkedParties,
+  collectQuoteLinkedParties,
+  deleteOrphanCorrespondenceBlobBestEffort,
+  drainPendingCorrespondenceBlobDeletions,
+  enqueueClientEmailWithCorrespondenceInTx,
+  mergeLinkedParties,
+  storeCorrespondencePdfBeforeTx,
+  type DrainPendingBlobDeletionsResult,
+  type StoredCorrespondencePdf,
+} from './correspondenceServices';
+import {
   deleteOrphanDispatchBlobBestEffort,
   ensureBuiltInCommunicationTemplateInTx,
   resolveEffectiveEngagementConfig,
@@ -143,6 +155,7 @@ import {
   getAuditRepository,
   getCatalogueRepository,
   getChasingRepository,
+  getCorrespondenceRepository,
   getEngagementRepository,
   getEvidenceArtifactRepository,
   getHrAndRbacRepository,
@@ -13744,6 +13757,9 @@ export async function saveTaskRecord(
         : {}),
     ...(existing?.idempotencyKey ? { idempotencyKey: existing.idempotencyKey } : {}),
     ...(existing?.systemKey ? { systemKey: existing.systemKey } : {}),
+    ...(Array.isArray(existing?.excludedPersonIds) && existing.excludedPersonIds.length > 0
+      ? { excludedPersonIds: [...existing.excludedPersonIds] }
+      : {}),
     createdById: existing?.createdById ?? byId,
     createdAt: existing?.createdAt ?? now,
     updatedById: byId,
@@ -15515,17 +15531,40 @@ export async function sendEnquiryEmailRecord(
     .digest('hex');
   const idempotencyKey = `enquiry-email:${enqCtx.tenantId}:${enq.id}:${trimmedSubmissionId || randomUUID()}:${contentDigest}`;
 
-  await intakeRepo.withTenantTransaction(enqCtx, async () => {
-    const queued = await outboxRepo.enqueueEmail(enqCtx, {
-      idempotencyKey,
-      templateKey: 'enquiry.email',
-      recipients: { to: [to] },
-      subject,
-      htmlBody: safeHtmlBody,
-      textBody: safeTextBody,
-      createdByPersonId: byId,
-      correlationId: enqCtx.correlationId,
-    });
+  const senderPerson = people.find((p) => p.id === byId) ?? null;
+  const senderDisplay = senderPerson
+    ? personDisplayName(senderPerson)
+    : tenantConfig.displayName || 'Law Firm';
+  const enqLinkedParties = collectEnquiryLinkedParties(enq);
+
+  await intakeRepo.withTenantTransaction(enqCtx, async (tx) => {
+    const queued = (
+      await enqueueClientEmailWithCorrespondenceInTx(tx, enqCtx, {
+        outbox: {
+          idempotencyKey,
+          templateKey: 'enquiry.email',
+          recipients: { to: [to] },
+          subject,
+          htmlBody: safeHtmlBody,
+          textBody: safeTextBody,
+          enquiryId: enq.id,
+          createdByPersonId: byId,
+          correlationId: enqCtx.correlationId,
+        },
+        correspondence: {
+          category: 'enquiry',
+          enquiryId: enq.id,
+          subject,
+          bodyText: safeTextBody,
+          senderDisplay,
+          recipients: [to],
+          linkedPersonIds: enqLinkedParties.personIds,
+          linkedOrganisationIds: enqLinkedParties.organisationIds,
+          occurredAt: now,
+          loggedById: byId,
+        },
+      })
+    ).outbox;
     if (!queued.deduplicated) {
       const queuedSnapshot: EnquiryQueuedEmailSnapshot = {
         kind: 'queued_email',
@@ -16459,6 +16498,10 @@ async function finalizeEnquiryConversionToMatter(
 
   // Carry enquiry key dates across to the converted matter in PostgreSQL (`source: 'carried_from_enquiry'`) (§1, S0-15)
   const kdConfig = await getKeyDatesConfig({ ctx });
+  const corrRepo = getCorrespondenceRepository();
+  await intakeRepo.withTenantTransaction(ctx, async (corrTx) => {
+    await corrRepo.backfillMatterIdForEnquiryInTx(ctx, corrTx, enq.id, matter.id);
+  });
   const [enqTasksPre, matterTasksPre] = await Promise.all([
     taskRepo.listTasksLinkedToRecord<Task>(ctx, 'enquiry', enq.id),
     taskRepo.listTasksLinkedToRecord<Task>(ctx, 'matter', matter.id),
@@ -16638,6 +16681,7 @@ export interface RunEnquiryRetentionAnonymisationForTenantOptions {
   readonly defaultRunHourLocal?: number;
   readonly statementTimeoutMs?: number;
   readonly tenantConfig?: TenantConfiguration;
+  readonly storageProvider?: DocumentStorageProvider;
   readonly signal?: AbortSignal;
 }
 
@@ -16693,7 +16737,7 @@ export async function runEnquiryRetentionAnonymisationForTenant(
     }
   }
 
-  return getJobRunRepository().executeControlledTenantJobRun(ctx, {
+  const jobOutcome = await getJobRunRepository().executeControlledTenantJobRun(ctx, {
     jobKey: 'enquiry-retention-anonymise',
     triggerSource: opts.triggerSource,
     triggeredById: actorId,
@@ -16801,6 +16845,14 @@ export async function runEnquiryRetentionAnonymisationForTenant(
           updatedById: actorId,
         };
         await intakeRepo.putEnquiry(ctx, scrubbed);
+        // R1155 / R1158 / R1174: scrub unconverted enquiry + unconverted quote/quote-chase
+        // correspondence inside the same transaction; leaves public.documents & engagement_dispatches alone.
+        if (!scrubbed.convertedMatterId) {
+          await getCorrespondenceRepository().anonymiseEnquiryCorrespondenceForEnquiry(
+            ctx,
+            { enquiryId: scrubbed.id, nowIso },
+          );
+        }
         anonymisedIds.push(scrubbed.id);
         auditEntries.push({
           recordType: 'enquiry',
@@ -16839,6 +16891,53 @@ export async function runEnquiryRetentionAnonymisationForTenant(
       };
     },
   });
+
+  // R1175 / R1187: drain pending / unavailable_local_fs correspondence blob deletions strictly
+  // AFTER the anonymisation transaction commits (retries run on both job and web button).
+  // Any clean-up error is logged by code only so completed anonymisation still reports success.
+  if (
+    jobOutcome.outcome === 'executed' ||
+    jobOutcome.outcome === 'already_succeeded_today'
+  ) {
+    try {
+      const blobDrain: DrainPendingBlobDeletionsResult =
+        await drainPendingCorrespondenceBlobDeletions(ctx, {
+          storage: opts.storageProvider,
+          tenantConfig,
+        });
+      if (blobDrain.failed > 0 || blobDrain.unavailableLocalFs > 0) {
+        console.warn(
+          JSON.stringify({
+            event: 'correspondence.blob_deletion_drain_incomplete',
+            tenantId: ctx.tenantId,
+            correlationId: ctx.correlationId,
+            processed: blobDrain.processed,
+            deleted: blobDrain.deleted,
+            unavailableLocalFs: blobDrain.unavailableLocalFs,
+            failed: blobDrain.failed,
+          }),
+        );
+      }
+    } catch (drainErr) {
+      const rawCode =
+        drainErr && typeof drainErr === 'object' && 'code' in drainErr
+          ? String((drainErr as { code?: unknown }).code ?? '')
+          : drainErr instanceof Error && drainErr.message
+            ? drainErr.message.split(':')[0] ?? 'BLOB_DRAIN_ERROR'
+            : 'BLOB_DRAIN_ERROR';
+      const safeCode = rawCode.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64) || 'BLOB_DRAIN_ERROR';
+      console.warn(
+        JSON.stringify({
+          event: 'correspondence.blob_deletion_drain_error',
+          tenantId: ctx.tenantId,
+          correlationId: ctx.correlationId,
+          errorCode: safeCode,
+        }),
+      );
+    }
+  }
+
+  return jobOutcome;
 }
 
 /** Anonymise unconverted closed enquiries past the firm's retention period (or a specific enquiry). */
@@ -20248,12 +20347,14 @@ async function enqueueQuoteOutboxAndChaseInTx(params: {
   readonly customNote?: string | null;
   readonly pdfBytes: Uint8Array;
   readonly pdfFileName: string;
+  readonly storedPdf: StoredCorrespondencePdf;
   readonly transparencySnapshot: QuotePriceTransparencySnapshot;
   readonly chasingConfig: ChasingConfiguration;
   readonly nowIso: string;
 }): Promise<{
   readonly outboxRecord: EmailOutboxRecord;
   readonly chase: CommunicationChaseRecord | null;
+  readonly deduplicated: boolean;
 }> {
   const {
     tx,
@@ -20269,11 +20370,11 @@ async function enqueueQuoteOutboxAndChaseInTx(params: {
     customNote,
     pdfBytes,
     pdfFileName,
+    storedPdf,
     transparencySnapshot,
     chasingConfig,
     nowIso,
   } = params;
-  const outboxRepo = getOutboxRepository();
   const chasingRepo = getChasingRepository();
   const intakeRepo = getIntakeQuoteRepository();
 
@@ -20293,27 +20394,51 @@ async function enqueueQuoteOutboxAndChaseInTx(params: {
     customNote,
   });
 
-  const queued = await outboxRepo.enqueueEmailInTx(tx, ctx, {
-    idempotencyKey: outboxIdempotencyKey,
-    templateKey: 'quote.send',
-    recipients: { to: [resolvedEmail] },
-    subject: safeSubject,
-    htmlBody,
-    textBody,
-    attachments: [
-      {
-        kind: 'inline',
-        fileName: pdfFileName,
-        contentType: 'application/pdf',
-        contentBytes: pdfBytes,
+  // Ensure the quote row exists in public.quotes BEFORE inserting into correspondence_entries
+  // (saveQuoteRecord create+send calls this before the first upsertQuoteInTx, so FK 23503 would fire).
+  await intakeRepo.upsertQuoteInTx(tx, ctx, quote);
+
+  const quoteLinkedParties = collectQuoteLinkedParties(quote);
+  const queued = (
+    await enqueueClientEmailWithCorrespondenceInTx(tx, ctx, {
+      outbox: {
+        idempotencyKey: outboxIdempotencyKey,
+        templateKey: 'quote.send',
+        recipients: { to: [resolvedEmail] },
+        subject: safeSubject,
+        htmlBody,
+        textBody,
+        attachments: [
+          {
+            kind: 'inline',
+            fileName: pdfFileName,
+            contentType: 'application/pdf',
+            contentBytes: pdfBytes,
+          },
+        ],
+        matterId: quote.convertedMatterId ?? null,
+        quoteId: quote.id,
+        enquiryId: quote.linkedEnquiryId ?? null,
+        createdByPersonId: actorId,
+        correlationId: ctx.correlationId,
       },
-    ],
-    matterId: quote.convertedMatterId ?? null,
-    quoteId: quote.id,
-    enquiryId: quote.linkedEnquiryId ?? null,
-    createdByPersonId: actorId,
-    correlationId: ctx.correlationId,
-  });
+      correspondence: {
+        category: 'quote',
+        matterId: quote.convertedMatterId ?? null,
+        quoteId: quote.id,
+        enquiryId: quote.linkedEnquiryId ?? null,
+        subject: safeSubject,
+        bodyText: textBody,
+        senderDisplay: senderName,
+        recipients: [resolvedEmail],
+        linkedPersonIds: quoteLinkedParties.personIds,
+        linkedOrganisationIds: quoteLinkedParties.organisationIds,
+        occurredAt: nowIso,
+        loggedById: actorId,
+        attachments: [storedPdf.attachmentInput],
+      },
+    })
+  ).outbox;
 
   const followUpDays = Math.max(1, quote.followUpAfterDays || 7);
   const nextFollowUpDate = toIsoDate(addDays(new Date(nowIso), followUpDays));
@@ -20357,7 +20482,7 @@ async function enqueueQuoteOutboxAndChaseInTx(params: {
     chase = createdChase.chase;
   }
 
-  return { outboxRecord: queued.record, chase };
+  return { outboxRecord: queued.record, chase, deduplicated: queued.deduplicated };
 }
 
 async function drainQuoteOutboxBestEffort(params: {
@@ -20699,8 +20824,24 @@ export async function sendQuoteEmailRecord(
     const workTypeLabel = quoteWorkTypeSummary(quotePre, store.values);
     const firmName = store.firm.name || tenantCfg.displayName || 'Law Firm';
     const senderName = personDisplayName(actor);
+    const quoteStorage =
+      options?.storageProvider ?? getDocumentStorage(tenantCfg);
+    const storedQuotePdf = await storeCorrespondencePdfBeforeTx(
+      ctx,
+      quoteStorage,
+      {
+        objectId: `quote-${quotePre.id}-v${quotePre.version}-${randomUUID().slice(0, 8)}`,
+        fileName: renderedPdf.fileName,
+        pdfBytes: renderedPdf.pdfBytes,
+      },
+    );
+    if (!storedQuotePdf.ok) {
+      return registerServiceFailure(storedQuotePdf.code, storedQuotePdf.error);
+    }
 
-    const txResult = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
+    let txResult;
+    try {
+      txResult = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
       const lockedQuote = await intakeRepo.getQuoteByIdForUpdateInTx<Quote>(
         tx,
         ctx,
@@ -20812,6 +20953,7 @@ export async function sendQuoteEmailRecord(
         customNote: input.customNote,
         pdfBytes: renderedPdf.pdfBytes,
         pdfFileName: renderedPdf.fileName,
+        storedPdf: storedQuotePdf.stored,
         transparencySnapshot: {
           ...transparencySnapshot,
           capturedAt: nowTxIso,
@@ -20835,12 +20977,30 @@ export async function sendQuoteEmailRecord(
 
       return {
         ok: true as const,
-        earlyReturn: false as const,
+        earlyReturn: dispatched.deduplicated,
         quote: lockedQuote,
         outboxRecord: dispatched.outboxRecord,
         chase: dispatched.chase,
       };
-    });
+      });
+    } catch (txErr) {
+      await deleteOrphanCorrespondenceBlobBestEffort(
+        quoteStorage,
+        ctx,
+        storedQuotePdf.stored.ref,
+        { subjectKind: 'quote', subjectId: quotePre.id },
+      );
+      throw txErr;
+    }
+
+    if (!txResult.ok || txResult.earlyReturn) {
+      await deleteOrphanCorrespondenceBlobBestEffort(
+        quoteStorage,
+        ctx,
+        storedQuotePdf.stored.ref,
+        { subjectKind: 'quote', subjectId: quotePre.id },
+      );
+    }
 
     if (!txResult.ok) {
       return txResult;
@@ -21134,7 +21294,8 @@ export async function saveQuoteRecord(
       | FeeCapErrorCode
       | 'VALIDATION_ERROR'
       | 'CONFLICT'
-      | 'EMAIL_ATTACHMENT_SIZE_LIMIT_EXCEEDED';
+      | 'EMAIL_ATTACHMENT_SIZE_LIMIT_EXCEEDED'
+      | 'CORRESPONDENCE_PDF_STORAGE_FAILED';
   }
 > {
   return runWithAuditStagingScope(async () => {
@@ -21674,7 +21835,28 @@ export async function saveQuoteRecord(
       };
     }
 
-    const createResult = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
+    const createQuoteStorage =
+      shouldDispatchEmail && renderedCreatePdf?.ok
+        ? (serviceOptions?.storageProvider ?? getDocumentStorage(tenantCfgResolved))
+        : null;
+    const storedCreatePdfRes =
+      shouldDispatchEmail && renderedCreatePdf?.ok && createQuoteStorage
+        ? await storeCorrespondencePdfBeforeTx(ctx, createQuoteStorage, {
+            objectId: `quote-${createdPre.id}-v${createdPre.version}-${randomUUID().slice(0, 8)}`,
+            fileName: renderedCreatePdf.fileName,
+            pdfBytes: renderedCreatePdf.pdfBytes,
+          })
+        : null;
+    if (storedCreatePdfRes && !storedCreatePdfRes.ok) {
+      return {
+        code: storedCreatePdfRes.code,
+        error: storedCreatePdfRes.error,
+      };
+    }
+
+    let createResult;
+    try {
+      createResult = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
       if (shouldDispatchEmail && cleanExplicitKey) {
         await tx.query(
           `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
@@ -21711,7 +21893,7 @@ export async function saveQuoteRecord(
         }
       }
 
-      if (shouldDispatchEmail && renderedCreatePdf?.ok && chasingConfigPre) {
+      if (shouldDispatchEmail && renderedCreatePdf?.ok && storedCreatePdfRes?.ok && chasingConfigPre) {
         const dispatched = await enqueueQuoteOutboxAndChaseInTx({
           tx,
           ctx,
@@ -21728,6 +21910,7 @@ export async function saveQuoteRecord(
           senderName: personDisplayName(actor!),
           pdfBytes: renderedCreatePdf.pdfBytes,
           pdfFileName: renderedCreatePdf.fileName,
+          storedPdf: storedCreatePdfRes.stored,
           transparencySnapshot: draftTransparencySnapshot,
           chasingConfig: chasingConfigPre,
           nowIso,
@@ -21792,7 +21975,31 @@ export async function saveQuoteRecord(
         ]);
       }
       return { quote: createdPre };
-    });
+      });
+    } catch (createTxErr) {
+      if (createQuoteStorage && storedCreatePdfRes?.ok) {
+        await deleteOrphanCorrespondenceBlobBestEffort(
+          createQuoteStorage,
+          ctx,
+          storedCreatePdfRes.stored.ref,
+          { subjectKind: 'quote', subjectId: createdPre.id },
+        );
+      }
+      throw createTxErr;
+    }
+
+    if (
+      createResult.earlyReturn &&
+      createQuoteStorage &&
+      storedCreatePdfRes?.ok
+    ) {
+      await deleteOrphanCorrespondenceBlobBestEffort(
+        createQuoteStorage,
+        ctx,
+        storedCreatePdfRes.stored.ref,
+        { subjectKind: 'quote', subjectId: createdPre.id },
+      );
+    }
 
     if (
       createResult.outboxRecord &&
@@ -22054,12 +22261,33 @@ export async function saveQuoteRecord(
     };
   }
 
+  const updateQuoteStorage =
+    shouldDispatchEmail && renderedUpdatePdf?.ok
+      ? (serviceOptions?.storageProvider ?? getDocumentStorage(tenantCfgResolved))
+      : null;
+  const storedUpdatePdfRes =
+    shouldDispatchEmail && renderedUpdatePdf?.ok && updateQuoteStorage
+      ? await storeCorrespondencePdfBeforeTx(ctx, updateQuoteStorage, {
+          objectId: `quote-${existing.id}-v${existing.version}-${randomUUID().slice(0, 8)}`,
+          fileName: renderedUpdatePdf.fileName,
+          pdfBytes: renderedUpdatePdf.pdfBytes,
+        })
+      : null;
+  if (storedUpdatePdfRes && !storedUpdatePdfRes.ok) {
+    return {
+      code: storedUpdatePdfRes.code,
+      error: storedUpdatePdfRes.error,
+    };
+  }
+
   let updatedOutboxRecord: EmailOutboxRecord | undefined;
   let updatedChase: CommunicationChaseRecord | null = null;
   let updateEarlyReturn = false;
   let finalUpdatedQuote = previewUpdatedQuote;
 
-  const updateTxOutcome = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
+  let updateTxOutcome;
+  try {
+    updateTxOutcome = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
     const lockedExisting =
       await intakeRepo.getQuoteByIdForUpdateInTx<Quote>(tx, ctx, existing.id, {
         includeRestricted: true,
@@ -22180,7 +22408,7 @@ export async function saveQuoteRecord(
     lockedExisting.updatedById = opts.byId;
     lockedExisting.updatedAt = nowIso;
 
-    if (shouldDispatchEmail && renderedUpdatePdf?.ok && chasingConfigUpd) {
+    if (shouldDispatchEmail && renderedUpdatePdf?.ok && storedUpdatePdfRes?.ok && chasingConfigUpd) {
       const dispatched = await enqueueQuoteOutboxAndChaseInTx({
         tx,
         ctx,
@@ -22197,12 +22425,14 @@ export async function saveQuoteRecord(
         senderName: personDisplayName(actor!),
         pdfBytes: renderedUpdatePdf.pdfBytes,
         pdfFileName: renderedUpdatePdf.fileName,
+        storedPdf: storedUpdatePdfRes.stored,
         transparencySnapshot: draftTransparencySnapshot,
         chasingConfig: chasingConfigUpd,
         nowIso,
       });
       updatedOutboxRecord = dispatched.outboxRecord;
       updatedChase = dispatched.chase;
+      if (dispatched.deduplicated) updateEarlyReturn = true;
     } else if (wasSentNow || markSent) {
       lockedExisting.status = 'Sent';
       lockedExisting.sentAt = nowIso;
@@ -22314,7 +22544,30 @@ export async function saveQuoteRecord(
     }
     finalUpdatedQuote = lockedExisting;
     return null;
-  });
+    });
+  } catch (updateTxErr) {
+    if (updateQuoteStorage && storedUpdatePdfRes?.ok) {
+      await deleteOrphanCorrespondenceBlobBestEffort(
+        updateQuoteStorage,
+        ctx,
+        storedUpdatePdfRes.stored.ref,
+        { subjectKind: 'quote', subjectId: existing.id },
+      );
+    }
+    throw updateTxErr;
+  }
+  if (
+    (updateTxOutcome || updateEarlyReturn) &&
+    updateQuoteStorage &&
+    storedUpdatePdfRes?.ok
+  ) {
+    await deleteOrphanCorrespondenceBlobBestEffort(
+      updateQuoteStorage,
+      ctx,
+      storedUpdatePdfRes.stored.ref,
+      { subjectKind: 'quote', subjectId: existing.id },
+    );
+  }
   if (updateTxOutcome) {
     return updateTxOutcome;
   }
@@ -22585,7 +22838,8 @@ export async function reviseQuoteRecord(
       | FeeCapErrorCode
       | 'VALIDATION_ERROR'
       | 'CONFLICT'
-      | 'EMAIL_ATTACHMENT_SIZE_LIMIT_EXCEEDED';
+      | 'EMAIL_ATTACHMENT_SIZE_LIMIT_EXCEEDED'
+      | 'CORRESPONDENCE_PDF_STORAGE_FAILED';
   }
 > {
   return runWithAuditStagingScope(async () => {
@@ -22954,12 +23208,33 @@ export async function reviseQuoteRecord(
     };
   }
 
+  const reviseQuoteStorage =
+    shouldDispatchEmail && renderedRevisePdf?.ok
+      ? (serviceOptions?.storageProvider ?? getDocumentStorage(tenantCfgResolved))
+      : null;
+  const storedRevisePdfRes =
+    shouldDispatchEmail && renderedRevisePdf?.ok && reviseQuoteStorage
+      ? await storeCorrespondencePdfBeforeTx(ctx, reviseQuoteStorage, {
+          objectId: `quote-${quote.id}-v${quote.version + 1}-${randomUUID().slice(0, 8)}`,
+          fileName: renderedRevisePdf.fileName,
+          pdfBytes: renderedRevisePdf.pdfBytes,
+        })
+      : null;
+  if (storedRevisePdfRes && !storedRevisePdfRes.ok) {
+    return {
+      code: storedRevisePdfRes.code,
+      error: storedRevisePdfRes.error,
+    };
+  }
+
   let revisedOutboxRecord: EmailOutboxRecord | undefined;
   let revisedChase: CommunicationChaseRecord | null = null;
   let reviseEarlyReturn = false;
   let finalRevisedQuote = quote;
 
-  const reviseTxOutcome = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
+  let reviseTxOutcome;
+  try {
+    reviseTxOutcome = await intakeRepo.withTenantTransaction(ctx, async (tx) => {
     const lockedQuote = await intakeRepo.getQuoteByIdForUpdateInTx<Quote>(
       tx,
       ctx,
@@ -23191,7 +23466,7 @@ export async function reviseQuoteRecord(
         `Updated to ${lockedQuote.feeBasis} — £${lockedQuote.feeAmountExVat.toLocaleString('en-GB')} + VAT`,
     });
 
-    if (shouldDispatchEmail && renderedRevisePdf?.ok && chasingConfigPre) {
+    if (shouldDispatchEmail && renderedRevisePdf?.ok && storedRevisePdfRes?.ok && chasingConfigPre) {
       const dispatched = await enqueueQuoteOutboxAndChaseInTx({
         tx,
         ctx,
@@ -23206,12 +23481,14 @@ export async function reviseQuoteRecord(
         senderName: actorPerson ? personDisplayName(actorPerson) : byId,
         pdfBytes: renderedRevisePdf.pdfBytes,
         pdfFileName: renderedRevisePdf.fileName,
+        storedPdf: storedRevisePdfRes.stored,
         transparencySnapshot: revisedTransparencySnapshot,
         chasingConfig: chasingConfigPre,
         nowIso,
       });
       revisedOutboxRecord = dispatched.outboxRecord;
       revisedChase = dispatched.chase;
+      if (dispatched.deduplicated) reviseEarlyReturn = true;
     } else if (markSent) {
       lockedQuote.status = 'Sent';
       lockedQuote.sentAt = nowIso;
@@ -23290,7 +23567,31 @@ export async function reviseQuoteRecord(
     }
     finalRevisedQuote = lockedQuote;
     return null;
-  });
+    });
+  } catch (reviseTxErr) {
+    if (reviseQuoteStorage && storedRevisePdfRes?.ok) {
+      await deleteOrphanCorrespondenceBlobBestEffort(
+        reviseQuoteStorage,
+        ctx,
+        storedRevisePdfRes.stored.ref,
+        { subjectKind: 'quote', subjectId: quote.id },
+      );
+    }
+    throw reviseTxErr;
+  }
+
+  if (
+    (reviseTxOutcome || reviseEarlyReturn) &&
+    reviseQuoteStorage &&
+    storedRevisePdfRes?.ok
+  ) {
+    await deleteOrphanCorrespondenceBlobBestEffort(
+      reviseQuoteStorage,
+      ctx,
+      storedRevisePdfRes.stored.ref,
+      { subjectKind: 'quote', subjectId: quote.id },
+    );
+  }
 
   if (reviseTxOutcome) {
     return reviseTxOutcome;
@@ -24065,10 +24366,16 @@ async function finalizeQuoteConversionToMatter(
     });
   }
 
-  await intakeRepo.withTenantTransaction(ctx, async (tx) => {
-    await intakeRepo.upsertQuoteInTx(tx, ctx, quote);
+  await intakeRepo.withTenantTransaction(ctx, async (convTx) => {
+    await intakeRepo.upsertQuoteInTx(convTx, ctx, quote);
+    await getCorrespondenceRepository().backfillMatterIdForQuoteInTx(
+      ctx,
+      convTx,
+      quote.id,
+      matter.id,
+    );
     const stoppedChase = await getChasingRepository().stopActiveChaseInTx(
-      tx,
+      convTx,
       ctx,
       {
         entityKind: 'quote',
@@ -39091,25 +39398,54 @@ export async function sendEngagementLetterRecord(
         }
       }
 
-      const queued = await outboxRepo.enqueueEmailInTx(tx, ctx, {
-        idempotencyKey: outboxIdempotencyKey,
-        templateKey: 'engagement.client_care',
-        recipients: { to: [resolvedEmail] },
-        subject: safeSubject,
-        htmlBody,
-        textBody,
-        attachments: [
-          {
-            kind: 'inline',
-            fileName: pdfFileName,
-            contentType: 'application/pdf',
-            contentBytes: pdfBytes,
+      const cclSha256 = createHash('sha256').update(pdfBytes).digest('hex');
+      const cclLinkedParties = collectMatterLinkedParties(lockedMatter);
+      const queued = (
+        await enqueueClientEmailWithCorrespondenceInTx(tx, ctx, {
+          outbox: {
+            idempotencyKey: outboxIdempotencyKey,
+            templateKey: 'engagement.client_care',
+            recipients: { to: [resolvedEmail] },
+            subject: safeSubject,
+            htmlBody,
+            textBody,
+            attachments: [
+              {
+                kind: 'inline',
+                fileName: pdfFileName,
+                contentType: 'application/pdf',
+                contentBytes: pdfBytes,
+              },
+            ],
+            matterId: lockedMatter.id,
+            createdByPersonId: actor.id,
+            correlationId: ctx.correlationId,
           },
-        ],
-        matterId: lockedMatter.id,
-        createdByPersonId: actor.id,
-        correlationId: ctx.correlationId,
-      });
+          correspondence: {
+            category: 'client_care',
+            matterId: lockedMatter.id,
+            subject: safeSubject,
+            bodyText: textBody,
+            senderDisplay: personDisplayName(actor),
+            recipients: [resolvedEmail],
+            linkedPersonIds: cclLinkedParties.personIds,
+            linkedOrganisationIds: cclLinkedParties.organisationIds,
+            occurredAt: nowIso,
+            loggedById: actor.id,
+            attachments: [
+              {
+                storageMode: 'document_ref',
+                documentId,
+                fileName: pdfFileName,
+                mimeType: 'application/pdf',
+                sizeBytes: pdfBytes.byteLength,
+                sha256: cclSha256,
+                scanStatus: 'clean',
+              },
+            ],
+          },
+        })
+      ).outbox;
 
       const eSigCheck = await intakeCheckRepo.recordCheckInTx(tx, ctx, {
         checkKind: 'e_signature',
@@ -39755,19 +40091,111 @@ async function executeGenericChaseStep(params: {
 
     // R818: Outbox idempotency key is keyed by chaseId & step so resend creates a fresh chaseId.
     const outboxKey = `chase:${chase.id}:step:${stepIndex}`;
-    const queued = await getOutboxRepository().enqueueEmailInTx(tx, ctx, {
-      idempotencyKey: outboxKey,
-      templateKey: emailPayload.templateKey,
-      recipients: { to: [recipientEmail] },
-      subject: emailPayload.subject.replace(/[\r\n]+/g, ' ').trim(),
-      htmlBody: emailPayload.htmlBody,
-      textBody: emailPayload.textBody,
-      matterId: emailPayload.matterId ?? chase.matterId ?? null,
-      quoteId: emailPayload.quoteId ?? chase.quoteId ?? null,
-      enquiryId: emailPayload.enquiryId ?? null,
-      createdByPersonId: null,
-      correlationId: ctx.correlationId,
-    });
+    const chaseMatterId = emailPayload.matterId ?? chase.matterId ?? null;
+    const chaseQuoteId = emailPayload.quoteId ?? chase.quoteId ?? null;
+    const chaseEnquiryId = emailPayload.enquiryId ?? null;
+    const chasePartyGroups = [];
+    if (chaseMatterId) {
+      const mRow = await tx.query<{
+        client_id: string | null;
+        client_type: string | null;
+        additional_client_ids_json: unknown;
+        instructing_contact_id: string | null;
+      }>(
+        `SELECT client_id, client_type, additional_client_ids_json, instructing_contact_id
+           FROM public.matters WHERE tenant_id = $1 AND id = $2 LIMIT 1`,
+        [ctx.tenantId, chaseMatterId],
+      );
+      if (mRow.rows[0]) {
+        chasePartyGroups.push(
+          collectMatterLinkedParties({
+            clientId: mRow.rows[0].client_id,
+            clientType: mRow.rows[0].client_type,
+            additionalClientIds: Array.isArray(mRow.rows[0].additional_client_ids_json)
+              ? (mRow.rows[0].additional_client_ids_json as string[])
+              : null,
+            instructingContactId: mRow.rows[0].instructing_contact_id,
+          }),
+        );
+      }
+    }
+    if (chaseQuoteId) {
+      const qRow = await tx.query<{
+        client_person_id: string | null;
+        client_organisation_id: string | null;
+      }>(
+        `SELECT client_person_id, client_organisation_id
+           FROM public.quotes WHERE tenant_id = $1 AND id = $2 LIMIT 1`,
+        [ctx.tenantId, chaseQuoteId],
+      );
+      if (qRow.rows[0]) {
+        chasePartyGroups.push(
+          collectQuoteLinkedParties({
+            clientPersonId: qRow.rows[0].client_person_id,
+            clientOrganisationId: qRow.rows[0].client_organisation_id,
+          }),
+        );
+      }
+    }
+    if (chaseEnquiryId) {
+      const eRow = await tx.query<{
+        linked_person_id: string | null;
+        linked_organisation_id: string | null;
+      }>(
+        `SELECT linked_person_id, linked_organisation_id
+           FROM public.enquiries WHERE tenant_id = $1 AND id = $2 LIMIT 1`,
+        [ctx.tenantId, chaseEnquiryId],
+      );
+      if (eRow.rows[0]) {
+        chasePartyGroups.push(
+          collectEnquiryLinkedParties({
+            linkedPersonId: eRow.rows[0].linked_person_id,
+            linkedOrganisationId: eRow.rows[0].linked_organisation_id,
+          }),
+        );
+      }
+    }
+    const chaseLinkedParties = mergeLinkedParties(...chasePartyGroups);
+    const chaseCategory =
+      chase.entityKind === 'quote'
+        ? 'quote_chase'
+        : chase.entityKind === 'money_on_account'
+          ? 'money_on_account_chase'
+          : 'chase';
+    const chaseSenderDisplay =
+      tenantConfig.displayName || store.firm.name || 'Law Firm';
+    const chaseSafeSubject = emailPayload.subject.replace(/[\r\n]+/g, ' ').trim();
+    const queued = (
+      await enqueueClientEmailWithCorrespondenceInTx(tx, ctx, {
+        outbox: {
+          idempotencyKey: outboxKey,
+          templateKey: emailPayload.templateKey,
+          recipients: { to: [recipientEmail] },
+          subject: chaseSafeSubject,
+          htmlBody: emailPayload.htmlBody,
+          textBody: emailPayload.textBody,
+          matterId: chaseMatterId,
+          quoteId: chaseQuoteId,
+          enquiryId: chaseEnquiryId,
+          createdByPersonId: null,
+          correlationId: ctx.correlationId,
+        },
+        correspondence: {
+          category: chaseCategory,
+          matterId: chaseMatterId,
+          quoteId: chaseQuoteId,
+          enquiryId: chaseEnquiryId,
+          subject: chaseSafeSubject,
+          bodyText: emailPayload.textBody,
+          senderDisplay: chaseSenderDisplay,
+          recipients: [recipientEmail],
+          linkedPersonIds: chaseLinkedParties.personIds,
+          linkedOrganisationIds: chaseLinkedParties.organisationIds,
+          occurredAt: nowIso,
+          loggedById: triggeredById,
+        },
+      })
+    ).outbox;
 
     const adv = await chasingRepo.recordChaseStepEventAndAdvanceInTx(tx, ctx, {
       chaseId: chase.id,

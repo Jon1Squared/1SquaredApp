@@ -7,6 +7,7 @@ import {
   MATTER_CONCURRENCY_CONFLICT_MESSAGE,
   resolveTenantFromVerifiedToken,
   TenantAuditRepository,
+  TenantCorrespondenceRepository,
   TenantDirectoryRepository,
   TenantInformationBarrierRepository,
   TenantKeyDateRepository,
@@ -160,6 +161,9 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
     const matterRepo = new TenantMatterRepository({ poolManager: singleConnPoolMgr });
 
     try {
+      const corrRepo = new TenantCorrespondenceRepository({ poolManager: singleConnPoolMgr });
+      await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+      await corrRepo.resetNonLiveCorrespondenceLog(ctxB);
       await matterRepo.clearTenantData(ctxA);
       await partyRepo.clearTenantData(ctxA);
       await matterRepo.clearTenantData(ctxB);
@@ -299,6 +303,9 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
         await freshPoolMgr.closeAllPools();
       }
     } finally {
+      const corrRepo = new TenantCorrespondenceRepository({ poolManager: singleConnPoolMgr });
+      await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+      await corrRepo.resetNonLiveCorrespondenceLog(ctxB);
       await matterRepo.clearTenantData(ctxA);
       await partyRepo.clearTenantData(ctxA);
       await matterRepo.clearTenantData(ctxB);
@@ -313,6 +320,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
     const partyRepo = getPartyRepository();
     const barrierRepo = new TenantInformationBarrierRepository();
     try {
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctx);
       await barrierRepo.clearTenantData(ctx);
       await matterRepo.clearTenantData(ctx);
       await partyRepo.clearTenantData(ctx);
@@ -479,6 +487,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
           .sort(),
       ).toEqual(['M-WALL-OPEN', 'M-WALL-STAFF']);
     } finally {
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctx);
       await barrierRepo.clearTenantData(ctx);
       await matterRepo.clearTenantData(ctx);
       await partyRepo.clearTenantData(ctx);
@@ -1484,6 +1493,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
 
     try {
       // Seed Tenant A and Tenant B per-tenant databases with base fixture so P-000001 and O-000001 exist in both
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxA);
       await getMatterRepository().clearTenantData(ctxA);
       await getPartyRepository().clearTenantData(ctxA);
       await new TenantAuditRepository().resetNonLiveAuditLog(ctxA);
@@ -1494,6 +1504,7 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
         modules: ['parties', 'matters'],
       });
 
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxB);
       await getMatterRepository().clearTenantData(ctxB);
       await getPartyRepository().clearTenantData(ctxB);
       await new TenantAuditRepository().resetNonLiveAuditLog(ctxB);
@@ -1701,9 +1712,11 @@ describe('S0-16: People, organisations, links, notes, merge history and matters 
       expect(snapB.people.length).toBe(snapA.people.length - 1);
     } finally {
       setActiveTenantConfigForTesting(null);
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxA);
       await getMatterRepository().clearTenantData(ctxA);
       await getPartyRepository().clearTenantData(ctxA);
       await new TenantAuditRepository().resetNonLiveAuditLog(ctxA);
+      await new TenantCorrespondenceRepository().resetNonLiveCorrespondenceLog(ctxB);
       await getMatterRepository().clearTenantData(ctxB);
       await getPartyRepository().clearTenantData(ctxB);
       await new TenantAuditRepository().resetNonLiveAuditLog(ctxB);

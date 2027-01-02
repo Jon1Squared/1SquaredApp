@@ -719,8 +719,8 @@ describe('S0-02: server action and API route permission guard (ADR 0025)', () =>
     const actions = actionFiles.flatMap((entry) =>
       parseExportedActionsFromSource(entry.source),
     );
-    expect(actions.length).toBe(171);
-    expect(routeHandlers.length).toBe(18);
+    expect(actions.length).toBe(172);
+    expect(routeHandlers.length).toBe(19);
 
     const validationErrors = validateActionAndRouteGuard({
       actionsSource,

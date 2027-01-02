@@ -82,6 +82,7 @@ import {
   getActiveTenantConfiguration,
   getAuditRepository,
   getChasingRepository,
+  getCorrespondenceRepository,
   getHrAndRbacRepository,
   getInformationBarrierRepository,
   getIntakeCheckRepository,
@@ -4168,6 +4169,12 @@ export async function resolveHiddenMatterLinkedAuditKeysInBatch(params: {
     ) {
       hiddenKeys.add(e.key);
     }
+  }
+
+  const corrAuditIds = uniqIds('correspondence');
+  if (corrAuditIds.length > 0) {
+    const visibleCorr = await getCorrespondenceRepository().listVisibleEntryIds(ctx, corrAuditIds, { viewerPersonId: viewer.id, hasRestrictedAccess, canViewQuotes: permSet.permissions.has('quote:view'), canViewMoneyOnAccount: permSet.permissions.has('money_on_account:view'), canViewFinanceMatter: permSet.permissions.has('finance:view_matter') });
+    for (const id of corrAuditIds) if (!visibleCorr.has(id)) hiddenKeys.add(buildAuditRowKey('correspondence', id));
   }
 
   return hiddenKeys;

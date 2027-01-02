@@ -139,6 +139,9 @@ export default async function MatterProfilePage({
         canRecordMoneyOnAccountReceipt={data.canRecordMoneyOnAccountReceipt}
         canMatchPmsClientLedgerReceipt={data.canMatchPmsClientLedgerReceipt}
         emailProviderDisabled={data.emailProviderDisabled}
+        correspondenceEntries={data.correspondenceEntries}
+        correspondenceHasMore={data.correspondenceHasMore}
+        canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
         firmName={shell.firm.name}
         notes={data.notes}
         audit={data.audit}

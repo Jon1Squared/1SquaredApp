@@ -41,6 +41,9 @@ export default async function QuoteDetailPage({
         initialAction={sp.action ?? null}
         quoteChases={data.quoteChases}
         emailProviderDisabled={data.emailProviderDisabled}
+        correspondenceEntries={data.correspondenceEntries}
+        correspondenceHasMore={data.correspondenceHasMore}
+        canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
       />
     );
   }, buildRouteReturnTo(`/quotes/${encodeURIComponent(id)}`, sp));
