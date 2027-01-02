@@ -317,6 +317,7 @@ export async function withOptionalPageActor<R>(
 export interface LoaderOptions {
   readonly tenantCtx?: TenantContext | null;
   readonly nowIso?: string;
+  readonly highlightEntryId?: string;
 }
 
 export const DEFAULT_LIST_PAGE_SIZE = 100;
@@ -2958,6 +2959,10 @@ export async function loadMatterDetailPageData(
       correspondenceEntries: CorrespondencePanelEntry[];
       correspondenceHasMore: boolean;
       canDownloadCorrespondenceAttachments: boolean;
+      canLogCorrespondence: boolean;
+      canEditCorrespondence: boolean;
+      allowedCorrespondenceCategories: string[];
+      maxCorrespondenceAttachmentBytes: number;
     }
   | null
 > {
@@ -3508,6 +3513,7 @@ export async function loadMatterDetailPageData(
     ...(await loadCorrespondencePanelDataForParent(ctx, currentUserId, {
       parentType: 'matter',
       parentId: matter.id,
+      highlightEntryId: options?.highlightEntryId ?? null,
       tenantConfig: shell.activeTenantCfg,
     })),
   };
@@ -4157,6 +4163,10 @@ export async function loadEnquiryDetailPageData(
   correspondenceEntries: CorrespondencePanelEntry[];
   correspondenceHasMore: boolean;
   canDownloadCorrespondenceAttachments: boolean;
+  canLogCorrespondence: boolean;
+  canEditCorrespondence: boolean;
+  allowedCorrespondenceCategories: string[];
+  maxCorrespondenceAttachmentBytes: number;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   const { ctx, currentUserId, hasRestrictedMatterAccess } = shell;
@@ -4264,6 +4274,7 @@ export async function loadEnquiryDetailPageData(
     ...(await loadCorrespondencePanelDataForParent(ctx, currentUserId, {
       parentType: 'enquiry',
       parentId: enquiry.id,
+      highlightEntryId: options?.highlightEntryId ?? null,
       tenantConfig: shell.activeTenantCfg,
     })),
   };
@@ -4304,6 +4315,10 @@ export async function loadQuoteDetailPageData(
   correspondenceEntries: CorrespondencePanelEntry[];
   correspondenceHasMore: boolean;
   canDownloadCorrespondenceAttachments: boolean;
+  canLogCorrespondence: boolean;
+  canEditCorrespondence: boolean;
+  allowedCorrespondenceCategories: string[];
+  maxCorrespondenceAttachmentBytes: number;
 } | null> {
   return withPageShell(actorId, options, async (shell) => {
   if (!shell.canViewQuotes) return null;
@@ -4393,6 +4408,7 @@ export async function loadQuoteDetailPageData(
     ...(await loadCorrespondencePanelDataForParent(ctx, currentUserId, {
       parentType: 'quote',
       parentId: quote.id,
+      highlightEntryId: options?.highlightEntryId ?? null,
       tenantConfig: shell.activeTenantCfg,
     })),
   };

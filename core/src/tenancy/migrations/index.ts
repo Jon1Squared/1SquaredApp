@@ -5881,6 +5881,367 @@ DELETE FROM public.tenant_record_sequences WHERE counter_key = 'COR';
 `.trim(),
 };
 
+export const CORRESPONDENCE_MANUAL_AND_SEARCH_MIGRATION_0037: TenantMigrationDefinition = {
+  version: '0037',
+  name: 'correspondence_manual_and_search_expand',
+  description:
+    'Add immutable request_key idempotency column, bounded FTS/trigram search indexes, one-time post-flag refile link, stricter misfiled checks, and anonymised misfiled_reason scrubbing on public.correspondence_entries (ADR 0048, S2-09b, R1193-R1196).',
+  dependsOn: ['0036'],
+  tablesChanged: ['correspondence_entries', 'correspondence_attachments'],
+  upSql: `
+ALTER TABLE public.correspondence_entries
+  ADD COLUMN IF NOT EXISTS request_key TEXT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_correspondence_entries_request_key
+  ON public.correspondence_entries (tenant_id, request_key)
+  WHERE request_key IS NOT NULL AND request_key <> '';
+
+CREATE INDEX IF NOT EXISTS idx_search_correspondence_entries_trgm
+  ON public.correspondence_entries USING GIN (
+    (
+      COALESCE(id, '') || ' ' ||
+      COALESCE(subject, '') || ' ' ||
+      COALESCE(summary, '')
+    ) gin_trgm_ops
+  );
+
+CREATE INDEX IF NOT EXISTS idx_search_correspondence_entries_fts
+  ON public.correspondence_entries USING GIN (
+    to_tsvector(
+      'simple',
+      COALESCE(id, '') || ' ' ||
+      COALESCE(subject, '') || ' ' ||
+      COALESCE(summary, '') || ' ' ||
+      left(COALESCE(body_text, ''), 20000)
+    )
+  );
+
+CREATE INDEX IF NOT EXISTS idx_search_correspondence_attachments_file_name_trgm
+  ON public.correspondence_attachments USING GIN (
+    COALESCE(file_name, '') gin_trgm_ops
+  );
+
+CREATE OR REPLACE FUNCTION public.fn_correspondence_entries_permanent()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $body$
+DECLARE
+  v_identity_unchanged BOOLEAN;
+  v_content_unchanged BOOLEAN;
+  v_delivery_unchanged BOOLEAN;
+  v_misfiled_unchanged BOOLEAN;
+  v_misfiled_anon_ok BOOLEAN;
+  v_parties_unchanged BOOLEAN;
+  v_matter_unchanged BOOLEAN;
+  v_anon_unchanged BOOLEAN;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF current_user NOT LIKE 'role_tenant_%' AND right(current_database(), 5) <> '_live' THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_DELETE_FORBIDDEN: Correspondence entries are permanent and cannot be deleted.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  v_identity_unchanged :=
+    NEW.tenant_id IS NOT DISTINCT FROM OLD.tenant_id
+    AND NEW.id IS NOT DISTINCT FROM OLD.id
+    AND NEW.entry_source IS NOT DISTINCT FROM OLD.entry_source
+    AND NEW.channel IS NOT DISTINCT FROM OLD.channel
+    AND NEW.direction IS NOT DISTINCT FROM OLD.direction
+    AND NEW.category IS NOT DISTINCT FROM OLD.category
+    AND NEW.enquiry_id IS NOT DISTINCT FROM OLD.enquiry_id
+    AND NEW.quote_id IS NOT DISTINCT FROM OLD.quote_id
+    AND NEW.occurred_at IS NOT DISTINCT FROM OLD.occurred_at
+    AND NEW.logged_by_id IS NOT DISTINCT FROM OLD.logged_by_id
+    AND NEW.logged_at IS NOT DISTINCT FROM OLD.logged_at
+    AND NEW.outbox_id IS NOT DISTINCT FROM OLD.outbox_id
+    AND NEW.outbox_template_key IS NOT DISTINCT FROM OLD.outbox_template_key
+    AND NEW.request_key IS NOT DISTINCT FROM OLD.request_key;
+
+  IF NOT v_identity_unchanged THEN
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Core correspondence entry identity fields cannot be modified.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  v_content_unchanged :=
+    NEW.subject IS NOT DISTINCT FROM OLD.subject
+    AND NEW.summary IS NOT DISTINCT FROM OLD.summary
+    AND NEW.body_text IS NOT DISTINCT FROM OLD.body_text
+    AND NEW.sender_display IS NOT DISTINCT FROM OLD.sender_display
+    AND NEW.recipients_json IS NOT DISTINCT FROM OLD.recipients_json;
+
+  v_parties_unchanged :=
+    NEW.linked_person_ids_json IS NOT DISTINCT FROM OLD.linked_person_ids_json
+    AND NEW.linked_organisation_ids_json IS NOT DISTINCT FROM OLD.linked_organisation_ids_json;
+
+  v_matter_unchanged :=
+    NEW.matter_id IS NOT DISTINCT FROM OLD.matter_id;
+
+  v_delivery_unchanged :=
+    NEW.delivery_status IS NOT DISTINCT FROM OLD.delivery_status
+    AND NEW.delivery_updated_at IS NOT DISTINCT FROM OLD.delivery_updated_at
+    AND NEW.delivery_failure_code IS NOT DISTINCT FROM OLD.delivery_failure_code;
+
+  v_misfiled_unchanged :=
+    NEW.is_misfiled IS NOT DISTINCT FROM OLD.is_misfiled
+    AND NEW.misfiled_reason IS NOT DISTINCT FROM OLD.misfiled_reason
+    AND NEW.misfiled_by_id IS NOT DISTINCT FROM OLD.misfiled_by_id
+    AND NEW.misfiled_at IS NOT DISTINCT FROM OLD.misfiled_at
+    AND NEW.refiled_to_entry_id IS NOT DISTINCT FROM OLD.refiled_to_entry_id;
+
+  v_anon_unchanged :=
+    NEW.anonymised_at IS NOT DISTINCT FROM OLD.anonymised_at;
+
+  -- (1) Delivery-status sync fired by email_outbox trigger only (pg_trigger_depth() >= 2).
+  IF v_content_unchanged AND v_parties_unchanged AND v_matter_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF v_delivery_unchanged THEN
+      RETURN NEW;
+    END IF;
+    IF OLD.entry_source = 'auto_outbox' AND pg_trigger_depth() >= 2 THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Delivery status may only be updated by the email_outbox trigger.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (2) One-time matter_id backfill on enquiry/quote conversion.
+  IF v_content_unchanged AND v_parties_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF OLD.matter_id IS NULL AND NEW.matter_id IS NOT NULL THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: matter_id may only be backfilled once from NULL.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (3) Party-merge linked ID repointing (while not anonymised).
+  IF v_content_unchanged AND v_matter_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF OLD.anonymised_at IS NULL THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Linked party IDs cannot be changed after anonymisation.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (4) One-time misfiled flag (4a) or one-time post-flag refiled_to_entry_id link (4b) (R1193).
+  IF v_content_unchanged AND v_parties_unchanged AND v_matter_unchanged AND v_delivery_unchanged AND v_anon_unchanged THEN
+    IF OLD.is_misfiled = FALSE
+       AND NEW.is_misfiled = TRUE
+       AND OLD.anonymised_at IS NULL
+       AND OLD.refiled_to_entry_id IS NULL
+       AND NEW.misfiled_reason IS NOT NULL
+       AND length(btrim(NEW.misfiled_reason)) >= 5
+       AND NEW.misfiled_by_id IS NOT NULL
+       AND length(btrim(NEW.misfiled_by_id)) > 0
+       AND NEW.misfiled_at IS NOT NULL
+       AND (
+         NEW.refiled_to_entry_id IS NULL
+         OR (
+           length(btrim(NEW.refiled_to_entry_id)) > 0
+           AND NEW.refiled_to_entry_id <> OLD.id
+         )
+       )
+    THEN
+      RETURN NEW;
+    END IF;
+
+    IF OLD.is_misfiled = TRUE
+       AND NEW.is_misfiled = TRUE
+       AND OLD.anonymised_at IS NULL
+       AND OLD.refiled_to_entry_id IS NULL
+       AND NEW.refiled_to_entry_id IS NOT NULL
+       AND length(btrim(NEW.refiled_to_entry_id)) > 0
+       AND NEW.refiled_to_entry_id <> OLD.id
+       AND NEW.misfiled_reason IS NOT DISTINCT FROM OLD.misfiled_reason
+       AND NEW.misfiled_by_id IS NOT DISTINCT FROM OLD.misfiled_by_id
+       AND NEW.misfiled_at IS NOT DISTINCT FROM OLD.misfiled_at
+    THEN
+      RETURN NEW;
+    END IF;
+
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be marked misfiled once with a valid reason, actor, and timestamp, or linked to a refiled entry once.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (5) One-time enquiry retention anonymisation scrub (R1185, R1194: flagged entries must scrub misfiled_reason to 'Anonymised').
+  v_misfiled_anon_ok :=
+    NEW.is_misfiled IS NOT DISTINCT FROM OLD.is_misfiled
+    AND NEW.misfiled_by_id IS NOT DISTINCT FROM OLD.misfiled_by_id
+    AND NEW.misfiled_at IS NOT DISTINCT FROM OLD.misfiled_at
+    AND NEW.refiled_to_entry_id IS NOT DISTINCT FROM OLD.refiled_to_entry_id
+    AND (
+      (OLD.is_misfiled = TRUE AND NEW.misfiled_reason = 'Anonymised')
+      OR (OLD.is_misfiled = FALSE AND NEW.misfiled_reason IS NOT DISTINCT FROM OLD.misfiled_reason)
+    );
+
+  IF v_matter_unchanged AND v_delivery_unchanged AND v_misfiled_anon_ok THEN
+    IF OLD.anonymised_at IS NULL
+       AND NEW.anonymised_at IS NOT NULL
+       AND OLD.matter_id IS NULL
+       AND NEW.subject = 'Anonymised correspondence'
+       AND NEW.summary = ''
+       AND NEW.body_text = ''
+       AND NEW.sender_display = 'Anonymised'
+       AND NEW.recipients_json = '[]'::jsonb
+       AND NEW.linked_person_ids_json = '[]'::jsonb
+       AND NEW.linked_organisation_ids_json = '[]'::jsonb
+    THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be anonymised once with scrubbed values on a non-matter record.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Modification of correspondence entry is not permitted.'
+    USING ERRCODE = '42501';
+END
+$body$;
+`.trim(),
+  downSql: `
+CREATE OR REPLACE FUNCTION public.fn_correspondence_entries_permanent()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $body$
+DECLARE
+  v_identity_unchanged BOOLEAN;
+  v_content_unchanged BOOLEAN;
+  v_delivery_unchanged BOOLEAN;
+  v_misfiled_unchanged BOOLEAN;
+  v_parties_unchanged BOOLEAN;
+  v_matter_unchanged BOOLEAN;
+  v_anon_unchanged BOOLEAN;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF current_user NOT LIKE 'role_tenant_%' AND right(current_database(), 5) <> '_live' THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_DELETE_FORBIDDEN: Correspondence entries are permanent and cannot be deleted.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  v_identity_unchanged :=
+    NEW.tenant_id IS NOT DISTINCT FROM OLD.tenant_id
+    AND NEW.id IS NOT DISTINCT FROM OLD.id
+    AND NEW.entry_source IS NOT DISTINCT FROM OLD.entry_source
+    AND NEW.channel IS NOT DISTINCT FROM OLD.channel
+    AND NEW.direction IS NOT DISTINCT FROM OLD.direction
+    AND NEW.category IS NOT DISTINCT FROM OLD.category
+    AND NEW.enquiry_id IS NOT DISTINCT FROM OLD.enquiry_id
+    AND NEW.quote_id IS NOT DISTINCT FROM OLD.quote_id
+    AND NEW.occurred_at IS NOT DISTINCT FROM OLD.occurred_at
+    AND NEW.logged_by_id IS NOT DISTINCT FROM OLD.logged_by_id
+    AND NEW.logged_at IS NOT DISTINCT FROM OLD.logged_at
+    AND NEW.outbox_id IS NOT DISTINCT FROM OLD.outbox_id
+    AND NEW.outbox_template_key IS NOT DISTINCT FROM OLD.outbox_template_key;
+
+  IF NOT v_identity_unchanged THEN
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Core correspondence entry identity fields cannot be modified.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  v_content_unchanged :=
+    NEW.subject IS NOT DISTINCT FROM OLD.subject
+    AND NEW.summary IS NOT DISTINCT FROM OLD.summary
+    AND NEW.body_text IS NOT DISTINCT FROM OLD.body_text
+    AND NEW.sender_display IS NOT DISTINCT FROM OLD.sender_display
+    AND NEW.recipients_json IS NOT DISTINCT FROM OLD.recipients_json;
+
+  v_parties_unchanged :=
+    NEW.linked_person_ids_json IS NOT DISTINCT FROM OLD.linked_person_ids_json
+    AND NEW.linked_organisation_ids_json IS NOT DISTINCT FROM OLD.linked_organisation_ids_json;
+
+  v_matter_unchanged :=
+    NEW.matter_id IS NOT DISTINCT FROM OLD.matter_id;
+
+  v_delivery_unchanged :=
+    NEW.delivery_status IS NOT DISTINCT FROM OLD.delivery_status
+    AND NEW.delivery_updated_at IS NOT DISTINCT FROM OLD.delivery_updated_at
+    AND NEW.delivery_failure_code IS NOT DISTINCT FROM OLD.delivery_failure_code;
+
+  v_misfiled_unchanged :=
+    NEW.is_misfiled IS NOT DISTINCT FROM OLD.is_misfiled
+    AND NEW.misfiled_reason IS NOT DISTINCT FROM OLD.misfiled_reason
+    AND NEW.misfiled_by_id IS NOT DISTINCT FROM OLD.misfiled_by_id
+    AND NEW.misfiled_at IS NOT DISTINCT FROM OLD.misfiled_at
+    AND NEW.refiled_to_entry_id IS NOT DISTINCT FROM OLD.refiled_to_entry_id;
+
+  v_anon_unchanged :=
+    NEW.anonymised_at IS NOT DISTINCT FROM OLD.anonymised_at;
+
+  -- (1) Delivery-status sync fired by email_outbox trigger only (pg_trigger_depth() >= 2).
+  IF v_content_unchanged AND v_parties_unchanged AND v_matter_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF v_delivery_unchanged THEN
+      RETURN NEW;
+    END IF;
+    IF OLD.entry_source = 'auto_outbox' AND pg_trigger_depth() >= 2 THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Delivery status may only be updated by the email_outbox trigger.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (2) One-time matter_id backfill on enquiry/quote conversion.
+  IF v_content_unchanged AND v_parties_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF OLD.matter_id IS NULL AND NEW.matter_id IS NOT NULL THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: matter_id may only be backfilled once from NULL.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (3) Party-merge linked ID repointing (while not anonymised).
+  IF v_content_unchanged AND v_matter_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged AND v_anon_unchanged THEN
+    IF OLD.anonymised_at IS NULL THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Linked party IDs cannot be changed after anonymisation.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (4) One-time misfiled flag (and optional refiled_to_entry_id for S2-09b).
+  IF v_content_unchanged AND v_parties_unchanged AND v_matter_unchanged AND v_delivery_unchanged AND v_anon_unchanged THEN
+    IF OLD.is_misfiled = FALSE AND NEW.is_misfiled = TRUE THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be marked misfiled once.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- (5) One-time enquiry retention anonymisation scrub (R1185: non-matter entries and exact scrubbed values only).
+  IF v_matter_unchanged AND v_delivery_unchanged AND v_misfiled_unchanged THEN
+    IF OLD.anonymised_at IS NULL
+       AND NEW.anonymised_at IS NOT NULL
+       AND OLD.matter_id IS NULL
+       AND NEW.subject = 'Anonymised correspondence'
+       AND NEW.summary = ''
+       AND NEW.body_text = ''
+       AND NEW.sender_display = 'Anonymised'
+       AND NEW.recipients_json = '[]'::jsonb
+       AND NEW.linked_person_ids_json = '[]'::jsonb
+       AND NEW.linked_organisation_ids_json = '[]'::jsonb
+    THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Correspondence entry may only be anonymised once with scrubbed values on a non-matter record.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  RAISE EXCEPTION 'CORRESPONDENCE_IMMUTABLE: Modification of correspondence entry is not permitted.'
+    USING ERRCODE = '42501';
+END
+$body$;
+
+DROP INDEX IF EXISTS public.idx_search_correspondence_attachments_file_name_trgm;
+DROP INDEX IF EXISTS public.idx_search_correspondence_entries_fts;
+DROP INDEX IF EXISTS public.idx_search_correspondence_entries_trgm;
+DROP INDEX IF EXISTS public.uq_correspondence_entries_request_key;
+ALTER TABLE public.correspondence_entries
+  DROP COLUMN IF EXISTS request_key;
+`.trim(),
+};
+
 export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   DOCUMENT_GENERATION_MIGRATION_0001,
   DOCUMENT_STORE_INTEGRATION_MIGRATION_0002,
@@ -5918,6 +6279,7 @@ export const CORE_TENANT_MIGRATIONS: readonly TenantMigrationDefinition[] = [
   UNDERTAKING_EVIDENCE_AND_ROLLOUT_MIGRATION_0034,
   MATTER_HANDOVERS_MIGRATION_0035,
   CORRESPONDENCE_LOG_MIGRATION_0036,
+  CORRESPONDENCE_MANUAL_AND_SEARCH_MIGRATION_0037,
 ];
 
 export function validateMigrationCatalogueOrder(

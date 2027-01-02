@@ -6,10 +6,10 @@
 | Decision | Accepted [ADR 0047](../../decisions/0047-estimate-history-and-phase-budgets.md); locked Stage 2 decision `S2-D5` |
 | Stage plan | WP3, **third** slice built (after `S2-09a` and `S2-09b`, before `S2-08` and `S2-10`; [stage-2-plan.md](../stage-2-plan.md)) |
 | Branch | `s2-07-estimate-history`, from `develop` (after `S2-02`, `S2-09a`, and `S2-09b`) |
-| Change class | Core domain, core repository, migration `0037`, additive `@platform/core-api` bump, extracted host service, single-point redaction, UI, Help |
+| Change class | Core domain, core repository, migration `0038`, additive `@platform/core-api` bump, extracted host service, single-point redaction, UI, Help |
 | Layer | `core/src/api/`, `core/src/config-engine/`, `core/schemas/`, `core/src/domain/costs/`, `core/src/domain/document-generation/`, `core/src/tenancy/`, `src/server/estimateRevisionServices.ts`, `src/server/authorize.ts`, `src/server/pageLoaders.ts`, `src/server/storePostgresImport.ts`, `src/components/`, `src/docs/articles/` |
 | Size | **M–L** (3–5 days; includes `R1153`, `R1154`, `R1160`–`R1163`) |
-| Depends on | `S2-02` (complete), `S2-09a`, and `S2-09b` (migration `0037` follows `0036`) |
+| Depends on | `S2-02` (complete), `S2-09a`, and `S2-09b` (migration `0038` follows `0037`) |
 | Blocking manual tasks | None (demo site update deferred until Stage 2 completes) |
 
 ### 1. What exists today (at `0e062f9`)
@@ -33,7 +33,7 @@
   - `source_kind`: `'initial' | 'revision' | 'migrated' | 'reconciled_from_matter'`.
   - Partial unique indexes: at most one `'active'`, one `'pending_approval'`, and one `'pending_client_agreement'` per `(tenant_id, matter_id)`.
 - **Two sources of backfill (`R1154`, `R1162`):**
-  1. **Migration `0037`:** inserts `v1` (`source_kind = 'migrated'`, `status = 'active'`) for existing non-draft matters with an estimate or cap (`matterCosts.totalEstimateGbp` first, else `feeEstimateGbp`; mismatches stored in `migration_note`). Matters with neither get zero revisions. `recorded_by_id` is `NULL` when unknown.
+  1. **Migration `0038`:** inserts `v1` (`source_kind = 'migrated'`, `status = 'active'`) for existing non-draft matters with an estimate or cap (`matterCosts.totalEstimateGbp` first, else `feeEstimateGbp`; mismatches stored in `migration_note`). Matters with neither get zero revisions. `recorded_by_id` is `NULL` when unknown.
   2. **`importMatters` (`storePostgresImport.ts:488`):** creates the exact same `v1` for imported non-draft demo/test matters (covering all 16 seed matters with `work_basis = NULL`).
   - **Carried partner sign-off (`R1154`):** if a migrated matter has `partnerCostSignOffCompleted === true` and `signedOffEstimateGbp` matches `v1`, copy `approval_status = 'approved'`, `approved_by_id`, `approved_at`, and `approval_note` onto `v1`.
 - **Rolling-deploy / post-rollback drift (`R1162`, `R1180`):** If an older build updates `matters` JSON directly, the next **save** compares JSON figures against the `'active'` revision and records a `source_kind = 'reconciled_from_matter'` revision preserving the JSON figure. A page load **never** writes — it displays the current figure with a notice that it is not yet in the history.
@@ -55,7 +55,7 @@
 #### C. Immutability, non-live reset & concurrency (`R1162`, `R1181`)
 
 - Trigger `trg_matter_estimate_revisions_immutable` rejects deletes and blocks edits to historical/financial columns, locking `'superseded'`, `'withdrawn'`, and `'rejected'` rows permanently. Allowed updates (`R1181`): (1) one-time `NULL → value` fill of `work_basis`/`vat_rate_bps` + derived VAT totals on `migrated` `v1`; (2) `pending_approval → active | pending_client_agreement | withdrawn | rejected`; (3) `pending_client_agreement → active | withdrawn | rejected`; (4) `active → superseded` or client-acceptance metadata. Submitting a new change while a row sits in `pending_client_agreement` marks that waiting row `'withdrawn'` before inserting the new revision.
-- **Non-live reset (`R1162`):** `0037` adds `SECURITY DEFINER` `public.reset_non_live_estimate_revisions(TEXT)` in non-live databases only (raising `42501` in `_live`, mirroring `0008`). `storePostgresImport.ts` calls it before clearing `matters`. No `app.allow_tenant_reset` variable.
+- **Non-live reset (`R1162`):** `0038` adds `SECURITY DEFINER` `public.reset_non_live_estimate_revisions(TEXT)` in non-live databases only (raising `42501` in `_live`, mirroring `0008`). `storePostgresImport.ts` calls it before clearing `matters`. No `app.allow_tenant_reset` variable.
 - **Concurrency:** Every writer locks `matters FOR UPDATE`, validates `expectedRowVersion === matters.row_version` (`MATTER_CONCURRENCY_CONFLICT`), computes `MAX(version_number) + 1`, and increments `matters.row_version`.
 - `reconcilePmsInboundMatterCommercials` (`src/domain/pms.ts:514`) treats `feeEstimateGbp` and `agreedFeeCapGbp` strictly as `onesquared_master`.
 
@@ -80,7 +80,7 @@
 
 ### 3. Migration, rollback, hosting models, API, Help & backlog
 
-- **Migration `0037_matter_estimate_revisions_expand`:** Additive table, trigger, sequence `'EST'`, nullable `matters.fee_estimate_pence` / `agreed_fee_cap_pence`, and non-live `public.reset_non_live_estimate_revisions(TEXT)`. `downSql` drops function, trigger, table, sequence row, and two columns.
+- **Migration `0038_matter_estimate_revisions_expand`:** Additive table, trigger, sequence `'EST'`, nullable `matters.fee_estimate_pence` / `agreed_fee_cap_pence`, and non-live `public.reset_non_live_estimate_revisions(TEXT)`. `downSql` drops function, trigger, table, sequence row, and two columns.
 - **Hosting models:** Identical in `single_tenant` and `multi_tenant`; zero Bicep or env var changes.
 - **API & config schema:** `@platform/core-api` `2.12.0 → 2.13.0`; optional `matterCosts.pmsStaleWarningDays` (default `7`, min `1`, max `365`). Updates `actionPermissionGuard.test.ts:716-717` counts.
 - **Help:** Update `finance-data-and-permissions.ts` and `matter-opening-and-risk.ts` (fee terms vs financial performance, revision history, approval, client-agreement hold on higher caps/fixed fees, PMS comparison).
@@ -98,7 +98,7 @@
 
 ### 6. Commits in order
 
-1. Migration `0037` (nullable legacy fields, trigger, non-live reset), `estimateRevisionRepository.ts`, `estimateComparison.ts`, `importMatters` backfill, `@platform/core-api` `2.13.0`, `matterCosts.pmsStaleWarningDays`.
+1. Migration `0038` (nullable legacy fields, trigger, non-live reset), `estimateRevisionRepository.ts`, `estimateComparison.ts`, `importMatters` backfill, `@platform/core-api` `2.13.0`, `matterCosts.pmsStaleWarningDays`.
 2. `estimateRevisionServices.ts`, `saveMatterRecord` sync & rolling-deploy reconciliation, single approval / withdraw / client-agreement rules, actions.
 3. Single-point Group 2 redaction (`authorize.ts`, `pageLoaders.ts`), DocGen `fieldCatalogue.ts` split (`R1163`), UI updates.
 4. Tests, E2E, Help, `feature-list.md` rows `7` & `14`, release notes.

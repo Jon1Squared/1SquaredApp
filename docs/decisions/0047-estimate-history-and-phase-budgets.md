@@ -25,7 +25,7 @@ Verified against `develop` (`0e062f9`), matter estimates and budgets have seven 
 
 ### Part A — Estimate History (`S2-07`, `S2-D5`)
 
-#### 2.1 Authoritative table: `public.matter_estimate_revisions` (`0037_matter_estimate_revisions_expand`)
+#### 2.1 Authoritative table: `public.matter_estimate_revisions` (`0038_matter_estimate_revisions_expand`)
 
 Sequence `'EST'` allocates IDs formatted `EST-000001`. Monetary columns use `BIGINT` integer pence (ADRs 0034 and 0041). Nullable columns allow existing matters whose work basis, VAT rate, or estimate is unknown to migrate cleanly without inventing values (`R1154`):
 
@@ -46,7 +46,7 @@ Constraints and indexes:
 
 #### 2.2 Single-source synchronisation, demo import & rolling deploys (`R1162`)
 
-- `0037` adds nullable `fee_estimate_pence BIGINT NULL` and `agreed_fee_cap_pence BIGINT NULL` on `public.matters`, kept strictly synced in-TX with `costs_json`, `opening_record_json`, and `fields_json.matterCosts` from the `'active'` revision using `core/src/domain/money/index.ts`.
+- `0038` adds nullable `fee_estimate_pence BIGINT NULL` and `agreed_fee_cap_pence BIGINT NULL` on `public.matters`, kept strictly synced in-TX with `costs_json`, `opening_record_json`, and `fields_json.matterCosts` from the `'active'` revision using `core/src/domain/money/index.ts`.
 - `reconcilePmsInboundMatterCommercials` (`src/domain/pms.ts:514`) enforces `feeEstimateGbp` and `agreedFeeCapGbp` as `onesquared_master` only (`S2-D5`).
 - **`importMatters` backfill (`R1162`):** Demo and test data are loaded via `storePostgresImport.ts:488` *after* migrations run. `importMatters` creates `v1` (`source_kind = 'migrated'`) for every imported non-draft matter carrying an estimate or cap (plus matching `partnerCostSignOff` when present).
 - **Rolling-deploy / post-rollback drift (`R1162`, `R1180`):** If an older build writes JSON figures directly, the next **save** detects `matters` JSON differing from the `'active'` revision and records a `source_kind = 'reconciled_from_matter'` revision preserving the JSON figure rather than silently overwriting it. A page load **never** writes — it displays the matter's current figure with a notice that it is not in the revision history yet.
@@ -83,7 +83,7 @@ Constraints and indexes:
 | `active` | Transition to `superseded` (setting `superseded_by_revision_id`) or update client-acceptance metadata (`client_acceptance_status`, `client_communicated_at`, `client_responded_at`, `client_response_note`) |
 
   If another estimate/cap change is submitted while a row sits in `pending_client_agreement`, mark the waiting row `status = 'withdrawn'` before inserting the new revision (never leaving two waiting rows or triggering a unique-index error).
-- **Non-live reset (`R1162`):** Following `reset_non_live_audit_log` in `0008` (`migrations/index.ts:712-731`), `0037` defines `SECURITY DEFINER` `public.reset_non_live_estimate_revisions(TEXT)` only in non-live databases (raising `42501` in `_live`). No session variable bypass (no `app.allow_tenant_reset`).
+- **Non-live reset (`R1162`):** Following `reset_non_live_audit_log` in `0008` (`migrations/index.ts:712-731`), `0038` defines `SECURITY DEFINER` `public.reset_non_live_estimate_revisions(TEXT)` only in non-live databases (raising `42501` in `_live`). No session variable bypass (no `app.allow_tenant_reset`).
 - **Concurrency:** Every writer locks `public.matters FOR UPDATE`, validates `expectedRowVersion === matters.row_version` (`MATTER_CONCURRENCY_CONFLICT`), computes `MAX(version_number) + 1`, writes the revision, and increments `matters.row_version`.
 
 #### 2.6 PMS comparison rules
@@ -110,7 +110,7 @@ Constraints and indexes:
 
 `workTypes.defaults.phasePlanTemplate` and `workTypes.items[].phasePlanTemplate` live in `tenant-config.schema.json` and `WorkTypesConfigSchema` (overrides in `tenant_module_configs` `'work_types'`, edited by `admin:access` + MFA). Each template holds `templateVersion` (`>= 1`), `autoCreateOnOpen` (default `false`), and ordered phases (`phaseKey`, `name`, `linkedStageId`, `defaultBudgetShareBps`). Missing custom templates derive from `matter_stage_group` (`src/domain/matterStages.ts`). Template updates increment `templateVersion` and never alter existing matters.
 
-#### 2.9 Tables (`0038_matter_phase_plans_and_budgets_expand`)
+#### 2.9 Tables (`0039_matter_phase_plans_and_budgets_expand`)
 
 1. **`public.matter_phases`** (sequence `'PH'`, ID `PH-000001`): `tenant_id`, `id`, `matter_id` (FK `ON DELETE RESTRICT`), `phase_key`, `name`, `sort_order`, `linked_stage_id`, `planned_start_date`, `planned_end_date`, `budget_ex_vat_pence`, `notes`, `template_version_applied`, `created_by_id`, `updated_by_id`, `created_at`, `updated_at`, `row_version`. Unique on `(tenant_id, matter_id, phase_key)`. No `owner_id` column.
 2. **`public.pms_activity_phase_mappings`**: `tenant_id`, `id`, `work_type_id`, `activity_normalized`, `activity_display`, `phase_key`, `created_by_id`, `updated_by_id`, `updated_at`. Unique on `(tenant_id, COALESCE(work_type_id, ''), activity_normalized)`.
@@ -133,8 +133,8 @@ Identical in `single_tenant` and `multi_tenant` modes. Tables, triggers, sequenc
 
 ## 4. Migration and Rollback (Rule 8)
 
-- **`0037_matter_estimate_revisions_expand` (`S2-07`):** Additive table, trigger, sequence `'EST'`, nullable `matters.fee_estimate_pence` / `agreed_fee_cap_pence`, and non-live `public.reset_non_live_estimate_revisions(TEXT)`. Backfills `v1` for existing non-draft matters (leaving unknown basis/VAT `NULL`). `downSql` drops function, trigger, table, sequence row, and two columns (`matters` JSON mirrors stay intact).
-- **`0038_matter_phase_plans_and_budgets_expand` (`S2-08`):** Additive tables, sequence `'PH'`, and functional index. `downSql` drops index, both tables, and sequence row.
+- **`0038_matter_estimate_revisions_expand` (`S2-07`):** Additive table, trigger, sequence `'EST'`, nullable `matters.fee_estimate_pence` / `agreed_fee_cap_pence`, and non-live `public.reset_non_live_estimate_revisions(TEXT)`. Backfills `v1` for existing non-draft matters (leaving unknown basis/VAT `NULL`). `downSql` drops function, trigger, table, sequence row, and two columns (`matters` JSON mirrors stay intact).
+- **`0039_matter_phase_plans_and_budgets_expand` (`S2-08`):** Additive tables, sequence `'PH'`, and functional index. `downSql` drops index, both tables, and sequence row.
 - **Demo reset order (`storePostgresImport.ts`):** Clears `matter_phases`, `pms_activity_phase_mappings`, and calls `reset_non_live_estimate_revisions(tenantId)` before clearing `matters`.
 
 ---

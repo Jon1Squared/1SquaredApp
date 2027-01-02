@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { createSendIdempotencyController } from './sendIdempotency';
 import { MatterHandoverDrawer } from './MatterHandoverDrawer';
 import { CorrespondenceLogPanel } from './CorrespondenceLogPanel';
@@ -218,6 +218,10 @@ interface MatterProfileClientProps {
   correspondenceEntries?: readonly CorrespondencePanelEntry[];
   correspondenceHasMore?: boolean;
   canDownloadCorrespondenceAttachments?: boolean;
+  canLogCorrespondence?: boolean;
+  canEditCorrespondence?: boolean;
+  allowedCorrespondenceCategories?: readonly string[];
+  maxCorrespondenceAttachmentBytes?: number;
   firmName?: string;
   notes: Note[];
   audit: AuditEntry[];
@@ -468,6 +472,10 @@ export function MatterProfileClient({
   correspondenceEntries = [],
   correspondenceHasMore = false,
   canDownloadCorrespondenceAttachments = false,
+  canLogCorrespondence = false,
+  canEditCorrespondence = false,
+  allowedCorrespondenceCategories = ['general'],
+  maxCorrespondenceAttachmentBytes,
   firmName,
   notes,
   audit,
@@ -475,7 +483,15 @@ export function MatterProfileClient({
   initialLifecycleWarning = null,
 }: MatterProfileClientProps) {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { showToast } = useToast();
+  const spTab = searchParams?.get('tab') ?? null;
+  const spEntry = searchParams?.get('entry') ?? null;
+  const corrNavKey =
+    spTab === 'correspondence' || Boolean(spEntry)
+      ? `${spTab ?? ''}|${spEntry ?? ''}`
+      : null;
+  const [prevCorrNavKey, setPrevCorrNavKey] = useState<string | null>(corrNavKey);
   const [tab, setTab] = useState<MatterTab>(() => {
     const valid: MatterTab[] = [
       'overview',
@@ -488,8 +504,17 @@ export function MatterProfileClient({
       'activity',
       'record',
     ];
+    if (spEntry) return 'correspondence';
     return valid.includes(initialTab as MatterTab) ? (initialTab as MatterTab) : 'overview';
   });
+  // R1208: Switch to Correspondence when URL tab/entry changes to a correspondence link,
+  // without reloading, losing unsaved edits, or overriding a manual tab click afterwards.
+  if (corrNavKey !== prevCorrNavKey) {
+    setPrevCorrNavKey(corrNavKey);
+    if (corrNavKey !== null && tab !== 'correspondence') {
+      setTab('correspondence');
+    }
+  }
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteText, setNoteText] = useState('');
   const [savingNote, setSavingNote] = useState(false);
@@ -6293,6 +6318,22 @@ export function MatterProfileClient({
           hasMore={correspondenceHasMore}
           emailProviderDisabled={emailProviderDisabled}
           canDownloadAttachments={canDownloadCorrespondenceAttachments}
+          parentType="matter"
+          parentId={matter.id}
+          canLogCorrespondence={canLogCorrespondence}
+          canEditCorrespondence={canEditCorrespondence}
+          allowedCategories={allowedCorrespondenceCategories}
+          maxAttachmentBytes={maxCorrespondenceAttachmentBytes}
+          linkablePeople={people
+            .filter((p) => !p.isEmployee)
+            .map((p) => ({
+              id: p.id,
+              label: `${p.firstName} ${p.surname}`.trim() || p.id,
+            }))}
+          linkableOrganisations={organisations.map((o) => ({
+            id: o.id,
+            label: o.legalName || o.id,
+          }))}
         />
       ) : null}
 

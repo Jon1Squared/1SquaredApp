@@ -1,7 +1,7 @@
 # ADR 0048: Permanent Correspondence Log and Costs Update Record (`S2-09a`, `S2-09b`, `S2-10`)
 
 - **Date:** 2027-01-01
-- **Status:** Accepted (1 January 2027; incorporates `R1155`–`R1159`, `R1162`, `R1164`, and `R1166`–`R1171`)
+- **Status:** Accepted (1 January 2027; incorporates `R1155`–`R1159`, `R1162`, `R1164`, `R1166`–`R1171`, and `R1193`–`R1213` for `S2-09b`)
 - **Roadmap:** Stage 2 Work Package 3, slices `S2-09a` ([docs/roadmap/slices/s2-09a-correspondence-log.md](../roadmap/slices/s2-09a-correspondence-log.md)), `S2-09b` ([docs/roadmap/slices/s2-09b-manual-correspondence.md](../roadmap/slices/s2-09b-manual-correspondence.md)), and `S2-10` ([docs/roadmap/slices/s2-10-costs-updates.md](../roadmap/slices/s2-10-costs-updates.md)); Stage 2 decisions `S2-D3`, `S2-D4`, `S2-D5`, and `S2-D11`; backlog items `10` (*Document and correspondence management*) and `14` (*Costs updates*)
 - **Builds on:** [ADR 0008](./0008-document-storage-provider-abstraction.md) (amended for `'correspondence'` category), [ADR 0027](./0027-email-sender-interface.md) (transactional email outbox), [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0030](./0030-tenant-aware-scheduler.md) (tenant-aware scheduler), [ADR 0041](./0041-pms-money-as-integer-pence.md) (integer pence), [ADR 0044](./0044-information-barriers.md) (information barriers), [ADR 0047](./0047-estimate-history-and-phase-budgets.md) (estimate history)
 
@@ -29,7 +29,7 @@ Verified against `develop` (`0e062f9`), outbound client communication cannot ser
 #### 2.1 Delivery split (`R1164`)
 
 - **`S2-09a` (migration `0036`, `@platform/core-api` `2.12.0`):** `R1151` and `R1152`, all three `0036` tables, triggers on entries and attachments, non-live reset function, shared client email writer across all 6 routes, real delivery-status sync, existing PDF `document_ref` links, per-category visibility, conversion, merge, anonymisation, and read-only list with safe download of auto-logged attachments.
-- **`S2-09b` (no migration, no API bump):** manual entry form (including closed matters), scanned uploads and downloads, misfiled and refiled entries, and global search.
+- **`S2-09b` (migration `0037_correspondence_manual_and_search_expand`, no API bump):** manual entry form (including closed matters, `R1197`–`R1201`, `R1207`, `R1213`), scanned uploads and downloads, misfiled and refiled entries (`R1193`, `R1194`, `R1202`, `R1203`, `R1210`, `R1211`), idempotent `request_key` (`R1196`), and indexed global search (`R1195`, `R1204`–`R1206`, `R1208`, `R1209`). Manual, misfiled, and refile server actions return only `{ ok, entryId, created }` or error (`R1207`).
 
 #### 2.2 Tables (`0036_correspondence_log_expand`)
 
@@ -41,7 +41,7 @@ Sequence `'COR'` allocates IDs formatted `COR-000001`.
 
 #### 2.3 Server-enforced permanence on both tables (`R1156`, `R1162`)
 
-- `trg_correspondence_entries_permanent` rejects deletes and historical edits, allowing only: (1) outbox delivery-status sync, (2) one-time `matter_id` backfill on conversion, (3) party-merge ID repointing, (4) one-time misfiled flag + optional `refiled_to_entry_id`, and (5) enquiry retention anonymisation scrub (only on non-matter entries where `OLD.matter_id IS NULL` and the new values are exactly the fixed scrubbed strings and empty summary/body/recipient/linked-party fields, `R1185`).
+- `trg_correspondence_entries_permanent` rejects deletes and historical edits, allowing only: (1) outbox delivery-status sync, (2) one-time `matter_id` backfill on conversion, (3) party-merge ID repointing, (4) one-time misfiled flag (`is_misfiled = TRUE`, trimmed `misfiled_reason >= 5` chars, `misfiled_by_id`, `misfiled_at`, optional `refiled_to_entry_id`, not anonymised, never self-refile — `R1193`), (4b) one-time `refiled_to_entry_id` `NULL → value` on an already-flagged non-anonymised entry (`R1193`), and (5) enquiry retention anonymisation scrub (only on non-matter entries where `OLD.matter_id IS NULL` and the new values are exactly the fixed scrubbed strings and empty summary/body/recipient/linked-party fields, setting `misfiled_reason = 'Anonymised'` when flagged — `R1185`, `R1194`). `0037` replaces `fn_correspondence_entries_permanent()` to add `4b`, the stricter misfiled check, `'Anonymised'` reason scrubbing, and immutable `request_key` (`R1196`); `0036` is untouched.
 - **`trg_correspondence_attachments_permanent` (`R1156`, `R1185`):** rejects all deletes and edits on `public.correspondence_attachments`, allowing only enquiry retention anonymisation (`file_name = 'anonymised-attachment'` and `anonymised_at`, only once the parent entry has `anonymised_at IS NOT NULL`).
 - **Non-live reset (`R1162`, `R1177`):** Following `reset_non_live_audit_log` in `0008`, `0036` creates `SECURITY DEFINER` `public.reset_non_live_correspondence_log(TEXT)` only in non-live databases (no public access, fixed `search_path`, raising `42501` in `_live`). No session variable bypass.
 
@@ -77,10 +77,10 @@ When `runEnquiryRetentionAnonymisationForTenant` (`services.ts:16657-16845`) ano
 
 ### Part B — Permanent Record of Costs Updates (`S2-10`, `S2-D5`, `S2-D11`)
 
-#### 2.7 Zero triple storage & non-live reset (`0039_costs_updates_expand`, `R1162`)
+#### 2.7 Zero triple storage & non-live reset (`0040_costs_updates_expand`, `R1162`)
 
 1. `matter_estimate_revisions` (`S2-07`) holds versioned estimates.
-2. `public.matter_costs_update_prompts` (`CUP-000001`) and `public.matter_costs_updates` (`CU-000001`) hold prompt state, draft review state, and frozen numeric snapshot (`estimate_ex_vat_pence`, `spend_ex_vat_pence`, `fees_billed_pence`, `unbilled_wip_pence`, `used_pct_bps`, `pms_as_at_date`). `0039` defines non-live `SECURITY DEFINER` `public.reset_non_live_costs_updates(TEXT)` (`0008` pattern) so sent rows are protected in live.
+2. `public.matter_costs_update_prompts` (`CUP-000001`) and `public.matter_costs_updates` (`CU-000001`) hold prompt state, draft review state, and frozen numeric snapshot (`estimate_ex_vat_pence`, `spend_ex_vat_pence`, `fees_billed_pence`, `unbilled_wip_pence`, `used_pct_bps`, `pms_as_at_date`). `0040` defines non-live `SECURITY DEFINER` `public.reset_non_live_costs_updates(TEXT)` (`0008` pattern) so sent rows are protected in live.
 3. `correspondence_entries` (`S2-09a`/`S2-09b`, `category = 'costs_update'`) holds the sole permanent record, PDF attachment, and live delivery status.
 
 #### 2.8 Prompts, daily job, delivery lifecycle & recipients (Decisions 7–10, `R1166`–`R1171`)
@@ -104,8 +104,14 @@ Identical in `single_tenant` and `multi_tenant` modes. `S2-10` adds one Bicep Co
 
 ## 4. Migration and Rollback (Rule 8)
 
-- **`0036_correspondence_log_expand` (`S2-09a`):** Additive tables, triggers (entries, attachments, and `email_outbox` status sync), sequence `'COR'`, and non-live `public.reset_non_live_correspondence_log(TEXT)` (`R1177`: non-live only, `REVOKE ALL FROM PUBLIC`, fixed `search_path`). `downSql` refuses rollback if any row exists in `public.correspondence_entries` (matching `0034`); older app versions work with `0036` in place. (`S2-09b` adds no migration.)
-- **`0039_costs_updates_expand` (`S2-10`):** Additive tables, sequences `'CUP'`/`'CU'`, nullable `matters.costs_update_thresholds_json`, and non-live `public.reset_non_live_costs_updates(TEXT)`. `downSql` drops function, tables, sequences, and column.
+- **`0036_correspondence_log_expand` (`S2-09a`):** Additive tables, triggers (entries, attachments, and `email_outbox` status sync), sequence `'COR'`, and non-live `public.reset_non_live_correspondence_log(TEXT)` (`R1177`: non-live only, `REVOKE ALL FROM PUBLIC`, fixed `search_path`). `downSql` refuses rollback if any row exists in `public.correspondence_entries` (matching `0034`); older app versions work with `0036` in place.
+- **`0037_correspondence_manual_and_search_expand` (`S2-09b`, `R1193`–`R1196`):** Replaces `fn_correspondence_entries_permanent()` (leaving `0036` untouched), adds nullable immutable `request_key` + unique partial index on `(tenant_id, request_key) WHERE request_key IS NOT NULL AND request_key <> ''`, and adds trigram/FTS GIN indexes (`simple` FTS capped at `left(COALESCE(body_text, ''), 20000)`). Because the migration runs inside a transaction, the three `CREATE INDEX` statements briefly block writes to the correspondence log (acceptable while the tables are new and not live). `downSql` restores the exact looser `0036` trigger function, then drops the new indexes and `request_key` (discarding stored idempotency keys; safe with entries present).
+- **Pre-merge review hardening (`S2-09b`, `R1214`–`R1217`):**
+  - `R1214`: `lockAndCheckParentForWriteInTx` accepts an explicit required `{ lock: boolean }` option; `precheckManualCorrespondenceAccess` runs inside its read-only transaction with `{ lock: false }` so enquiry and quote file uploads no longer fail with PostgreSQL `25006`, while logging and refiling keep `{ lock: true }` in the existing lock order (`R1200`).
+  - `R1215`: Same-actor `request_key` replays compare the chosen record (ignoring any `matter_id` added later on enquiry/quote conversion), category, channel, direction, date, trimmed subject, bank-masked summary and body, sender, recipients, order-independent `(fileName, sha256)` multiset, and any extra picked parties present in the stored lists. Exact matches return `{ ok: true, entry, created: false }` and delete duplicate uploaded files; mismatches return `CONFLICT` with `"This entry may already have been saved. Copy any changes you need, then close this form and check the log."`, keep the form open with its contents, refresh the log behind it, and delete the repeat's stored files. Different-actor conflicts keep the neutral message. Refile replays also return the neutral `CONFLICT` if asked for a different target record.
+  - `R1216`: Server-side `requestKey` validation (for logging precheck, logging service, and refiling) accepts empty keys or up to `128` characters from `[A-Za-z0-9_-]`, returning `VALIDATION_ERROR` before any file is stored.
+  - `R1217` (upload size): `POST /api/correspondence/upload` refuses requests with a missing or invalid `Content-Length` (`411`) or a declared length over the limit (`413`) before reading the request body, and Node's HTTP server reads no more body bytes than the declared `Content-Length`. No additional streaming wrapper is required.
+- **`0040_costs_updates_expand` (`S2-10`):** Additive tables, sequences `'CUP'`/`'CU'`, nullable `matters.costs_update_thresholds_json`, and non-live `public.reset_non_live_costs_updates(TEXT)`. `downSql` drops function, tables, sequences, and column.
 - **Demo reset order (`storePostgresImport.ts`, `R1177`):** Calls `reset_non_live_costs_updates(tenantId)` and `reset_non_live_correspondence_log(tenantId)` **before** clearing `documents`, `quotes`, `enquiries`, and `matters`.
 
 ---

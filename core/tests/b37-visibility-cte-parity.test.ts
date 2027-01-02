@@ -56,6 +56,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   CORE_TENANT_MIGRATIONS,
   GLOBAL_SEARCH_ENTITY_TYPES,
+  TenantCorrespondenceRepository,
   TenantDocumentRepository,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
@@ -67,6 +68,8 @@ import {
   TenantRegisterRepository,
   TenantSearchRepository,
   TenantTaskWorkflowRepository,
+  buildCorrespondenceVisibleSql,
+  buildCteCorrespondenceVisibleSql,
   buildDocumentBarrierVisibleSql,
   buildDocumentVisibleSql,
   buildEnquiryVisibleSqlPredicate,
@@ -374,6 +377,41 @@ function buildInlineSearchCountsSql(): string {
        WHERE r.tenant_id = $1
          AND ${buildRegisterInline('r')}
          AND ${matchSql(entityExpr.register_record)}
+      UNION ALL
+      SELECT 'correspondence'::text AS entity_type, ce.id
+        FROM public.correspondence_entries ce
+       WHERE ce.tenant_id = $1
+         AND ${buildCorrespondenceVisibleSql('ce', 2, 3, {
+           canViewQuotes: 9,
+           canViewMoneyOnAccount: 20,
+           canViewFinanceMatter: 21,
+         })}
+         AND (
+           (COALESCE(ce.id, '') || ' ' || COALESCE(ce.subject, '') || ' ' || COALESCE(ce.summary, '')) ILIKE $5
+           OR (char_length($4::text) >= 3 AND $4::text <% (COALESCE(ce.id, '') || ' ' || COALESCE(ce.subject, '') || ' ' || COALESCE(ce.summary, '')))
+           OR ($7::text IS NOT NULL AND to_tsvector('simple', COALESCE(ce.id, '') || ' ' || COALESCE(ce.subject, '') || ' ' || COALESCE(ce.summary, '') || ' ' || left(COALESCE(ce.body_text, ''), 20000)) @@ to_tsquery('simple', $7))
+           OR ($4::text <> '' AND to_tsvector('simple', COALESCE(ce.id, '') || ' ' || COALESCE(ce.subject, '') || ' ' || COALESCE(ce.summary, '') || ' ' || left(COALESCE(ce.body_text, ''), 20000)) @@ websearch_to_tsquery('simple', $4))
+           OR EXISTS (
+             SELECT 1
+               FROM public.correspondence_attachments ca
+              WHERE ca.tenant_id = ce.tenant_id
+                AND ca.entry_id = ce.id
+                AND (
+                  COALESCE(ca.file_name, '') ILIKE $5
+                  OR (char_length($4::text) >= 3 AND $4::text <% COALESCE(ca.file_name, ''))
+                )
+                AND (
+                  ca.storage_mode <> 'document_ref'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM public.documents d_ca
+                     WHERE d_ca.tenant_id = ca.tenant_id
+                       AND d_ca.id = ca.document_id
+                       AND ${buildDocumentVisibleSql('d_ca', 2, 3)}
+                  )
+                )
+           )
+         )
     )
     SELECT entity_type, id
       FROM inline_hits
@@ -2500,6 +2538,8 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
           canViewDocuments: true,
           canViewQuotes: true,
           canViewFinance: true,
+          canViewMoneyOnAccount: true,
+          canViewFinanceMatter: true,
           canViewKeyDates: true,
           permittedDiaryTeamIds: [openTeamId],
           canViewRegisters: true,
@@ -2537,6 +2577,8 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
             [...GLOBAL_SEARCH_ENTITY_TYPES],
             50,
             0,
+            true,
+            true,
             true,
             true,
           ]);
@@ -2578,6 +2620,8 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
           canViewDocuments: true,
           canViewQuotes: true,
           canViewFinance: true,
+          canViewMoneyOnAccount: true,
+          canViewFinanceMatter: true,
           canViewKeyDates: true,
           permittedDiaryTeamIds: [openTeamId],
           canViewRegisters: true,
@@ -2606,6 +2650,48 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
       'register',
       'all',
     ];
+
+    // Direct CTE verification for correspondence across VIEWER_MATRIX (R1205)
+    const corrParityRepo = new TenantCorrespondenceRepository();
+    for (const vc of VIEWER_MATRIX) {
+      const cteIds = await corrParityRepo.withTenantReadTransaction(ctxA, async (tx) => {
+        const res = await tx.query<{ id: string }>(
+          `WITH ${buildVisibilityCteDefinitions({
+            scope: 'all',
+            tenantParamIndex: 1,
+            viewerParamIndex: 2,
+            hasRestrictedAccessExpr: 3,
+          })}
+           SELECT ce.id
+             FROM public.correspondence_entries ce
+            WHERE ce.tenant_id = $1
+              AND ${buildCteCorrespondenceVisibleSql('ce', {
+                canViewQuotes: 4,
+                canViewMoneyOnAccount: 5,
+                canViewFinanceMatter: 6,
+              })}
+            ORDER BY ce.id`,
+          [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess, true, true, true],
+        );
+        return res.rows.map((r) => r.id);
+      });
+      const inlineIds = await corrParityRepo.withTenantReadTransaction(ctxA, async (tx) => {
+        const res = await tx.query<{ id: string }>(
+          `SELECT ce.id
+             FROM public.correspondence_entries ce
+            WHERE ce.tenant_id = $1
+              AND ${buildCorrespondenceVisibleSql('ce', 2, 3, {
+                canViewQuotes: 4,
+                canViewMoneyOnAccount: 5,
+                canViewFinanceMatter: 6,
+              })}
+            ORDER BY ce.id`,
+          [ctxA.tenantId, vc.viewerId, vc.hasRestrictedMatterAccess, true, true, true],
+        );
+        return res.rows.map((r) => r.id);
+      });
+      expect(cteIds, `correspondence CTE parity(${vc.label})`).toEqual(inlineIds);
+    }
 
     // Direct CTE verification across all 9 VisibilityCteScope values for '', null, undefined
     for (const scope of scopes) {
@@ -2696,6 +2782,8 @@ describe('B37 R943: Materialised visibility CTE parity across every rewired meth
               50,
               0,
               true,
+              false,
+              false,
               false,
             ],
           )

@@ -1028,15 +1028,22 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
     });
     expect(legacySent.updated).toBe(true);
 
-    // 0036 rollback refuses while rows exist, then non-live reset + down -> up succeeds
+    // 0037 rolls back safely even while rows exist; 0036 rollback refuses while rows exist,
+    // then re-up 0037 -> non-live reset -> 0037 & 0036 down -> up (0036, 0037) succeeds.
     const runner = new TenantMigrationRunner();
+    expect(await runner.rollbackVersion(ctxA, '0037')).toBe(true);
     await expect(runner.rollbackVersion(ctxA, '0036')).rejects.toThrow(
       /SQLSTATE P0001|ROLLBACK_BLOCKED/i,
     );
+    expect((await runner.applyUp(ctxA, CORE_TENANT_MIGRATIONS)).map((m) => m.version)).toEqual([
+      '0037',
+    ]);
     await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+    expect(await runner.rollbackVersion(ctxA, '0037')).toBe(true);
     expect(await runner.rollbackVersion(ctxA, '0036')).toBe(true);
     expect((await runner.applyUp(ctxA, CORE_TENANT_MIGRATIONS)).map((m) => m.version)).toEqual([
       '0036',
+      '0037',
     ]);
 
     // Live context refused at repository boundary
@@ -2234,10 +2241,10 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
     const forbiddenKeys = new Set([
       'storageKey', 'storageProvider', 'sha256', 'outboxId', 'outboxTemplateKey',
       'tenantId', 'linkedPersonIds', 'linkedOrganisationIds', 'storageMode',
-      'documentId', 'mimeType', 'sizeBytes', 'scanStatus', 'entrySource',
+      'documentId', 'mimeType', 'sizeBytes', 'scanStatus', 'requestKey',
       'loggedById', 'loggedAt', 'deliveryUpdatedAt', 'deliveryFailureCode',
-      'matterId', 'enquiryId', 'quoteId', 'summary', 'isMisfiled',
-      'misfiledReason', 'misfiledById', 'misfiledAt', 'refiledToEntryId',
+      'matterId', 'enquiryId', 'quoteId',
+      'misfiledById', 'misfiledAt', 'refiledToEntryId',
       'anonymisedAt', 'createdAt', 'entryId',
     ]);
     function findForbiddenKeys(val: unknown, out: string[] = []): string[] {

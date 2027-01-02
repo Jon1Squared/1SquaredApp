@@ -12,7 +12,15 @@ import {
   withdrawMatterHandoverRecord,
 } from '@/server/matterHandoverServices';
 import { confirmLeaverHandoverRecord } from '@/server/leaverHandoverServices';
-import { issueCorrespondenceAttachmentDownloadToken } from '@/server/correspondenceServices';
+import {
+  createManualCorrespondenceRecord,
+  issueCorrespondenceAttachmentDownloadToken,
+  markCorrespondenceMisfiledRecord,
+  refileCorrespondenceEntryRecord,
+  toManualCorrespondenceActionResult,
+  type CorrespondenceParentType,
+  type ManualCorrespondenceInput,
+} from '@/server/correspondenceServices';
 import {
   MATTER_CONCURRENCY_CONFLICT_CODE,
   MATTER_CONCURRENCY_CONFLICT_MESSAGE,
@@ -2849,5 +2857,43 @@ export async function issueCorrespondenceAttachmentDownloadAction(input: {
       });
     },
   );
+}
+
+export async function logManualCorrespondenceAction(
+  input: ManualCorrespondenceInput,
+) {
+  return guardedAction('logManualCorrespondenceAction', async (actor) => {
+    const result = await createManualCorrespondenceRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+    });
+    return toManualCorrespondenceActionResult(result);
+  });
+}
+
+export async function markCorrespondenceMisfiledAction(input: {
+  readonly entryId: string;
+  readonly reason: string;
+}) {
+  return guardedAction('markCorrespondenceMisfiledAction', async (actor) => {
+    const result = await markCorrespondenceMisfiledRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+    });
+    return toManualCorrespondenceActionResult(result);
+  });
+}
+
+export async function refileCorrespondenceEntryAction(input: {
+  readonly sourceEntryId: string;
+  readonly targetParentType: CorrespondenceParentType;
+  readonly targetParentId: string;
+  readonly reason?: string;
+  readonly requestKey?: string | null;
+}) {
+  return guardedAction('refileCorrespondenceEntryAction', async (actor) => {
+    const result = await refileCorrespondenceEntryRecord(input, actor.personId, {
+      tenantCtx: actor.tenantContext,
+    });
+    return toManualCorrespondenceActionResult(result);
+  });
 }
 

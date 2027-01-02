@@ -22,6 +22,7 @@ const ENTITY_PLURAL_LABELS: Record<GlobalSearchEntityType, string> = {
   document: 'Documents',
   key_date: 'Key dates',
   register_record: 'Registers',
+  correspondence: 'Correspondence',
 };
 
 const ENTITY_SINGULAR_LABELS: Record<GlobalSearchEntityType, string> = {
@@ -34,6 +35,7 @@ const ENTITY_SINGULAR_LABELS: Record<GlobalSearchEntityType, string> = {
   document: 'Document',
   key_date: 'Key date',
   register_record: 'Register',
+  correspondence: 'Correspondence',
 };
 
 const FACET_ORDER: readonly GlobalSearchEntityType[] = [
@@ -46,6 +48,7 @@ const FACET_ORDER: readonly GlobalSearchEntityType[] = [
   'document',
   'key_date',
   'register_record',
+  'correspondence',
 ];
 
 const SEARCH_PAGE_SIZE = 20;
@@ -337,8 +340,8 @@ export function CompactHeaderSearch({
           aria-label="Global search"
           placeholder={
             isHero
-              ? 'Search people, organisations, matters, enquiries, quotes, tasks, documents, key dates or registers...'
-              : 'Search people, organisations, matters, quotes, documents...'
+              ? 'Search people, organisations, matters, enquiries, quotes, tasks, documents, key dates, registers or correspondence...'
+              : 'Search people, organisations, matters, quotes, documents, correspondence...'
           }
           value={query}
           onFocus={() => setOpen(true)}

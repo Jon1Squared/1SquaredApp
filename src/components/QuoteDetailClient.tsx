@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   logQuoteFollowUpAction,
   markQuoteSentOfflineAction,
@@ -75,6 +75,7 @@ interface Props {
   workTypesConfig?: WorkTypesConfiguration;
   firmFeeArrangementCaps?: FeeArrangementCapEntry[];
   initialAction?: string | null;
+  initialTab?: string | null;
   initialResolvedRates?: ResolvedApplicableRatesResult | null;
   quoteChases?: Array<{
     chase: CommunicationChaseRecord;
@@ -84,6 +85,10 @@ interface Props {
   correspondenceEntries?: readonly CorrespondencePanelEntry[];
   correspondenceHasMore?: boolean;
   canDownloadCorrespondenceAttachments?: boolean;
+  canLogCorrespondence?: boolean;
+  canEditCorrespondence?: boolean;
+  allowedCorrespondenceCategories?: readonly string[];
+  maxCorrespondenceAttachmentBytes?: number;
 }
 
 export function QuoteDetailClient({
@@ -101,12 +106,17 @@ export function QuoteDetailClient({
   workTypesConfig,
   firmFeeArrangementCaps,
   initialAction = null,
+  initialTab = null,
   initialResolvedRates = null,
   quoteChases = [],
   emailProviderDisabled = false,
   correspondenceEntries = [],
   correspondenceHasMore = false,
   canDownloadCorrespondenceAttachments = false,
+  canLogCorrespondence = false,
+  canEditCorrespondence = false,
+  allowedCorrespondenceCategories = ['general'],
+  maxCorrespondenceAttachmentBytes,
 }: Props) {
   const router = useRouter();
   const { showToast } = useToast();
@@ -121,7 +131,25 @@ export function QuoteDetailClient({
       ? 'revise'
       : 'detail',
   );
-  const [detailTab, setDetailTab] = useState<'details' | 'correspondence'>('details');
+  const quoteSearchParams = useSearchParams();
+  const quoteSpTab = quoteSearchParams?.get('tab') ?? null;
+  const quoteSpEntry = quoteSearchParams?.get('entry') ?? null;
+  const quoteCorrNavKey =
+    quoteSpTab === 'correspondence' || Boolean(quoteSpEntry)
+      ? `${quoteSpTab ?? ''}|${quoteSpEntry ?? ''}`
+      : null;
+  const [prevQuoteCorrNavKey, setPrevQuoteCorrNavKey] = useState<string | null>(quoteCorrNavKey);
+  const [detailTab, setDetailTab] = useState<'details' | 'correspondence'>(
+    initialTab === 'correspondence' || Boolean(quoteSpEntry) ? 'correspondence' : 'details',
+  );
+  // R1208: Switch to Correspondence when URL tab/entry changes to a correspondence link,
+  // without reloading, losing unsaved edits, or overriding a manual tab click afterwards.
+  if (quoteCorrNavKey !== prevQuoteCorrNavKey) {
+    setPrevQuoteCorrNavKey(quoteCorrNavKey);
+    if (quoteCorrNavKey !== null && detailTab !== 'correspondence') {
+      setDetailTab('correspondence');
+    }
+  }
   const [followUpModalOpen, setFollowUpModalOpen] = useState(false);
   const [outcomeModalOpen, setOutcomeModalOpen] = useState(false);
 
@@ -781,6 +809,30 @@ export function QuoteDetailClient({
           hasMore={correspondenceHasMore}
           emailProviderDisabled={emailProviderDisabled}
           canDownloadAttachments={canDownloadCorrespondenceAttachments}
+          parentType="quote"
+          parentId={quote.id}
+          canLogCorrespondence={canLogCorrespondence}
+          canEditCorrespondence={canEditCorrespondence}
+          allowedCategories={allowedCorrespondenceCategories}
+          maxAttachmentBytes={maxCorrespondenceAttachmentBytes}
+          refileMatterOptions={matters.map((m) => ({
+            id: m.id,
+            label: `${m.matterNumber} — ${m.title}`,
+          }))}
+          refileEnquiryOptions={enquiries.map((e) => ({
+            id: e.id,
+            label: e.reference,
+          }))}
+          linkablePeople={people
+            .filter((p) => !p.isEmployee)
+            .map((p) => ({
+              id: p.id,
+              label: `${p.firstName} ${p.surname}`.trim() || p.id,
+            }))}
+          linkableOrganisations={organisations.map((o) => ({
+            id: o.id,
+            label: o.legalName || o.id,
+          }))}
         />
       ) : (
       <>

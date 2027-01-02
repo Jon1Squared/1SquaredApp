@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import { EnquiryFormClient } from '@/components/EnquiryFormClient';
 import { KeyDatesPanel } from '@/components/KeyDatesPanel';
+import { firstSearchParamValue } from '@/domain/correspondenceLabels';
 import { loadEnquiryDetailPageData, withOptionalPageActor } from '@/server/pageLoaders';
 import { recordRecentlyViewed } from '@/server/services';
 
@@ -8,12 +9,19 @@ export const dynamic = 'force-dynamic';
 
 export default async function EnquiryDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams?: Promise<{ tab?: string | string[]; entry?: string | string[] }>;
 }) {
   const { id } = await params;
+  const rawSearch = searchParams ? await searchParams : {};
+  const tabParam = firstSearchParamValue(rawSearch.tab);
+  const entryParam = firstSearchParamValue(rawSearch.entry);
   return withOptionalPageActor(async (actor) => {
-    const data = await loadEnquiryDetailPageData(actor.personId, id);
+    const data = await loadEnquiryDetailPageData(actor.personId, id, {
+      highlightEntryId: entryParam,
+    });
     if (!data) notFound();
 
     const { shell, enquiry } = data;
@@ -24,6 +32,7 @@ export default async function EnquiryDetailPage({
         <EnquiryFormClient
           mode={enquiry.status === 'Draft' ? 'draft' : 'saved'}
           enquiry={enquiry}
+          initialTab={tabParam}
           quotes={data.quotes}
           tasks={data.tasks}
           audit={data.audit}
@@ -44,6 +53,10 @@ export default async function EnquiryDetailPage({
           correspondenceEntries={data.correspondenceEntries}
           correspondenceHasMore={data.correspondenceHasMore}
           canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
+          canLogCorrespondence={data.canLogCorrespondence}
+          canEditCorrespondence={data.canEditCorrespondence}
+          allowedCorrespondenceCategories={data.allowedCorrespondenceCategories}
+          maxCorrespondenceAttachmentBytes={data.maxCorrespondenceAttachmentBytes}
           canSendNonEngagement={data.canSendNonEngagement}
           firmName={shell.firm.name}
           tenantId={shell.tenantId}

@@ -3,6 +3,7 @@ import { notFound } from 'next/navigation';
 import { MatterFormClient } from '@/components/MatterFormClient';
 import { MatterProfileClient } from '@/components/MatterProfileClient';
 import { buildRouteReturnTo } from '@/domain/authReturnTo';
+import { firstSearchParamValue } from '@/domain/correspondenceLabels';
 import { loadMatterDetailPageData, withOptionalPageActor } from '@/server/pageLoaders';
 import { recordRecentlyViewed } from '@/server/services';
 
@@ -13,12 +14,22 @@ export default async function MatterProfilePage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams?: Promise<{ tab?: string; lifecycleWarning?: string }>;
+  searchParams?: Promise<{
+    tab?: string | string[];
+    entry?: string | string[];
+    lifecycleWarning?: string | string[];
+  }>;
 }) {
   const { id } = await params;
-  const search = searchParams ? await searchParams : {};
+  const rawSearch = searchParams ? await searchParams : {};
+  const tabParam = firstSearchParamValue(rawSearch.tab);
+  const entryParam = firstSearchParamValue(rawSearch.entry);
+  const lifecycleWarningParam = firstSearchParamValue(rawSearch.lifecycleWarning);
+  const search = { tab: tabParam, entry: entryParam, lifecycleWarning: lifecycleWarningParam };
   return withOptionalPageActor(async (actor) => {
-    const data = await loadMatterDetailPageData(actor.personId, id, search.tab);
+    const data = await loadMatterDetailPageData(actor.personId, id, tabParam, {
+      highlightEntryId: entryParam,
+    });
     if (!data) notFound();
 
     await recordRecentlyViewed(actor.personId, data.matter.id);
@@ -78,7 +89,7 @@ export default async function MatterProfilePage({
     return (
       <MatterProfileClient
         matter={data.matter}
-        initialTab={search.tab}
+        initialTab={tabParam}
         people={data.people}
         organisations={data.organisations}
         values={shell.values}
@@ -107,7 +118,7 @@ export default async function MatterProfilePage({
         canVerifyByKeyDateId={data.canVerifyByKeyDateId}
         matterOpenBlockersBanner={data.matterOpenBlockersBanner}
         initialLifecycleWarning={
-          search.lifecycleWarning === '1'
+          lifecycleWarningParam === '1'
             ? 'The matter was saved, but the document folder permissions could not be updated automatically. An administrator can check the Document Store jobs.'
             : null
         }
@@ -142,6 +153,10 @@ export default async function MatterProfilePage({
         correspondenceEntries={data.correspondenceEntries}
         correspondenceHasMore={data.correspondenceHasMore}
         canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
+        canLogCorrespondence={data.canLogCorrespondence}
+        canEditCorrespondence={data.canEditCorrespondence}
+        allowedCorrespondenceCategories={data.allowedCorrespondenceCategories}
+        maxCorrespondenceAttachmentBytes={data.maxCorrespondenceAttachmentBytes}
         firmName={shell.firm.name}
         notes={data.notes}
         audit={data.audit}

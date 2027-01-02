@@ -86,19 +86,50 @@ export interface CorrespondencePanelAttachment {
 }
 
 /**
+ * Browser-safe link to a refiled copy, populated ONLY when the viewer is permitted
+ * to view the target entry (`R1202`).
+ */
+export interface CorrespondenceRefiledToLink {
+  readonly entryId: string;
+  readonly href: string;
+}
+
+/**
  * Browser-safe correspondence entry DTO (`R1189`).
- * Strips storage keys, hashes, outbox metadata, tenant IDs and linked party IDs.
+ * Strips storage keys, hashes, outbox metadata, tenant IDs, actor IDs, request keys,
+ * and linked party IDs.
  */
 export interface CorrespondencePanelEntry {
   readonly id: string;
+  readonly entrySource: 'auto_outbox' | 'manual';
   readonly channel: CorrespondenceChannel;
   readonly direction: CorrespondenceDirection;
   readonly category: CorrespondenceCategory;
   readonly subject: string;
+  readonly summary: string;
   readonly bodyText: string;
   readonly senderDisplay: string;
   readonly recipients: readonly string[];
   readonly occurredAt: string;
   readonly deliveryStatus: CorrespondenceDeliveryStatus;
+  readonly loggedByDisplay: string;
+  readonly isMisfiled: boolean;
+  readonly misfiledReason: string | null;
+  readonly refiledTo: CorrespondenceRefiledToLink | null;
+  readonly isRefiledCopy: boolean;
+  readonly isFromSearch?: boolean;
+  readonly isAnonymised?: boolean;
   readonly attachments: readonly CorrespondencePanelAttachment[];
+}
+
+/**
+ * Unwraps a Next.js `searchParams` entry that may be a string array when the same
+ * query parameter appears more than once (e.g. `?entry=COR-1&entry=COR-2`), always
+ * returning the first value without throwing (`R1208`).
+ */
+export function firstSearchParamValue(
+  value: string | readonly string[] | undefined,
+): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return typeof value === 'string' ? value : undefined;
 }

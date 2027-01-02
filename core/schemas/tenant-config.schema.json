@@ -2317,6 +2317,23 @@
         }
       }
     },
+    "correspondence": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Permanent correspondence log configuration including manual attachment size limits (ADR 0048, S2-09b).",
+      "default": {
+        "maxAttachmentSizeBytes": 10485760
+      },
+      "properties": {
+        "maxAttachmentSizeBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 26214400,
+          "default": 10485760,
+          "description": "Maximum allowed size in bytes for each uploaded correspondence attachment (default 10 MiB, up to 25 MiB)."
+        }
+      }
+    },
     "matterNumbering": {
       "type": "object",
       "additionalProperties": false,

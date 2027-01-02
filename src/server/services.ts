@@ -3,6 +3,11 @@ import { cookies } from 'next/headers';
 import { resolveRequestCorrelationId } from './correlationId';
 import { storeEvidenceBlobAndCreateArtifact } from './evidenceUploadStore';
 import {
+  ALLOWED_EVIDENCE_MIMES,
+  ALLOWED_SIGNED_ENGAGEMENT_MIMES,
+  verifyEvidenceMagicBytes,
+} from './fileValidation';
+import {
   drainDocumentLifecycleJobsForTenant,
   syncMatterLifecycleOnSaveSync,
   type DocumentLifecycleDrainResult,
@@ -33023,28 +33028,6 @@ const VALID_EVIDENCE_SUBJECT_TYPES = new Set<EvidenceArtifactSubjectType>([
   'register',
 ]);
 
-// Strict planned MIME allowlist (PDF, JPEG, PNG, HEIC/HEIF, Word .doc/.docx, Excel .xls/.xlsx, PowerPoint .ppt/.pptx).
-// Active content (HTML, SVG, JS, executables), WebP, TIFF, plain text, and arbitrary octet-streams are rejected unconditionally.
-const ALLOWED_EVIDENCE_MIMES = new Set<string>([
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'image/heic',
-  'image/heif',
-  'application/msword',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/vnd.ms-excel',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.ms-powerpoint',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-]);
-
-const ALLOWED_SIGNED_ENGAGEMENT_MIMES = new Set<string>([
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-]);
-
 function isPurposePermittedForEvidenceUpload(
   purpose: EvidencePurpose,
   permSet: ResolvedPermissionSet,
@@ -33095,85 +33078,6 @@ function isStoredPurposePermittedForEvidenceDownload(
     );
   }
   return false;
-}
-
-const HEIF_BRANDS = new Set([
-  'heic',
-  'heix',
-  'hevc',
-  'hevx',
-  'heim',
-  'heis',
-  'mif1',
-  'msf1',
-  'heif',
-]);
-
-function verifyEvidenceMagicBytes(bytes: Uint8Array, declaredMime: string): boolean {
-  switch (declaredMime) {
-    case 'application/pdf':
-      return (
-        bytes.byteLength >= 5 &&
-        bytes[0] === 0x25 &&
-        bytes[1] === 0x50 &&
-        bytes[2] === 0x44 &&
-        bytes[3] === 0x46 &&
-        bytes[4] === 0x2d
-      );
-    case 'image/jpeg':
-      return (
-        bytes.byteLength >= 3 &&
-        bytes[0] === 0xff &&
-        bytes[1] === 0xd8 &&
-        bytes[2] === 0xff
-      );
-    case 'image/png':
-      return (
-        bytes.byteLength >= 8 &&
-        bytes[0] === 0x89 &&
-        bytes[1] === 0x50 &&
-        bytes[2] === 0x4e &&
-        bytes[3] === 0x47 &&
-        bytes[4] === 0x0d &&
-        bytes[5] === 0x0a &&
-        bytes[6] === 0x1a &&
-        bytes[7] === 0x0a
-      );
-    case 'image/heic':
-    case 'image/heif': {
-      if (bytes.byteLength < 12) return false;
-      const box = String.fromCharCode(bytes[4]!, bytes[5]!, bytes[6]!, bytes[7]!);
-      if (box !== 'ftyp') return false;
-      const brand = String.fromCharCode(bytes[8]!, bytes[9]!, bytes[10]!, bytes[11]!).toLowerCase();
-      return HEIF_BRANDS.has(brand);
-    }
-    case 'application/msword':
-    case 'application/vnd.ms-excel':
-    case 'application/vnd.ms-powerpoint':
-      return (
-        bytes.byteLength >= 8 &&
-        bytes[0] === 0xd0 &&
-        bytes[1] === 0xcf &&
-        bytes[2] === 0x11 &&
-        bytes[3] === 0xe0 &&
-        bytes[4] === 0xa1 &&
-        bytes[5] === 0xb1 &&
-        bytes[6] === 0x1a &&
-        bytes[7] === 0xe1
-      );
-    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
-    case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
-    case 'application/vnd.openxmlformats-officedocument.presentationml.presentation':
-      return (
-        bytes.byteLength >= 4 &&
-        bytes[0] === 0x50 &&
-        bytes[1] === 0x4b &&
-        bytes[2] === 0x03 &&
-        bytes[3] === 0x04
-      );
-    default:
-      return false;
-  }
 }
 
 async function assertActorCanAccessEvidenceSubject(params: {
@@ -35614,6 +35518,8 @@ export async function searchGlobalRecords(
       canViewFinance:
         permSet.permissions.has('finance:view') ||
         permSet.permissions.has('finance:view_matter'),
+      canViewMoneyOnAccount: permSet.permissions.has('money_on_account:view'),
+      canViewFinanceMatter: permSet.permissions.has('finance:view_matter'),
       canViewKeyDates,
       permittedDiaryTeamIds,
       canViewRegisters: permSet.permissions.has('register:view'),

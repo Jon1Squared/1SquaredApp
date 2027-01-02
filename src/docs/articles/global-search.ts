@@ -5,14 +5,14 @@ export const globalSearchArticle: DocArticle = {
   title: 'Global server-side search and visibility',
   section: 'getting-started',
   summary:
-    'How global search queries PostgreSQL full-text and trigram indexes across nine record types whilst enforcing permissions and restricted-matter rules before ranking or counting.',
-  updated: '2026-12-02',
+    'How global search queries PostgreSQL full-text and trigram indexes across ten record types whilst enforcing permissions and restricted-matter rules before ranking or counting.',
+  updated: '2027-01-02',
   body: `
 The global search bar on **Home** and in the top navigation bar runs live searches directly on the server as you type. The full searchable directory is never loaded into the browser when you open a page.
 
 ## 1. Record types indexed
 
-Migration \`0018_tenant_search_indexes_expand\` enables full-text and trigram search indexing across nine record types in each tenant store:
+Migration \`0018_tenant_search_indexes_expand\` (extended for correspondence by \`0037_correspondence_manual_and_search_expand\`) enables full-text and trigram search indexing across ten record types in each tenant store:
 
 | Type | Searchable fields | Destination |
 | --- | --- | --- |
@@ -25,11 +25,12 @@ Migration \`0018_tenant_search_indexes_expand\` enables full-text and trigram se
 | **Documents** | Title, file name, document type, output format, template name, generator name, ID (excluding soft-deleted documents) | Linked matter, client, enquiry or quote |
 | **Key dates** | Title, category, key date type, status, notes, ID | Linked matter/enquiry or \`/key-dates\` |
 | **Registers** | Reference, title, register type, status, ID | \`/registers?record=[id]\` |
+| **Correspondence** | Entry ID, subject, summary, attachment file name (trigram/full-text), and first **20,000 characters** of message text (full-text only; ranked on ID, subject and summary for speed). Message text is never shown in results. | Linked matter, enquiry or quote with \`?tab=correspondence&entry=COR-…\` (switches tab even if already on that record, pinned at the top) |
 
 ## 2. Matching, ranking and pagination
 
 - **Hybrid matching**: Each search combines exact reference/ID boosts, prefix and natural-language full-text matching, case-insensitive substring matching, and trigram similarity so minor spelling mistakes still surface relevant records.
-- **Type facets & pagination**: Users can filter by any of the nine record types using the facet pills inside the search dropdown (displaying per-type counts across permitted matches) and load subsequent pages with **Load more results**.
+- **Type facets & pagination**: Users can filter by any of the ten record types using the facet pills inside the search dropdown (displaying per-type counts across permitted matches) and load subsequent pages with **Load more results**.
 
 ## 3. Permissions, ethical walls and privacy
 
@@ -41,6 +42,7 @@ All access control executes on the server **before** ranking, counting or pagina
   - \`quote:view\` is required for quotes (and quote amounts in subtitles are hidden unless the user also holds \`finance:view\` or \`finance:view_matter\`).
   - \`keyDatesConfig.enabled\` and \`keydate:view\` (scoped by \`keydate:view_any_team\` vs own active teams via \`resolvePermittedDiaryTeamIds\`) are required for key dates.
   - \`register:view\` or \`undertaking:manage\` is required for register records (users holding only \`undertaking:manage\` see undertakings only).
+  - **Correspondence** entries enforce parent record visibility (matter, enquiry or quote), direct person/organisation barriers on linked parties, and category permissions (\`quote:view\` for quotes and quote follow-ups, \`money_on_account:view\` for money on account and follow-ups, and \`finance:view_matter\` — not \`finance:view\` alone — for costs updates). Attachment file names match only when you are allowed to see that attachment.
   - Personal \`Draft\` enquiries remain visible only to their creator or the user who took the enquiry.
 - **Privacy-first telemetry**: Global search emits only aggregate timing and result-count telemetry (\`search.global.executed\`) stamped with \`tenantId\` and \`correlationId\`—search query text and record contents are never logged.
 `,
