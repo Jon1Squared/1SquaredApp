@@ -48,8 +48,8 @@ Every permission uses the `resource:action` naming convention, carries a sensiti
 | `document_store:configure` | `document` | `critical` | **Yes** | Configure tenant document stores, SharePoint site/library connections, routing rules, and Entra group mappings |
 | `document_template:configure` | `document` | `restricted` | **Yes** | Configure tenant matter folder templates and work-type folder inheritance |
 | `document_access:review` | `document` | `restricted` | No | View and remediate document store permission reconciliation findings |
-| `finance:view` | `finance` | `restricted` | No | Access firm-wide Finance workspace, billing/aged-debt queues, and Financial merge fields |
-| `finance:view_matter` | `finance` | `standard` | No | View matter/client financial tabs, WIP, client balances, and financial attention alerts |
+| `finance:view` | `finance` | `restricted` | No | Access firm-wide Finance workspace, billing/aged-debt queues, and non-fee-term `financial.*` merge fields (including any unknown `financial.*` key) |
+| `finance:view_matter` | `finance` | `standard` | No | View matter/client financial performance tabs, WIP, billed totals, client balances, PMS comparisons, and financial attention alerts. Matter fee terms (estimate, cap / fixed fee, hourly rate, estimate history, costs snapshot, partner cost sign-off, opening snapshot billing details, and matter fee audit entries) are visible to holders of `matter:create`, `matter:edit`, or `finance:view_matter` (`S2-07`, `R1223`); quotes continue to follow `quote:view`. |
 | `finance:credit_control` | `finance` | `restricted` | No | Record credit control chase actions, request matter bills, and flag write-offs |
 | `finance:manage_links` | `finance` | `critical` | **Yes** | Link or unlink Practice Management System (PMS) client and matter codes |
 | `money_on_account:view` | `finance` | `standard` | No | View money on account requests, client account transfer details, and recorded receipts on accessible matters |
