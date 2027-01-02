@@ -35518,6 +35518,8 @@ export async function searchGlobalRecords(
       canViewFinance:
         permSet.permissions.has('finance:view') ||
         permSet.permissions.has('finance:view_matter'),
+      canViewMoneyOnAccount: permSet.permissions.has('money_on_account:view'),
+      canViewFinanceMatter: permSet.permissions.has('finance:view_matter'),
       canViewKeyDates,
       permittedDiaryTeamIds,
       canViewRegisters: permSet.permissions.has('register:view'),

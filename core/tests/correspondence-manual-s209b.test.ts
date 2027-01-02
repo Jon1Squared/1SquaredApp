@@ -11,6 +11,7 @@ import {
   TenantDocumentRepository,
   TenantMigrationRunner,
   TenantOutboxRepository,
+  TenantSearchRepository,
   resolveTenantFromVerifiedToken,
   type DocumentStorageProvider,
   type TenantConfiguration,
@@ -1185,5 +1186,323 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
       expect(refileByFeeEarner.entry.attachments.length).toBe(0);
     }
     void getPartyRepository;
+  });
+
+  it('6. R1204, R1205, R1206: global search enforces separate category flags (finance:view_matter only), hides barred doc filenames & body text, shows Misfiled badge, and links matter -> enquiry -> quote', async () => {
+    const searchRepo = new TenantSearchRepository();
+    const token = `S209BSEARCH${randomUUID().slice(0, 6).toUpperCase()}`;
+    const bodySecret = `BODYSECRET${randomUUID().slice(0, 6).toUpperCase()}`;
+    const matter = seedMattersA[0]!;
+    const enquiry = seedEnquiriesA[0]!;
+    const quote = seedQuotesA[0]!;
+
+    // Seed entries across categories and parent combos
+    const costsEntry = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'letter',
+        direction: 'outbound',
+        category: 'costs_update',
+        matterId: matter.id,
+        enquiryId: enquiry.id,
+        quoteId: quote.id,
+        subject: `Costs update ${token}`,
+        summary: 'Summary',
+        bodyText: `Sensitive details ${bodySecret}`,
+        senderDisplay: 'Firm',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.markEntryMisfiledInTx(ctxA, tx, {
+        entryId: costsEntry.entry.id,
+        reason: 'Wrong matter checked in search',
+        actorPersonId: 'P-000001',
+      }),
+    );
+    const quoteOnlyEntry = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'outbound',
+        category: 'quote',
+        quoteId: quote.id,
+        subject: `Quote sent ${token}`,
+        bodyText: 'Quote body',
+        senderDisplay: 'Firm',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    const moaOnlyEntry = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'outbound',
+        category: 'money_on_account',
+        enquiryId: enquiry.id,
+        quoteId: quote.id,
+        subject: `MOA request ${token}`,
+        bodyText: 'MOA body',
+        senderDisplay: 'Firm',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+
+    // R1204: canViewFinance=TRUE WITHOUT canViewFinanceMatter MUST NOT see costs_update
+    const financeViewOnly = await searchRepo.searchRecords(ctxA, {
+      query: token,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        canViewDocuments: true,
+        canViewQuotes: false,
+        canViewFinance: true, // NOT sufficient for costs_update!
+        canViewMoneyOnAccount: false,
+        canViewFinanceMatter: false,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(financeViewOnly.totalCount).toBe(0);
+    expect(financeViewOnly.countsByType.correspondence).toBe(0);
+
+    // Full viewer sees all 3 with exact href priority (matter -> enquiry -> quote) & Misfiled badge
+    const fullViewer = await searchRepo.searchRecords(ctxA, {
+      query: token,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        canViewDocuments: true,
+        canViewQuotes: true,
+        canViewFinance: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(fullViewer.totalCount).toBe(3);
+    const byId = new Map(fullViewer.hits.map((h) => [h.id, h]));
+    expect(byId.get(costsEntry.entry.id)?.statusLabel).toBe('Misfiled');
+    expect(byId.get(costsEntry.entry.id)?.href).toBe(
+      `/matters/${matter.id}?tab=correspondence&entry=${costsEntry.entry.id}`,
+    );
+    expect(byId.get(moaOnlyEntry.entry.id)?.href).toBe(
+      `/enquiries/${enquiry.id}?tab=correspondence&entry=${moaOnlyEntry.entry.id}`,
+    );
+    expect(byId.get(quoteOnlyEntry.entry.id)?.href).toBe(
+      `/quotes/${quote.id}?tab=correspondence&entry=${quoteOnlyEntry.entry.id}`,
+    );
+
+    // R1205: full-text body search finds entry WITHOUT exposing body text in result
+    const bodyHit = await searchRepo.searchRecords(ctxA, {
+      query: bodySecret,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        canViewDocuments: true,
+        canViewQuotes: true,
+        canViewFinance: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(bodyHit.totalCount).toBe(1);
+    const serializedHit = JSON.stringify(bodyHit.hits[0]);
+    expect(serializedHit).not.toContain(bodySecret);
+
+    // R1204: quote/MOA only viewer cannot see costs_update
+    const quoteAndMoa = await searchRepo.searchRecords(ctxA, {
+      query: token,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        canViewDocuments: true,
+        canViewQuotes: true,
+        canViewFinance: false,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: false,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(quoteAndMoa.hits.map((h) => h.id).sort()).toEqual(
+      [quoteOnlyEntry.entry.id, moaOnlyEntry.entry.id].sort(),
+    );
+
+    // Cross-tenant search returns zero hits
+    const crossSearch = await searchRepo.searchRecords(ctxB, {
+      query: token,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        canViewDocuments: true,
+        canViewQuotes: true,
+        canViewFinance: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(crossSearch.totalCount).toBe(0);
+    expect(crossSearch.countsByType.correspondence).toBe(0);
+
+    // Barred document_ref attachment file name does NOT match excluded viewer (R1204)
+    const feeEarner = seedPeopleA.find(
+      (p) => p.isEmployee && p.employeeRoleId?.includes('fee_earner') && p.id !== 'P-000001',
+    )!;
+    const uniqueDocToken = `XQVZ${randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+    const docRepo = new TenantDocumentRepository();
+    const docId = `DOC-SRCH-${randomUUID().slice(0, 8)}`;
+    const nowDocIso = new Date().toISOString();
+    const docStored = await storage.putObject(ctxA, {
+      category: 'documents',
+      objectId: docId,
+      fileName: `${uniqueDocToken}.pdf`,
+      contentType: 'application/pdf',
+      bytes: PDF_BYTES,
+    });
+    await docRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.document_templates (
+           id, tenant_id, code, name, description, category, tags, output_document_type,
+           status, created_by_user_id, created_at, updated_at
+         ) VALUES ($1, $2, $3, 'Search Tpl', '', 'General', '[]'::jsonb, 'letter', 'Active', 'P-000001', $4::timestamptz, $4::timestamptz)
+         ON CONFLICT (id) DO NOTHING`,
+        [`TPL-SRCH-${docId}`, tenantA, `SRCH-${Date.now()}`, nowDocIso],
+      );
+      await tx.query(
+        `INSERT INTO public.document_template_versions (
+           id, tenant_id, template_id, version_number, status, storage_provider, blob_key,
+           file_name, file_sha256, file_size_bytes, scan_status, created_by_user_id, created_at
+         ) VALUES ($1, $2, $3, 1, 'Active', 'local-fs', 'tpl-key', 'tpl.docx', repeat('a', 64), 10, 'clean', 'P-000001', $4::timestamptz)
+         ON CONFLICT (id) DO NOTHING`,
+        [`TPLV-SRCH-${docId}`, tenantA, `TPL-SRCH-${docId}`, nowDocIso],
+      );
+      await docRepo.putDocumentInTx(tx, ctxA, {
+        id: docId,
+        tenantId: tenantA,
+        title: 'Barred Search Letter',
+        fileName: `${uniqueDocToken}.pdf`,
+        documentType: 'letter',
+        outputFormat: 'pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: docStored.sizeBytes,
+        fileSha256: docStored.sha256,
+        templateId: `TPL-SRCH-${docId}`,
+        templateName: 'Search Tpl',
+        templateVersionId: `TPLV-SRCH-${docId}`,
+        templateVersionNumber: 1,
+        storageProvider: docStored.storageProvider,
+        storageKey: docStored.blobKey,
+        generatedByUserId: 'P-000001',
+        generatedByName: 'Partner',
+        generatedAt: nowDocIso,
+        primaryMatterId: matter.id,
+        primaryClientId: matter.clientId,
+        isDeleted: false,
+      });
+    });
+    const rcCtx = makeCtx(tenantA, 'P-000003', ['risk_compliance'], true);
+    await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'S2-09b Search Doc Barrier',
+            reason: 'Privilege search restriction',
+            targets: [{ targetType: 'document', targetId: docId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: feeEarner.id, effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx },
+        ),
+      rcCtx,
+    );
+    await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'letter',
+        direction: 'outbound',
+        category: 'general',
+        matterId: matter.id,
+        subject: 'Neutral subject without token',
+        bodyText: 'Neutral body',
+        senderDisplay: 'Firm',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+        attachments: [
+          {
+            storageMode: 'document_ref',
+            documentId: docId,
+            fileName: `${uniqueDocToken}.pdf`,
+            mimeType: 'application/pdf',
+            sizeBytes: docStored.sizeBytes,
+            sha256: docStored.sha256,
+            scanStatus: 'clean',
+          },
+        ],
+      }),
+    );
+
+    const allowedAttSearch = await searchRepo.searchRecords(ctxA, {
+      query: uniqueDocToken,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        canViewDocuments: true,
+        canViewQuotes: true,
+        canViewFinance: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(allowedAttSearch.totalCount).toBe(1);
+
+    const deniedAttSearch = await searchRepo.searchRecords(ctxA, {
+      query: uniqueDocToken,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: feeEarner.id,
+        hasRestrictedMatterAccess: false,
+        canViewDocuments: true,
+        canViewQuotes: true,
+        canViewFinance: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(deniedAttSearch.totalCount).toBe(0);
+    expect(deniedAttSearch.countsByType.correspondence).toBe(0);
   });
 });

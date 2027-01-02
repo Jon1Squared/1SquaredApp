@@ -16,6 +16,7 @@ import type { TenantPostgresPoolManager } from './postgresPoolManager';
 import { buildRegisterEmployeeClientVisibleSqlPredicate } from './registerRepository';
 import { TenantScopedRepository } from './tenantScopedRepository';
 import {
+  buildCteCorrespondenceVisibleSql,
   buildCteDocumentVisibleSql,
   buildCteEnquiryVisibleSql,
   buildCteMatterVisibleSql,
@@ -35,7 +36,8 @@ export type GlobalSearchEntityType =
   | 'document'
   | 'quote'
   | 'key_date'
-  | 'register_record';
+  | 'register_record'
+  | 'correspondence';
 
 export const GLOBAL_SEARCH_ENTITY_TYPES: readonly GlobalSearchEntityType[] = [
   'person',
@@ -47,6 +49,7 @@ export const GLOBAL_SEARCH_ENTITY_TYPES: readonly GlobalSearchEntityType[] = [
   'quote',
   'key_date',
   'register_record',
+  'correspondence',
 ] as const;
 
 export type GlobalSearchCountsByType = Record<GlobalSearchEntityType, number>;
@@ -59,6 +62,9 @@ export interface SearchActorPermissions {
   readonly canViewDocuments: boolean;
   readonly canViewQuotes: boolean;
   readonly canViewFinance: boolean;
+  /** Separate correspondence category flags (`R1204`). Default `false` fail-closed. */
+  readonly canViewMoneyOnAccount?: boolean;
+  readonly canViewFinanceMatter?: boolean;
   readonly canViewKeyDates: boolean;
   readonly permittedDiaryTeamIds: readonly string[];
   readonly canViewRegisters: boolean;
@@ -109,6 +115,7 @@ export function createZeroGlobalSearchCounts(): GlobalSearchCountsByType {
     quote: 0,
     key_date: 0,
     register_record: 0,
+    correspondence: 0,
   };
 }
 
@@ -303,6 +310,23 @@ const ENTITY_EXPR = {
     COALESCE(r.id, '')
   )`,
 } as const;
+
+// Exact expressions matching migration 0037 GIN indexes (R1195, R1205).
+// Never run ILIKE or pg_trgm fuzzy matching over body_text.
+const CORRESPONDENCE_TRGM_EXPR = `(
+  COALESCE(ce.id, '') || ' ' ||
+  COALESCE(ce.subject, '') || ' ' ||
+  COALESCE(ce.summary, '')
+)`;
+
+const CORRESPONDENCE_FTS_EXPR = `(
+  COALESCE(ce.id, '') || ' ' ||
+  COALESCE(ce.subject, '') || ' ' ||
+  COALESCE(ce.summary, '') || ' ' ||
+  left(COALESCE(ce.body_text, ''), 20000)
+)`;
+
+const CORRESPONDENCE_ATT_NAME_EXPR = `COALESCE(ca.file_name, '')`;
 
 function buildHybridMatchSql(exprSql: string): string {
   return `(
@@ -814,6 +838,101 @@ export class TenantSearchRepository extends TenantScopedRepository {
           AND ${buildRegisterAccessibleSql('r')}
           AND ${buildHybridMatchSql(ENTITY_EXPR.register_record)}
       ),
+      correspondence_candidates AS (
+        SELECT ce.id
+        FROM public.correspondence_entries ce
+        WHERE ce.tenant_id = $1
+          AND (${CORRESPONDENCE_TRGM_EXPR}) ILIKE $5
+        UNION
+        SELECT ce.id
+        FROM public.correspondence_entries ce
+        WHERE ce.tenant_id = $1
+          AND char_length($4::text) >= 3
+          AND $4::text <% (${CORRESPONDENCE_TRGM_EXPR})
+        UNION
+        SELECT ce.id
+        FROM public.correspondence_entries ce
+        WHERE ce.tenant_id = $1
+          AND (
+            ($7::text IS NOT NULL AND to_tsvector('simple', ${CORRESPONDENCE_FTS_EXPR}) @@ to_tsquery('simple', $7))
+            OR ($4::text <> '' AND to_tsvector('simple', ${CORRESPONDENCE_FTS_EXPR}) @@ websearch_to_tsquery('simple', $4))
+          )
+        UNION
+        SELECT ca.entry_id AS id
+        FROM public.correspondence_attachments ca
+        WHERE ca.tenant_id = $1
+          AND (
+            ${CORRESPONDENCE_ATT_NAME_EXPR} ILIKE $5
+            OR (char_length($4::text) >= 3 AND $4::text <% (${CORRESPONDENCE_ATT_NAME_EXPR}))
+          )
+          AND (
+            ca.storage_mode <> 'document_ref'
+            OR EXISTS (
+              SELECT 1
+              FROM public.documents d_ca
+              WHERE d_ca.tenant_id = ca.tenant_id
+                AND d_ca.id = ca.document_id
+                AND ${buildCteDocumentVisibleSql('d_ca')}
+            )
+          )
+      ),
+      correspondence_hits AS (
+        SELECT
+          ce.id AS id,
+          'correspondence'::text AS entity_type,
+          COALESCE(NULLIF(ce.subject, ''), ce.id) AS title,
+          CONCAT_WS(
+            ' · ',
+            CASE ce.category
+              WHEN 'general' THEN 'General'
+              WHEN 'enquiry' THEN 'Enquiry'
+              WHEN 'quote' THEN 'Quote'
+              WHEN 'quote_chase' THEN 'Quote follow-up'
+              WHEN 'client_care' THEN 'Client care letter'
+              WHEN 'non_engagement' THEN 'Non-engagement letter'
+              WHEN 'money_on_account' THEN 'Money on account request'
+              WHEN 'money_on_account_chase' THEN 'Money on account follow-up'
+              WHEN 'chase' THEN 'Follow-up'
+              WHEN 'costs_update' THEN 'Costs update'
+              WHEN 'third_party' THEN 'Third party'
+              ELSE 'Correspondence'
+            END,
+            TO_CHAR(ce.occurred_at AT TIME ZONE 'Europe/London', 'DD/MM/YYYY')
+          ) AS subtitle,
+          CASE WHEN ce.is_misfiled THEN 'Misfiled' ELSE NULL END AS status_label,
+          CASE WHEN ce.is_misfiled THEN 'warning' ELSE 'neutral' END AS badge_tone,
+          CASE
+            WHEN ce.matter_id IS NOT NULL THEN '/matters/' || ce.matter_id || '?tab=correspondence&entry=' || ce.id
+            WHEN ce.enquiry_id IS NOT NULL THEN '/enquiries/' || ce.enquiry_id || '?tab=correspondence&entry=' || ce.id
+            WHEN ce.quote_id IS NOT NULL THEN '/quotes/' || ce.quote_id || '?tab=correspondence&entry=' || ce.id
+            ELSE '/?tab=correspondence&entry=' || ce.id
+          END AS href,
+          ce.id AS secondary_label,
+          (
+            CASE WHEN lower(ce.id) = lower($4::text) THEN 100.0 ELSE 0.0 END
+            + CASE WHEN lower(ce.subject) LIKE lower($6) THEN 40.0 ELSE 0.0 END
+            + CASE WHEN (${CORRESPONDENCE_TRGM_EXPR}) ILIKE $5 THEN 10.0 ELSE 0.0 END
+            + COALESCE(
+                CASE WHEN $7::text IS NOT NULL
+                  THEN ts_rank_cd(to_tsvector('simple', ${CORRESPONDENCE_FTS_EXPR}), to_tsquery('simple', $7)) * 18.0
+                  ELSE 0.0
+                END,
+                0.0
+              )
+            + COALESCE(ts_rank_cd(to_tsvector('simple', ${CORRESPONDENCE_FTS_EXPR}), websearch_to_tsquery('simple', $4)) * 12.0, 0.0)
+            + COALESCE(word_similarity($4::text, ${CORRESPONDENCE_TRGM_EXPR}) * 15.0, 0.0)
+            + COALESCE(similarity(${CORRESPONDENCE_TRGM_EXPR}, $4::text) * 6.0, 0.0)
+          )::double precision AS rank
+        FROM correspondence_candidates cc
+        JOIN public.correspondence_entries ce
+          ON ce.tenant_id = $1
+         AND ce.id = cc.id
+        WHERE ${buildCteCorrespondenceVisibleSql('ce', {
+          canViewQuotes: 9,
+          canViewMoneyOnAccount: 20,
+          canViewFinanceMatter: 21,
+        })}
+      ),
       all_visible_hits AS (
         SELECT * FROM person_hits
         UNION ALL SELECT * FROM organisation_hits
@@ -824,6 +943,7 @@ export class TenantSearchRepository extends TenantScopedRepository {
         UNION ALL SELECT * FROM document_hits
         UNION ALL SELECT * FROM key_date_hits
         UNION ALL SELECT * FROM register_hits
+        UNION ALL SELECT * FROM correspondence_hits
       )
       SELECT
         (
@@ -878,6 +998,8 @@ export class TenantSearchRepository extends TenantScopedRepository {
         input.actor.canViewRisk ||
           input.actor.hasRestrictedMatterAccess,
       ),                                                // $19
+      Boolean(input.actor.canViewMoneyOnAccount),       // $20
+      Boolean(input.actor.canViewFinanceMatter),        // $21
     ];
 
     return this.withTenantReadTransaction(ctx, async (tx) => {

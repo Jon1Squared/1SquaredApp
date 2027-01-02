@@ -1176,3 +1176,103 @@ export function buildCorrespondenceAttachmentVisibleSql(
     )
   )`;
 }
+
+/**
+ * CTE-backed equivalent of `buildCorrespondenceVisibleSql` (`S2-09b`, `R1205`).
+ * Reuses the materialised `_vis_hidden_*` and `_vis_denied_targets` CTEs emitted by
+ * `buildVisibilityCteDefinitions({ scope: 'all', ... })`.
+ */
+export function buildCteCorrespondenceVisibleSql(
+  alias = 'ce',
+  categoryPerms: CorrespondenceCategoryPermissionSqlExprs = {},
+): string {
+  const canViewQuotesSql = toSqlBooleanExpr(categoryPerms.canViewQuotes ?? 'FALSE');
+  const canViewMoaSql = toSqlBooleanExpr(categoryPerms.canViewMoneyOnAccount ?? 'FALSE');
+  const canViewFinanceSql = toSqlBooleanExpr(categoryPerms.canViewFinanceMatter ?? 'FALSE');
+
+  return `(
+    (
+      ${alias}.matter_id IS NULL
+      OR EXISTS (
+        SELECT 1
+          FROM public.matters m_ce
+         WHERE m_ce.tenant_id = ${alias}.tenant_id
+           AND m_ce.id = ${alias}.matter_id
+           AND ${buildCteMatterVisibleSql('m_ce')}
+      )
+    )
+    AND (
+      ${alias}.enquiry_id IS NULL
+      OR EXISTS (
+        SELECT 1
+          FROM public.enquiries e_ce
+         WHERE e_ce.tenant_id = ${alias}.tenant_id
+           AND e_ce.id = ${alias}.enquiry_id
+           AND ${buildCteEnquiryVisibleSql('e_ce')}
+      )
+    )
+    AND (
+      ${alias}.quote_id IS NULL
+      OR EXISTS (
+        SELECT 1
+          FROM public.quotes q_ce
+         WHERE q_ce.tenant_id = ${alias}.tenant_id
+           AND q_ce.id = ${alias}.quote_id
+           AND ${buildCteQuoteVisibleSql('q_ce')}
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1
+        FROM jsonb_array_elements_text(
+          CASE
+            WHEN jsonb_typeof(${alias}.linked_person_ids_json) = 'array'
+              THEN ${alias}.linked_person_ids_json
+            ELSE '[]'::jsonb
+          END
+        ) AS _ce_lp(id)
+       WHERE COALESCE(_ce_lp.id, '') <> ''
+         AND ${buildCteTargetBarrierHiddenSql('person', '_ce_lp.id')}
+    )
+    AND NOT EXISTS (
+      SELECT 1
+        FROM jsonb_array_elements_text(
+          CASE
+            WHEN jsonb_typeof(${alias}.linked_organisation_ids_json) = 'array'
+              THEN ${alias}.linked_organisation_ids_json
+            ELSE '[]'::jsonb
+          END
+        ) AS _ce_lo(id)
+       WHERE COALESCE(_ce_lo.id, '') <> ''
+         AND ${buildCteTargetBarrierHiddenSql('organisation', '_ce_lo.id')}
+    )
+    AND (
+      (${alias}.category IN ('quote', 'quote_chase') AND ${canViewQuotesSql})
+      OR (${alias}.category IN ('money_on_account', 'money_on_account_chase') AND ${canViewMoaSql})
+      OR (${alias}.category = 'costs_update' AND ${canViewFinanceSql})
+      OR (${alias}.category NOT IN ('quote', 'quote_chase', 'money_on_account', 'money_on_account_chase', 'costs_update'))
+    )
+  )`;
+}
+
+/**
+ * CTE-backed equivalent of `buildCorrespondenceAttachmentVisibleSql` (`S2-09b`, `R1205`).
+ */
+export function buildCteCorrespondenceAttachmentVisibleSql(
+  alias = 'ca',
+  entryAlias = 'ce',
+  categoryPerms: CorrespondenceCategoryPermissionSqlExprs = {},
+): string {
+  return `(
+    ${buildCteCorrespondenceVisibleSql(entryAlias, categoryPerms)}
+    AND (
+      ${alias}.storage_mode <> 'document_ref'
+      OR EXISTS (
+        SELECT 1
+          FROM public.documents d_ca
+         WHERE d_ca.tenant_id = ${alias}.tenant_id
+           AND d_ca.id = ${alias}.document_id
+           AND ${buildCteDocumentVisibleSql('d_ca')}
+      )
+    )
+  )`;
+}

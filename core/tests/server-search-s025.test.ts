@@ -3,6 +3,7 @@ import {
   CORE_REQUIRED_SCHEMA_VERSION,
   CORE_TENANT_MIGRATIONS,
   GLOBAL_SEARCH_ENTITY_TYPES,
+  TenantCorrespondenceRepository,
   TenantDocumentRepository,
   TenantInformationBarrierRepository,
   TenantIntakeQuoteRepository,
@@ -313,9 +314,12 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
           'idx_search_key_dates_trgm',
           'idx_search_register_records_fts',
           'idx_search_register_records_trgm',
+          'idx_search_correspondence_entries_fts',
+          'idx_search_correspondence_entries_trgm',
+          'idx_search_correspondence_attachments_file_name_trgm',
         ]),
       );
-      expect(names.length).toBe(20);
+      expect(names.length).toBe(23);
     } finally {
       await client.end();
     }
@@ -499,7 +503,24 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
         );
         expect(regRes.ok).toBe(true);
 
-        // Search across all 9 entity types
+        // 10. Correspondence entry (S2-09b)
+        const corrRepoS025 = new TenantCorrespondenceRepository();
+        await corrRepoS025.withTenantTransaction(ctx, async (tx) => {
+          await corrRepoS025.insertManualEntryInTx(ctx, tx, {
+            channel: 'letter',
+            direction: 'outbound',
+            category: 'general',
+            matterId,
+            subject: `${token} Correspondence Letter`,
+            summary: `${token} correspondence summary`,
+            bodyText: `Plain text body for ${token}.`,
+            senderDisplay: 'Not A Law Firm LLP',
+            occurredAt: '2026-12-01T10:00:00.000Z',
+            loggedById: 'P-000004',
+          });
+        });
+
+        // Search across all 10 entity types
         const allRes = await searchGlobalRecordsAction({
           query: token,
           limit: 6,
@@ -509,7 +530,7 @@ describe('S0-25: Server-Side Full-Text & Trigram Search, Pre-Rank SQL RBAC, Pagi
           (sum, entityType) => sum + allRes.countsByType[entityType],
           0,
         );
-        expect(expectedTotal).toBeGreaterThanOrEqual(9);
+        expect(expectedTotal).toBeGreaterThanOrEqual(10);
         expect(allRes.totalCount).toBe(expectedTotal);
         for (const entityType of GLOBAL_SEARCH_ENTITY_TYPES) {
           expect(allRes.countsByType[entityType]).toBeGreaterThanOrEqual(1);
