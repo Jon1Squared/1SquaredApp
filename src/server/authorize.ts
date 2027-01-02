@@ -52,6 +52,7 @@ import { createVerifiedSessionActorFromEntraSession } from './entraAuth';
 import { resolveRequestCorrelationId } from './correlationId';
 import {
   redactMatterCddInBrowserPayload,
+  redactMatterFinancialsInBrowserPayload,
   stripExcludedPersonIdsInBrowserPayload,
 } from './matterCddBoundary';
 import {
@@ -394,6 +395,11 @@ export async function guardedAction<R>(
     async () => {
       const guardedActor = await buildGuardedActorContext(actor, correlationId);
       const canViewCdd = guardedActor.permissions.has('cdd:view');
+      const canViewFinanceMatter = guardedActor.permissions.has('finance:view_matter');
+      const canViewFeeTerms =
+        guardedActor.permissions.has('matter:create') ||
+        guardedActor.permissions.has('matter:edit') ||
+        canViewFinanceMatter;
 
       if (isEnforcedByAction) {
         try {
@@ -404,7 +410,10 @@ export async function guardedAction<R>(
           );
           const result = await fn(guardedActor);
           return stripExcludedPersonIdsInBrowserPayload(
-            redactMatterCddInBrowserPayload(result, canViewCdd),
+            redactMatterFinancialsInBrowserPayload(
+              redactMatterCddInBrowserPayload(result, canViewCdd),
+              { canViewFeeTerms, canViewFinanceMatter },
+            ),
           );
         } catch (err) {
           if (err instanceof AuthorisationError) {
@@ -454,7 +463,10 @@ export async function guardedAction<R>(
 
       const result = await fn(guardedActor);
       return stripExcludedPersonIdsInBrowserPayload(
-        redactMatterCddInBrowserPayload(result, canViewCdd),
+        redactMatterFinancialsInBrowserPayload(
+          redactMatterCddInBrowserPayload(result, canViewCdd),
+          { canViewFeeTerms, canViewFinanceMatter },
+        ),
       );
     },
   );

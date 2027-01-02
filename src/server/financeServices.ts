@@ -10,7 +10,10 @@ import 'server-only';
 
 import {
   assertValidPostgresTenantContext,
+  compareOneSquaredAndPmsEstimates,
   evaluateTargetBarrierAccess,
+  type EstimateComparisonStatus,
+  type MatterEstimateWorkBasis,
   type PermissionKey,
   type TenantContext,
   type ViewerBarrierContext,
@@ -37,6 +40,7 @@ import {
   createVerifiedTenantContext,
   getActiveTenantConfiguration,
   getCatalogueRepository,
+  getEstimateRevisionRepository,
   getHrAndRbacRepository,
   getMatterRepository,
   getPartyRepository,
@@ -44,6 +48,7 @@ import {
   isNonLiveDemoEnvironment,
   resolveCurrentTenantContext,
 } from '@/platform/tenantRuntime';
+import { resolveEffectiveMatterFeeTerms } from './estimateRevisionServices';
 import type {
   PmsCashReceivedSummary,
   PmsClient,
@@ -88,10 +93,39 @@ export function isTenantContextInput(actor: FinanceActorInput): actor is TenantC
   );
 }
 
+export interface OneSquaredMatterBudgetComparisonDto {
+  readonly status: EstimateComparisonStatus;
+  readonly pmsAcceptedEstimateExVatGbp: number | null;
+  readonly pmsAcceptedEstimateId: string | null;
+  readonly pmsAcceptedEstimateDate: string | null;
+  readonly deltaGbp: number | null;
+  readonly hasPendingPmsEstimate: boolean;
+  readonly hasDeclinedPmsEstimate: boolean;
+  readonly unacceptedPmsEstimateNotice: string | null;
+  readonly isPmsStale: boolean;
+  readonly staleReason: 'as_at_age' | 'revision_newer_than_import' | null;
+  readonly pmsAsAtDate: string | null;
+}
+
+export interface OneSquaredMatterBudgetMetrics {
+  readonly matterId: string;
+  readonly isLinkedToOneSquared: true;
+  readonly effectiveWorkBasis: MatterEstimateWorkBasis;
+  readonly budgetExVatGbp: number | null;
+  readonly feeEstimateExVatGbp: number | null;
+  readonly agreedCapExVatGbp: number | null;
+  readonly usedExVatGbp: number;
+  readonly budgetUsedPct: number | null;
+  readonly driftedFromHistory: boolean;
+  readonly driftNotice: string | null;
+  readonly comparison: OneSquaredMatterBudgetComparisonDto;
+}
+
 export interface MatterFinanceRowsResult {
   pmsExtractInfo: PmsExtractInfo;
   pmsLinks: PmsLink[];
   pmsSummaryByMatterId: Record<string, PmsMatterFinancials>;
+  oneSquaredBudgetByMatterId?: Record<string, OneSquaredMatterBudgetMetrics>;
   allMatterFins: PmsMatterFinancials[];
   pmsAgedDebt: PmsInvoiceBalance[];
   pmsInvoices: PmsInvoiceDetail[];
@@ -587,6 +621,8 @@ export async function getMatterFinanceRows(
   const finByMatterCode = new Map(allMatterFins.map((f) => [f.matter_code, f]));
 
   const pmsSummaryByMatterId: Record<string, PmsMatterFinancials> = {};
+  const linkedMatterIdByCode = new Map<string, string>();
+  const linkedMatterIds: string[] = [];
   for (const link of scopedVisiblePmsLinks) {
     if (link.entityType !== 'matter') continue;
     if (allowedMatterIdsFilter && !allowedMatterIdsFilter.has(link.onesquaredId)) {
@@ -595,6 +631,90 @@ export async function getMatterFinanceRows(
     const fin = finByMatterCode.get(link.pmsCode);
     if (fin) {
       pmsSummaryByMatterId[link.onesquaredId] = fin;
+      linkedMatterIdByCode.set(link.pmsCode, link.onesquaredId);
+      linkedMatterIds.push(link.onesquaredId);
+    }
+  }
+
+  // S2-07 (R1225): Batch-load active estimate revisions and PMS fee estimate rows ONCE per page.
+  const oneSquaredBudgetByMatterId: Record<string, OneSquaredMatterBudgetMetrics> = {};
+  if (linkedMatterIds.length > 0) {
+    const tenantCfg = getActiveTenantConfiguration();
+    const staleDays = tenantCfg.matterCosts?.pmsStaleWarningDays ?? 7;
+    const linkedCodes = Array.from(linkedMatterIdByCode.keys());
+    const [activeRevsByMatterId, pmsEstimateRows] = await Promise.all([
+      getEstimateRevisionRepository().getActiveRevisionsForMatterIds(ctx, linkedMatterIds),
+      pmsRepo.listFeeEstimatesByMatterCodes(ctx, linkedCodes),
+    ]);
+    const pmsEstByCode = new Map<string, typeof pmsEstimateRows>();
+    for (const row of pmsEstimateRows) {
+      const list = pmsEstByCode.get(row.matter_code) ?? [];
+      list.push(row);
+      pmsEstByCode.set(row.matter_code, list);
+    }
+    const matterById = new Map(matters.map((m) => [m.id, m]));
+    for (const matterId of linkedMatterIds) {
+      const matter = matterById.get(matterId);
+      const fin = pmsSummaryByMatterId[matterId];
+      if (!matter || !fin) continue;
+      const activeRev = activeRevsByMatterId.get(matterId) ?? null;
+      const eff = resolveEffectiveMatterFeeTerms(matter, activeRev);
+      const usedPence =
+        Math.round((Number(fin.fees_billed ?? 0) + Number(fin.unbilled_wip ?? 0)) * 100);
+      const usedExVatGbp = usedPence / 100;
+      const budgetExVatGbp =
+        eff.authoritativeBudgetExVatPence !== null
+          ? Number(eff.authoritativeBudgetExVatPence) / 100
+          : null;
+      const budgetUsedPct =
+        budgetExVatGbp !== null && budgetExVatGbp > 0
+          ? usedExVatGbp / budgetExVatGbp
+          : null;
+      const rows = (pmsEstByCode.get(fin.matter_code) ?? []).map((r) => ({
+        estimateId: r.estimate_id,
+        dateGiven: r.date_given,
+        feesEstimatePence: BigInt(Math.round(Number(r.fees_estimate ?? 0) * 100)),
+        acceptedByClient: r.accepted_by_client,
+      }));
+      const cmp = compareOneSquaredAndPmsEstimates({
+        hasPmsLink: true,
+        oneSquaredBudgetExVatPence: eff.authoritativeBudgetExVatPence,
+        activeRevisionRecordedAtIso: activeRev?.recordedAt ?? null,
+        pmsFeeEstimates: rows,
+        pmsMatterFallbackEstimatePence:
+          fin.fee_estimate > 0 ? BigInt(Math.round(fin.fee_estimate * 100)) : null,
+        pmsAsAtDate: pmsExtractInfo.asAtDate,
+        pmsImportedAtIso: pmsExtractInfo.importedAt,
+        pmsStaleWarningDays: staleDays,
+      });
+      oneSquaredBudgetByMatterId[matterId] = {
+        matterId,
+        isLinkedToOneSquared: true,
+        effectiveWorkBasis: eff.effectiveWorkBasis,
+        budgetExVatGbp,
+        feeEstimateExVatGbp: eff.feeEstimateGbp,
+        agreedCapExVatGbp: eff.agreedFeeCapGbp,
+        usedExVatGbp,
+        budgetUsedPct,
+        driftedFromHistory: eff.driftedFromHistory,
+        driftNotice: eff.driftNotice,
+        comparison: {
+          status: cmp.status,
+          pmsAcceptedEstimateExVatGbp:
+            cmp.pmsAcceptedEstimateExVatPence !== null
+              ? Number(cmp.pmsAcceptedEstimateExVatPence) / 100
+              : null,
+          pmsAcceptedEstimateId: cmp.pmsAcceptedEstimateId,
+          pmsAcceptedEstimateDate: cmp.pmsAcceptedEstimateDate,
+          deltaGbp: cmp.deltaPence !== null ? Number(cmp.deltaPence) / 100 : null,
+          hasPendingPmsEstimate: cmp.hasPendingPmsEstimate,
+          hasDeclinedPmsEstimate: cmp.hasDeclinedPmsEstimate,
+          unacceptedPmsEstimateNotice: cmp.unacceptedPmsEstimateNotice,
+          isPmsStale: cmp.isPmsStale,
+          staleReason: cmp.staleReason,
+          pmsAsAtDate: cmp.pmsAsAtDate,
+        },
+      };
     }
   }
 
@@ -603,6 +723,7 @@ export async function getMatterFinanceRows(
       pmsExtractInfo,
       pmsLinks: scopedVisiblePmsLinks,
       pmsSummaryByMatterId,
+      oneSquaredBudgetByMatterId,
       allMatterFins,
       pmsAgedDebt: [],
       pmsInvoices: [],
@@ -652,6 +773,7 @@ export async function getMatterFinanceRows(
     pmsExtractInfo,
     pmsLinks: scopedVisiblePmsLinks,
     pmsSummaryByMatterId,
+    oneSquaredBudgetByMatterId,
     allMatterFins,
     pmsAgedDebt,
     pmsInvoices,

@@ -26,7 +26,53 @@ import type {
 import {
   hasDocumentPermission,
   type DocumentPermissionActor,
+  type DocumentRbacConfigInput,
 } from './permissions';
+
+/**
+ * S2-07 (`R1224`): The three matter fee-term catalogue keys that require `document:generate`
+ * (plus matter fee-term access when generating from a matter). Every other `financial.*` key,
+ * including unknown `financial.*` keys, requires `finance:view`.
+ */
+export const MATTER_FEE_TERM_CATALOGUE_KEYS: ReadonlySet<string> = new Set([
+  'financial.feeEstimate',
+  'financial.agreedFeeCap',
+  'financial.hourlyRate',
+]);
+
+export function getRequiredPermissionForFinancialCatalogueKey(
+  catalogueKey: string,
+): 'document:generate' | 'finance:view' {
+  return MATTER_FEE_TERM_CATALOGUE_KEYS.has(catalogueKey)
+    ? 'document:generate'
+    : 'finance:view';
+}
+
+export function canActorReadFinancialCatalogueKey(params: {
+  catalogueKey: string;
+  actor: DocumentPermissionActor | null | undefined;
+  config?: DocumentRbacConfigInput;
+  sourceEntityType?: 'matter' | 'client' | 'quote';
+  actorHasMatterFeeTermsPermission?: boolean;
+}): boolean {
+  if (!params.actor?.id) return false;
+  const req = getRequiredPermissionForFinancialCatalogueKey(params.catalogueKey);
+  if (req === 'finance:view') {
+    return hasDocumentPermission(params.actor, 'finance:view', params.config);
+  }
+  const canGenerate =
+    hasDocumentPermission(params.actor, 'document:generate', params.config) ||
+    hasDocumentPermission(params.actor, 'document_template:build', params.config) ||
+    hasDocumentPermission(params.actor, 'document_template:approve', params.config);
+  if (!canGenerate) return false;
+  if (
+    params.sourceEntityType === 'matter' &&
+    params.actorHasMatterFeeTermsPermission === false
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export const FIELD_CATALOGUE_VERSION = '1.0.0';
 
@@ -466,7 +512,7 @@ export const CORE_FIELD_CATALOGUE: readonly FieldCatalogueEntry[] = Object.freez
     description: 'Current professional fee estimate in GBP (excluding VAT)',
     group: 'Financial',
     dataType: 'currency',
-    requiredPermission: 'finance:view',
+    requiredPermission: 'document:generate',
     sinceVersion: '1.0.0',
     sampleValue: '15000.00',
     resolve: (ctx) => readProp(ctx.financial, 'feeEstimate', 'feeEstimateGbp', 'estimatedFeeGbp'),
@@ -477,7 +523,7 @@ export const CORE_FIELD_CATALOGUE: readonly FieldCatalogueEntry[] = Object.freez
     description: 'Agreed fixed fee or fee cap in GBP',
     group: 'Financial',
     dataType: 'currency',
-    requiredPermission: 'finance:view',
+    requiredPermission: 'document:generate',
     sinceVersion: '1.0.0',
     sampleValue: '17500.00',
     resolve: (ctx) => readProp(ctx.financial, 'agreedFeeCap', 'agreedFeeCapGbp', 'fixedFeeAmount'),
@@ -488,7 +534,7 @@ export const CORE_FIELD_CATALOGUE: readonly FieldCatalogueEntry[] = Object.freez
     description: 'Applicable matter hourly charge-out rate for the responsible fee earner',
     group: 'Financial',
     dataType: 'currency',
-    requiredPermission: 'finance:view',
+    requiredPermission: 'document:generate',
     sinceVersion: '1.0.0',
     sampleValue: '350.00',
     resolve: (ctx) => readProp(ctx.financial, 'hourlyRate', 'hourlyRateGbp', 'chargeOutRateGbp'),
@@ -1151,13 +1197,26 @@ export function buildFullFieldCatalogueForTenant(options?: {
  */
 export function canActorReadCatalogueField(
   actor: DocumentPermissionActor | null | undefined,
-  field: Pick<FieldCatalogueEntry, 'requiredPermission' | 'group'>,
-  config?:
-    | Pick<TenantConfiguration, 'documentGeneration'>
-    | Pick<TenantConfiguration, 'rbac' | 'documentGeneration'>
-    | null,
+  field: Pick<FieldCatalogueEntry, 'requiredPermission' | 'group'> & {
+    readonly key?: string;
+  },
+  config?: DocumentRbacConfigInput,
+  options?: {
+    readonly sourceEntityType?: 'matter' | 'client' | 'quote';
+    readonly actorHasMatterFeeTermsPermission?: boolean;
+  },
 ): boolean {
   if (!actor?.id) return false;
+
+  if (field.key?.startsWith('financial.')) {
+    return canActorReadFinancialCatalogueKey({
+      catalogueKey: field.key,
+      actor,
+      config,
+      sourceEntityType: options?.sourceEntityType,
+      actorHasMatterFeeTermsPermission: options?.actorHasMatterFeeTermsPermission,
+    });
+  }
 
   if (field.requiredPermission === 'finance:view' || field.group === 'Financial') {
     return hasDocumentPermission(actor, 'finance:view', config);
@@ -1204,7 +1263,11 @@ export function resolveCatalogueValues(
   ctx: FieldResolutionContext,
   catalogue: readonly FieldCatalogueEntry[],
   actor: DocumentPermissionActor,
-  config?: Pick<TenantConfiguration, 'documentGeneration'> | null,
+  config?: DocumentRbacConfigInput,
+  options?: {
+    readonly sourceEntityType?: 'matter' | 'client' | 'quote';
+    readonly actorHasMatterFeeTermsPermission?: boolean;
+  },
 ): {
   values: Record<string, unknown>;
   unauthorizedFieldKeys: string[];
@@ -1213,7 +1276,7 @@ export function resolveCatalogueValues(
   const unauthorizedFieldKeys: string[] = [];
 
   for (const entry of catalogue) {
-    if (!canActorReadCatalogueField(actor, entry, config)) {
+    if (!canActorReadCatalogueField(actor, entry, config, options)) {
       unauthorizedFieldKeys.push(entry.key);
       continue;
     }

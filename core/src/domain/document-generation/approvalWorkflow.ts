@@ -278,18 +278,20 @@ export async function createOrUploadDraftTemplateVersion(params: {
 
   validateAllowedRoleKeys(input.availabilityRules?.allowedRoleKeys, config);
 
-  // If any mapped catalogue field belongs to the Financial group and allowedRoleKeys is not explicitly set,
-  // restrict default availability to roles with `finance:view`
-  const usesFinancialFields = Object.values(autoMappings).some(
+  // S2-07 (R1224): Only restrict default allowedRoleKeys to roles with `finance:view`
+  // when a mapped catalogue field requires `finance:view` (NOT the 3 fee-term fields).
+  const { getRequiredPermissionForFinancialCatalogueKey } = await import('./fieldCatalogue');
+  const usesFinanceViewFields = Object.values(autoMappings).some(
     (m) =>
       m.sourceType === 'catalogue' &&
-      m.catalogueKey?.startsWith('financial.'),
+      Boolean(m.catalogueKey?.startsWith('financial.')) &&
+      getRequiredPermissionForFinancialCatalogueKey(m.catalogueKey!) === 'finance:view',
   );
   const availabilityRules: TemplateAvailabilityRules = {
     ...input.availabilityRules,
     allowedRoleKeys:
       input.availabilityRules.allowedRoleKeys ??
-      (usesFinancialFields ? resolveRolesWithFinanceView(config) : undefined),
+      (usesFinanceViewFields ? resolveRolesWithFinanceView(config) : undefined),
   };
 
   // Upload binary before opening DB TX under a unique objectId so concurrent uploads never collide on blobKey

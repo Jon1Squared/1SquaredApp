@@ -45,6 +45,7 @@ import {
 } from './matterClosureServices';
 import { listMatterHandoversForMatterRecord } from './matterHandoverServices';
 import { loadCorrespondencePanelDataForParent } from './correspondenceServices';
+import { loadMatterEstimateHistoryView } from './estimateRevisionServices';
 import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import {
   loadLeaverHandoverConfirmationSummary,
@@ -117,6 +118,7 @@ import { getEntraEnvStatus, getEntraSession } from './entraAuth';
 import {
   redactMatterCddForUnpermittedViewer,
   redactMatterCddInBrowserPayload,
+  redactMatterFinancialsInBrowserPayload,
   stripExcludedPersonIdsInBrowserPayload,
 } from './matterCddBoundary';
 import {
@@ -1101,8 +1103,17 @@ async function withPageShell<T>(
 ): Promise<T> {
   const shell = await loadShellContext(actorId, options);
   const data = await build(shell);
+  const perms = shell.currentUserPermissions ?? [];
+  const canViewFinanceMatter = perms.includes('finance:view_matter');
+  const canViewFeeTerms =
+    perms.includes('matter:create') ||
+    perms.includes('matter:edit') ||
+    canViewFinanceMatter;
   return stripExcludedPersonIdsInBrowserPayload(
-    redactMatterCddInBrowserPayload(data, shell.canViewCdd),
+    redactMatterFinancialsInBrowserPayload(
+      redactMatterCddInBrowserPayload(data, shell.canViewCdd),
+      { canViewFeeTerms, canViewFinanceMatter },
+    ),
   );
 }
 
@@ -1258,6 +1269,7 @@ export async function loadHomePageData(
     pmsAllDisbursements: okMatterFinance?.pmsAllDisbursements ?? [],
     pmsAgedDebt: okMatterFinance?.pmsAgedDebt ?? [],
     pmsLinks: okMatterFinance?.pmsLinks ?? [],
+    oneSquaredBudgetByMatterId: okMatterFinance?.oneSquaredBudgetByMatterId,
     registerTypes: registersMeta.registerTypes,
     registerRecords,
   });
@@ -2956,6 +2968,8 @@ export async function loadMatterDetailPageData(
       canRecordMoneyOnAccountReceipt: boolean;
       canMatchPmsClientLedgerReceipt: boolean;
       emailProviderDisabled: boolean;
+    canViewFeeTerms: boolean;
+    estimateHistory: import('./estimateRevisionServices').MatterEstimateHistoryView | null;
       correspondenceEntries: CorrespondencePanelEntry[];
       correspondenceHasMore: boolean;
       canDownloadCorrespondenceAttachments: boolean;
@@ -3510,6 +3524,18 @@ export async function loadMatterDetailPageData(
     canMatchPmsClientLedgerReceipt,
     emailProviderDisabled:
       shell.activeTenantCfg.integrations.email?.provider === 'disabled',
+    canViewFeeTerms:
+      shell.currentUserPermissions.includes('matter:create') ||
+      shell.currentUserPermissions.includes('matter:edit') ||
+      shell.currentUserPermissions.includes('finance:view_matter'),
+    estimateHistory:
+      shell.currentUserPermissions.includes('matter:create') ||
+      shell.currentUserPermissions.includes('matter:edit') ||
+      shell.currentUserPermissions.includes('finance:view_matter')
+        ? await loadMatterEstimateHistoryView(ctx, matter.id, currentUserId, {
+            tenantConfig: shell.activeTenantCfg,
+          })
+        : null,
     ...(await loadCorrespondencePanelDataForParent(ctx, currentUserId, {
       parentType: 'matter',
       parentId: matter.id,

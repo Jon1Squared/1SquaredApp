@@ -1502,7 +1502,8 @@ export async function loadMatterEstimateHistoryView(
   const actorCtx = await resolveActorContext(ctx, byId, tenantConfig);
   if (!actorCtx.canViewFeeTerms) return null;
   const matter = await getMatterRepository().getMatterById<Matter>(ctx, matterId, {
-    includeRestricted: true,
+    viewerId: byId,
+    hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess,
   });
   if (!(await assertMatterAccessible(ctx, matter, actorCtx)) || !matter) {
     return null;
@@ -1570,7 +1571,7 @@ export async function reviseMatterEstimateRecord(
   const matter = await getMatterRepository().getMatterById<Matter>(
     ctx,
     input.matterId,
-    { includeRestricted: true },
+    { viewerId: byId, hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess },
   );
   if (!(await assertMatterAccessible(ctx, matter, actorCtx)) || !matter) {
     return { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
@@ -1646,7 +1647,7 @@ export async function reviseMatterEstimateRecord(
     const freshMatter = await getMatterRepository().getMatterById<Matter>(
       ctx,
       matter.id,
-      { includeRestricted: true },
+      { viewerId: byId, hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess },
     );
     if (!freshMatter) {
       errorOut = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
@@ -1752,7 +1753,7 @@ export async function approveMatterEstimateRevisionRecord(
   const matter = await getMatterRepository().getMatterById<Matter>(
     ctx,
     input.matterId,
-    { includeRestricted: true },
+    { viewerId: byId, hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess },
   );
   if (!(await assertMatterAccessible(ctx, matter, actorCtx)) || !matter) {
     return { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
@@ -1977,7 +1978,7 @@ export async function rejectMatterEstimateRevisionRecord(
   const matter = await getMatterRepository().getMatterById<Matter>(
     ctx,
     input.matterId,
-    { includeRestricted: true },
+    { viewerId: byId, hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess },
   );
   if (!(await assertMatterAccessible(ctx, matter, actorCtx)) || !matter) {
     return { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
@@ -2078,7 +2079,7 @@ export async function recordMatterEstimateClientResponseRecord(
   const matter = await getMatterRepository().getMatterById<Matter>(
     ctx,
     input.matterId,
-    { includeRestricted: true },
+    { viewerId: byId, hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess },
   );
   if (!(await assertMatterAccessible(ctx, matter, actorCtx)) || !matter) {
     return { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
@@ -2261,7 +2262,7 @@ export async function withdrawMatterEstimateRevisionRecord(
   const matter = await getMatterRepository().getMatterById<Matter>(
     ctx,
     input.matterId,
-    { includeRestricted: true },
+    { viewerId: byId, hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess },
   );
   if (!(await assertMatterAccessible(ctx, matter, actorCtx)) || !matter) {
     return { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };

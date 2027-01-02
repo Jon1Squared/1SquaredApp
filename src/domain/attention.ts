@@ -95,6 +95,12 @@ export function attentionList(
     teams?: Team[];
     matters?: Matter[];
     pmsSummaryByMatterId?: Record<string, PmsMatterFinancials>;
+    oneSquaredBudgetByMatterId?: Readonly<
+      Record<
+        string,
+        { readonly budgetExVatGbp: number | null; readonly budgetUsedPct: number | null }
+      >
+    >;
     canViewFinance?: boolean;
   },
 ): AttentionItem[] {
@@ -108,6 +114,7 @@ export function attentionList(
       teams = [],
       matters = [],
       pmsSummaryByMatterId = {},
+      oneSquaredBudgetByMatterId,
       canViewFinance = false,
     } = extras;
     const myTeams = userId ? userTeams(userId, teams) : [];
@@ -188,23 +195,29 @@ export function attentionList(
           isPms: true,
         };
 
-        // 3a. Matters over estimate_alert_pct or over 100% of estimate
-        if (fin.estimate_used_pct > 0 && fin.fee_estimate > 0) {
+        // 3a. Matters over estimate_alert_pct or over 100% of estimate (S2-07 R1225: prefer 1Squared budget when present)
+        const osBudget = oneSquaredBudgetByMatterId?.[m.id];
+        const effectiveBudget =
+          osBudget !== undefined ? osBudget.budgetExVatGbp : fin.fee_estimate > 0 ? fin.fee_estimate : null;
+        const effectivePct =
+          osBudget !== undefined ? osBudget.budgetUsedPct : fin.estimate_used_pct > 0 ? fin.estimate_used_pct : null;
+        const sourceTag = osBudget !== undefined ? '' : ' (PMS)';
+        if (effectivePct !== null && effectivePct > 0 && effectiveBudget !== null && effectiveBudget > 0) {
           const alertPct = fin.estimate_alert_pct > 0 ? fin.estimate_alert_pct : 0.8;
-          if (fin.estimate_used_pct > 1) {
+          if (effectivePct > 1) {
             items.push({
               ...base,
               kind: 'pms_over_estimate',
-              label: `${formatWholePct(fin.estimate_used_pct)} of estimate`,
-              detail: `Billed + WIP exceeds estimate of ${formatGbp(fin.fee_estimate)} (PMS)`,
+              label: `${formatWholePct(effectivePct)} of estimate`,
+              detail: `Billed + WIP exceeds estimate of ${formatGbp(effectiveBudget)}${sourceTag}`,
               tone: 'alert',
             });
-          } else if (fin.estimate_used_pct >= alertPct) {
+          } else if (effectivePct >= alertPct) {
             items.push({
               ...base,
               kind: 'pms_over_estimate',
-              label: `${formatWholePct(fin.estimate_used_pct)} of estimate`,
-              detail: `Past ${formatWholePct(alertPct)} alert threshold on ${formatGbp(fin.fee_estimate)} estimate (PMS)`,
+              label: `${formatWholePct(effectivePct)} of estimate`,
+              detail: `Past ${formatWholePct(alertPct)} alert threshold on ${formatGbp(effectiveBudget)} estimate${sourceTag}`,
               tone: 'warning',
             });
           }

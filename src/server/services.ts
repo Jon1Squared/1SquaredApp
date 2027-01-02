@@ -8297,6 +8297,13 @@ export async function saveMatterRecord(
         context: extensionCtx,
         mfaVerified: extensionCtx.mfaVerified,
       });
+      // R1223: A caller without fee-term visibility cannot blank or alter existing fee figures.
+      if (inTxExisting && !saveActorPermSet.permissions.has('matter:create') && !saveActorPermSet.permissions.has('matter:edit') && !saveActorPermSet.permissions.has('finance:view_matter')) {
+        matter.feeEstimateGbp = inTxExisting.feeEstimateGbp ?? null;
+        matter.agreedFeeCapGbp = inTxExisting.agreedFeeCapGbp ?? null;
+        if (inTxExisting.fieldValues?.['matterCosts'] !== undefined) matter.fieldValues['matterCosts'] = inTxExisting.fieldValues['matterCosts'];
+        else delete matter.fieldValues['matterCosts'];
+      }
       const saveViewerCddAccess = buildViewerCddAccessFromPermSet(
         actingUser,
         saveActorPermSet,
@@ -8533,7 +8540,7 @@ export async function saveMatterRecord(
           };
         }
         if (evalRes.revisionCreated) {
-          matter = (await matterRepo.getMatterById<Matter>(extensionCtx, matter.id, { includeRestricted: true })) ?? matter;
+          matter = (await matterRepo.getMatterById<Matter>(extensionCtx, matter.id, { viewerId: opts.byId, hasRestrictedMatterAccess: saveActorHasRestrictedMatterAccess })) ?? matter;
         }
       }
       if (hasUnliftedBarrierCondition && saveBarrierAuth.writeMatchesToSync.length > 0) {
@@ -10932,7 +10939,7 @@ export async function signOffMatterCostsRecord(
             return { earlyError: { matter: null, code: revRes.code, message: revRes.message, errors: { matterCosts: revRes.message } as Record<string, string> } };
           }
           if (revRes.outcome === 'waiting_client') {
-            saved = (await matterRepo.getMatterById<Matter>(extensionCtx, freshMatter.id, { includeRestricted: true })) ?? freshMatter;
+            saved = (await matterRepo.getMatterById<Matter>(extensionCtx, freshMatter.id, { viewerId: byId, hasRestrictedMatterAccess: signOffViewerCddAccess.hasRestrictedMatterAccess })) ?? freshMatter;
             await flushStagedAuditEntries(extensionCtx);
             return null;
           }

@@ -437,7 +437,7 @@ export function ClientFinanceSection({
                           : '—'}
                       {mf.estimate_used_pct > 0 && (
                         <div className="muted" style={{ fontSize: 11 }}>
-                          {formatWholePct(mf.estimate_used_pct)} used
+                          {formatWholePct(mf.estimate_used_pct)} used (PMS estimate)
                         </div>
                       )}
                     </td>

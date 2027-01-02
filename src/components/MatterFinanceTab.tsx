@@ -18,6 +18,7 @@ import {
 } from '@/domain/pms';
 import type { AppRole } from '@/domain/types';
 import type { MatterPmsViewBundle } from '@/server/services';
+import type { OneSquaredMatterBudgetMetrics } from '@/server/financeServices';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
 
@@ -35,6 +36,7 @@ interface Props {
   pmsView: MatterPmsViewBundle;
   currentUserRole: AppRole;
   moaSummary?: MatterMoneyOnAccountFinanceSummary;
+  oneSquaredBudget?: OneSquaredMatterBudgetMetrics | null;
 }
 
 export function MatterFinanceTab({
@@ -43,6 +45,7 @@ export function MatterFinanceTab({
   pmsView,
   currentUserRole,
   moaSummary,
+  oneSquaredBudget = null,
 }: Props) {
   const { showToast } = useToast();
   const [pending, startTransition] = useTransition();
@@ -283,9 +286,19 @@ export function MatterFinanceTab({
     );
   }
 
-  // Linked state
-  const currentEst = fin.fee_estimate > 0 ? fin.fee_estimate : null;
-  const pctUsed = fin.estimate_used_pct > 0 ? fin.estimate_used_pct : null;
+  // Linked state (S2-07 R1225: prefer server-computed 1Squared budget/used % when present; keep PMS labelled)
+  const currentEst =
+    oneSquaredBudget !== null
+      ? oneSquaredBudget.budgetExVatGbp
+      : fin.fee_estimate > 0
+        ? fin.fee_estimate
+        : null;
+  const pctUsed =
+    oneSquaredBudget !== null
+      ? oneSquaredBudget.budgetUsedPct
+      : fin.estimate_used_pct > 0
+        ? fin.estimate_used_pct
+        : null;
   const alertPct = fin.estimate_alert_pct > 0 ? fin.estimate_alert_pct : 0.8;
   const isOver100 = pctUsed !== null && pctUsed > 1;
   const isOverAlert = pctUsed !== null && pctUsed >= alertPct;
@@ -321,6 +334,38 @@ export function MatterFinanceTab({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      {oneSquaredBudget && (oneSquaredBudget.driftedFromHistory || oneSquaredBudget.comparison.status === 'differs' || oneSquaredBudget.comparison.unacceptedPmsEstimateNotice || oneSquaredBudget.comparison.isPmsStale) && (
+        <div
+          className="subcard"
+          style={{
+            padding: '10px 14px',
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 10,
+            alignItems: 'center',
+            fontSize: 12.5,
+          }}
+        >
+          {oneSquaredBudget.driftedFromHistory && oneSquaredBudget.driftNotice && (
+            <StatusPill label={oneSquaredBudget.driftNotice} tone="warning" />
+          )}
+          {oneSquaredBudget.comparison.status === 'differs' && oneSquaredBudget.comparison.pmsAcceptedEstimateExVatGbp !== null && (
+            <StatusPill
+              label={`1Squared ${formatGbp(oneSquaredBudget.budgetExVatGbp ?? 0)} vs PMS accepted estimate ${formatGbp(oneSquaredBudget.comparison.pmsAcceptedEstimateExVatGbp)}`}
+              tone="warning"
+            />
+          )}
+          {oneSquaredBudget.comparison.unacceptedPmsEstimateNotice && (
+            <StatusPill label={oneSquaredBudget.comparison.unacceptedPmsEstimateNotice} tone="neutral" />
+          )}
+          {oneSquaredBudget.comparison.isPmsStale && (
+            <StatusPill
+              label={`PMS extract may be out of date${oneSquaredBudget.comparison.pmsAsAtDate ? ` (as at ${oneSquaredBudget.comparison.pmsAsAtDate})` : ''}`}
+              tone="neutral"
+            />
+          )}
+        </div>
+      )}
       {moaSummaryBanner}
       {/* Top source attribution bar */}
       <div

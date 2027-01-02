@@ -124,6 +124,8 @@ export default async function MatterProfilePage({
         }
         canTakeByTaskId={data.canTakeByTaskId}
         canViewFinance={shell.finance.canViewMatter}
+        canViewFeeTerms={data.canViewFeeTerms}
+        estimateHistory={data.estimateHistory}
         canLiftRestriction={shell.currentUserPermissions.includes(
           'matter:restriction:lift',
         )}

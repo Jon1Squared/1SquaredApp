@@ -1293,6 +1293,8 @@ export function MatterFormClient({
     }
     return '';
   });
+  const [estimateChangeReason, setEstimateChangeReason] = useState<string>('');
+  const [estimateChangeReasonCategory, setEstimateChangeReasonCategory] = useState<string>('scope_change');
   const [openedAt, setOpenedAt] = useState<string | null>(existing?.openedAt ?? null);
   const [targetCompletionAt, setTargetCompletionAt] = useState<string | null>(
     existing?.targetCompletionAt ?? initialEnquiry?.keyDate ?? null,
@@ -5302,7 +5304,12 @@ export function MatterFormClient({
             : undefined,
           fieldValues: updatedFieldValues,
         },
-        { id: existing.id, expectedRowVersion: savedMatterRowVersion },
+        {
+          id: existing.id,
+          expectedRowVersion: savedMatterRowVersion,
+          estimateChangeReason: estimateChangeReason.trim() || undefined,
+          estimateChangeReasonCategory: estimateChangeReasonCategory || undefined,
+        },
       );
       setSaving(false);
       if (res.errors && Object.keys(res.errors).length > 0) {
@@ -5317,10 +5324,16 @@ export function MatterFormClient({
           'lifecycleWarning' in res && typeof res.lifecycleWarning === 'string' && res.lifecycleWarning
             ? res.lifecycleWarning
             : null;
+        const waitingMsg =
+          'estimatePendingApproval' in res && res.estimatePendingApproval
+            ? ' The new estimate is awaiting partner approval and is not in use yet.'
+            : 'estimatePendingClientAgreement' in res && res.estimatePendingClientAgreement
+              ? ' The new figure is awaiting client agreement and is not in use yet.'
+              : '';
         showToast(
           warning
-            ? `Saved changes to ${res.matter.matterNumber}. ${warning}`
-            : `Saved changes to ${res.matter.matterNumber}`,
+            ? `Saved changes to ${res.matter.matterNumber}.${waitingMsg} ${warning}`
+            : `Saved changes to ${res.matter.matterNumber}.${waitingMsg}`,
         );
         router.push(
           warning
@@ -8870,6 +8883,58 @@ export function MatterFormClient({
                       />
                       <span className="field-hint">
                         Maximum professional fees to be billed without prior client approval.
+                      </span>
+                    </div>
+                  ) : null}
+                  {existing &&
+                  existing.matterNumber &&
+                  !existing.matterNumber.startsWith('DRAFT') &&
+                  ((feeEstimateGbp ? Number(feeEstimateGbp) : null) !==
+                    (existing.feeEstimateGbp ?? null) ||
+                    (agreedFeeCapGbp ? Number(agreedFeeCapGbp) : null) !==
+                      (existing.agreedFeeCapGbp ?? null)) ? (
+                    <div
+                      style={{
+                        gridColumn: '1 / -1',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        border: '1px solid #f29900',
+                        backgroundColor: '#fef7e0',
+                      }}
+                    >
+                      <label htmlFor="nm-estimate-change-category" className="field-label">
+                        Reason category for estimate change
+                      </label>
+                      <select
+                        id="nm-estimate-change-category"
+                        className="field-input"
+                        value={estimateChangeReasonCategory}
+                        onChange={(e) => setEstimateChangeReasonCategory(e.target.value)}
+                      >
+                        <option value="scope_change">Scope change</option>
+                        <option value="complexity">Complexity</option>
+                        <option value="court_or_tribunal">Court or tribunal directions</option>
+                        <option value="counterparty_conduct">Counterparty conduct</option>
+                        <option value="client_instruction">Client instruction</option>
+                        <option value="correction">Correction</option>
+                        <option value="other">Other</option>
+                      </select>
+                      <label htmlFor="nm-estimate-change-reason" className="field-label">
+                        Reason for estimate change (required, at least 5 characters)
+                      </label>
+                      <textarea
+                        id="nm-estimate-change-reason"
+                        className="field-input"
+                        rows={2}
+                        value={estimateChangeReason}
+                        onChange={(e) => setEstimateChangeReason(e.target.value)}
+                        placeholder="Explain why the fee estimate or cap is changing"
+                      />
+                      <span className="field-hint">
+                        Everyone who can view this matter&apos;s fee terms can read this reason.
                       </span>
                     </div>
                   ) : null}

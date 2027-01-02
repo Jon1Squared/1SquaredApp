@@ -123,6 +123,10 @@ export interface HomeClientProps extends HomeSnapshotBaseProps {
   pmsLinks?: PmsLink[];
   pmsAsAtDate?: string;
   pmsSummaryByMatterId?: Record<string, PmsMatterFinancials>;
+  oneSquaredBudgetByMatterId?: Record<
+    string,
+    { readonly budgetExVatGbp: number | null; readonly budgetUsedPct: number | null }
+  >;
   pmsSummaryByClientId?: Record<string, PmsClientFinancials>;
   allMatterFins?: PmsMatterFinancials[];
   allClientFins?: PmsClientFinancials[];
@@ -216,6 +220,7 @@ export function HomeClient({
   pmsLinks = [],
   pmsAsAtDate,
   pmsSummaryByMatterId = {},
+  oneSquaredBudgetByMatterId = {},
   allMatterFins = [],
   allClientFins = [],
   allFeeEarnerPerformance = [],
@@ -2223,7 +2228,13 @@ export function HomeClient({
                   ) : rows.length > 0 ? (
                     rows.map((m) => {
                       const href = matterHrefForCode(m.matter_code);
-                      const pct = m.estimate_used_pct ? Math.round(m.estimate_used_pct * 100) : null;
+                      const linkedId =
+                        findOneSquaredIdForPmsCode(pmsLinks, 'matter', m.matter_code) ??
+                        matterIdByNumber.get(m.matter_code) ??
+                        null;
+                      const osB = linkedId ? oneSquaredBudgetByMatterId[linkedId] : undefined;
+                      const effPct = osB !== undefined ? osB.budgetUsedPct : m.estimate_used_pct;
+                      const pct = effPct ? Math.round(effPct * 100) : null;
                       const barClass =
                         pct && pct >= 100 ? 'coral' : pct && pct >= 75 ? 'amber' : '';
                       return (
@@ -3826,7 +3837,13 @@ export function HomeClient({
         };
         for (const mf of allMatterFins) {
           const overdueDays = mf.max_invoice_days_past_due ?? 0;
-          const estPct = mf.estimate_used_pct ? Math.round(mf.estimate_used_pct * 100) : 0;
+          const linkedId =
+            findOneSquaredIdForPmsCode(pmsLinks, 'matter', mf.matter_code) ??
+            matterIdByNumber.get(mf.matter_code) ??
+            null;
+          const osB = linkedId ? oneSquaredBudgetByMatterId[linkedId] : undefined;
+          const effPct = osB !== undefined ? osB.budgetUsedPct : mf.estimate_used_pct;
+          const estPct = effPct ? Math.round(effPct * 100) : 0;
           if (overdueDays > 60 && mf.outstanding_debt > 0) {
             const matchingInv = pmsAgedDebt.find(
               (inv) => inv.matter_code === mf.matter_code && (inv.days_past_due ?? 0) > 60,
@@ -4869,7 +4886,15 @@ export function HomeClient({
                   </thead>
                   <tbody>
                     {wipMatters.map((m) => {
-                      const pct = m.estimate_used_pct ? Math.round(m.estimate_used_pct * 100) : null;
+                      const linkedId =
+                        findOneSquaredIdForPmsCode(pmsLinks, 'matter', m.matter_code) ??
+                        matterIdByNumber.get(m.matter_code) ??
+                        null;
+                      const osB = linkedId ? oneSquaredBudgetByMatterId[linkedId] : undefined;
+                      const effectiveBudget =
+                        osB !== undefined ? (osB.budgetExVatGbp ?? 0) : m.fee_estimate;
+                      const effPct = osB !== undefined ? osB.budgetUsedPct : m.estimate_used_pct;
+                      const pct = effPct ? Math.round(effPct * 100) : null;
                       const isOverCap = m.billing_basis === 'Capped Fee' && (pct ?? 0) > 100;
                       const isOverFixed =
                         m.billing_basis === 'Fixed Fee' &&
@@ -4901,7 +4926,7 @@ export function HomeClient({
                           <td>
                             {isOverCap ? (
                               <StatusPill
-                                label={`${pct}% of £${(m.fee_estimate / 1000).toFixed(0)}k cap`}
+                                label={`${pct}% of £${(effectiveBudget / 1000).toFixed(0)}k cap`}
                                 tone="alert"
                               />
                             ) : isOverFixed ? (
@@ -4928,7 +4953,7 @@ export function HomeClient({
                                 onClick={async () => {
                                   const res = await flagMatterWriteOffAction(
                                     m.matter_code,
-                                    Math.max(m.time_value_recorded - m.fee_estimate, m.unbilled_wip),
+                                    Math.max(m.time_value_recorded - effectiveBudget, m.unbilled_wip),
                                   );
                                   if (isActionDenied(res)) {
                                     showToast(res.message);

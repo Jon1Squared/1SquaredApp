@@ -67,6 +67,7 @@ export default async function MattersPage({
         currentUserId={shell.currentUserId}
         canViewFinance={shell.finance.canViewMatter}
         pmsSummaryByMatterId={matterFinance?.pmsSummaryByMatterId}
+        oneSquaredBudgetByMatterId={matterFinance?.oneSquaredBudgetByMatterId}
         pmsAsAtDate={matterFinance?.pmsExtractInfo.asAtDate}
         pagination={data.pagination}
         initialFilters={data.filters}
