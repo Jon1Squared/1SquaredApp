@@ -260,16 +260,19 @@ export const ACTION_PERMISSIONS = {
     key: { anyOf: ['document:download', 'document:view'] },
     enforcedBy: 'service',
   },
+  // Service enforces edit permission per record type via canEditParentType (R1217).
   logManualCorrespondenceAction: {
     kind: 'permission',
     key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },
     enforcedBy: 'service',
   },
+  // Service enforces edit permission per record type via canEditParentType (R1217).
   markCorrespondenceMisfiledAction: {
     kind: 'permission',
     key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },
     enforcedBy: 'service',
   },
+  // Service enforces edit permission per record type via canEditParentType (R1217).
   refileCorrespondenceEntryAction: {
     kind: 'permission',
     key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },
@@ -1159,6 +1162,7 @@ export const ROUTE_PERMISSIONS = {
     key: { anyOf: ['document:download', 'document:view'] },
     enforcedBy: 'service',
   },
+  // Service enforces edit permission per record type via canEditParentType (R1217).
   'POST /api/correspondence/upload': {
     kind: 'permission',
     key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },

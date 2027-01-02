@@ -33,6 +33,8 @@ Whenever someone sends a client-facing email from 1Squared, the correspondence e
 
 Manual entries cannot be added to an enquiry that has been anonymised, or to a quote belonging to an anonymised enquiry, and the **Log correspondence**, **Flag as misfiled**, and **Refile** buttons are hidden on those records (and **Flag as misfiled** / **Refile** are hidden on any anonymised entry). Entries logged on a converted enquiry or quote also appear on the linked matter automatically.
 
+If a save reply is lost and you change the details or files before clicking save again with the same open form, 1Squared stops it from silently skipping your change: it keeps the form open with everything you typed, shows a message asking you to copy any changes and check the log, and refreshes the log behind the form.
+
 ## 2. Plain delivery statuses
 
 The **Correspondence** tab shows the real delivery outcome kept automatically up to date whenever the outbound Email Outbox changes state:
