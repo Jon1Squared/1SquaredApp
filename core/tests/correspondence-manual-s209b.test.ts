@@ -1,0 +1,1189 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  CORE_TENANT_MIGRATIONS,
+  LocalTenantStorageProvider,
+  TenantCorrespondenceRepository,
+  TenantDocumentRepository,
+  TenantMigrationRunner,
+  TenantOutboxRepository,
+  resolveTenantFromVerifiedToken,
+  type DocumentStorageProvider,
+  type TenantConfiguration,
+  type TenantContext,
+} from '../src/index';
+import { provisionPostgresClusterRolesAndDatabases } from '../src/tenancy/postgresAdminBootstrap';
+import {
+  getActiveTenantConfiguration,
+  getAuditRepository,
+  getIntakeQuoteRepository,
+  getMatterRepository,
+  getPartyRepository,
+  setActiveTenantConfigForTesting,
+} from '@/platform/tenantRuntime';
+import { createSeedStore } from '@/seed/seedStoreBuilder';
+import { importFirmStoreModulesToPostgres } from '@/server/storePostgresImport';
+import { runAsTestActor, setTestActorSession } from '@/server/testSupport/auditTestSupport';
+import {
+  createManualCorrespondenceRecord,
+  drainPendingCorrespondenceBlobDeletions,
+  enqueueClientEmailWithCorrespondenceInTx,
+  issueCorrespondenceAttachmentDownloadToken,
+  loadCorrespondencePanelDataForParent,
+  markCorrespondenceMisfiledRecord,
+  refileCorrespondenceEntryRecord,
+} from '@/server/correspondenceServices';
+import { createInformationBarrierRecord } from '@/server/informationBarrierServices';
+import { POST as correspondenceUploadPOST } from '@/app/api/correspondence/upload/route';
+import type { Enquiry, Matter, Person, Quote } from '@/domain/types';
+
+const PDF_BYTES = new TextEncoder().encode('%PDF-1.4\n1 0 obj<<>>endobj\n');
+const EML_BYTES = new TextEncoder().encode(
+  'From: sender@example.test\r\nTo: client@example.test\r\nSubject: Thread\r\n\r\nHello world.\r\n',
+);
+const OLE2_MSG_BYTES = new Uint8Array([
+  0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0x00, 0x00, 0x00, 0x00,
+]);
+
+function makeCtx(
+  tenantId: string,
+  actorId: string,
+  roles: readonly string[] = ['partner', 'admin'],
+  mfaVerified = true,
+): TenantContext {
+  return resolveTenantFromVerifiedToken({
+    verifiedToken: {
+      __verifiedByOidcMiddleware: true,
+      sub: actorId,
+      name: `Test ${actorId}`,
+      email: `${actorId.replace(/[^a-z0-9]/gi, '_')}@${tenantId}.example`,
+      tenantId,
+      roles,
+      mfaVerified,
+    },
+    hostingMode: 'multi_tenant',
+    environment: 'test',
+    correlationId: `corr-s209b-${tenantId}-${actorId}`,
+  });
+}
+
+function makeTenantCfg(tenantId: string): TenantConfiguration {
+  const base = getActiveTenantConfiguration();
+  return {
+    ...base,
+    tenantId,
+    correspondence: { maxAttachmentSizeBytes: 10 * 1024 * 1024 },
+    integrations: {
+      ...base.integrations,
+      email: { ...(base.integrations.email ?? {}), provider: 'disabled' },
+    },
+  } as TenantConfiguration;
+}
+
+describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barriers (R1196-R1203)', () => {
+  const tenantA = 's209b-alpha';
+  const tenantB = 's209b-bravo';
+  const ctxA = makeCtx(tenantA, 'P-000001');
+  const ctxB = makeCtx(tenantB, 'P-000001');
+  const corrRepo = new TenantCorrespondenceRepository();
+  const outboxRepo = new TenantOutboxRepository();
+
+  let cfgA: TenantConfiguration;
+  let cfgB: TenantConfiguration;
+  let tmpStorageDir: string;
+  let storage: LocalTenantStorageProvider;
+  let seedMattersA: Matter[] = [];
+  let seedEnquiriesA: Enquiry[] = [];
+  let seedQuotesA: Quote[] = [];
+  let seedPeopleA: Person[] = [];
+  let matterIdB = '';
+
+  beforeAll(async () => {
+    await provisionPostgresClusterRolesAndDatabases({
+      tenants: [
+        { tenantId: tenantA, environment: 'test' },
+        { tenantId: tenantB, environment: 'test' },
+      ],
+    });
+    const runner = new TenantMigrationRunner();
+    await runner.applyUp(ctxA, CORE_TENANT_MIGRATIONS);
+    await runner.applyUp(ctxB, CORE_TENANT_MIGRATIONS);
+
+    cfgA = makeTenantCfg(tenantA);
+    cfgB = makeTenantCfg(tenantB);
+    setActiveTenantConfigForTesting(cfgA as unknown as Record<string, unknown>);
+
+    const storeA = createSeedStore(new Date(), { includeSyntheticEntraOids: true });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxA,
+      store: storeA,
+      clearFirst: true,
+      tenantConfig: cfgA,
+    });
+    seedMattersA = storeA.matters;
+    seedEnquiriesA = storeA.enquiries;
+    seedQuotesA = storeA.quotes;
+    seedPeopleA = storeA.people;
+
+    const storeB = createSeedStore(new Date(), { includeSyntheticEntraOids: true });
+    await importFirmStoreModulesToPostgres({
+      ctx: ctxB,
+      store: storeB,
+      clearFirst: true,
+      tenantConfig: cfgB,
+    });
+    const bravoOnlyMatter: Matter = {
+      ...storeB.matters[0]!,
+      id: `M-BRAVO-ONLY-${randomUUID().slice(0, 8)}`,
+    };
+    await getMatterRepository().putMatter(ctxB, bravoOnlyMatter);
+    matterIdB = bravoOnlyMatter.id;
+
+    tmpStorageDir = fs.mkdtempSync(path.join(os.tmpdir(), 's209b-blobs-'));
+    storage = new LocalTenantStorageProvider({
+      rootDir: tmpStorageDir,
+      tokenSigningKey: 's209b-test-signing-key-not-a-secret',
+      environment: 'test',
+    });
+  }, 90_000);
+
+  afterEach(() => {
+    setTestActorSession(null);
+    setActiveTenantConfigForTesting(cfgA as unknown as Record<string, unknown>);
+    vi.restoreAllMocks();
+  });
+
+  const pastIso = () => new Date(Date.now() - 120_000).toISOString();
+
+  it('1. validates limits, allows closed matters, masks MOA bank details, enforces R1157 category permissions, and checks two-tenant isolation + forged claims', async () => {
+    const matter = seedMattersA[0]!;
+    const closedMatter: Matter = {
+      ...matter,
+      id: `M-S209B-CLOSED-${randomUUID().slice(0, 8)}`,
+      matterStatusId: 'matter_status.closed',
+    };
+    await getMatterRepository().putMatter(ctxA, closedMatter);
+
+    // Closed matter accepts manual entries
+    const closedRes = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: closedMatter.id,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Post-closure call',
+        summary: 'Client asked for archive copy.',
+        bodyText: 'Spoke with client about final file copy.',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(closedRes.ok).toBe(true);
+
+    // Field validations
+    for (const bad of [
+      { subject: '   ', occurredAt: pastIso() },
+      { subject: 'x'.repeat(301), occurredAt: pastIso() },
+      { subject: 'ok', summary: 'y'.repeat(2001), occurredAt: pastIso() },
+      { subject: 'ok', bodyText: 'z'.repeat(20001), occurredAt: pastIso() },
+      { subject: 'ok', occurredAt: new Date(Date.now() + 600_000).toISOString() },
+    ]) {
+      const res = await createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: matter.id,
+          channel: 'letter',
+          direction: 'inbound',
+          category: 'general',
+          ...bad,
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      );
+      expect(res.ok).toBe(false);
+    }
+
+    // MOA bank detail masking (R1191)
+    const moaRes = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matter.id,
+        channel: 'letter',
+        direction: 'outbound',
+        category: 'money_on_account',
+        subject: 'Manual MOA letter',
+        bodyText: 'Sort code: 12-34-56\nAccount number: 12345678\nIBAN: GB82WEST12345698765432\nBIC: WESTGB2L',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(moaRes.ok).toBe(true);
+    if (moaRes.ok) {
+      expect(moaRes.entry.bodyText).not.toContain('12-34-56');
+      expect(moaRes.entry.bodyText).not.toContain('12345678');
+      expect(moaRes.entry.bodyText).not.toContain('GB82WEST12345698765432');
+      expect(moaRes.entry.bodyText).not.toContain('WESTGB2L');
+      expect(moaRes.entry.bodyText).toContain('[redacted]');
+    }
+
+    // Legal secretary (P-000009 or role legal_secretary): allowed quote & MOA, blocked costs_update
+    const secPerson = seedPeopleA.find(
+      (p) => p.isEmployee && p.employeeRoleId?.includes('legal_secretary'),
+    );
+    if (secPerson) {
+      const secCtx = makeCtx(tenantA, secPerson.id, ['legal_secretary']);
+      const secQuote = await createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: matter.id,
+          channel: 'phone',
+          direction: 'outbound',
+          category: 'quote',
+          subject: 'Sec quote call',
+          occurredAt: pastIso(),
+        },
+        secPerson.id,
+        { tenantCtx: secCtx, tenantConfig: cfgA },
+      );
+      expect(secQuote.ok).toBe(true);
+
+      const secCosts = await createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: matter.id,
+          channel: 'phone',
+          direction: 'outbound',
+          category: 'costs_update',
+          subject: 'Sec costs call',
+          occurredAt: pastIso(),
+        },
+        secPerson.id,
+        { tenantCtx: secCtx, tenantConfig: cfgA },
+      );
+      expect(secCosts).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    }
+
+    // Two-tenant isolation & forged claims ({ ...ctxA, tenantId: ctxB.tenantId })
+    const crossMatter = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matterIdB,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Cross-tenant attempt',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(crossMatter).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    const forgedCtx: TenantContext = { ...ctxA, tenantId: ctxB.tenantId };
+    await expect(
+      createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: matterIdB,
+          channel: 'phone',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'Forged claim',
+          occurredAt: pastIso(),
+        },
+        'P-000001',
+        { tenantCtx: forgedCtx, tenantConfig: cfgB },
+      ),
+    ).rejects.toThrow();
+  });
+
+  it('2. R1197, R1198, R1201: POST /api/correspondence/upload handles duplicate filenames, .eml/.msg octet-stream, 3rd-of-3 cleanup, DB failure cleanup, and pre-read auth check', async () => {
+    const matter = seedMattersA[0]!;
+    const reqKey = `rk-upload-${randomUUID()}`;
+
+    // Duplicate filenames "scan.pdf" + .eml & .msg with application/octet-stream
+    const resMulti = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matter.id,
+        channel: 'email',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Duplicate scan names',
+        occurredAt: pastIso(),
+        requestKey: reqKey,
+      },
+      'P-000001',
+      {
+        tenantCtx: ctxA,
+        tenantConfig: cfgA,
+        storageProvider: storage,
+        files: [
+          { fileName: 'scan.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+          { fileName: 'scan.pdf', mimeType: 'application/pdf', bytes: new TextEncoder().encode('%PDF-1.4\n2 0 obj<<>>endobj\n') },
+          { fileName: 'msg.eml', mimeType: 'message/rfc822', bytes: EML_BYTES },
+          { fileName: 'mail.msg', mimeType: 'application/vnd.ms-outlook', bytes: OLE2_MSG_BYTES },
+        ],
+      },
+    );
+    expect(resMulti.ok).toBe(true);
+    if (resMulti.ok) {
+      expect(resMulti.entry.attachments.length).toBe(4);
+      const keys = resMulti.entry.attachments.map((a) => a.storageKey);
+      expect(new Set(keys).size).toBe(4); // R1201: distinct random IDs
+    }
+
+    // Same-actor request_key replay deletes duplicate blobs and returns original entry
+    const deletedKeysOnReplay: string[] = [];
+    const spyStorageReplay: DocumentStorageProvider = {
+      providerId: storage.providerId,
+      putObject: (c, p) => storage.putObject(c, p),
+      getObjectBytes: (c, p) => storage.getObjectBytes(c, p),
+      getMalwareScanStatus: (c, p) => storage.getMalwareScanStatus(c, p),
+      deleteObject: async (c, p) => {
+        deletedKeysOnReplay.push(p.blobKey);
+        return storage.deleteObject(c, p);
+      },
+      issueScopedDownloadToken: (c, p, t) => storage.issueScopedDownloadToken(c, p, t),
+      verifyScopedDownloadToken: (c, t) => storage.verifyScopedDownloadToken(c, t),
+    };
+    const replayRes = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matter.id,
+        channel: 'email',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Replay',
+        occurredAt: pastIso(),
+        requestKey: reqKey,
+      },
+      'P-000001',
+      {
+        tenantCtx: ctxA,
+        tenantConfig: cfgA,
+        storageProvider: spyStorageReplay,
+        files: [{ fileName: 'dup.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES }],
+      },
+    );
+    expect(replayRes.ok).toBe(true);
+    if (replayRes.ok && resMulti.ok) {
+      expect(replayRes.created).toBe(false);
+      expect(replayRes.entry.id).toBe(resMulti.entry.id);
+      expect(deletedKeysOnReplay.length).toBe(1);
+    }
+
+    // 3rd of 3 files fails -> deletes files 1 & 2 and saves NO entry
+    let putCount = 0;
+    const deletedOnThirdFail: string[] = [];
+    const failingThirdStorage: DocumentStorageProvider = {
+      providerId: storage.providerId,
+      putObject: async (c, p) => {
+        putCount += 1;
+        if (putCount === 3) {
+          throw new Error('SIMULATED_THIRD_PUT_FAILURE');
+        }
+        return storage.putObject(c, p);
+      },
+      getMalwareScanStatus: (c, p) => storage.getMalwareScanStatus(c, p),
+      deleteObject: async (c, p) => {
+        deletedOnThirdFail.push(p.blobKey);
+        return storage.deleteObject(c, p);
+      },
+      getObjectBytes: (c, p) => storage.getObjectBytes(c, p),
+      issueScopedDownloadToken: (c, p, t) => storage.issueScopedDownloadToken(c, p, t),
+      verifyScopedDownloadToken: (c, t) => storage.verifyScopedDownloadToken(c, t),
+    };
+    const thirdFailKey = `rk-3rd-${randomUUID()}`;
+    const thirdFailRes = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matter.id,
+        channel: 'email',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Should not save',
+        occurredAt: pastIso(),
+        requestKey: thirdFailKey,
+      },
+      'P-000001',
+      {
+        tenantCtx: ctxA,
+        tenantConfig: cfgA,
+        storageProvider: failingThirdStorage,
+        files: [
+          { fileName: 'one.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+          { fileName: 'two.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+          { fileName: 'three.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+        ],
+      },
+    );
+    expect(thirdFailRes.ok).toBe(false);
+    expect(deletedOnThirdFail.length).toBe(2);
+    expect(
+      await corrRepo.withTenantReadTransaction(ctxA, (tx) =>
+        corrRepo.getEntryByRequestKeyInTx(ctxA, tx, thirdFailKey),
+      ),
+    ).toBeNull();
+
+    // DB save failure deletes ALL stored files
+    const deletedOnDbFail: string[] = [];
+    const dbFailStorage: DocumentStorageProvider = {
+      providerId: storage.providerId,
+      putObject: (c, p) => storage.putObject(c, p),
+      getMalwareScanStatus: (c, p) => storage.getMalwareScanStatus(c, p),
+      deleteObject: async (c, p) => {
+        deletedOnDbFail.push(p.blobKey);
+        return storage.deleteObject(c, p);
+      },
+      getObjectBytes: (c, p) => storage.getObjectBytes(c, p),
+      issueScopedDownloadToken: (c, p, t) => storage.issueScopedDownloadToken(c, p, t),
+      verifyScopedDownloadToken: (c, t) => storage.verifyScopedDownloadToken(c, t),
+    };
+    vi.spyOn(TenantCorrespondenceRepository.prototype, 'insertManualEntryInTx').mockRejectedValueOnce(
+      new Error('SIMULATED_DB_FAILURE'),
+    );
+    await expect(
+      createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: matter.id,
+          channel: 'email',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'DB fails after store',
+          occurredAt: pastIso(),
+        },
+        'P-000001',
+        {
+          tenantCtx: ctxA,
+          tenantConfig: cfgA,
+          storageProvider: dbFailStorage,
+          files: [
+            { fileName: 'a.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+            { fileName: 'b.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+          ],
+        },
+      ),
+    ).rejects.toThrow(/SIMULATED_DB_FAILURE/);
+    expect(deletedOnDbFail.length).toBe(2);
+
+    // HTTP route tests: 411 missing Content-Length, 413 oversize >25 MiB, 404 before reading files
+    setTestActorSession('P-000001', {
+      tenantId: tenantA,
+      roles: ['partner', 'admin'],
+      mfaVerified: true,
+    });
+    const noLenReq = new NextRequest('http://localhost/api/correspondence/upload', {
+      method: 'POST',
+    });
+    const noLenRes = await correspondenceUploadPOST(noLenReq, { params: Promise.resolve({}) });
+    expect(noLenRes.status).toBe(411);
+
+    const bigLenReq = new NextRequest('http://localhost/api/correspondence/upload', {
+      method: 'POST',
+      headers: { 'content-length': String(26 * 1024 * 1024) },
+    });
+    const bigLenRes = await correspondenceUploadPOST(bigLenReq, { params: Promise.resolve({}) });
+    expect(bigLenRes.status).toBe(413);
+
+    const fd = new FormData();
+    fd.append('parentType', 'matter');
+    fd.append('parentId', matterIdB); // cross-tenant matter
+    fd.append('channel', 'email');
+    fd.append('direction', 'inbound');
+    fd.append('category', 'general');
+    fd.append('subject', 'Should fail before file read');
+    fd.append('occurredAt', pastIso());
+    const fakeFile = new File([EML_BYTES], 'thread.eml', { type: 'application/octet-stream' });
+    fd.append('files', fakeFile);
+    const bodyReq = new NextRequest('http://localhost/api/correspondence/upload', {
+      method: 'POST',
+      headers: { 'content-length': '2048' },
+      body: fd,
+    });
+    const res404 = await correspondenceUploadPOST(bodyReq, { params: Promise.resolve({}) });
+    expect(res404.status).toBe(404);
+  });
+
+  it('3. R1199 & R1200: converted enquiry/quote entries inherit matter_id, invisible picked party refused, anonymised enquiry/quote refused', async () => {
+    const targetMatter = seedMattersA[0]!;
+    const convEnq: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-S209B-CONV-${randomUUID().slice(0, 8)}`,
+      reference: `ENQ-S209B-C-${randomUUID().slice(0, 6)}`,
+      convertedMatterId: targetMatter.id,
+      anonymisedAt: null,
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, convEnq);
+
+    const convRes = await createManualCorrespondenceRecord(
+      {
+        parentType: 'enquiry',
+        parentId: convEnq.id,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'enquiry',
+        subject: 'Note on converted enquiry',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(convRes.ok).toBe(true);
+    if (convRes.ok) {
+      expect(convRes.entry.matterId).toBe(targetMatter.id);
+      expect(convRes.entry.enquiryId).toBe(convEnq.id);
+    }
+
+    // Anonymised enquiry & quote belonging to one refused (R1200)
+    const anonEnq: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-S209B-ANON-${randomUUID().slice(0, 8)}`,
+      reference: `ENQ-S209B-A-${randomUUID().slice(0, 6)}`,
+      convertedMatterId: null,
+      anonymisedAt: pastIso(),
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, anonEnq);
+    const anonQuote: Quote = {
+      ...seedQuotesA[0]!,
+      id: `Q-S209B-ANON-${randomUUID().slice(0, 8)}`,
+      reference: `Q-S209B-A-${randomUUID().slice(0, 6)}`,
+      linkedEnquiryId: anonEnq.id,
+      convertedMatterId: null,
+    };
+    await getIntakeQuoteRepository().putQuote(ctxA, anonQuote);
+
+    expect(
+      await createManualCorrespondenceRecord(
+        {
+          parentType: 'enquiry',
+          parentId: anonEnq.id,
+          channel: 'phone',
+          direction: 'inbound',
+          category: 'enquiry',
+          subject: 'Blocked on anon enq',
+          occurredAt: pastIso(),
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+    ).toMatchObject({ ok: false, code: 'ANONYMISED_RECORD' });
+
+    expect(
+      await createManualCorrespondenceRecord(
+        {
+          parentType: 'quote',
+          parentId: anonQuote.id,
+          channel: 'phone',
+          direction: 'inbound',
+          category: 'quote',
+          subject: 'Blocked on anon quote',
+          occurredAt: pastIso(),
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+    ).toMatchObject({ ok: false, code: 'ANONYMISED_RECORD' });
+  });
+
+  it('4. R1196, R1202, R1203: misfiled + post-flag refile, zero-PII audit, refiled copy never shown as sent, invisible target link hidden, concurrent request_key & dual refile', async () => {
+    const srcMatter = seedMattersA[0]!;
+    const dstMatter = seedMattersA[1]!;
+
+    // Concurrent identical request_key -> 1 entry only
+    const raceKey = `rk-race-${randomUUID()}`;
+    const [r1, r2] = await Promise.all([
+      createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: srcMatter.id,
+          channel: 'phone',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'Concurrent manual note',
+          occurredAt: pastIso(),
+          requestKey: raceKey,
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+      createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: srcMatter.id,
+          channel: 'phone',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'Concurrent manual note',
+          occurredAt: pastIso(),
+          requestKey: raceKey,
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+    ]);
+    expect(r1.ok && r2.ok).toBe(true);
+    if (r1.ok && r2.ok) {
+      expect(r1.entry.id).toBe(r2.entry.id);
+      expect([r1.created, r2.created].filter(Boolean).length).toBe(1);
+    }
+
+    // Create an auto_outbox email on srcMatter, mark it 'sent', then flag & refile
+    const autoCreated = await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      const res = await enqueueClientEmailWithCorrespondenceInTx(tx, ctxA, {
+        outbox: {
+          templateKey: 'enquiry.email',
+          recipients: { to: ['client@example.test'] },
+          subject: 'Auto email later refiled',
+          htmlBody: '<p>Auto</p>',
+          textBody: 'Auto body text',
+          createdByPersonId: 'P-000001',
+          correlationId: ctxA.correlationId,
+          matterId: srcMatter.id,
+        },
+        correspondence: {
+          category: 'general',
+          matterId: srcMatter.id,
+          subject: 'Auto email later refiled',
+          bodyText: 'Auto body text',
+          senderDisplay: 'Not A Law Firm LLP',
+        },
+      });
+      return res;
+    });
+    const claim = (await outboxRepo.claimDueOutboxBatch(ctxA, { limit: 50 })).find(
+      (o) => o.id === autoCreated.outbox.record.id,
+    )!;
+    await outboxRepo.markOutboxSent(ctxA, {
+      id: claim.id,
+      claimToken: claim.claimToken!,
+      providerMessageId: 'msg-refile-test',
+    });
+
+    // Flag misfiled first (separate step)
+    const flagged = await markCorrespondenceMisfiledRecord(
+      { entryId: autoCreated.correspondence.id, reason: 'Filed on wrong client matter' },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(flagged.ok).toBe(true);
+
+    // Concurrent dual refile on the already-flagged entry -> exactly 1 copy!
+    const [rf1, rf2] = await Promise.all([
+      refileCorrespondenceEntryRecord(
+        {
+          sourceEntryId: autoCreated.correspondence.id,
+          targetParentType: 'matter',
+          targetParentId: dstMatter.id,
+          requestKey: `rk-refile-a-${randomUUID()}`,
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+      refileCorrespondenceEntryRecord(
+        {
+          sourceEntryId: autoCreated.correspondence.id,
+          targetParentType: 'matter',
+          targetParentId: dstMatter.id,
+          requestKey: `rk-refile-b-${randomUUID()}`,
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+    ]);
+    const refileSuccesses = [rf1, rf2].filter((r) => r.ok);
+    const refileConflicts = [rf1, rf2].filter((r) => !r.ok && r.code === 'CONFLICT');
+    expect(refileSuccesses.length).toBe(1);
+    expect(refileConflicts.length).toBe(1);
+
+    const newCopy = refileSuccesses[0]!.ok ? refileSuccesses[0]!.entry : null;
+    expect(newCopy).toBeTruthy();
+    // Refiled copy of auto email is manual 'logged', NEVER 'sent'
+    expect(newCopy!.entrySource).toBe('manual');
+    expect(newCopy!.deliveryStatus).toBe('logged');
+
+    // R1202: original entry's audit rows NEVER contain new copy ID, target matter ID, or misfiled reason text
+    const origAudits = await getAuditRepository().listAuditEntriesForRecord(
+      ctxA,
+      'correspondence',
+      autoCreated.correspondence.id,
+    );
+    const serializedAudit = JSON.stringify(origAudits);
+    expect(serializedAudit).not.toContain(newCopy!.id);
+    expect(serializedAudit).not.toContain(dstMatter.id);
+    expect(serializedAudit).not.toContain('Filed on wrong client matter');
+
+    // R1189: browser DTO strips internal fields; R1203: isRefiledCopy true on dstMatter
+    const dstPanel = await loadCorrespondencePanelDataForParent(ctxA, 'P-000001', {
+      parentType: 'matter',
+      parentId: dstMatter.id,
+      tenantConfig: cfgA,
+    });
+    const copyInPanel = dstPanel.correspondenceEntries.find((e) => e.id === newCopy!.id)!;
+    expect(copyInPanel.isRefiledCopy).toBe(true);
+    expect(copyInPanel.deliveryStatus).toBe('logged');
+    for (const forbidden of [
+      'storageKey',
+      'storageProvider',
+      'sha256',
+      'outboxId',
+      'tenantId',
+      'linkedPersonIds',
+      'linkedOrganisationIds',
+      'requestKey',
+      'loggedById',
+      'misfiledById',
+    ]) {
+      expect(Object.prototype.hasOwnProperty.call(copyInPanel, forbidden)).toBe(false);
+    }
+
+    // R1202: barrier on dstMatter hides refiledTo link from excluded viewer while allowing P-000001
+    const excludedUser = seedPeopleA.find((p) => p.isEmployee && p.id !== 'P-000001' && p.id !== 'P-000003')!;
+    const rcCtx = makeCtx(tenantA, 'P-000003', ['risk_compliance'], true);
+    await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'S2-09b Target Barrier',
+            reason: 'S2-09b test barrier on refiled target',
+            targets: [{ targetType: 'matter', targetId: dstMatter.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: excludedUser.id, effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx },
+        ),
+      rcCtx,
+    );
+
+    const allowedSrcPanel = await loadCorrespondencePanelDataForParent(ctxA, 'P-000001', {
+      parentType: 'matter',
+      parentId: srcMatter.id,
+      tenantConfig: cfgA,
+    });
+    expect(
+      allowedSrcPanel.correspondenceEntries.find((e) => e.id === autoCreated.correspondence.id)
+        ?.refiledTo?.entryId,
+    ).toBe(newCopy!.id);
+
+    const excludedSrcPanel = await loadCorrespondencePanelDataForParent(ctxA, excludedUser.id, {
+      parentType: 'matter',
+      parentId: srcMatter.id,
+      tenantConfig: cfgA,
+    });
+    const excludedOrig = excludedSrcPanel.correspondenceEntries.find(
+      (e) => e.id === autoCreated.correspondence.id,
+    );
+    if (excludedOrig) {
+      expect(excludedOrig.isMisfiled).toBe(true);
+      expect(excludedOrig.refiledTo).toBeNull();
+    }
+  });
+
+  it('5. R1179 (both deletion orders), staff matter without barrier, barred client, and barred document_ref', async () => {
+    const sharedKeyA = `tenants/${tenantA}/correspondence/shared-order1-${randomUUID()}.pdf`;
+    const sharedKeyB = `tenants/${tenantA}/correspondence/shared-order2-${randomUUID()}.pdf`;
+    const storedA = await storage.putObject(ctxA, {
+      category: 'correspondence',
+      objectId: `cor-r1179-a-${randomUUID()}`,
+      fileName: 'shared-a.pdf',
+      contentType: 'application/pdf',
+      bytes: PDF_BYTES,
+    });
+    const storedB = await storage.putObject(ctxA, {
+      category: 'correspondence',
+      objectId: `cor-r1179-b-${randomUUID()}`,
+      fileName: 'shared-b.pdf',
+      contentType: 'application/pdf',
+      bytes: PDF_BYTES,
+    });
+    void sharedKeyA;
+    void sharedKeyB;
+
+    const enq1: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1179-1-${randomUUID().slice(0, 8)}`,
+      reference: `ENQ-R1179-1-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: null,
+    };
+    const enq2: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1179-2-${randomUUID().slice(0, 8)}`,
+      reference: `ENQ-R1179-2-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: null,
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, enq1);
+    await getIntakeQuoteRepository().putEnquiry(ctxA, enq2);
+
+    // Order 1: enq1 entry AND matter copy share storedA. Anonymising enq1 keeps storedA alive!
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      await corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'inbound',
+        category: 'enquiry',
+        enquiryId: enq1.id,
+        subject: 'R1179 order 1 source',
+        bodyText: 'Source',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+        attachments: [
+          {
+            storageMode: 'correspondence_blob',
+            storageProvider: storedA.storageProvider,
+            storageKey: storedA.blobKey,
+            fileName: 'shared-a.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: storedA.sizeBytes,
+            sha256: storedA.sha256,
+            scanStatus: 'clean',
+          },
+        ],
+      });
+      await corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'inbound',
+        category: 'general',
+        matterId: seedMattersA[0]!.id,
+        subject: 'R1179 order 1 surviving copy',
+        bodyText: 'Copy',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+        attachments: [
+          {
+            storageMode: 'correspondence_blob',
+            storageProvider: storedA.storageProvider,
+            storageKey: storedA.blobKey,
+            fileName: 'shared-a.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: storedA.sha256 ? storedA.sizeBytes : storedA.sizeBytes,
+            sha256: storedA.sha256,
+            scanStatus: 'clean',
+          },
+        ],
+      });
+    });
+
+    const anon1 = await corrRepo.anonymiseEnquiryCorrespondenceForEnquiry(ctxA, {
+      enquiryId: enq1.id,
+    });
+    expect(anon1.queuedBlobDeletionCount).toBe(0);
+    expect(await storage.objectExists?.(ctxA, { blobKey: storedA.blobKey })).toBe(true);
+
+    // Order 2: enq1 copy + enq2 copy share storedB. Anonymise enq1 (keeps blob), then enq2 (queues & deletes blob)!
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      await corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'inbound',
+        category: 'enquiry',
+        enquiryId: enq1.id,
+        subject: 'R1179 order 2 enq1',
+        bodyText: 'Enq1',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+        attachments: [
+          {
+            storageMode: 'correspondence_blob',
+            storageProvider: storedB.storageProvider,
+            storageKey: storedB.blobKey,
+            fileName: 'shared-b.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: storedB.sizeBytes,
+            sha256: storedB.sha256,
+            scanStatus: 'clean',
+          },
+        ],
+      });
+      await corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'inbound',
+        category: 'enquiry',
+        enquiryId: enq2.id,
+        subject: 'R1179 order 2 enq2',
+        bodyText: 'Enq2',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+        attachments: [
+          {
+            storageMode: 'correspondence_blob',
+            storageProvider: storedB.storageProvider,
+            storageKey: storedB.blobKey,
+            fileName: 'shared-b.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: storedB.sizeBytes,
+            sha256: storedB.sha256,
+            scanStatus: 'clean',
+          },
+        ],
+      });
+    });
+
+    const anon2a = await corrRepo.anonymiseEnquiryCorrespondenceForEnquiry(ctxA, {
+      enquiryId: enq1.id,
+    });
+    expect(anon2a.queuedBlobDeletionCount).toBe(0);
+    expect(await storage.objectExists?.(ctxA, { blobKey: storedB.blobKey })).toBe(true);
+
+    const anon2b = await corrRepo.anonymiseEnquiryCorrespondenceForEnquiry(ctxA, {
+      enquiryId: enq2.id,
+    });
+    expect(anon2b.queuedBlobDeletionCount).toBe(1);
+    const drain = await drainPendingCorrespondenceBlobDeletions(ctxA, {
+      storage,
+      tenantConfig: cfgA,
+    });
+    expect(drain.deleted).toBeGreaterThanOrEqual(1);
+    expect(await storage.objectExists?.(ctxA, { blobKey: storedB.blobKey })).toBe(false);
+
+    // Staff matter (no barrier) + barred client + barred document_ref paired with allowed viewer
+    const staffMatter: Matter = {
+      ...seedMattersA[0]!,
+      id: `M-STAFF-S209B-${randomUUID().slice(0, 8)}`,
+      isStaffMatter: true,
+      restrictedAccessUserIds: ['P-000001'],
+      leadFeeEarnerId: 'P-000001',
+      responsiblePartnerId: 'P-000001',
+    };
+    await getMatterRepository().putMatter(ctxA, staffMatter);
+    const staffEntry = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: staffMatter.id,
+        channel: 'meeting',
+        direction: 'internal_note',
+        category: 'general',
+        subject: 'Restricted staff matter note',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(staffEntry.ok).toBe(true);
+
+    const feeEarner = seedPeopleA.find(
+      (p) => p.isEmployee && p.employeeRoleId?.includes('fee_earner') && p.id !== 'P-000001',
+    )!;
+    const allowedStaff = await loadCorrespondencePanelDataForParent(ctxA, 'P-000001', {
+      parentType: 'matter',
+      parentId: staffMatter.id,
+      tenantConfig: cfgA,
+    });
+    expect(allowedStaff.correspondenceEntries.length).toBe(1);
+    const deniedStaff = await loadCorrespondencePanelDataForParent(ctxA, feeEarner.id, {
+      parentType: 'matter',
+      parentId: staffMatter.id,
+      tenantConfig: cfgA,
+    });
+    expect(deniedStaff.correspondenceEntries.length).toBe(0);
+
+    // Barred client on linked_person_ids_json
+    const clientPerson = seedPeopleA.find((p) => !p.isEmployee)!;
+    const rcCtx5 = makeCtx(tenantA, 'P-000003', ['risk_compliance'], true);
+    await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'S2-09b Client Barrier',
+            reason: 'S2-09b barred client test',
+            targets: [{ targetType: 'person', targetId: clientPerson.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: feeEarner.id, effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx5 },
+        ),
+      rcCtx5,
+    );
+    const clientNote = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: seedMattersA[0]!.id,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Barred client note',
+        linkedPersonIds: [clientPerson.id],
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(clientNote.ok).toBe(true);
+    if (clientNote.ok) {
+      const allowedSee = await corrRepo.getVisibleEntryById(ctxA, {
+        entryId: clientNote.entry.id,
+        visibility: {
+          viewerPersonId: 'P-000001',
+          hasRestrictedAccess: true,
+          canViewQuotes: true,
+          canViewMoneyOnAccount: true,
+          canViewFinanceMatter: true,
+        },
+      });
+      expect(allowedSee?.id).toBe(clientNote.entry.id);
+
+      const deniedSee = await corrRepo.getVisibleEntryById(ctxA, {
+        entryId: clientNote.entry.id,
+        visibility: {
+          viewerPersonId: feeEarner.id,
+          hasRestrictedAccess: false,
+          canViewQuotes: true,
+          canViewMoneyOnAccount: true,
+          canViewFinanceMatter: true,
+        },
+      });
+      expect(deniedSee).toBeNull();
+    }
+
+    // Barred document_ref attachment
+    const docRepo = new TenantDocumentRepository();
+    const docId = `DOC-S209B-${randomUUID().slice(0, 8)}`;
+    const nowDocIso = new Date().toISOString();
+    const docStored = await storage.putObject(ctxA, {
+      category: 'documents',
+      objectId: docId,
+      fileName: 'barred-letter.pdf',
+      contentType: 'application/pdf',
+      bytes: PDF_BYTES,
+    });
+    await docRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query(
+        `INSERT INTO public.document_templates (
+           id, tenant_id, code, name, description, category, tags, output_document_type,
+           status, created_by_user_id, created_at, updated_at
+         ) VALUES ($1, $2, $3, 'Test Tpl', '', 'General', '[]'::jsonb, 'letter', 'Active', 'P-000001', $4::timestamptz, $4::timestamptz)
+         ON CONFLICT (id) DO NOTHING`,
+        [`TPL-S209B-${docId}`, tenantA, `S209B-${Date.now()}`, nowDocIso],
+      );
+      await tx.query(
+        `INSERT INTO public.document_template_versions (
+           id, tenant_id, template_id, version_number, status, storage_provider, blob_key,
+           file_name, file_sha256, file_size_bytes, scan_status, created_by_user_id, created_at
+         ) VALUES ($1, $2, $3, 1, 'Active', 'local-fs', 'tpl-key', 'tpl.docx', repeat('a', 64), 10, 'clean', 'P-000001', $4::timestamptz)
+         ON CONFLICT (id) DO NOTHING`,
+        [`TPLV-S209B-${docId}`, tenantA, `TPL-S209B-${docId}`, nowDocIso],
+      );
+      await docRepo.putDocumentInTx(tx, ctxA, {
+        id: docId,
+        tenantId: tenantA,
+        title: 'Barred Letter',
+        fileName: 'barred-letter.pdf',
+        documentType: 'letter',
+        outputFormat: 'pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: docStored.sizeBytes,
+        fileSha256: docStored.sha256,
+        templateId: `TPL-S209B-${docId}`,
+        templateName: 'Test Tpl',
+        templateVersionId: `TPLV-S209B-${docId}`,
+        templateVersionNumber: 1,
+        storageProvider: docStored.storageProvider,
+        storageKey: docStored.blobKey,
+        generatedByUserId: 'P-000001',
+        generatedByName: 'Partner',
+        generatedAt: nowDocIso,
+        primaryMatterId: seedMattersA[0]!.id,
+        primaryClientId: seedMattersA[0]!.clientId,
+        isDeleted: false,
+      });
+    });
+    await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'S2-09b Document Barrier',
+            reason: 'S2-09b barred document test',
+            targets: [{ targetType: 'document', targetId: docId }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: feeEarner.id, effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx5 },
+        ),
+      rcCtx5,
+    );
+    const docEntry = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'letter',
+        direction: 'outbound',
+        category: 'general',
+        matterId: seedMattersA[0]!.id,
+        subject: 'Entry with barred doc attachment',
+        bodyText: 'Body',
+        senderDisplay: 'Firm',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+        attachments: [
+          {
+            storageMode: 'document_ref',
+            documentId: docId,
+            fileName: 'barred-letter.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: docStored.sizeBytes,
+            sha256: docStored.sha256,
+            scanStatus: 'clean',
+          },
+        ],
+      }),
+    );
+    const barredAttId = docEntry.entry.attachments[0]!.id;
+    const allowedDocToken = await issueCorrespondenceAttachmentDownloadToken(
+      { attachmentId: barredAttId },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA, storageProvider: storage },
+    );
+    expect(allowedDocToken.ok).toBe(true);
+    const deniedDocToken = await issueCorrespondenceAttachmentDownloadToken(
+      { attachmentId: barredAttId },
+      feeEarner.id,
+      {
+        tenantCtx: makeCtx(tenantA, feeEarner.id, ['fee_earner']),
+        tenantConfig: cfgA,
+        storageProvider: storage,
+      },
+    );
+    expect(deniedDocToken).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    // Refiling silently skips invisible document_ref attachment (R1203)
+    const refilerCtx = makeCtx(tenantA, feeEarner.id, ['fee_earner']);
+    const refileByFeeEarner = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: docEntry.entry.id,
+        targetParentType: 'matter',
+        targetParentId: seedMattersA[2]!.id,
+        reason: 'Wrong matter tested',
+      },
+      feeEarner.id,
+      { tenantCtx: refilerCtx, tenantConfig: cfgA },
+    );
+    if (refileByFeeEarner.ok) {
+      expect(refileByFeeEarner.entry.attachments.length).toBe(0);
+    }
+    void getPartyRepository;
+  });
+});

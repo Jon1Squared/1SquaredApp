@@ -86,19 +86,37 @@ export interface CorrespondencePanelAttachment {
 }
 
 /**
+ * Browser-safe link to a refiled copy, populated ONLY when the viewer is permitted
+ * to view the target entry (`R1202`).
+ */
+export interface CorrespondenceRefiledToLink {
+  readonly entryId: string;
+  readonly href: string;
+}
+
+/**
  * Browser-safe correspondence entry DTO (`R1189`).
- * Strips storage keys, hashes, outbox metadata, tenant IDs and linked party IDs.
+ * Strips storage keys, hashes, outbox metadata, tenant IDs, actor IDs, request keys,
+ * and linked party IDs.
  */
 export interface CorrespondencePanelEntry {
   readonly id: string;
+  readonly entrySource: 'auto_outbox' | 'manual';
   readonly channel: CorrespondenceChannel;
   readonly direction: CorrespondenceDirection;
   readonly category: CorrespondenceCategory;
   readonly subject: string;
+  readonly summary: string;
   readonly bodyText: string;
   readonly senderDisplay: string;
   readonly recipients: readonly string[];
   readonly occurredAt: string;
   readonly deliveryStatus: CorrespondenceDeliveryStatus;
+  readonly loggedByDisplay: string;
+  readonly isMisfiled: boolean;
+  readonly misfiledReason: string | null;
+  readonly refiledTo: CorrespondenceRefiledToLink | null;
+  readonly isRefiledCopy: boolean;
+  readonly isFromSearch?: boolean;
   readonly attachments: readonly CorrespondencePanelAttachment[];
 }

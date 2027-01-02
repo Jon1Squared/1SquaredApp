@@ -260,6 +260,21 @@ export const ACTION_PERMISSIONS = {
     key: { anyOf: ['document:download', 'document:view'] },
     enforcedBy: 'service',
   },
+  logManualCorrespondenceAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },
+    enforcedBy: 'service',
+  },
+  markCorrespondenceMisfiledAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },
+    enforcedBy: 'service',
+  },
+  refileCorrespondenceEntryAction: {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },
+    enforcedBy: 'service',
+  },
 
   // Tasks — claiming a task checks canUserTakeTask / task:edit (1)
   takeTaskAction: {

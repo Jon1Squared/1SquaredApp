@@ -776,18 +776,36 @@ export async function listVisibleCorrespondenceForParent(
 
 export function toCorrespondencePanelEntry(
   entry: CorrespondenceEntryRecord,
+  meta?: {
+    readonly loggedByDisplay?: string;
+    readonly refiledTo?: { readonly entryId: string; readonly href: string } | null;
+    readonly isRefiledCopy?: boolean;
+    readonly isFromSearch?: boolean;
+  },
 ): CorrespondencePanelEntry {
   return {
     id: entry.id,
+    entrySource: entry.entrySource,
     channel: entry.channel,
     direction: entry.direction,
     category: entry.category,
     subject: entry.subject,
+    summary: entry.summary,
     bodyText: entry.bodyText,
     senderDisplay: entry.senderDisplay,
     recipients: [...entry.recipients],
     occurredAt: entry.occurredAt,
     deliveryStatus: entry.deliveryStatus,
+    loggedByDisplay:
+      meta?.loggedByDisplay ??
+      (entry.loggedById === SYSTEM_CHASE_ACTOR_ID
+        ? 'Automated follow-up'
+        : 'Staff member'),
+    isMisfiled: entry.isMisfiled,
+    misfiledReason: entry.misfiledReason,
+    refiledTo: meta?.refiledTo ?? null,
+    isRefiledCopy: Boolean(meta?.isRefiledCopy),
+    ...(meta?.isFromSearch ? { isFromSearch: true } : {}),
     attachments: entry.attachments.map((att) => ({
       id: att.id,
       fileName: att.fileName,
@@ -796,10 +814,31 @@ export function toCorrespondencePanelEntry(
   };
 }
 
+export function buildCorrespondenceEntryHref(entry: {
+  readonly id: string;
+  readonly matterId?: string | null;
+  readonly enquiryId?: string | null;
+  readonly quoteId?: string | null;
+}): string {
+  const entryParam = `tab=correspondence&entry=${encodeURIComponent(entry.id)}`;
+  if (entry.matterId) {
+    return `/matters/${encodeURIComponent(entry.matterId)}?${entryParam}`;
+  }
+  if (entry.enquiryId) {
+    return `/enquiries/${encodeURIComponent(entry.enquiryId)}?${entryParam}`;
+  }
+  if (entry.quoteId) {
+    return `/quotes/${encodeURIComponent(entry.quoteId)}?${entryParam}`;
+  }
+  return `/?${entryParam}`;
+}
+
 /**
- * Shared loader helper used by Matter, Enquiry, and Quote pages (`R1189`, `R1190`).
+ * Shared loader helper used by Matter, Enquiry, and Quote pages (`R1189`, `R1190`, `R1202`, `R1206`).
  * Fetches `limit + 1` visible entries to detect truncation strictly among entries
- * the viewer can see, and strips all internal storage/outbox/party fields.
+ * the viewer can see, optionally pins a search-linked entry at the top after the
+ * same visibility check (`R1206`), resolves `refiledTo` links ONLY when the viewer
+ * can see the target entry (`R1202`), and strips all internal fields.
  */
 export async function loadCorrespondencePanelDataForParent(
   ctx: TenantContext,
@@ -807,6 +846,7 @@ export async function loadCorrespondencePanelDataForParent(
   input: {
     readonly parentType: 'matter' | 'enquiry' | 'quote';
     readonly parentId: string;
+    readonly highlightEntryId?: string | null;
     readonly limit?: number;
     readonly tenantConfig?: TenantConfiguration;
   },
@@ -814,20 +854,174 @@ export async function loadCorrespondencePanelDataForParent(
   readonly correspondenceEntries: CorrespondencePanelEntry[];
   readonly correspondenceHasMore: boolean;
   readonly canDownloadCorrespondenceAttachments: boolean;
+  readonly canLogCorrespondence: boolean;
+  readonly canEditCorrespondence: boolean;
+  readonly allowedCorrespondenceCategories: CorrespondenceCategory[];
+  readonly maxCorrespondenceAttachmentBytes: number;
 }> {
   const displayLimit = Math.min(Math.max(input.limit ?? 100, 1), 499);
-  const corr = await listVisibleCorrespondenceForParent(ctx, actorId, {
+  const tenantCfg = input.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, input.tenantConfig)
+    : getActiveTenantConfiguration();
+  const access = await resolveViewerFullCorrespondenceAccess(
+    ctx,
+    actorId,
+    tenantCfg,
+  );
+  const corrRepo = getCorrespondenceRepository();
+  const rawEntries = await corrRepo.listVisibleEntriesForParent(ctx, {
     parentType: input.parentType,
     parentId: input.parentId,
+    visibility: access.visibility,
     limit: displayLimit + 1,
-    tenantConfig: input.tenantConfig,
   });
-  const hasMore = corr.entries.length > displayLimit;
-  const visibleSlice = hasMore ? corr.entries.slice(0, displayLimit) : corr.entries;
+  const hasMore = rawEntries.length > displayLimit;
+  let visibleSlice: CorrespondenceEntryRecord[] = hasMore
+    ? rawEntries.slice(0, displayLimit)
+    : [...rawEntries];
+
+  // R1206: Load and pin a search-linked entry at the top after the exact same visibility check.
+  const highlightId = input.highlightEntryId?.trim() || null;
+  let pinnedEntryId: string | null = null;
+  if (highlightId) {
+    const existingIdx = visibleSlice.findIndex((e) => e.id === highlightId);
+    if (existingIdx >= 0) {
+      const [found] = visibleSlice.splice(existingIdx, 1);
+      if (found) {
+        visibleSlice = [found, ...visibleSlice];
+        pinnedEntryId = found.id;
+      }
+    } else {
+      const fetched = await corrRepo.getVisibleEntryById(ctx, {
+        entryId: highlightId,
+        visibility: access.visibility,
+      });
+      const belongsToParent =
+        fetched &&
+        ((input.parentType === 'matter' && fetched.matterId === input.parentId) ||
+          (input.parentType === 'enquiry' && fetched.enquiryId === input.parentId) ||
+          (input.parentType === 'quote' && fetched.quoteId === input.parentId));
+      if (fetched && belongsToParent) {
+        visibleSlice = [fetched, ...visibleSlice];
+        pinnedEntryId = fetched.id;
+      }
+    }
+  }
+
+  // Resolve loggedByDisplay from staff records (never expose raw person IDs).
+  const loggedByMap = new Map<string, string>();
+  const neededActorIds = Array.from(
+    new Set(
+      visibleSlice
+        .map((e) => e.loggedById)
+        .filter((id) => Boolean(id) && id !== SYSTEM_CHASE_ACTOR_ID),
+    ),
+  );
+  if (neededActorIds.length > 0) {
+    const staff = await getPartyRepository().listAllPeople<Person>(ctx, {
+      employeesAndLeaversOnly: true,
+    });
+    for (const person of staff) {
+      const fullName = `${person.firstName ?? ''} ${person.surname ?? ''}`.trim();
+      if (fullName) {
+        loggedByMap.set(person.id, fullName);
+      }
+    }
+  }
+
+  // R1202: Resolve refiledTo link ONLY for target entries visible to this viewer.
+  const refiledTargetIds = Array.from(
+    new Set(
+      visibleSlice
+        .map((e) => e.refiledToEntryId)
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+    ),
+  );
+  const visibleRefiledTargets = new Map<
+    string,
+    { readonly entryId: string; readonly href: string }
+  >();
+  if (refiledTargetIds.length > 0) {
+    const allowedTargetIds = await corrRepo.listVisibleEntryIds(
+      ctx,
+      refiledTargetIds,
+      access.visibility,
+    );
+    if (allowedTargetIds.size > 0) {
+      const targetRows = await corrRepo.withTenantReadTransaction(ctx, async (tx) => {
+        const res = await tx.query<{
+          id: string;
+          matter_id: string | null;
+          enquiry_id: string | null;
+          quote_id: string | null;
+        }>(
+          `SELECT id, matter_id, enquiry_id, quote_id
+             FROM public.correspondence_entries
+            WHERE tenant_id = $1
+              AND id = ANY($2::text[])`,
+          [ctx.tenantId, Array.from(allowedTargetIds)],
+        );
+        return res.rows;
+      });
+      for (const r of targetRows) {
+        visibleRefiledTargets.set(r.id, {
+          entryId: r.id,
+          href: buildCorrespondenceEntryHref({
+            id: r.id,
+            matterId: r.matter_id,
+            enquiryId: r.enquiry_id,
+            quoteId: r.quote_id,
+          }),
+        });
+      }
+    }
+  }
+
+  // R1203: Detect refiled copies (boolean only — never reveal source entry details).
+  const refiledCopyIds = new Set<string>();
+  const visibleIds = visibleSlice.map((e) => e.id);
+  if (visibleIds.length > 0) {
+    const copyRows = await corrRepo.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ refiled_to_entry_id: string }>(
+        `SELECT DISTINCT refiled_to_entry_id
+           FROM public.correspondence_entries
+          WHERE tenant_id = $1
+            AND refiled_to_entry_id = ANY($2::text[])`,
+        [ctx.tenantId, visibleIds],
+      );
+      return res.rows;
+    });
+    for (const r of copyRows) {
+      if (r.refiled_to_entry_id) refiledCopyIds.add(r.refiled_to_entry_id);
+    }
+  }
+
+  const allowedCorrespondenceCategories = Array.from(VALID_CATEGORIES).filter((cat) =>
+    isCategoryAllowedForVisibility(cat, access.visibility),
+  );
+  const canEditParent = canEditParentType(access, input.parentType);
+
   return {
-    correspondenceEntries: visibleSlice.map(toCorrespondencePanelEntry),
+    correspondenceEntries: visibleSlice.map((entry) =>
+      toCorrespondencePanelEntry(entry, {
+        loggedByDisplay:
+          entry.loggedById === SYSTEM_CHASE_ACTOR_ID
+            ? 'Automated follow-up'
+            : (loggedByMap.get(entry.loggedById) ?? 'Staff member'),
+        refiledTo: entry.refiledToEntryId
+          ? (visibleRefiledTargets.get(entry.refiledToEntryId) ?? null)
+          : null,
+        isRefiledCopy: refiledCopyIds.has(entry.id),
+        isFromSearch: entry.id === pinnedEntryId,
+      }),
+    ),
     correspondenceHasMore: hasMore,
-    canDownloadCorrespondenceAttachments: corr.canDownloadAttachments,
+    canDownloadCorrespondenceAttachments: access.canDownloadAttachments,
+    canLogCorrespondence: canEditParent,
+    canEditCorrespondence: canEditParent,
+    allowedCorrespondenceCategories,
+    maxCorrespondenceAttachmentBytes:
+      resolveEffectiveCorrespondenceMaxAttachmentBytes(tenantCfg),
   };
 }
 
@@ -1831,6 +2025,472 @@ export async function createManualCorrespondenceRecord(
       return { ok: false, code: err.code, error: err.message };
     }
     const coded = err as { code?: string; message?: string };
+    if (coded?.code === CORRESPONDENCE_REQUEST_KEY_CONFLICT_CODE) {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        error:
+          'This request could not be completed. Please refresh and try again.',
+      };
+    }
+    throw err;
+  }
+}
+
+export const MANUAL_MISFILED_REASON_MIN_CHARS = 5;
+export const MANUAL_MISFILED_REASON_MAX_CHARS = 1_000;
+
+function canEditAnyParentOfEntry(
+  access: ViewerFullCorrespondenceAccess,
+  entry: CorrespondenceEntryRecord,
+): boolean {
+  if (entry.matterId && access.canEditMatter) return true;
+  if (entry.enquiryId && access.canEditEnquiry) return true;
+  if (entry.quoteId && access.canEditQuote) return true;
+  return false;
+}
+
+/**
+ * Marks a correspondence entry as misfiled with a mandatory trimmed reason (`>= 5` chars).
+ * Enforces visibility, parent edit permission, and category permission (uniform `NOT_FOUND`).
+ * Writes a zero-PII audit row without storing the free-text reason (`R1202`).
+ */
+export async function markCorrespondenceMisfiledRecord(
+  input: {
+    readonly entryId: string;
+    readonly reason: string;
+  },
+  byId?: string,
+  options?: {
+    readonly tenantCtx?: TenantContext | null;
+    readonly tenantConfig?: TenantConfiguration;
+  },
+): Promise<ManualCorrespondenceResult> {
+  const ctx = options?.tenantCtx ?? resolveCurrentTenantContext();
+  if (!ctx || !byId?.trim()) {
+    return buildActionDenied(
+      'UNAUTHENTICATED',
+      'Authentication required to flag correspondence as misfiled.',
+    );
+  }
+  const entryId = (input.entryId ?? '').trim();
+  if (!entryId) return UNIFORM_RECORD_NOT_FOUND;
+
+  const reason = (input.reason ?? '').trim();
+  if (reason.length < MANUAL_MISFILED_REASON_MIN_CHARS) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: `Please provide a reason of at least ${MANUAL_MISFILED_REASON_MIN_CHARS} characters.`,
+    };
+  }
+  if (reason.length > MANUAL_MISFILED_REASON_MAX_CHARS) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: `The reason must be ${MANUAL_MISFILED_REASON_MAX_CHARS} characters or fewer.`,
+    };
+  }
+
+  const tenantCfg = options?.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
+    : getActiveTenantConfiguration();
+  const access = await resolveViewerFullCorrespondenceAccess(
+    ctx,
+    byId,
+    tenantCfg,
+  );
+  const corrRepo = getCorrespondenceRepository();
+  const auditRepo = getAuditRepository();
+
+  class MisfiledAbortError extends Error {
+    constructor(
+      public readonly code: ManualCorrespondenceFailureCode,
+      message: string,
+    ) {
+      super(message);
+    }
+  }
+
+  try {
+    const updated = await corrRepo.withTenantTransaction(ctx, async (tx) => {
+      const current = await corrRepo.getEntryByIdInTx(ctx, tx, entryId, {
+        forUpdate: true,
+      });
+      if (!current) {
+        throw new MisfiledAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
+      }
+      const visible = await corrRepo.isEntryVisibleInTx(
+        ctx,
+        tx,
+        entryId,
+        access.visibility,
+      );
+      if (
+        !visible ||
+        !canEditAnyParentOfEntry(access, current) ||
+        !isCategoryAllowedForVisibility(current.category, access.visibility)
+      ) {
+        throw new MisfiledAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
+      }
+      if (current.anonymisedAt) {
+        throw new MisfiledAbortError(
+          'ANONYMISED_RECORD',
+          'An anonymised entry cannot be flagged as misfiled.',
+        );
+      }
+      if (current.isMisfiled) {
+        throw new MisfiledAbortError(
+          'CONFLICT',
+          'This entry is already marked as misfiled.',
+        );
+      }
+
+      const marked = await corrRepo.markEntryMisfiledInTx(ctx, tx, {
+        entryId,
+        reason,
+        actorPersonId: byId,
+      });
+
+      await auditRepo.appendAuditEntriesInTx(tx, ctx, [
+        {
+          recordType: 'correspondence',
+          recordId: marked.id,
+          action: 'update',
+          field: 'is_misfiled',
+          oldValue: 'false',
+          newValue: 'true',
+          byId,
+          at: new Date().toISOString(),
+        },
+      ]);
+      return { ...marked, attachments: current.attachments };
+    });
+
+    return { ok: true, entry: updated, created: false };
+  } catch (err) {
+    if (err instanceof MisfiledAbortError) {
+      return { ok: false, code: err.code, error: err.message };
+    }
+    const coded = err as { code?: string };
+    if (coded?.code === 'CORRESPONDENCE_MISFILED_CONFLICT') {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        error: 'This entry is already marked as misfiled.',
+      };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Refiles a correspondence entry onto a target matter, enquiry, or quote (`R1193`, `R1196`,
+ * `R1199`, `R1200`, `R1202`, `R1203`):
+ * - Locks the source entry `FOR UPDATE` first so simultaneous refiles create only one copy.
+ * - Requires edit + visibility on BOTH records plus category permission (uniform `NOT_FOUND`).
+ * - Refuses anonymised target enquiries or quotes belonging to them (locked first, `R1200`).
+ * - Copies only visible attachments (same `storage_key` / `document_id`, zero duplicate bytes).
+ * - Creates a manual `'logged'` copy (never shown as `'sent'`).
+ * - Zero-PII audit row on the original NEVER names the new entry or target record (`R1202`).
+ */
+export async function refileCorrespondenceEntryRecord(
+  input: {
+    readonly sourceEntryId: string;
+    readonly targetParentType: CorrespondenceParentType;
+    readonly targetParentId: string;
+    readonly reason?: string;
+    readonly requestKey?: string | null;
+  },
+  byId?: string,
+  options?: {
+    readonly tenantCtx?: TenantContext | null;
+    readonly tenantConfig?: TenantConfiguration;
+  },
+): Promise<ManualCorrespondenceResult> {
+  const ctx = options?.tenantCtx ?? resolveCurrentTenantContext();
+  if (!ctx || !byId?.trim()) {
+    return buildActionDenied(
+      'UNAUTHENTICATED',
+      'Authentication required to refile correspondence.',
+    );
+  }
+  const sourceEntryId = (input.sourceEntryId ?? '').trim();
+  const targetParentId = (input.targetParentId ?? '').trim();
+  if (!sourceEntryId || !targetParentId) {
+    return UNIFORM_RECORD_NOT_FOUND;
+  }
+  if (
+    input.targetParentType !== 'matter' &&
+    input.targetParentType !== 'enquiry' &&
+    input.targetParentType !== 'quote'
+  ) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Please choose a valid target record.',
+    };
+  }
+
+  const tenantCfg = options?.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
+    : getActiveTenantConfiguration();
+  const access = await resolveViewerFullCorrespondenceAccess(
+    ctx,
+    byId,
+    tenantCfg,
+  );
+  if (!canEditParentType(access, input.targetParentType)) {
+    return UNIFORM_RECORD_NOT_FOUND;
+  }
+
+  const corrRepo = getCorrespondenceRepository();
+  const auditRepo = getAuditRepository();
+  const requestKey = input.requestKey?.trim() || null;
+
+  class RefileAbortError extends Error {
+    constructor(
+      public readonly code: ManualCorrespondenceFailureCode,
+      message: string,
+    ) {
+      super(message);
+    }
+  }
+
+  try {
+    const result = await corrRepo.withTenantTransaction(ctx, async (tx) => {
+      // Lock source entry FIRST (R1203) to serialise concurrent refile attempts.
+      const source = await corrRepo.getEntryByIdInTx(ctx, tx, sourceEntryId, {
+        forUpdate: true,
+      });
+      if (!source) {
+        throw new RefileAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
+      }
+
+      const sourceVisible = await corrRepo.isEntryVisibleInTx(
+        ctx,
+        tx,
+        source.id,
+        access.visibility,
+      );
+      if (
+        !sourceVisible ||
+        !canEditAnyParentOfEntry(access, source) ||
+        !isCategoryAllowedForVisibility(source.category, access.visibility)
+      ) {
+        throw new RefileAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
+      }
+
+      // R1196: Check request_key idempotency.
+      if (requestKey) {
+        const existingByKey = await corrRepo.getEntryByRequestKeyInTx(
+          ctx,
+          tx,
+          requestKey,
+        );
+        if (existingByKey) {
+          if (existingByKey.loggedById !== byId) {
+            throw new RefileAbortError(
+              'CONFLICT',
+              'This request could not be completed. Please refresh and try again.',
+            );
+          }
+          if (source.refiledToEntryId === existingByKey.id) {
+            return { entry: existingByKey, created: false };
+          }
+          throw new RefileAbortError(
+            'CONFLICT',
+            'This request could not be completed. Please refresh and try again.',
+          );
+        }
+      }
+
+      if (source.anonymisedAt) {
+        throw new RefileAbortError(
+          'ANONYMISED_RECORD',
+          'An anonymised entry cannot be refiled.',
+        );
+      }
+      if (source.refiledToEntryId) {
+        throw new RefileAbortError(
+          'CONFLICT',
+          'This entry has already been refiled.',
+        );
+      }
+
+      const reasonTrimmed = (input.reason ?? '').trim();
+      if (!source.isMisfiled) {
+        if (reasonTrimmed.length < MANUAL_MISFILED_REASON_MIN_CHARS) {
+          throw new RefileAbortError(
+            'VALIDATION_ERROR',
+            `Please provide a reason of at least ${MANUAL_MISFILED_REASON_MIN_CHARS} characters.`,
+          );
+        }
+        if (reasonTrimmed.length > MANUAL_MISFILED_REASON_MAX_CHARS) {
+          throw new RefileAbortError(
+            'VALIDATION_ERROR',
+            `The reason must be ${MANUAL_MISFILED_REASON_MAX_CHARS} characters or fewer.`,
+          );
+        }
+      }
+
+      // Prevent refiling to the exact same single record.
+      const isSameSingleParent =
+        (input.targetParentType === 'matter' &&
+          source.matterId === targetParentId &&
+          !source.enquiryId &&
+          !source.quoteId) ||
+        (input.targetParentType === 'enquiry' &&
+          source.enquiryId === targetParentId &&
+          !source.matterId &&
+          !source.quoteId) ||
+        (input.targetParentType === 'quote' &&
+          source.quoteId === targetParentId &&
+          !source.matterId &&
+          !source.enquiryId);
+      if (isSameSingleParent) {
+        throw new RefileAbortError(
+          'VALIDATION_ERROR',
+          'Please choose a different record to refile this entry to.',
+        );
+      }
+
+      // R1200: Lock target enquiry/quote before checking anonymised state; uniform NOT_FOUND if hidden.
+      const targetParent = await lockAndCheckParentForWriteInTx(
+        tx,
+        ctx,
+        access,
+        input.targetParentType,
+        targetParentId,
+      );
+      if (!targetParent.ok) {
+        throw new RefileAbortError(targetParent.code, targetParent.error);
+      }
+
+      // R1199 / R1203: Linked parties come from the NEW target record only, using shared R1188 helper.
+      const targetLinkage = await resolveConvertedMatterAndLinkedPartiesInTx(
+        tx,
+        ctx,
+        {
+          matterId: targetParent.matterId,
+          enquiryId: targetParent.enquiryId,
+          quoteId: targetParent.quoteId,
+          linkedPersonIds: targetParent.linkedParties.personIds,
+          linkedOrganisationIds: targetParent.linkedParties.organisationIds,
+        },
+      );
+
+      // R1203: Copy ONLY attachments the refiler can see (same storage_key / document_id; zero duplicate bytes).
+      const visibleAttachments =
+        await corrRepo.listVisibleAttachmentsForEntryInTx(
+          ctx,
+          tx,
+          source.id,
+          access.visibility,
+        );
+      const copiedAttachmentInputs: CreateCorrespondenceAttachmentInput[] =
+        visibleAttachments
+          .filter((att) => !att.anonymisedAt)
+          .map((att) => ({
+            storageMode: att.storageMode,
+            documentId: att.documentId,
+            storageProvider: att.storageProvider,
+            storageKey: att.storageKey,
+            fileName: att.fileName,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            sha256: att.sha256,
+            scanStatus: 'clean',
+          }));
+
+      const safeBodyText = maskBankDetailsInCorrespondenceBody(
+        source.category,
+        source.bodyText,
+      );
+
+      // Insert manual 'logged' copy preserving original date/channel/direction/category/content/sender/recipients.
+      const inserted = await corrRepo.insertManualEntryInTx(ctx, tx, {
+        channel: source.channel,
+        direction: source.direction,
+        category: source.category,
+        matterId: targetLinkage.matterId,
+        enquiryId: targetParent.enquiryId,
+        quoteId: targetParent.quoteId,
+        subject: source.subject,
+        summary: source.summary,
+        bodyText: safeBodyText,
+        senderDisplay: source.senderDisplay,
+        recipients: source.recipients,
+        linkedPersonIds: targetLinkage.linkedPersonIds,
+        linkedOrganisationIds: targetLinkage.linkedOrganisationIds,
+        occurredAt: source.occurredAt,
+        loggedById: byId,
+        requestKey,
+        attachments: copiedAttachmentInputs,
+      });
+
+      if (inserted.created) {
+        // R1199: Confirm the actor can see the new entry before commit.
+        const newVisible = await corrRepo.isEntryVisibleInTx(
+          ctx,
+          tx,
+          inserted.entry.id,
+          access.visibility,
+        );
+        if (!newVisible) {
+          throw new RefileAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
+        }
+
+        // Link source -> target (handles both unflagged 4a and already-flagged 4b per R1193).
+        await corrRepo.linkRefiledEntryInTx(ctx, tx, {
+          sourceEntryId: source.id,
+          targetEntryId: inserted.entry.id,
+          reason: source.isMisfiled ? null : reasonTrimmed,
+          actorPersonId: byId,
+        });
+
+        const nowIso = new Date().toISOString();
+        // R1202: Zero-PII audit rows. Original's audit row MUST NEVER name the new entry or target record.
+        await auditRepo.appendAuditEntriesInTx(tx, ctx, [
+          {
+            recordType: 'correspondence',
+            recordId: source.id,
+            action: 'update',
+            field: 'refiled',
+            oldValue: source.isMisfiled ? 'misfiled' : 'false',
+            newValue: 'refiled',
+            byId,
+            at: nowIso,
+          },
+          {
+            recordType: 'correspondence',
+            recordId: inserted.entry.id,
+            action: 'create',
+            field: 'refiled_copy',
+            oldValue: '',
+            newValue: `channel=${inserted.entry.channel};category=${inserted.entry.category};attachments=${copiedAttachmentInputs.length}`,
+            byId,
+            at: nowIso,
+          },
+        ]);
+      }
+
+      return inserted;
+    });
+
+    return { ok: true, entry: result.entry, created: result.created };
+  } catch (err) {
+    if (err instanceof RefileAbortError) {
+      return { ok: false, code: err.code, error: err.message };
+    }
+    const coded = err as { code?: string };
+    if (coded?.code === 'CORRESPONDENCE_REFILE_CONFLICT') {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        error: 'This entry has already been refiled.',
+      };
+    }
     if (coded?.code === CORRESPONDENCE_REQUEST_KEY_CONFLICT_CODE) {
       return {
         ok: false,
