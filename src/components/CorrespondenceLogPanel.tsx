@@ -1091,7 +1091,7 @@ export function CorrespondenceLogPanel({
                   list={`refile-options-${refileParentType}`}
                   value={refileParentId}
                   onChange={(e) => setRefileParentId(e.target.value)}
-                  placeholder="Enter record ID (e.g. M-000002)"
+                  placeholder="Enter record ID"
                 />
                 {activeRefileOptions.length > 0 ? (
                   <datalist id={`refile-options-${refileParentType}`}>
