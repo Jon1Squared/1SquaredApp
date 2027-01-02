@@ -2746,7 +2746,7 @@ describe('S0-14: Real PostgreSQL 16 TenantScopedRepository, SET LOCAL ROLE, R402
         m.version !== '0030' &&
         m.version !== '0031' &&
         m.version !== '0032' &&
-        m.version !== '0033' && m.version !== '0034' && m.version !== '0035' && m.version !== '0036',
+        m.version !== '0033' && m.version !== '0034' && m.version !== '0035' && m.version !== '0036' && m.version !== '0037',
     );
     await runner.applyUp(ctxAlpha, pre0025);
     await runner.rollbackVersion(ctxAlpha, '0037');
