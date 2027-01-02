@@ -310,6 +310,8 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
   it('2. R1197, R1198, R1201: POST /api/correspondence/upload handles duplicate filenames, .eml/.msg octet-stream, 3rd-of-3 cleanup, DB failure cleanup, and pre-read auth check', async () => {
     const matter = seedMattersA[0]!;
     const reqKey = `rk-upload-${randomUUID()}`;
+    const reqOccurredAt = pastIso();
+    const pdf2Bytes = new TextEncoder().encode('%PDF-1.4\n2 0 obj<<>>endobj\n');
 
     // Duplicate filenames "scan.pdf" + .eml & .msg with application/octet-stream
     const resMulti = await createManualCorrespondenceRecord(
@@ -320,7 +322,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
         direction: 'inbound',
         category: 'general',
         subject: 'Duplicate scan names',
-        occurredAt: pastIso(),
+        occurredAt: reqOccurredAt,
         requestKey: reqKey,
       },
       'P-000001',
@@ -330,7 +332,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
         storageProvider: storage,
         files: [
           { fileName: 'scan.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
-          { fileName: 'scan.pdf', mimeType: 'application/pdf', bytes: new TextEncoder().encode('%PDF-1.4\n2 0 obj<<>>endobj\n') },
+          { fileName: 'scan.pdf', mimeType: 'application/pdf', bytes: pdf2Bytes },
           { fileName: 'msg.eml', mimeType: 'message/rfc822', bytes: EML_BYTES },
           { fileName: 'mail.msg', mimeType: 'application/vnd.ms-outlook', bytes: OLE2_MSG_BYTES },
         ],
@@ -342,7 +344,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
     const keys = resMulti.entry.attachments.map((a) => a.storageKey);
     expect(new Set(keys).size).toBe(4); // R1201: distinct random IDs
 
-    // Same-actor request_key replay deletes duplicate blobs and returns original entry
+    // Same-actor exact request_key replay deletes duplicate blobs and returns original entry (R1215)
     const deletedKeysOnReplay: string[] = [];
     const spyStorageReplay: DocumentStorageProvider = {
       providerId: storage.providerId,
@@ -363,8 +365,8 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
         channel: 'email',
         direction: 'inbound',
         category: 'general',
-        subject: 'Replay',
-        occurredAt: pastIso(),
+        subject: 'Duplicate scan names',
+        occurredAt: reqOccurredAt,
         requestKey: reqKey,
       },
       'P-000001',
@@ -372,14 +374,19 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
         tenantCtx: ctxA,
         tenantConfig: cfgA,
         storageProvider: spyStorageReplay,
-        files: [{ fileName: 'dup.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES }],
+        files: [
+          { fileName: 'scan.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+          { fileName: 'scan.pdf', mimeType: 'application/pdf', bytes: pdf2Bytes },
+          { fileName: 'msg.eml', mimeType: 'message/rfc822', bytes: EML_BYTES },
+          { fileName: 'mail.msg', mimeType: 'application/vnd.ms-outlook', bytes: OLE2_MSG_BYTES },
+        ],
       },
     );
     expect(replayRes.ok).toBe(true);
     if (!replayRes.ok) throw new Error('Expected replayRes.ok to be true');
     expect(replayRes.created).toBe(false);
     expect(replayRes.entry.id).toBe(resMulti.entry.id);
-    expect(deletedKeysOnReplay.length).toBe(1);
+    expect(deletedKeysOnReplay.length).toBe(4);
 
     // 3rd of 3 files fails -> deletes files 1 & 2 and saves NO entry
     let putCount = 0;
@@ -600,6 +607,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
 
     // Concurrent identical request_key -> 1 entry only
     const raceKey = `rk-race-${randomUUID()}`;
+    const raceOccurredAt = pastIso();
     const [r1, r2] = await Promise.all([
       createManualCorrespondenceRecord(
         {
@@ -609,7 +617,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
           direction: 'inbound',
           category: 'general',
           subject: 'Concurrent manual note',
-          occurredAt: pastIso(),
+          occurredAt: raceOccurredAt,
           requestKey: raceKey,
         },
         'P-000001',
@@ -623,7 +631,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
           direction: 'inbound',
           category: 'general',
           subject: 'Concurrent manual note',
-          occurredAt: pastIso(),
+          occurredAt: raceOccurredAt,
           requestKey: raceKey,
         },
         'P-000001',
@@ -1508,6 +1516,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
     const feeEarner = seedPeopleA.find((p) => p.isEmployee && p.id === 'P-000002')!;
     const rcCtx = makeCtx(tenantA, 'P-000003', ['risk_compliance'], true);
     const reqKey = `rk-r1207-${randomUUID()}`;
+    const reqOccurredAt = pastIso();
 
     // Create a manual entry via action as partner (P-000001)
     setTestActorSession('P-000001', {
@@ -1524,7 +1533,7 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
       subject: 'R1207 action payload check',
       summary: 'Slim response test',
       bodyText: 'Plain body',
-      occurredAt: pastIso(),
+      occurredAt: reqOccurredAt,
       requestKey: reqKey,
     });
     expect(createdRes.ok).toBe(true);
@@ -1533,15 +1542,17 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
     const createdEntryId = (createdRes as unknown as { entryId?: string }).entryId;
     expect(createdEntryId).toMatch(/^COR-/);
 
-    // Repeat with same requestKey returns identical slim keys with created: false
+    // Exact repeat with same requestKey returns identical slim keys with created: false (R1215)
     const replayRes = await logManualCorrespondenceAction({
       parentType: 'matter',
       parentId: matter.id,
       channel: 'phone',
       direction: 'inbound',
       category: 'general',
-      subject: 'R1207 action payload check replay',
-      occurredAt: pastIso(),
+      subject: 'R1207 action payload check',
+      summary: 'Slim response test',
+      bodyText: 'Plain body',
+      occurredAt: reqOccurredAt,
       requestKey: reqKey,
     });
     expect(replayRes.ok).toBe(true);
@@ -2385,5 +2396,403 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
     expect(barredQuoteRes.json).toEqual(inventedRes.json);
     expect(bravoEnqRes.json).toEqual(inventedRes.json);
     expect(putSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it('11. R1215 & R1216: exact replay matches (order-independent files & converted enquiry), mismatched replay and refile target return CONFLICT & clean up files, and requestKey is limited to 128 chars [A-Za-z0-9_-]', async () => {
+    const MISMATCH_MSG =
+      'This entry may already have been saved. Copy any changes you need, then close this form and check the log.';
+    const NEUTRAL_CONFLICT_MSG =
+      'This request could not be completed. Please refresh and try again.';
+
+    const matterA = seedMattersA[0]!;
+    const matterB = seedMattersA[1]!;
+    const clientBase = seedPeopleA.find((p) => !p.isEmployee)!;
+    const clientPersonId = `P-R1215-A-${randomUUID().slice(0, 6)}`;
+    const otherClientId = `P-R1215-B-${randomUUID().slice(0, 6)}`;
+    await getPartyRepository().putPerson(ctxA, {
+      ...clientBase,
+      id: clientPersonId,
+      isEmployee: false,
+      firstName: 'Alpha',
+      surname: 'ReplayClient',
+    });
+    await getPartyRepository().putPerson(ctxA, {
+      ...clientBase,
+      id: otherClientId,
+      isEmployee: false,
+      firstName: 'Beta',
+      surname: 'ReplayClient',
+    });
+    const clientPerson = { id: clientPersonId };
+    const otherClient = { id: otherClientId };
+    const pdfAlt = new TextEncoder().encode('%PDF-1.4\n3 0 obj<<>>endobj\n');
+    const deletedKeys: string[] = [];
+    const spyStorage: DocumentStorageProvider = {
+      providerId: storage.providerId,
+      putObject: (c, p) => storage.putObject(c, p),
+      getObjectBytes: (c, p) => storage.getObjectBytes(c, p),
+      getMalwareScanStatus: (c, p) => storage.getMalwareScanStatus(c, p),
+      deleteObject: async (c, p) => {
+        deletedKeys.push(p.blobKey);
+        return storage.deleteObject(c, p);
+      },
+      issueScopedDownloadToken: (c, p, t) => storage.issueScopedDownloadToken(c, p, t),
+      verifyScopedDownloadToken: (c, t) => storage.verifyScopedDownloadToken(c, t),
+    };
+
+    const reqKey = `rk-r1215-${randomUUID()}`;
+    const occurredAt = pastIso();
+    const baseInput = {
+      parentType: 'matter' as const,
+      parentId: matterA.id,
+      channel: 'email' as const,
+      direction: 'inbound' as const,
+      category: 'general' as const,
+      subject: 'Initial R1215 subject',
+      summary: 'Initial summary',
+      bodyText: 'Initial body text',
+      senderDisplay: 'Client Sender',
+      recipients: ['alpha@example.test', 'beta@example.test'],
+      linkedPersonIds: [clientPerson.id],
+      occurredAt,
+      requestKey: reqKey,
+    };
+    const baseFiles = [
+      { fileName: 'first.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES },
+      { fileName: 'second.pdf', mimeType: 'application/pdf', bytes: pdfAlt },
+    ];
+
+    const created = await createManualCorrespondenceRecord(baseInput, 'P-000001', {
+      tenantCtx: ctxA,
+      tenantConfig: cfgA,
+      storageProvider: spyStorage,
+      files: baseFiles,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('Expected created.ok to be true');
+    expect(created.created).toBe(true);
+
+    // Exact repeat with files in reversed order -> created: false, returns original, deletes 2 duplicates
+    deletedKeys.length = 0;
+    const exactRepeat = await createManualCorrespondenceRecord(baseInput, 'P-000001', {
+      tenantCtx: ctxA,
+      tenantConfig: cfgA,
+      storageProvider: spyStorage,
+      files: [baseFiles[1]!, baseFiles[0]!],
+    });
+    expect(exactRepeat.ok).toBe(true);
+    if (!exactRepeat.ok) throw new Error('Expected exactRepeat.ok to be true');
+    expect(exactRepeat.created).toBe(false);
+    expect(exactRepeat.entry.id).toBe(created.entry.id);
+    expect(deletedKeys.length).toBe(2);
+
+    // Mismatched repeats: different matter, enquiry, corrected subject, added file, unmatched extra picked party
+    const liveEnq: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1215-${randomUUID().slice(0, 6)}`,
+      reference: `ENQ-R1215-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: undefined,
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, liveEnq);
+
+    const mismatches: Array<{ label: string; input: typeof baseInput; files: typeof baseFiles }> = [
+      {
+        label: 'different matter',
+        input: { ...baseInput, parentId: matterB.id },
+        files: baseFiles,
+      },
+      {
+        label: 'enquiry instead of matter',
+        input: {
+          ...baseInput,
+          parentType: 'enquiry' as unknown as 'matter',
+          parentId: liveEnq.id,
+        },
+        files: baseFiles,
+      },
+      {
+        label: 'corrected subject',
+        input: { ...baseInput, subject: 'Corrected R1215 subject' },
+        files: baseFiles,
+      },
+      {
+        label: 'added file',
+        input: baseInput,
+        files: [...baseFiles, { fileName: 'extra.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES }],
+      },
+      {
+        label: 'unmatched extra picked party',
+        input: { ...baseInput, linkedPersonIds: [clientPerson.id, otherClient.id] },
+        files: baseFiles,
+      },
+    ];
+    for (const m of mismatches) {
+      deletedKeys.length = 0;
+      const res = await createManualCorrespondenceRecord(m.input, 'P-000001', {
+        tenantCtx: ctxA,
+        tenantConfig: cfgA,
+        storageProvider: spyStorage,
+        files: m.files,
+      });
+      expect(res, m.label).toEqual({
+        ok: false,
+        code: 'CONFLICT',
+        error: MISMATCH_MSG,
+      });
+      expect(deletedKeys.length, `${m.label} cleanup`).toBe(m.files.length);
+    }
+
+    // Different-actor reuse keeps neutral message (and deletes files stored by the rejected request)
+    deletedKeys.length = 0;
+    const diffActorRes = await createManualCorrespondenceRecord(baseInput, 'P-000002', {
+      tenantCtx: makeCtx(tenantA, 'P-000002', ['fee_earner'], false),
+      tenantConfig: cfgA,
+      storageProvider: spyStorage,
+      files: baseFiles,
+    });
+    expect(diffActorRes).toEqual({
+      ok: false,
+      code: 'CONFLICT',
+      error: NEUTRAL_CONFLICT_MSG,
+    });
+    expect(deletedKeys.length).toBe(baseFiles.length);
+
+    // Exact repeat after enquiry is converted to a matter still returns created: false
+    const convEnqKey = `rk-r1215-conv-${randomUUID()}`;
+    const convOcc = pastIso();
+    const enqEntryInput = {
+      parentType: 'enquiry' as const,
+      parentId: liveEnq.id,
+      channel: 'phone' as const,
+      direction: 'inbound' as const,
+      category: 'general' as const,
+      subject: 'Pre-conversion enquiry call',
+      occurredAt: convOcc,
+      requestKey: convEnqKey,
+    };
+    const enqCreated = await createManualCorrespondenceRecord(enqEntryInput, 'P-000001', {
+      tenantCtx: ctxA,
+      tenantConfig: cfgA,
+    });
+    expect(enqCreated.ok).toBe(true);
+    if (!enqCreated.ok) throw new Error('Expected enqCreated.ok to be true');
+    await getIntakeQuoteRepository().putEnquiry(ctxA, {
+      ...liveEnq,
+      convertedMatterId: matterA.id,
+    });
+    await corrRepo.withTenantTransaction(ctxA, async (tx) => {
+      await tx.query(
+        `UPDATE public.correspondence_entries
+            SET matter_id = $3
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, enqCreated.entry.id, matterA.id],
+      );
+    });
+    const enqReplayAfterConv = await createManualCorrespondenceRecord(enqEntryInput, 'P-000001', {
+      tenantCtx: ctxA,
+      tenantConfig: cfgA,
+    });
+    expect(enqReplayAfterConv.ok).toBe(true);
+    if (!enqReplayAfterConv.ok) throw new Error('Expected enqReplayAfterConv.ok to be true');
+    expect(enqReplayAfterConv.created).toBe(false);
+    expect(enqReplayAfterConv.entry.id).toBe(enqCreated.entry.id);
+
+    // Refiling with same requestKey and different target returns neutral CONFLICT; same target returns created: false
+    const refileKey = `rk-r1215-refile-${randomUUID()}`;
+    const refileSrc = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matterA.id,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Refile replay source',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(refileSrc.ok).toBe(true);
+    if (!refileSrc.ok) throw new Error('Expected refileSrc.ok to be true');
+    const refiled1 = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: refileSrc.entry.id,
+        targetParentType: 'matter',
+        targetParentId: matterB.id,
+        reason: 'Wrong matter originally',
+        requestKey: refileKey,
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(refiled1.ok).toBe(true);
+    if (!refiled1.ok) throw new Error('Expected refiled1.ok to be true');
+    expect(refiled1.created).toBe(true);
+
+    const refileSameTarget = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: refileSrc.entry.id,
+        targetParentType: 'matter',
+        targetParentId: matterB.id,
+        reason: 'Wrong matter originally',
+        requestKey: refileKey,
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(refileSameTarget.ok).toBe(true);
+    if (!refileSameTarget.ok) throw new Error('Expected refileSameTarget.ok to be true');
+    expect(refileSameTarget.created).toBe(false);
+    expect(refileSameTarget.entry.id).toBe(refiled1.entry.id);
+
+    const refileDiffTarget = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: refileSrc.entry.id,
+        targetParentType: 'enquiry',
+        targetParentId: liveEnq.id,
+        reason: 'Wrong matter originally',
+        requestKey: refileKey,
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(refileDiffTarget).toEqual({
+      ok: false,
+      code: 'CONFLICT',
+      error: NEUTRAL_CONFLICT_MSG,
+    });
+  });
+
+  it('12. R1216: requestKey is limited to 128 chars from [A-Za-z0-9_-] on logging (service & route) and refiling, with empty allowed', async () => {
+    const matterA = seedMattersA[0]!;
+    const matterB = seedMattersA[1]!;
+    const pdfFile = { fileName: 'first.pdf', mimeType: 'application/pdf', bytes: PDF_BYTES };
+    const enqCreated = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matterA.id,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'R1216 refile source',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(enqCreated.ok).toBe(true);
+    if (!enqCreated.ok) throw new Error('Expected enqCreated.ok to be true');
+
+    const key128 = `aB0_-${'k'.repeat(123)}`;
+    const key129 = 'k'.repeat(129);
+    const badCharKey = 'bad key!';
+    const putSpy = vi.spyOn(LocalTenantStorageProvider.prototype, 'putObject');
+    setTestActorSession('P-000001', {
+      tenantId: tenantA,
+      roles: ['partner', 'admin'],
+      mfaVerified: true,
+    });
+
+    for (const invalidKey of [key129, badCharKey]) {
+      const svcBad = await createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: matterA.id,
+          channel: 'phone',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'Invalid key service',
+          occurredAt: pastIso(),
+          requestKey: invalidKey,
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA, storageProvider: storage, files: [pdfFile] },
+      );
+      expect(svcBad.ok, `service invalidKey len=${invalidKey.length}`).toBe(false);
+      if (!svcBad.ok) expect(svcBad.code).toBe('VALIDATION_ERROR');
+
+      const fd = new FormData();
+      fd.append('parentType', 'matter');
+      fd.append('parentId', matterA.id);
+      fd.append('channel', 'letter');
+      fd.append('direction', 'inbound');
+      fd.append('category', 'general');
+      fd.append('subject', 'Invalid key route');
+      fd.append('occurredAt', pastIso());
+      fd.append('requestKey', invalidKey);
+      fd.append('files', new File([PDF_BYTES], 'note.pdf', { type: 'application/pdf' }));
+      const req = new NextRequest('http://localhost/api/correspondence/upload', {
+        method: 'POST',
+        headers: { 'content-length': '2048' },
+        body: fd,
+      });
+      const routeRes = await correspondenceUploadPOST(req, { params: Promise.resolve({}) });
+      const routeJson = (await routeRes.json()) as { ok?: boolean; code?: string };
+      expect(routeRes.status, `route invalidKey len=${invalidKey.length}`).toBe(400);
+      expect(routeJson.code).toBe('VALIDATION_ERROR');
+
+      const refileBad = await refileCorrespondenceEntryRecord(
+        {
+          sourceEntryId: enqCreated.entry.id,
+          targetParentType: 'matter',
+          targetParentId: matterB.id,
+          reason: 'Invalid key refile check',
+          requestKey: invalidKey,
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      );
+      expect(refileBad.ok, `refile invalidKey len=${invalidKey.length}`).toBe(false);
+      if (!refileBad.ok) expect(refileBad.code).toBe('VALIDATION_ERROR');
+    }
+    expect(putSpy).toHaveBeenCalledTimes(0);
+
+    // Empty/blank key remains allowed
+    const okEmpty = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matterA.id,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Empty key allowed',
+        occurredAt: pastIso(),
+        requestKey: '   ',
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(okEmpty.ok).toBe(true);
+
+    // 128-character valid key succeeds for both logging and refiling
+    const ok128Log = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: matterA.id,
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        subject: 'Valid 128 key log',
+        occurredAt: pastIso(),
+        requestKey: key128,
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(ok128Log.ok).toBe(true);
+    const refile128Key = `rF9-_${'r'.repeat(123)}`;
+    const ok128Refile = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: enqCreated.entry.id,
+        targetParentType: 'matter',
+        targetParentId: matterB.id,
+        reason: 'Valid 128 key refile check',
+        requestKey: refile128Key,
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(ok128Refile.ok).toBe(true);
   });
 });

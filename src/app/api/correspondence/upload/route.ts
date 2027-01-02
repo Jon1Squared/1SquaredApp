@@ -113,7 +113,11 @@ export const POST = guardedRoute(
       const bodyText = String(formData.get('bodyText') ?? '');
       const senderDisplay = String(formData.get('senderDisplay') ?? '');
       const occurredAt = String(formData.get('occurredAt') ?? '');
-      const requestKey = String(formData.get('requestKey') ?? '').trim() || null;
+      const rawRequestKey = formData.get('requestKey');
+      const requestKey =
+        typeof rawRequestKey === 'string' && rawRequestKey.trim() !== ''
+          ? rawRequestKey
+          : null;
       const recipients = parseJsonStringArray(formData.get('recipients'));
       const linkedPersonIds = parseJsonStringArray(formData.get('linkedPersonIds'));
       const linkedOrganisationIds = parseJsonStringArray(
@@ -128,6 +132,7 @@ export const POST = guardedRoute(
           category,
           linkedPersonIds,
           linkedOrganisationIds,
+          requestKey,
         },
         actor?.personId,
         actor?.tenantContext ? { tenantCtx: actor.tenantContext } : undefined,

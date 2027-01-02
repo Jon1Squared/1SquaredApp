@@ -323,10 +323,13 @@ export function CorrespondenceLogPanel({
           body: fd,
         });
         const json = (await resp.json().catch(() => null)) as
-          | { ok?: boolean; error?: string }
+          | { ok?: boolean; code?: string; error?: string }
           | null;
         if (!resp.ok || !json?.ok) {
           setLogError(json?.error ?? 'Could not save the correspondence entry. Please try again.');
+          if (resp.status === 409 || json?.code === 'CONFLICT') {
+            router.refresh();
+          }
           return;
         }
       } else {
@@ -354,6 +357,9 @@ export function CorrespondenceLogPanel({
                 ? res.message
                 : 'Could not save the correspondence entry. Please try again.';
           setLogError(msg);
+          if (res && 'code' in res && res.code === 'CONFLICT') {
+            router.refresh();
+          }
           return;
         }
       }

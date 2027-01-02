@@ -1493,9 +1493,140 @@ function normaliseUniqueIds(ids: readonly string[] | undefined): string[] {
   return out;
 }
 
+export const MANUAL_REQUEST_KEY_MAX_CHARS = 128;
+const MANUAL_REQUEST_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+export const REPLAY_MISMATCH_CONFLICT_MESSAGE =
+  'This entry may already have been saved. Copy any changes you need, then close this form and check the log.';
+
+const NEUTRAL_REQUEST_KEY_CONFLICT_MESSAGE =
+  'This request could not be completed. Please refresh and try again.';
+
+function validateCorrespondenceRequestKey(
+  raw: string | null | undefined,
+): { ok: true; requestKey: string | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined || raw.trim() === '') {
+    return { ok: true, requestKey: null };
+  }
+  if (!MANUAL_REQUEST_KEY_PATTERN.test(raw)) {
+    return { ok: false, error: 'Invalid request key.' };
+  }
+  return { ok: true, requestKey: raw };
+}
+
+function matchesChosenParent(
+  stored: CorrespondenceEntryRecord,
+  parentType: CorrespondenceParentType,
+  resolved: {
+    readonly matterId: string | null;
+    readonly enquiryId: string | null;
+    readonly quoteId: string | null;
+  },
+): boolean {
+  if (parentType === 'matter') {
+    return (
+      stored.matterId === resolved.matterId &&
+      stored.enquiryId === null &&
+      stored.quoteId === null
+    );
+  }
+  if (parentType === 'enquiry') {
+    return stored.enquiryId === resolved.enquiryId && stored.quoteId === null;
+  }
+  return stored.quoteId === resolved.quoteId && stored.enquiryId === null;
+}
+
+function doesManualReplayMatchStoredEntry(
+  stored: CorrespondenceEntryRecord,
+  incoming: {
+    readonly parentType: CorrespondenceParentType;
+    readonly resolvedParent: {
+      readonly matterId: string | null;
+      readonly enquiryId: string | null;
+      readonly quoteId: string | null;
+    };
+    readonly category: CorrespondenceCategory;
+    readonly channel: CorrespondenceChannel;
+    readonly direction: CorrespondenceDirection;
+    readonly occurredAtIso: string;
+    readonly subject: string;
+    readonly summary: string;
+    readonly bodyText: string;
+    readonly senderDisplay: string;
+    readonly recipients: readonly string[];
+    readonly attachments: readonly Pick<
+      CreateCorrespondenceAttachmentInput,
+      'fileName' | 'sha256'
+    >[];
+    readonly pickedPersonIds: readonly string[];
+    readonly pickedOrganisationIds: readonly string[];
+  },
+): boolean {
+  if (
+    !matchesChosenParent(stored, incoming.parentType, incoming.resolvedParent)
+  ) {
+    return false;
+  }
+  if (
+    stored.category !== incoming.category ||
+    stored.channel !== incoming.channel ||
+    stored.direction !== incoming.direction
+  ) {
+    return false;
+  }
+  if (Date.parse(stored.occurredAt) !== Date.parse(incoming.occurredAtIso)) {
+    return false;
+  }
+  if (
+    stored.subject !== incoming.subject ||
+    stored.summary !== incoming.summary ||
+    stored.bodyText !== incoming.bodyText ||
+    stored.senderDisplay !== incoming.senderDisplay
+  ) {
+    return false;
+  }
+  if (stored.recipients.length !== incoming.recipients.length) {
+    return false;
+  }
+  for (let i = 0; i < stored.recipients.length; i += 1) {
+    if (stored.recipients[i] !== incoming.recipients[i]) {
+      return false;
+    }
+  }
+  if (stored.attachments.length !== incoming.attachments.length) {
+    return false;
+  }
+  const storedFileKeys = stored.attachments
+    .map((a) => `${a.fileName}\0${a.sha256}`)
+    .sort();
+  const incomingFileKeys = incoming.attachments
+    .map((a) => `${a.fileName}\0${a.sha256}`)
+    .sort();
+  for (let i = 0; i < storedFileKeys.length; i += 1) {
+    if (storedFileKeys[i] !== incomingFileKeys[i]) {
+      return false;
+    }
+  }
+  const storedPersonSet = new Set(stored.linkedPersonIds);
+  for (const personId of incoming.pickedPersonIds) {
+    if (!storedPersonSet.has(personId)) {
+      return false;
+    }
+  }
+  const storedOrgSet = new Set(stored.linkedOrganisationIds);
+  for (const orgId of incoming.pickedOrganisationIds) {
+    if (!storedOrgSet.has(orgId)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function validateManualInputFields(
   input: ManualCorrespondenceInput,
-): { ok: true; occurredAtIso: string } | { ok: false; error: string } {
+):
+  | { ok: true; occurredAtIso: string; requestKey: string | null }
+  | { ok: false; error: string } {
   if (!VALID_CHANNELS.has(input.channel)) {
     return { ok: false, error: 'Please choose a valid channel.' };
   }
@@ -1571,7 +1702,15 @@ function validateManualInputFields(
   if (!input.parentId?.trim()) {
     return { ok: false, error: 'A parent record is required.' };
   }
-  return { ok: true, occurredAtIso: new Date(parsedMs).toISOString() };
+  const keyCheck = validateCorrespondenceRequestKey(input.requestKey);
+  if (!keyCheck.ok) {
+    return keyCheck;
+  }
+  return {
+    ok: true,
+    occurredAtIso: new Date(parsedMs).toISOString(),
+    requestKey: keyCheck.requestKey,
+  };
 }
 
 /**
@@ -1809,7 +1948,12 @@ async function verifyPickedLinkedPartiesVisibleInTx(
 export async function precheckManualCorrespondenceAccess(
   input: Pick<
     ManualCorrespondenceInput,
-    'parentType' | 'parentId' | 'category' | 'linkedPersonIds' | 'linkedOrganisationIds'
+    | 'parentType'
+    | 'parentId'
+    | 'category'
+    | 'linkedPersonIds'
+    | 'linkedOrganisationIds'
+    | 'requestKey'
   >,
   byId?: string,
   options?: {
@@ -1844,6 +1988,14 @@ export async function precheckManualCorrespondenceAccess(
       ok: false,
       code: 'VALIDATION_ERROR',
       error: 'Please choose a valid category.',
+    };
+  }
+  const keyCheck = validateCorrespondenceRequestKey(input.requestKey);
+  if (!keyCheck.ok) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: keyCheck.error,
     };
   }
 
@@ -2023,7 +2175,7 @@ export async function createManualCorrespondenceRecord(
   const recipients = normaliseUniqueIds(input.recipients);
   const corrRepo = getCorrespondenceRepository();
   const auditRepo = getAuditRepository();
-  const requestKey = input.requestKey?.trim() || null;
+  const requestKey = fieldCheck.requestKey;
 
   class ManualAbortError extends Error {
     constructor(
@@ -2098,8 +2250,29 @@ export async function createManualCorrespondenceRecord(
         attachments: attachmentInputs,
       });
 
-      // R1199: Verify the actor can see the entry they are saving before commit.
-      if (inserted.created) {
+      // R1199 / R1215: Verify the actor can see newly created entries before commit,
+      // and on same-actor replay verify the request payload matches the stored entry.
+      if (!inserted.created) {
+        const replayMatches = doesManualReplayMatchStoredEntry(inserted.entry, {
+          parentType: input.parentType,
+          resolvedParent: parentCheck,
+          category: input.category,
+          channel: input.channel,
+          direction: input.direction,
+          occurredAtIso: fieldCheck.occurredAtIso,
+          subject: input.subject.trim(),
+          summary: safeSummary,
+          bodyText: safeBodyText,
+          senderDisplay,
+          recipients,
+          attachments: attachmentInputs,
+          pickedPersonIds: pickedPeople,
+          pickedOrganisationIds: pickedOrgs,
+        });
+        if (!replayMatches) {
+          throw new ManualAbortError('CONFLICT', REPLAY_MISMATCH_CONFLICT_MESSAGE);
+        }
+      } else {
         const visibleToActor = await corrRepo.isEntryVisibleInTx(
           ctx,
           tx,
@@ -2148,8 +2321,7 @@ export async function createManualCorrespondenceRecord(
       return {
         ok: false,
         code: 'CONFLICT',
-        error:
-          'This request could not be completed. Please refresh and try again.',
+        error: NEUTRAL_REQUEST_KEY_CONFLICT_MESSAGE,
       };
     }
     throw err;
@@ -2358,6 +2530,14 @@ export async function refileCorrespondenceEntryRecord(
       error: 'Please choose a valid target record.',
     };
   }
+  const keyCheck = validateCorrespondenceRequestKey(input.requestKey);
+  if (!keyCheck.ok) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: keyCheck.error,
+    };
+  }
 
   const tenantCfg = options?.tenantConfig
     ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
@@ -2373,7 +2553,7 @@ export async function refileCorrespondenceEntryRecord(
 
   const corrRepo = getCorrespondenceRepository();
   const auditRepo = getAuditRepository();
-  const requestKey = input.requestKey?.trim() || null;
+  const requestKey = keyCheck.requestKey;
 
   class RefileAbortError extends Error {
     constructor(
@@ -2408,7 +2588,7 @@ export async function refileCorrespondenceEntryRecord(
         throw new RefileAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
       }
 
-      // R1196: Check request_key idempotency.
+      // R1196 / R1215: Check request_key idempotency and verify target record matches on replay.
       if (requestKey) {
         const existingByKey = await corrRepo.getEntryByRequestKeyInTx(
           ctx,
@@ -2419,15 +2599,36 @@ export async function refileCorrespondenceEntryRecord(
           if (existingByKey.loggedById !== byId) {
             throw new RefileAbortError(
               'CONFLICT',
-              'This request could not be completed. Please refresh and try again.',
+              NEUTRAL_REQUEST_KEY_CONFLICT_MESSAGE,
             );
           }
           if (source.refiledToEntryId === existingByKey.id) {
+            const replayTarget = await lockAndCheckParentForWriteInTx(
+              tx,
+              ctx,
+              access,
+              input.targetParentType,
+              targetParentId,
+              { lock: false },
+            );
+            if (
+              !replayTarget.ok ||
+              !matchesChosenParent(
+                existingByKey,
+                input.targetParentType,
+                replayTarget,
+              )
+            ) {
+              throw new RefileAbortError(
+                'CONFLICT',
+                NEUTRAL_REQUEST_KEY_CONFLICT_MESSAGE,
+              );
+            }
             return { entry: existingByKey, created: false };
           }
           throw new RefileAbortError(
             'CONFLICT',
-            'This request could not be completed. Please refresh and try again.',
+            NEUTRAL_REQUEST_KEY_CONFLICT_MESSAGE,
           );
         }
       }
@@ -2640,8 +2841,7 @@ export async function refileCorrespondenceEntryRecord(
       return {
         ok: false,
         code: 'CONFLICT',
-        error:
-          'This request could not be completed. Please refresh and try again.',
+        error: NEUTRAL_REQUEST_KEY_CONFLICT_MESSAGE,
       };
     }
     throw err;
