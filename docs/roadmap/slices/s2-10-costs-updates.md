@@ -6,7 +6,7 @@
 | Decision | Accepted [ADR 0048](../../decisions/0048-correspondence-log.md) (Part B) and Accepted [ADR 0047](../../decisions/0047-estimate-history-and-phase-budgets.md); Decisions 7–10, `S2-D5`, `S2-D11` |
 | Stage plan | WP3, **fifth** (last) slice built ([stage-2-plan.md](../stage-2-plan.md)) |
 | Branch | `s2-10-costs-updates`, from `S2-07` and `S2-09b` |
-| Change class | Core domain, core repository, migration `0039`, new scheduled job (`Bicep` + `jobOnly` permission), additive `@platform/core-api` bump, extracted host service, UI, Help |
+| Change class | Core domain, core repository, migration `0040`, new scheduled job (`Bicep` + `jobOnly` permission), additive `@platform/core-api` bump, extracted host service, UI, Help |
 | Layer | `core/src/api/`, `core/src/config-engine/`, `core/schemas/`, `core/src/domain/costs/`, `core/src/tenancy/`, `core/infra/`, `scripts/run-job.ts`, `src/server/costsUpdateServices.ts`, `src/server/storePostgresImport.ts`, `src/server/actionPermissions.ts`, `src/components/`, `src/docs/articles/` |
 | Size | **M** (3–4 days; no split needed) |
 | Depends on | `S2-07` (estimate history and client agreement state) and `S2-09b` (permanent correspondence log, manual entries, and uploads) |
@@ -57,18 +57,18 @@
 
 #### D. Zero triple storage, non-live reset (`R1162`), handover & demo workbook (`R1171`)
 
-- **Tables (`0039_costs_updates_expand`):**
+- **Tables (`0040_costs_updates_expand`):**
   1. `public.matter_costs_update_prompts` (sequence `'CUP'`, ID `CUP-000001`): `prompt_kind` (`'threshold' | 'revision_not_notified'`), `threshold_pct`, `status` (`'open' | 'awaiting_delivery' | 'completed' | 'covered_by_higher' | 'resolved_below_threshold' | 'cancelled_closed'`), `task_id`, `last_failure_code`.
   2. `public.matter_costs_updates` (sequence `'CU'`, ID `CU-000001`): `estimate_revision_id`, `prompt_id`, `correspondence_entry_id`, frozen numeric snapshot (`estimate_ex_vat_pence`, `spend_ex_vat_pence`, `fees_billed_pence`, `unbilled_wip_pence`, `used_pct_bps`, `pms_as_at_date`), `status` (`'draft' | 'awaiting_delivery' | 'sent' | 'failed' | 'logged_offline' | 'cancelled_closed'`).
   3. Nullable `matters.costs_update_thresholds_json`.
   - Sole permanent communication record, PDF (`'correspondence'` blob), and live delivery status stay in `public.correspondence_entries` (`category = 'costs_update'`).
-- **Non-live reset (`R1162`):** `0039` creates `SECURITY DEFINER` `public.reset_non_live_costs_updates(TEXT)` in non-live databases only (`0008` pattern; raises `42501` in `_live`). `storePostgresImport.ts` calls it before clearing `correspondence` / `matters`.
+- **Non-live reset (`R1162`):** `0040` creates `SECURITY DEFINER` `public.reset_non_live_costs_updates(TEXT)` in non-live databases only (`0008` pattern; raises `42501` in `_live`). `storePostgresImport.ts` calls it before clearing `correspondence` / `matters`.
 - **Handover & closure:** Prompt tasks move automatically via the existing `task` participant in `HANDOVER_RECORD_PARTICIPANTS` (zero edits to `matterHandoverServices.ts` or `leaverHandoverServices.ts`; lock order unchanged). Closing/archiving/aborting a matter sets open prompts and drafts to `'cancelled_closed'` and closes tasks non-blockingly.
 - **Demo workbook date (`R1171`):** Because `data/pms/1Squared_PMS_Demo_Data.xlsx` is dated **`2026-10-16`**, it exceeds `pmsMaxAgeDaysForPrompt = 14` on `2027-01-01`. Do **not** weaken the 14-day rule: automated tests seed a fresh `as_at_date` (today) alongside a negative stale-date test, and the Stage 2 demo update refreshes the demo extract's `as_at_date` to within 14 days so the owner check triggers a real prompt.
 
 ### 3. Migration, rollback, hosting models, API, Help & backlog
 
-- **Migration `0039_costs_updates_expand`:** Additive tables, sequences `'CUP'`/`'CU'`, nullable `matters.costs_update_thresholds_json`, and non-live `public.reset_non_live_costs_updates(TEXT)`. `downSql` drops function, tables, sequences, and column.
+- **Migration `0040_costs_updates_expand`:** Additive tables, sequences `'CUP'`/`'CU'`, nullable `matters.costs_update_thresholds_json`, and non-live `public.reset_non_live_costs_updates(TEXT)`. `downSql` drops function, tables, sequences, and column.
 - **Hosting models:** Identical in `single_tenant` and `multi_tenant`; adds `caj-costs-upd-${environment}` (`alrt-jobs-${resourceSuffix}`).
 - **API & config schema:** `@platform/core-api` `2.14.0 → 2.15.0` (`costs_update:run_prompts` `jobOnly` permission and types). Optional `matterCosts.costsUpdates` (`tenant-config-usage.test.ts:518` green). Updates `actionPermissionGuard.test.ts:716-717` counts.
 - **Help:** New article `src/docs/articles/costs-updates.ts` (registered in `src/docs/registry.ts`); update `finance-data-and-permissions.ts` and `correspondence-log.ts`.
@@ -86,7 +86,7 @@
 
 ### 6. Commits in order
 
-1. Migration `0039` (incl. non-live reset), `costsUpdateRepository.ts`, `costsUpdateThresholds.ts`, `@platform/core-api` `2.15.0`, `costs_update:run_prompts` (+ 5 test-count files), `matterCosts.costsUpdates` schema & placeholder wording, `'costs_update.send'`.
+1. Migration `0040` (incl. non-live reset), `costsUpdateRepository.ts`, `costsUpdateThresholds.ts`, `@platform/core-api` `2.15.0`, `costs_update:run_prompts` (+ 5 test-count files), `matterCosts.costsUpdates` schema & placeholder wording, `'costs_update.send'`.
 2. `costsUpdateServices.ts`, `scripts/run-job.ts`, `JOB_PERMISSIONS`, Bicep `caj-costs-upd-${environment}` + `infra-bicep-contract.test.ts`, delivery-linked prompt completion hook, closure cleanup, unified threshold read sites.
 3. UI (Finance tab prompts/review/send/offline modal, Admin wording settings), `actionPermissionGuard` counts, tests, E2E, Help, `feature-list.md` row `14` → `Completed`, release notes.
 

@@ -6,7 +6,7 @@
 | Decision | Accepted [ADR 0047](../../decisions/0047-estimate-history-and-phase-budgets.md); locked Stage 2 decision `S2-D6` and Decision 4 |
 | Stage plan | WP3, **fourth** slice built (after `S2-09a`, `S2-09b`, and `S2-07`, before `S2-10`; [stage-2-plan.md](../stage-2-plan.md)) |
 | Branch | `s2-08-phase-plan-and-budget`, from `S2-07` |
-| Change class | Core domain, core repository, migration `0038`, config schema extension, additive `@platform/core-api` bump, extracted host service, UI, Help |
+| Change class | Core domain, core repository, migration `0039`, config schema extension, additive `@platform/core-api` bump, extracted host service, UI, Help |
 | Layer | `core/src/api/`, `core/src/config-engine/`, `core/schemas/`, `core/src/domain/costs/`, `core/src/tenancy/`, `src/server/phasePlanServices.ts`, `src/server/storePostgresImport.ts`, `src/components/`, `src/docs/articles/` |
 | Size | **M–L** (4–5 days; no split needed) |
 | Depends on | `S2-07` (uses `'active'` ex-VAT budget from `public.matter_estimate_revisions`) |
@@ -36,7 +36,7 @@
 - **On demand (Decision 4):** Matters start with zero `matter_phases` rows. Holders of `matter:edit` click **Create plan from template** (or creation runs automatically on open when `autoCreateOnOpen: true`). Users can rename, reorder, add, remove, and set planning dates on phases.
 - **Work-type or stage-list changes:** Never delete or overwrite existing rows. Show a non-destructive notice (*"Work type changed since this plan was created"*), allowing manual updates to phases or `linked_stage_id`.
 
-#### C. Tables (`0038_matter_phase_plans_and_budgets_expand`)
+#### C. Tables (`0039_matter_phase_plans_and_budgets_expand`)
 
 1. **`public.matter_phases`** (sequence `'PH'`, ID `PH-000001`): `tenant_id`, `id`, `matter_id` (FK `ON DELETE RESTRICT`), `phase_key`, `name`, `sort_order`, `linked_stage_id`, `planned_start_date`, `planned_end_date` (`planned_end_date >= planned_start_date`), `budget_ex_vat_pence` (`>= 0` or `NULL`), `notes`, `template_version_applied`, `created_by_id`, `updated_by_id`, `created_at`, `updated_at`, `row_version`. `UNIQUE (tenant_id, matter_id, phase_key)`. **No `owner_id` column.**
 2. **`public.pms_activity_phase_mappings`**: `tenant_id`, `id`, `work_type_id` (`NULL` = firm-wide), `activity_normalized`, `activity_display`, `phase_key`, `created_by_id`, `updated_by_id`, `updated_at`. Unique index on `(tenant_id, COALESCE(work_type_id, ''), activity_normalized)`.
@@ -73,7 +73,7 @@
 
 ### 3. Migration, rollback, hosting models, API, Help & backlog
 
-- **Migration `0038_matter_phase_plans_and_budgets_expand`:** Purely additive tables, sequence `'PH'`, and functional index. `downSql` drops index, both tables, and sequence row. Existing matters get zero automatic rows.
+- **Migration `0039_matter_phase_plans_and_budgets_expand`:** Purely additive tables, sequence `'PH'`, and functional index. `downSql` drops index, both tables, and sequence row. Existing matters get zero automatic rows.
 - **Hosting models:** Identical in `single_tenant` and `multi_tenant`; zero Bicep or env var changes.
 - **API & config schema:** `@platform/core-api` `2.13.0 → 2.14.0`; optional `workTypes.defaults.phasePlanTemplate` and `workTypes.items[].phasePlanTemplate` (`tenant-config-usage.test.ts:518` green). Updates `actionPermissionGuard.test.ts:716-717` counts.
 - **Help:** New article `src/docs/articles/phase-plan-and-budget.ts` (registered in `src/docs/registry.ts`); update `finance-data-and-permissions.ts` and `tenant-settings.ts`.
@@ -91,7 +91,7 @@
 
 ### 6. Commits in order
 
-1. Migration `0038`, `phasePlanRepository.ts`, `phaseBudget.ts`, `workTypes.*.phasePlanTemplate` schema, `@platform/core-api` `2.14.0`, demo reset wiring.
+1. Migration `0039`, `phasePlanRepository.ts`, `phaseBudget.ts`, `workTypes.*.phasePlanTemplate` schema, `@platform/core-api` `2.14.0`, demo reset wiring.
 2. `phasePlanServices.ts`, actions, `actionPermissionGuard` counts, zero-leak Admin unmapped-activities query.
 3. UI (Phases & Budget view, Admin template & mapping editors, incomplete-total warning), Group 2 redaction check.
 4. Tests (incl. legacy pound row & 5,000-entry SQL test), E2E, Help, `feature-list.md` row `7` → `Completed`, release notes.
