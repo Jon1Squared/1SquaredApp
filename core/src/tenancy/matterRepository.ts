@@ -2673,6 +2673,36 @@ export class TenantMatterRepository extends TenantScopedRepository {
     });
   }
 
+  /**
+   * Acquires a row-level `FOR UPDATE` lock on `public.matters` inside an existing
+   * transaction and returns the hydrated matter record without opening a nested connection (`R1234`).
+   * Callers must run access/barrier checks on the returned fresh record before mutating it.
+   */
+  public async lockAndGetMatterByIdInTx<TMatter extends TenantMatterRecord = TenantMatterRecord>(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    id: string,
+    options?: {
+      canViewCdd?: boolean;
+      activeStatusIds?: readonly string[];
+    },
+  ): Promise<TMatter | null> {
+    const res = await tx.query<DbMatterRow>(
+      `SELECT * FROM public.matters
+        WHERE tenant_id = $1 AND id = $2 AND client_id <> 'O-KEYDATE-STUB'
+        FOR UPDATE`,
+      [ctx.tenantId, id],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    this.assertRowTenant(ctx, row.tenant_id, 'Matter');
+    const partiesMap = await this.loadPartiesByMatterIdsInTx(tx, ctx, [row.id]);
+    const matter = mapMatterRow<TMatter>(row, partiesMap.get(row.id) ?? [], {
+      activeStatusIds: options?.activeStatusIds,
+    });
+    return this.applyMatterCddVisibility(matter, options?.canViewCdd !== false);
+  }
+
   private applyMatterCddVisibility<TMatter extends TenantMatterRecord>(
     matter: TMatter,
     canViewCdd: boolean,

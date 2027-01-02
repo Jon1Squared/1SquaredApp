@@ -3148,8 +3148,13 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
         /partner cost sign-off/i,
       );
 
-      // 4. S2-07 (R1235): Unopened matter whose engagement letter has NOT been sent skips
-      //    client agreement, so partner sign-off activates v2 and opens the matter directly.
+      // 4. S2-07 (R1233 / R1235): Pass expectedRevisionId of the waiting revision.
+      //    Unopened matter whose engagement letter has NOT been sent skips client agreement,
+      //    so partner sign-off activates v2 and opens the matter directly.
+      const { getEstimateRevisionRepository: getRevRepoR173 } = await import('@/platform/tenantRuntime');
+      const r173Revs = await getRevRepoR173().listRevisionsForMatter(testTenantCtx(partner.id), matterId);
+      const r173Pending = r173Revs.find((r) => r.status === 'pending_approval') ?? r173Revs.find((r) => r.status === 'active' && !r.approvedById);
+      expect(r173Pending).toBeDefined();
       const partnerSignOffRes = await runWithActiveActorSession(
         partnerSession,
         async () =>
@@ -3157,6 +3162,7 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
             matterId,
             partner.id,
             'Approved £75,000 estimate',
+            r173Pending!.id,
           ),
       );
       expect(partnerSignOffRes.errors).toBeUndefined();
@@ -3888,6 +3894,10 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
           ),
         ).toBe(true);
 
+        // S2-07 (R1233): Pass expectedRevisionId of the approvable revision.
+        const { getEstimateRevisionRepository: getRevRepoR178 } = await import('@/platform/tenantRuntime');
+        const r178Revs = await getRevRepoR178().listRevisionsForMatter(testTenantCtx(partner.id), matterId);
+        const r178Pending = r178Revs.find((r) => r.status === 'pending_approval') ?? r178Revs.find((r) => r.status === 'active' && !r.approvedById);
         const signOffUnderLoadErr = await runWithActiveActorSession(
           partnerSession,
           async () =>
@@ -3895,6 +3905,7 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
               matterId,
               partner.id,
               'Attempt sign-off while beforeMatterOpen extension failed to load',
+              r178Pending?.id,
             ),
         );
         expect(signOffUnderLoadErr.errors).toBeUndefined();

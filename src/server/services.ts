@@ -10697,10 +10697,23 @@ export async function signOffMatterCostsRecord(
         const revRepo = getEstimateRevisionRepository();
         const inTxRevs = await revRepo.listRevisionsForMatterInTx(extensionCtx, tx, freshMatter.id);
         const inTxActiveRev = inTxRevs.find((r) => r.status === 'active') ?? null;
+        const approvableRev =
+          inTxRevs.find((r) => r.status === 'pending_approval') ??
+          (inTxActiveRev && !inTxActiveRev.approvedById ? inTxActiveRev : null);
+        // R1233: If an approvable revision exists, require an explicit matching expectedRevisionId.
+        if (approvableRev && (!expectedRevisionId || expectedRevisionId !== approvableRev.id)) {
+          return {
+            earlyError: {
+              matter: null,
+              code: ESTIMATE_REVISION_CONFLICT_CODE,
+              message: 'The estimate awaiting approval has changed. Please refresh and review it again.',
+              errors: { estimate: 'The estimate awaiting approval has changed. Please refresh and review it again.' },
+            },
+          };
+        }
         const targetRev = expectedRevisionId
           ? inTxRevs.find((r) => r.id === expectedRevisionId) ?? null
-          : inTxRevs.find((r) => r.status === 'pending_approval') ??
-            (inTxActiveRev && !inTxActiveRev.approvedById ? inTxActiveRev : null);
+          : null;
         if (expectedRevisionId && (!targetRev || (targetRev.status !== 'pending_approval' && !(targetRev.status === 'active' && !targetRev.approvedById)))) {
           return {
             earlyError: {
@@ -10944,19 +10957,13 @@ export async function signOffMatterCostsRecord(
             await flushStagedAuditEntries(extensionCtx);
             return null;
           }
-          if (revRes.outcome === 'activated') {
+          if (revRes.outcome === 'activated' && revRes.syncedMatter) {
             effectiveSignOffAuditGbp = revRes.approvedEstimateGbp ?? revRes.approvedCapGbp ?? signedOffEstimateGbp;
-            freshMatter.feeEstimateGbp = revRes.approvedEstimateGbp;
-            freshMatter.agreedFeeCapGbp = revRes.approvedCapGbp;
-            const curSignMc = (freshMatter.fieldValues?.['matterCosts'] ?? {}) as Partial<MatterCostsSnapshot>;
+            freshMatter.feeEstimateGbp = revRes.syncedMatter.feeEstimateGbp;
+            freshMatter.agreedFeeCapGbp = revRes.syncedMatter.agreedFeeCapGbp;
+            freshMatter.billingBasisId = revRes.syncedMatter.billingBasisId;
             freshMatter.fieldValues = {
-              ...(freshMatter.fieldValues ?? {}),
-              matterCosts: {
-                ...curSignMc,
-                ...(revRes.approvedWorkBasis ? { workBasis: revRes.approvedWorkBasis } : {}),
-                ...(revRes.approvedEstimateGbp !== null ? { totalEstimateGbp: revRes.approvedEstimateGbp } : {}),
-                ...(revRes.approvedCapGbp !== null ? { agreedCapGbp: revRes.approvedCapGbp } : {}),
-              },
+              ...(revRes.syncedMatter.fieldValues ?? {}),
               partnerCostSignOff: { ...signOffRecord, signedOffEstimateGbp: effectiveSignOffAuditGbp },
             };
           }
@@ -37752,6 +37759,15 @@ export async function getMatterOpeningGateStateRecord(
       }
     }
 
+    const actorCanViewFeeTerms =
+      permSet.permissions.has('matter:create') ||
+      permSet.permissions.has('matter:edit') ||
+      permSet.permissions.has('finance:view_matter');
+    const safeFundsSummary = actorCanViewFeeTerms
+      ? fundsEval.statusSummary
+      : fundsEval.statusSummary
+          .replace(/\s*\([^)]*£[^)]*\bagreed\b[^)]*\)/gi, '')
+          .replace(/£\s?\d[\d,]*(?:\.\d{1,2})?/g, 'an agreed amount');
     const evaluation = evaluateOpeningPreconditions({
       matter,
       gateConfig,
@@ -37761,7 +37777,7 @@ export async function getMatterOpeningGateStateRecord(
       highRiskPartnerApprover: partnerApprover,
       requiresHighRiskApproval,
       fundsOnAccountSatisfied: fundsEval.fundsOnAccountSatisfied,
-      fundsOnAccountSummary: fundsEval.statusSummary,
+      fundsOnAccountSummary: safeFundsSummary,
     });
 
     const prospectiveStatusId = resolveProspectiveStatusId(store);

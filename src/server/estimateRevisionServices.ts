@@ -73,6 +73,7 @@ import {
   getCatalogueRepository,
   getEstimateRevisionRepository,
   getHrAndRbacRepository,
+  getInformationBarrierRepository,
   getMatterRepository,
   getPlatformExtensionHost,
   resolveVerifiedTenantConfiguration,
@@ -542,6 +543,120 @@ function resolveNextDisbursementsSnapshot(input: {
 }
 
 /**
+ * Single shared mapper that copies EVERY fee field from a revision onto a `Matter` snapshot,
+ * including empty/null values so stale fields (e.g. removed disbursements, cleared cap, old VAT)
+ * never linger across save, revise, approve, sign-off, or client agreement (`R1232`, `R1230c`).
+ */
+export function applyRevisionToMatterSnapshot(
+  matter: Matter,
+  revision: MatterEstimateRevisionRecord,
+  options?: { readonly syncBillingBasisId?: boolean },
+): {
+  readonly matter: Matter;
+  readonly nextBillingBasisId: string;
+  readonly curFields: Record<string, unknown>;
+} {
+  const estGbp = bigIntPenceToGbp(revision.feeEstimateExVatPence);
+  const capGbp = bigIntPenceToGbp(revision.agreedCapExVatPence);
+  const disbGbp = bigIntPenceToGbp(revision.disbursementsExVatPence);
+  const vatPct = revision.vatRateBps !== null ? revision.vatRateBps / 100 : null;
+  const feeVatGbp = bigIntPenceToGbp(revision.feeVatPence);
+  const disbVatGbp = bigIntPenceToGbp(revision.disbursementsVatPence);
+  const disbIncVatGbp =
+    revision.disbursementsExVatPence !== null && revision.disbursementsVatPence !== null
+      ? bigIntPenceToGbp(revision.disbursementsExVatPence + revision.disbursementsVatPence)
+      : null;
+  const totalExVatPence =
+    revision.feeEstimateExVatPence !== null
+      ? revision.feeEstimateExVatPence + (revision.disbursementsExVatPence ?? BigInt(0))
+      : null;
+  const totalExVatGbp = bigIntPenceToGbp(totalExVatPence);
+  const totalIncVatGbp = bigIntPenceToGbp(revision.totalIncVatPence);
+
+  const existingEffBasis = resolveEffectiveWorkBasis({
+    storedWorkBasis: null,
+    billingBasisId: matter.billingBasisId,
+    agreedCapExVatPence: parseGbpToBigIntPence(matter.agreedFeeCapGbp),
+  });
+  const revEffBasis = revision.workBasis
+    ? resolveEffectiveWorkBasis({
+        storedWorkBasis: revision.workBasis,
+        billingBasisId: matter.billingBasisId,
+        agreedCapExVatPence: revision.agreedCapExVatPence,
+      })
+    : existingEffBasis;
+  const nextBillingBasisId =
+    options?.syncBillingBasisId !== false &&
+    revision.workBasis &&
+    revEffBasis !== existingEffBasis
+      ? mapEffectiveWorkBasisToBillingBasisId(revEffBasis)
+      : matter.billingBasisId;
+
+  const curFields = { ...(matter.fieldValues ?? {}) };
+  const curMcRaw = curFields['matterCosts'];
+  const curMc =
+    curMcRaw && typeof curMcRaw === 'object' && !Array.isArray(curMcRaw)
+      ? ({ ...(curMcRaw as Record<string, unknown>) } as Record<string, unknown>)
+      : {};
+  curMc.totalEstimateGbp = estGbp;
+  curMc.agreedCapGbp = capGbp;
+  if (revision.workBasis) {
+    curMc.workBasis = revision.workBasis;
+  } else {
+    delete curMc.workBasis;
+  }
+  curMc.disbursements = revision.disbursementsSnapshot;
+  if (disbGbp !== null) {
+    curMc.disbursementsTotalGbp = disbGbp;
+  } else {
+    delete curMc.disbursementsTotalGbp;
+  }
+  if (vatPct !== null) {
+    curMc.vatRatePercent = vatPct;
+  } else {
+    delete curMc.vatRatePercent;
+  }
+  if (feeVatGbp !== null) {
+    curMc.estimatedFeeVatGbp = feeVatGbp;
+  } else {
+    delete curMc.estimatedFeeVatGbp;
+  }
+  if (disbVatGbp !== null) {
+    curMc.disbursementsVatGbp = disbVatGbp;
+  } else {
+    delete curMc.disbursementsVatGbp;
+  }
+  if (disbIncVatGbp !== null) {
+    curMc.disbursementsTotalIncVatGbp = disbIncVatGbp;
+  } else {
+    delete curMc.disbursementsTotalIncVatGbp;
+  }
+  if (totalExVatGbp !== null) {
+    curMc.totalExVatGbp = totalExVatGbp;
+  } else {
+    delete curMc.totalExVatGbp;
+  }
+  if (totalIncVatGbp !== null) {
+    curMc.totalIncVatGbp = totalIncVatGbp;
+  } else {
+    delete curMc.totalIncVatGbp;
+  }
+  curFields['matterCosts'] = curMc;
+
+  return {
+    matter: {
+      ...matter,
+      feeEstimateGbp: estGbp,
+      agreedFeeCapGbp: capGbp,
+      billingBasisId: nextBillingBasisId,
+      fieldValues: curFields,
+    },
+    nextBillingBasisId,
+    curFields,
+  };
+}
+
+/**
  * Syncs `public.matters` pence columns, `costs_json`, `opening_record_json`, and `fields_json`
  * from a revision that is becoming (or staying) active, optionally carrying approval metadata.
  */
@@ -558,46 +673,11 @@ async function syncMatterActiveRevisionMirrorInTx(
 ): Promise<number> {
   const estGbp = bigIntPenceToGbp(input.revision.feeEstimateExVatPence);
   const capGbp = bigIntPenceToGbp(input.revision.agreedCapExVatPence);
-  const disbGbp = bigIntPenceToGbp(input.revision.disbursementsExVatPence);
-  const vatPct =
-    input.revision.vatRateBps !== null ? input.revision.vatRateBps / 100 : null;
-  const totalIncVatGbp = bigIntPenceToGbp(input.revision.totalIncVatPence);
-
-  const existingEffBasis = resolveEffectiveWorkBasis({
-    storedWorkBasis: null,
-    billingBasisId: input.matter.billingBasisId,
-    agreedCapExVatPence: parseGbpToBigIntPence(input.matter.agreedFeeCapGbp),
+  const applied = applyRevisionToMatterSnapshot(input.matter, input.revision, {
+    syncBillingBasisId: input.syncBillingBasisId,
   });
-  const revEffBasis = input.revision.workBasis
-    ? resolveEffectiveWorkBasis({
-        storedWorkBasis: input.revision.workBasis,
-        billingBasisId: input.matter.billingBasisId,
-        agreedCapExVatPence: input.revision.agreedCapExVatPence,
-      })
-    : existingEffBasis;
-  const nextBillingBasisId =
-    input.syncBillingBasisId !== false &&
-    input.revision.workBasis &&
-    revEffBasis !== existingEffBasis
-      ? mapEffectiveWorkBasisToBillingBasisId(revEffBasis)
-      : input.matter.billingBasisId;
-
-  const curFields = { ...(input.matter.fieldValues ?? {}) };
-  const curMcRaw = curFields['matterCosts'];
-  const curMc =
-    curMcRaw && typeof curMcRaw === 'object' && !Array.isArray(curMcRaw)
-      ? ({ ...(curMcRaw as Record<string, unknown>) } as Record<string, unknown>)
-      : {};
-  curMc.totalEstimateGbp = estGbp;
-  curMc.agreedCapGbp = capGbp;
-  if (input.revision.workBasis) curMc.workBasis = input.revision.workBasis;
-  if (disbGbp !== null) curMc.disbursementsTotalGbp = disbGbp;
-  if (vatPct !== null) curMc.vatRatePercent = vatPct;
-  if (totalIncVatGbp !== null) curMc.totalIncVatGbp = totalIncVatGbp;
-  if (input.revision.disbursementsSnapshot.length > 0) {
-    curMc.disbursements = input.revision.disbursementsSnapshot;
-  }
-  curFields['matterCosts'] = curMc;
+  const curFields = applied.curFields;
+  const nextBillingBasisId = applied.nextBillingBasisId;
 
   if (input.signOffRecord !== undefined) {
     if (input.signOffRecord) {
@@ -781,6 +861,37 @@ async function resolveActorContext(
     canSignOffCosts: perms.has('matter:costs:sign_off'),
     canEditMatter,
   };
+}
+
+async function assertMatterAccessibleInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  matter: Matter | null,
+  actorCtx: Awaited<ReturnType<typeof resolveActorContext>>,
+): Promise<boolean> {
+  if (!matter || !actorCtx.actor) return false;
+  const barrierCtx =
+    await getInformationBarrierRepository().listBarrierContextForTargetsInTx(
+      tx,
+      ctx,
+      actorCtx.actor.id,
+      { matterIds: [matter.id] },
+    );
+  return canPersonAccessMatter(
+    matter,
+    actorCtx.actor.id,
+    actorCtx.actor,
+    {
+      allPeople: actorCtx.allPeople,
+      teams: actorCtx.teams,
+      tokenRoles: ctx.actorRoles,
+      tokenRolesActorId: actorCtx.actor.id,
+      config: { rbac: actorCtx.rbacConfig },
+      context: ctx,
+      mfaVerified: ctx.mfaVerified,
+    },
+    barrierCtx,
+  );
 }
 
 async function assertMatterAccessible(
@@ -1470,6 +1581,7 @@ export async function approveRevisionDuringSignOffInTx(input: {
       readonly approvedEstimateGbp: number | null;
       readonly approvedCapGbp: number | null;
       readonly approvedWorkBasis: MatterEstimateWorkBasis | null;
+      readonly syncedMatter?: Matter;
     }
 > {
   const revRepo = getEstimateRevisionRepository();
@@ -1555,10 +1667,23 @@ export async function approveRevisionDuringSignOffInTx(input: {
         approvedWorkBasis: targetRev.workBasis,
       };
     }
+    const synced = applyRevisionToMatterSnapshot(freshMatter, approvedRev, {
+      syncBillingBasisId: true,
+    });
     await tx.query(
       `UPDATE public.matters
           SET fee_estimate_pence = $3::bigint,
-              agreed_fee_cap_pence = $4::bigint
+              agreed_fee_cap_pence = $4::bigint,
+              costs_json = COALESCE(costs_json, '{}'::jsonb) || jsonb_build_object(
+                'feeEstimateGbp', to_jsonb($5::double precision),
+                'agreedFeeCapGbp', to_jsonb($6::double precision),
+                'billingBasisId', to_jsonb($7::text)
+              ),
+              opening_record_json = COALESCE(opening_record_json, '{}'::jsonb) || jsonb_build_object(
+                'feeEstimateGbp', to_jsonb($5::double precision),
+                'agreedFeeCapGbp', to_jsonb($6::double precision),
+                'billingBasisId', to_jsonb($7::text)
+              )
         WHERE tenant_id = $1 AND id = $2`,
       [
         ctx.tenantId,
@@ -1569,14 +1694,18 @@ export async function approveRevisionDuringSignOffInTx(input: {
         approvedRev.agreedCapExVatPence !== null
           ? approvedRev.agreedCapExVatPence.toString()
           : null,
+        synced.matter.feeEstimateGbp,
+        synced.matter.agreedFeeCapGbp,
+        synced.nextBillingBasisId,
       ],
     );
     return {
       ok: true,
       outcome: 'activated',
-      approvedEstimateGbp: bigIntPenceToGbp(approvedRev.feeEstimateExVatPence),
-      approvedCapGbp: bigIntPenceToGbp(approvedRev.agreedCapExVatPence),
+      approvedEstimateGbp: synced.matter.feeEstimateGbp,
+      approvedCapGbp: synced.matter.agreedFeeCapGbp,
       approvedWorkBasis: approvedRev.workBasis,
+      syncedMatter: synced.matter,
     };
   }
 
@@ -1765,12 +1894,35 @@ export async function reviseMatterEstimateRecord(
   ) {
     return { ok: false, code: 'VALIDATION_ERROR', error: 'Please enter a valid agreed cap.' };
   }
+  // R1239: Merge submitted fields with current baseline before validating or calling the approval hook.
+  const preTxActiveMap = await getEstimateRevisionRepository().getActiveRevisionsForMatterIds(
+    ctx,
+    [matter.id],
+  );
+  const preTxActive = preTxActiveMap.get(matter.id) ?? null;
+  const preTxJson = extractMatterJsonFeeTerms(matter);
+  const preTxBaselineEstPence =
+    preTxActive?.feeEstimateExVatPence ?? preTxJson.feeEstimateExVatPence;
+  const preTxBaselineCapPence =
+    preTxActive?.agreedCapExVatPence ?? preTxJson.agreedCapExVatPence;
+  const preTxBaselineDisbPence =
+    preTxActive?.disbursementsExVatPence ?? preTxJson.disbursementsExVatPence;
+  const preTxBaselineBasis =
+    preTxActive?.workBasis ??
+    resolveEffectiveWorkBasis({
+      storedWorkBasis: preTxJson.workBasis,
+      billingBasisId: matter.billingBasisId,
+      agreedCapExVatPence: preTxBaselineCapPence,
+    });
   const proposedBasis =
     input.workBasis ??
-    resolveEffectiveWorkBasis({
-      billingBasisId: matter.billingBasisId,
-      agreedCapExVatPence: parseGbpToBigIntPence(input.agreedCapGbp),
-    });
+    (input.agreedCapGbp !== undefined
+      ? resolveEffectiveWorkBasis({
+          storedWorkBasis: preTxActive?.workBasis ?? preTxJson.workBasis,
+          billingBasisId: matter.billingBasisId,
+          agreedCapExVatPence: parseGbpToBigIntPence(input.agreedCapGbp),
+        })
+      : preTxBaselineBasis);
   const capCheck = await validateCfaDbaForRevision({
     ctx,
     matter,
@@ -1779,10 +1931,18 @@ export async function reviseMatterEstimateRecord(
   });
   if (!capCheck.ok) return capCheck;
 
-  const estForHook = Number(input.feeEstimateGbp ?? input.agreedCapGbp ?? 0);
-  const disbForHook = Number(input.disbursementsTotalGbp ?? 0);
-  // R1221/R1227: Run extension hook BEFORE opening the DB transaction with
-  // partnerSignOffCompleted: false so the threshold checks the NEW proposed figure.
+  const estForHook =
+    input.feeEstimateGbp !== undefined
+      ? Number(input.feeEstimateGbp ?? input.agreedCapGbp ?? 0)
+      : Number(
+          bigIntPenceToGbp(preTxBaselineEstPence ?? preTxBaselineCapPence) ?? 0,
+        );
+  const disbForHook =
+    input.disbursementsTotalGbp !== undefined
+      ? Number(input.disbursementsTotalGbp ?? 0)
+      : Number(bigIntPenceToGbp(preTxBaselineDisbPence) ?? 0);
+  // R1221/R1227/R1239: Run extension hook BEFORE opening the DB transaction with
+  // complete merged terms and partnerSignOffCompleted: false.
   const hookCheck = await evaluateHookRequiresPartnerSignOff({
     ctx,
     tenantConfig,
@@ -1802,15 +1962,16 @@ export async function reviseMatterEstimateRecord(
   let errorOut: EstimateActionFailure | null = null;
 
   await getMatterRepository().withTenantTransaction(ctx, async (tx) => {
-    const lockRes = await tx.query<{ row_version: number | string }>(
-      'SELECT row_version FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
-      [ctx.tenantId, matter.id],
+    const freshMatter = await getMatterRepository().lockAndGetMatterByIdInTx<Matter>(
+      tx,
+      ctx,
+      matter.id,
     );
-    const lockedRv = Number(lockRes.rows[0]?.row_version ?? 0);
-    if (!lockedRv) {
+    if (!freshMatter || !(await assertMatterAccessibleInTx(tx, ctx, freshMatter, actorCtx))) {
       errorOut = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
       return;
     }
+    const lockedRv = freshMatter.rowVersion ?? 1;
     if (lockedRv !== input.expectedRowVersion) {
       errorOut = {
         ok: false,
@@ -1819,13 +1980,19 @@ export async function reviseMatterEstimateRecord(
       };
       return;
     }
-    const freshMatter = await getMatterRepository().getMatterById<Matter>(
+    // R1239: Verify baseline figures haven't changed since pre-tx hook evaluation.
+    const inTxRevs = await getEstimateRevisionRepository().listRevisionsForMatterInTx(
       ctx,
-      matter.id,
-      { viewerId: byId, hasRestrictedMatterAccess: actorCtx.hasRestrictedMatterAccess },
+      tx,
+      freshMatter.id,
     );
-    if (!freshMatter) {
-      errorOut = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
+    const inTxActive = inTxRevs.find((r) => r.status === 'active') ?? null;
+    if ((inTxActive?.id ?? null) !== (preTxActive?.id ?? null)) {
+      errorOut = {
+        ok: false,
+        code: ESTIMATE_REVISION_CONFLICT_CODE,
+        error: 'The estimate changed while you were submitting. Please reload and try again.',
+      };
       return;
     }
     const evalRes = await evaluateAndPersistMatterEstimateInTx({
@@ -1941,15 +2108,16 @@ export async function approveMatterEstimateRevisionRecord(
   let resultRowVersion = matter.rowVersion ?? 1;
 
   await getMatterRepository().withTenantTransaction(ctx, async (tx) => {
-    const lockRes = await tx.query<{ row_version: number | string }>(
-      'SELECT row_version FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
-      [ctx.tenantId, matter.id],
+    const freshMatter = await getMatterRepository().lockAndGetMatterByIdInTx<Matter>(
+      tx,
+      ctx,
+      matter.id,
     );
-    const lockedRv = Number(lockRes.rows[0]?.row_version ?? 0);
-    if (!lockedRv) {
+    if (!freshMatter || !(await assertMatterAccessibleInTx(tx, ctx, freshMatter, actorCtx))) {
       errorOut = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
       return;
     }
+    const lockedRv = freshMatter.rowVersion ?? 1;
     if (
       input.expectedRowVersion !== undefined &&
       lockedRv !== input.expectedRowVersion
@@ -1968,7 +2136,7 @@ export async function approveMatterEstimateRevisionRecord(
       input.expectedRevisionId,
       { forUpdate: true },
     );
-    if (!target || target.matterId !== matter.id) {
+    if (!target || target.matterId !== freshMatter.id) {
       errorOut = {
         ok: false,
         code: ESTIMATE_REVISION_CONFLICT_CODE,
@@ -1976,12 +2144,12 @@ export async function approveMatterEstimateRevisionRecord(
       };
       return;
     }
-    const allRevs = await revRepo.listRevisionsForMatterInTx(ctx, tx, matter.id);
+    const allRevs = await revRepo.listRevisionsForMatterInTx(ctx, tx, freshMatter.id);
     const currentActive = allRevs.find((r) => r.status === 'active') ?? null;
 
     const capCheck = await validateCfaDbaForRevision({
       ctx,
-      matter,
+      matter: freshMatter,
       workBasis: target.workBasis,
       tenantConfig,
     });
@@ -1993,12 +2161,12 @@ export async function approveMatterEstimateRevisionRecord(
     if (target.status === 'pending_approval') {
       const waitClient = doesRevisionRequireClientAgreement({
         isFirstVersion: target.sourceKind === 'initial' || !currentActive,
-        matterOpened: isMatterOpenedForEstimateRules(matter),
-        engagementLetterSent: isEngagementLetterSent(matter),
+        matterOpened: isMatterOpenedForEstimateRules(freshMatter),
+        engagementLetterSent: isEngagementLetterSent(freshMatter),
         current: currentActive
           ? {
               storedWorkBasis: currentActive.workBasis,
-              billingBasisId: matter.billingBasisId,
+              billingBasisId: freshMatter.billingBasisId,
               feeEstimateExVatPence: currentActive.feeEstimateExVatPence,
               agreedCapExVatPence: currentActive.agreedCapExVatPence,
             }
@@ -2007,7 +2175,7 @@ export async function approveMatterEstimateRevisionRecord(
           storedWorkBasis: target.workBasis,
           billingBasisId: target.workBasis
             ? mapEffectiveWorkBasisToBillingBasisId(target.workBasis)
-            : matter.billingBasisId,
+            : freshMatter.billingBasisId,
           feeEstimateExVatPence: target.feeEstimateExVatPence,
           agreedCapExVatPence: target.agreedCapExVatPence,
         },
@@ -2035,7 +2203,7 @@ export async function approveMatterEstimateRevisionRecord(
       });
       if (nextStatus === 'active') {
         resultRowVersion = await syncMatterActiveRevisionMirrorInTx(tx, ctx, {
-          matter,
+          matter: freshMatter,
           revision: approved,
           signOffRecord: {
             byId,
@@ -2052,7 +2220,7 @@ export async function approveMatterEstimateRevisionRecord(
         // R1221: Approved version waiting for client leaves matter's existing sign-off alone.
         const rvRes = await tx.query<{ row_version: number | string }>(
           'UPDATE public.matters SET row_version = row_version + 1, updated_at = NOW() WHERE tenant_id = $1 AND id = $2 RETURNING row_version',
-          [ctx.tenantId, matter.id],
+          [ctx.tenantId, freshMatter.id],
         );
         resultRowVersion = Number(rvRes.rows[0]?.row_version ?? lockedRv + 1);
       }
@@ -2071,7 +2239,7 @@ export async function approveMatterEstimateRevisionRecord(
         approvalNote: noteTrimmed,
       });
       resultRowVersion = await syncMatterActiveRevisionMirrorInTx(tx, ctx, {
-        matter,
+        matter: freshMatter,
         revision: approved,
         signOffRecord: {
           byId,
@@ -2169,11 +2337,12 @@ export async function rejectMatterEstimateRevisionRecord(
   let rv = matter.rowVersion ?? 1;
 
   await getMatterRepository().withTenantTransaction(ctx, async (tx) => {
-    const lockRes = await tx.query<{ row_version: number | string }>(
-      'SELECT row_version FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
-      [ctx.tenantId, matter.id],
+    const freshMatter = await getMatterRepository().lockAndGetMatterByIdInTx<Matter>(
+      tx,
+      ctx,
+      matter.id,
     );
-    if (!lockRes.rows[0]) {
+    if (!freshMatter || !(await assertMatterAccessibleInTx(tx, ctx, freshMatter, actorCtx))) {
       errorOut = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
       return;
     }
@@ -2184,7 +2353,7 @@ export async function rejectMatterEstimateRevisionRecord(
       input.expectedRevisionId,
       { forUpdate: true },
     );
-    if (!target || target.matterId !== matter.id || target.status !== 'pending_approval') {
+    if (!target || target.matterId !== freshMatter.id || target.status !== 'pending_approval') {
       errorOut = {
         ok: false,
         code: ESTIMATE_REVISION_CONFLICT_CODE,
@@ -2200,13 +2369,13 @@ export async function rejectMatterEstimateRevisionRecord(
     });
     const rvRes = await tx.query<{ row_version: number | string }>(
       'UPDATE public.matters SET row_version = row_version + 1, updated_at = NOW() WHERE tenant_id = $1 AND id = $2 RETURNING row_version',
-      [ctx.tenantId, matter.id],
+      [ctx.tenantId, freshMatter.id],
     );
     rv = Number(rvRes.rows[0]?.row_version ?? rv + 1);
     await getAuditRepository().appendAuditEntriesInTx(tx, ctx, [
       {
         recordType: 'matter',
-        recordId: matter.id,
+        recordId: freshMatter.id,
         action: 'update',
         field: 'estimate_revision_rejected',
         oldValue: 'pending_approval',
@@ -2274,6 +2443,7 @@ export async function recordMatterEstimateClientResponseRecord(
     };
   }
   const respondedAtIso = new Date(parsedDateMs).toISOString();
+  const auditNowIso = new Date().toISOString();
   const noteTrimmed = input.note?.trim() || null;
 
   let errorOut: EstimateActionFailure | null = null;
@@ -2281,14 +2451,16 @@ export async function recordMatterEstimateClientResponseRecord(
   let rv = matter.rowVersion ?? 1;
 
   await getMatterRepository().withTenantTransaction(ctx, async (tx) => {
-    const lockRes = await tx.query<{ row_version: number | string }>(
-      'SELECT row_version FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
-      [ctx.tenantId, matter.id],
+    const freshMatter = await getMatterRepository().lockAndGetMatterByIdInTx<Matter>(
+      tx,
+      ctx,
+      matter.id,
     );
-    if (!lockRes.rows[0]) {
+    if (!freshMatter || !(await assertMatterAccessibleInTx(tx, ctx, freshMatter, actorCtx))) {
       errorOut = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
       return;
     }
+    rv = freshMatter.rowVersion ?? rv;
     const revRepo = getEstimateRevisionRepository();
     const target = await revRepo.getRevisionByIdInTx(
       ctx,
@@ -2296,7 +2468,7 @@ export async function recordMatterEstimateClientResponseRecord(
       input.expectedRevisionId,
       { forUpdate: true },
     );
-    if (!target || target.matterId !== matter.id) {
+    if (!target || target.matterId !== freshMatter.id) {
       errorOut = {
         ok: false,
         code: ESTIMATE_REVISION_CONFLICT_CODE,
@@ -2308,7 +2480,7 @@ export async function recordMatterEstimateClientResponseRecord(
       if (input.decision === 'accepted') {
         const capCheck = await validateCfaDbaForRevision({
           ctx,
-          matter,
+          matter: freshMatter,
           workBasis: target.workBasis,
           tenantConfig,
         });
@@ -2316,7 +2488,7 @@ export async function recordMatterEstimateClientResponseRecord(
           errorOut = capCheck;
           return;
         }
-        const allRevs = await revRepo.listRevisionsForMatterInTx(ctx, tx, matter.id);
+        const allRevs = await revRepo.listRevisionsForMatterInTx(ctx, tx, freshMatter.id);
         const currentActive = allRevs.find((r) => r.status === 'active') ?? null;
         // Supersede BEFORE activating so uq_matter_estimate_revisions_one_active never collides.
         if (currentActive) {
@@ -2340,7 +2512,7 @@ export async function recordMatterEstimateClientResponseRecord(
                     actorCtx.allPeople.find((p) => p.id === updatedRev!.approvedById) ??
                       actorCtx.actor!,
                   ) || updatedRev.approvedById,
-                at: updatedRev.approvedAt ?? respondedAtIso,
+                at: updatedRev.approvedAt ?? auditNowIso,
                 note: updatedRev.approvalNote ?? '',
                 signedOffEstimateGbp: bigIntPenceToGbp(
                   updatedRev.feeEstimateExVatPence ?? updatedRev.agreedCapExVatPence,
@@ -2348,7 +2520,7 @@ export async function recordMatterEstimateClientResponseRecord(
               }
             : null;
         rv = await syncMatterActiveRevisionMirrorInTx(tx, ctx, {
-          matter,
+          matter: freshMatter,
           revision: updatedRev,
           signOffRecord: signOff,
           bumpRowVersion: true,
@@ -2362,7 +2534,7 @@ export async function recordMatterEstimateClientResponseRecord(
         });
         const rvRes = await tx.query<{ row_version: number | string }>(
           'UPDATE public.matters SET row_version = row_version + 1, updated_at = NOW() WHERE tenant_id = $1 AND id = $2 RETURNING row_version',
-          [ctx.tenantId, matter.id],
+          [ctx.tenantId, freshMatter.id],
         );
         rv = Number(rvRes.rows[0]?.row_version ?? rv + 1);
       }
@@ -2376,7 +2548,7 @@ export async function recordMatterEstimateClientResponseRecord(
       });
       const rvRes = await tx.query<{ row_version: number | string }>(
         'UPDATE public.matters SET row_version = row_version + 1, updated_at = NOW() WHERE tenant_id = $1 AND id = $2 RETURNING row_version',
-        [ctx.tenantId, matter.id],
+        [ctx.tenantId, freshMatter.id],
       );
       rv = Number(rvRes.rows[0]?.row_version ?? rv + 1);
     } else {
@@ -2391,13 +2563,13 @@ export async function recordMatterEstimateClientResponseRecord(
     await getAuditRepository().appendAuditEntriesInTx(tx, ctx, [
       {
         recordType: 'matter',
-        recordId: matter.id,
+        recordId: freshMatter.id,
         action: 'update',
         field: 'estimate_client_response',
         oldValue: target.clientAcceptanceStatus,
         newValue: `v${updatedRev.versionNumber};client=${input.decision}`,
         byId,
-        at: respondedAtIso,
+        at: auditNowIso,
       },
     ]);
   });
@@ -2452,11 +2624,12 @@ export async function withdrawMatterEstimateRevisionRecord(
   let rv = matter.rowVersion ?? 1;
 
   await getMatterRepository().withTenantTransaction(ctx, async (tx) => {
-    const lockRes = await tx.query<{ row_version: number | string }>(
-      'SELECT row_version FROM public.matters WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
-      [ctx.tenantId, matter.id],
+    const freshMatter = await getMatterRepository().lockAndGetMatterByIdInTx<Matter>(
+      tx,
+      ctx,
+      matter.id,
     );
-    if (!lockRes.rows[0]) {
+    if (!freshMatter || !(await assertMatterAccessibleInTx(tx, ctx, freshMatter, actorCtx))) {
       errorOut = { ok: false, code: 'NOT_FOUND', error: 'Matter not found.' };
       return;
     }
@@ -2469,7 +2642,7 @@ export async function withdrawMatterEstimateRevisionRecord(
     );
     if (
       !target ||
-      target.matterId !== matter.id ||
+      target.matterId !== freshMatter.id ||
       (target.status !== 'pending_approval' &&
         target.status !== 'pending_client_agreement')
     ) {
@@ -2483,13 +2656,13 @@ export async function withdrawMatterEstimateRevisionRecord(
     withdrawn = await revRepo.withdrawWaitingRevisionInTx(ctx, tx, target.id);
     const rvRes = await tx.query<{ row_version: number | string }>(
       'UPDATE public.matters SET row_version = row_version + 1, updated_at = NOW() WHERE tenant_id = $1 AND id = $2 RETURNING row_version',
-      [ctx.tenantId, matter.id],
+      [ctx.tenantId, freshMatter.id],
     );
     rv = Number(rvRes.rows[0]?.row_version ?? rv + 1);
     await getAuditRepository().appendAuditEntriesInTx(tx, ctx, [
       {
         recordType: 'matter',
-        recordId: matter.id,
+        recordId: freshMatter.id,
         action: 'update',
         field: 'estimate_revision_withdrawn',
         oldValue: target.status,

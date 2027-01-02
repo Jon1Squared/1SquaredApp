@@ -257,6 +257,8 @@ function redactMatterFeeFields(value: Record<string, unknown>): Record<string, u
   delete out.agreedFeeCapGbp;
   delete out.feeEstimatePence;
   delete out.agreedFeeCapPence;
+  delete out.retainerMoniesOnAccountGbp;
+  delete out.retainerMoniesOnAccountPence;
   delete out.estimateView;
   delete out.estimateHistory;
   if (isPlainObject(value.fieldValues)) {
@@ -280,6 +282,48 @@ function redactMatterFeeFields(value: Record<string, unknown>): Record<string, u
     out.fieldValues = fv;
   }
   return out;
+}
+
+const MOA_AMOUNT_PAYLOAD_KEYS = new Set([
+  'moneyOnAccountAgreedPence',
+  'agreedAmountPence',
+  'requestedPence',
+  'receivedPence',
+  'outstandingPence',
+]);
+
+function stripMoaCurrencyFromText(text: string): string {
+  return text
+    .replace(/\s*\([^)]*£[^)]*\bagreed\b[^)]*\)/gi, '')
+    .replace(/£\s?\d[\d,]*(?:\.\d{1,2})?/g, 'an agreed amount');
+}
+
+function redactOpeningGateEvaluation(value: Record<string, unknown>): Record<string, unknown> {
+  let changed = false;
+  const out: Record<string, unknown> = { ...value };
+  if (Array.isArray(value.preconditions)) {
+    const nextPre = value.preconditions.map((p) => {
+      if (!isPlainObject(p) || p.key !== 'funds_on_account') return p;
+      const summary = typeof p.statusSummary === 'string' ? stripMoaCurrencyFromText(p.statusSummary) : p.statusSummary;
+      if (summary === p.statusSummary) return p;
+      changed = true;
+      return { ...p, statusSummary: summary };
+    });
+    if (changed) out.preconditions = nextPre;
+  }
+  if (Array.isArray(value.blockingReasons)) {
+    const prevReasons = value.blockingReasons;
+    const nextReasons = prevReasons.map((r) =>
+      typeof r === 'string' && /£/.test(r) && /(funds on account|request|received|agreed)/i.test(r)
+        ? stripMoaCurrencyFromText(r)
+        : r,
+    );
+    if (nextReasons.some((r, i) => r !== prevReasons[i])) {
+      changed = true;
+      out.blockingReasons = nextReasons;
+    }
+  }
+  return changed ? out : value;
 }
 
 /**
@@ -335,9 +379,14 @@ export function redactMatterFinancialsInBrowserPayload<T>(
     }
     if (!isPlainObject(obj)) return obj;
 
-    const base = !permissions.canViewFeeTerms && isMatterForFinancialRedaction(obj)
+    const base0 = !permissions.canViewFeeTerms && isMatterForFinancialRedaction(obj)
       ? redactMatterFeeFields(obj)
       : obj;
+    const base =
+      !permissions.canViewFeeTerms &&
+      (Array.isArray(base0.preconditions) || Array.isArray(base0.blockingReasons))
+        ? redactOpeningGateEvaluation(base0)
+        : base0;
     let changed = base !== obj;
     const out: Record<string, unknown> = {};
     visited.set(obj, out);
@@ -346,7 +395,10 @@ export function redactMatterFinancialsInBrowserPayload<T>(
         changed = true;
         continue;
       }
-      if (!permissions.canViewFeeTerms && (k === 'estimateHistory' || k === 'estimateView')) {
+      if (
+        !permissions.canViewFeeTerms &&
+        (k === 'estimateHistory' || k === 'estimateView' || MOA_AMOUNT_PAYLOAD_KEYS.has(k))
+      ) {
         changed = true;
         continue;
       }
@@ -370,7 +422,11 @@ export function isMatterFeeAuditEntry(entry: {
   readonly recordType?: string | null;
   readonly field?: string | null;
 }): boolean {
-  if (entry.recordType !== 'matter') return false;
+  const rt = (entry.recordType ?? '').toLowerCase();
+  if (rt === 'money_on_account_request' || rt === 'money_on_account_receipt') {
+    return true;
+  }
+  if (rt !== 'matter') return false;
   const f = (entry.field ?? '').toLowerCase();
   return (
     f.startsWith('estimate_revision') ||
@@ -381,6 +437,9 @@ export function isMatterFeeAuditEntry(entry: {
     f.includes('feeestimate') ||
     f.includes('agreedfeecap') ||
     f.includes('fee estimate') ||
-    f.includes('agreed fee cap')
+    f.includes('agreed fee cap') ||
+    f.includes('retainer') ||
+    f.includes('monies on account') ||
+    f.includes('money on account')
   );
 }
