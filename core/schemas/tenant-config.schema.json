@@ -228,6 +228,13 @@
           "default": 20,
           "description": "Standard UK VAT percentage applied to legal fees and taxable disbursements unless overridden on a line"
         },
+        "pmsStaleWarningDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 365,
+          "default": 7,
+          "description": "Number of days after which a PMS extract triggers a stale-data warning beside 1Squared estimates."
+        },
         "rateCards": {
           "type": "array",
           "description": "Default tenant rate cards seeded when no runtime module configuration override is stored."

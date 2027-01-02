@@ -50,6 +50,7 @@ describe('S2-04b-2: Bounded Home matters repository helpers, aggregates & reader
     expect(critFields.length).toBeGreaterThanOrEqual(69);
 
     await matterRepo.withTenantTransaction(ctx, async (tx) => {
+      await tx.query('SELECT public.reset_non_live_estimate_revisions($1)', [ctx.tenantId]);
       await tx.query('DELETE FROM public.matter_parties WHERE tenant_id = $1', [ctx.tenantId]);
       await tx.query(
         "DELETE FROM public.matters WHERE tenant_id = $1 AND id <> $2 AND client_id <> 'O-KEYDATE-STUB'",
@@ -263,6 +264,7 @@ describe('S2-04b-2: Bounded Home matters repository helpers, aggregates & reader
     const openingStatusIds = [prospectiveId, cmiId];
 
     await matterRepo.withTenantTransaction(ctx, async (tx) => {
+      await tx.query('SELECT public.reset_non_live_estimate_revisions($1)', [ctx.tenantId]);
       await tx.query('DELETE FROM public.matter_parties WHERE tenant_id = $1', [ctx.tenantId]);
       await tx.query('DELETE FROM public.matters WHERE tenant_id = $1', [ctx.tenantId]);
 

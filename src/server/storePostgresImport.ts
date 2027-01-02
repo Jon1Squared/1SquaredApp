@@ -18,6 +18,7 @@ import {
   TenantDocumentRepository,
   TenantDocumentStoreRepository,
   TenantEngagementRepository,
+  TenantEstimateRevisionRepository,
   TenantEvidenceArtifactRepository,
   TenantHrAndRbacRepository,
   TenantInformationBarrierRepository,
@@ -300,6 +301,7 @@ export async function clearMigratedPostgresModulesForTenant(options: {
     await new TenantInformationBarrierRepository().clearTenantData(ctx);
   }
   if (modules.includes('matters')) {
+    await new TenantEstimateRevisionRepository().resetNonLiveEstimateRevisions(ctx);
     await new TenantMoneyOnAccountRepository().clearTenantData(ctx);
     const matterRepo = new TenantMatterRepository();
     await matterRepo.clearTenantData(ctx, {
@@ -481,6 +483,7 @@ export async function importFirmStoreModulesToPostgres(
   }
 
   if (modules.includes('matters')) {
+    await new TenantEstimateRevisionRepository().resetNonLiveEstimateRevisions(ctx);
     await new TenantMoneyOnAccountRepository().clearTenantData(ctx);
     const matterRepo = new TenantMatterRepository();
     const people = store.people ?? [];

@@ -58,8 +58,8 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
   });
 
   it('bumps CORE_API_VERSION to 2.10.0, CORE_REQUIRED_SCHEMA_VERSION to 0034, and adds undertaking_discharge', () => {
-    expect(CORE_API_VERSION).toBe('2.12.0');
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0037');
+    expect(CORE_API_VERSION).toBe('2.13.0');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0038');
     expect(EVIDENCE_PURPOSES).toContain('undertaking_discharge');
   });
 
@@ -109,6 +109,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
     }
 
     // Rollback MUST refuse while undertaking_discharge evidence exists (sanitized SQLSTATE P0001)
+    await runner.rollbackVersion(ctx, '0038');
     await runner.rollbackVersion(ctx, '0037');
     await runner.rollbackVersion(ctx, '0036');
     await runner.rollbackVersion(ctx, '0035');
@@ -129,7 +130,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
 
     expect(await runner.rollbackVersion(ctx, '0034')).toBe(true);
     const reapplied = await runner.applyUp(ctx, CORE_TENANT_MIGRATIONS);
-    expect(reapplied.map((m) => m.version)).toEqual(['0034', '0035', '0036', '0037']);
+    expect(reapplied.map((m) => m.version)).toEqual(['0034', '0035', '0036', '0037', '0038']);
 
     // Verify EvidenceArtifactRepository can insert undertaking_discharge after re-apply
     const evRepo = new TenantEvidenceArtifactRepository();

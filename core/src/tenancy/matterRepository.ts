@@ -35,6 +35,10 @@ import {
 } from '../domain/matterNumbering/index';
 import { NON_REFERRED_LEGACY_CONFLICT_STATUSES } from '../domain/conflictStatus';
 import {
+  isNonDraftMatterNumber,
+  normalizeStoredWorkBasis,
+} from '../domain/costs/estimateBudget';
+import {
   getActiveTenantTransactionState,
   TenantScopedRepository,
   toIsoString,
@@ -514,7 +518,9 @@ export interface TenantMatterRecord {
   engagementLetterSentAt: string | null;
   engagementLetterSignedAt: string | null;
   feeEstimateGbp: number | null;
+  feeEstimatePence?: MinorUnits | null;
   agreedFeeCapGbp: number | null;
+  agreedFeeCapPence?: MinorUnits | null;
   retainerMoniesOnAccountGbp: number | null;
   retainerMoniesOnAccountPence?: MinorUnits | null;
   stageId: string;
@@ -587,6 +593,8 @@ interface DbMatterRow {
   conflict_check_record_json: Record<string, unknown> | null;
   risk_assessment_json: Record<string, unknown> | null;
   costs_json: Record<string, unknown> | null;
+  fee_estimate_pence?: string | number | null;
+  agreed_fee_cap_pence?: string | number | null;
   retainer_monies_on_account_pence?: string | number | null;
   opening_record_json: Record<string, unknown> | null;
   milestones_json: Record<string, unknown> | null;
@@ -709,6 +717,14 @@ function mapMatterRow<TMatter extends TenantMatterRecord = TenantMatterRecord>(
         ? structuredClone(opening.partiesFallback as TenantMatterPartyRecord[])
         : [];
 
+  const feeEstimatePenceCol =
+    row.fee_estimate_pence !== null && row.fee_estimate_pence !== undefined
+      ? pgBigIntToMinorUnits(row.fee_estimate_pence)
+      : null;
+  const agreedFeeCapPenceCol =
+    row.agreed_fee_cap_pence !== null && row.agreed_fee_cap_pence !== undefined
+      ? pgBigIntToMinorUnits(row.agreed_fee_cap_pence)
+      : null;
   const retainerPence =
     row.retainer_monies_on_account_pence !== null &&
     row.retainer_monies_on_account_pence !== undefined
@@ -803,10 +819,12 @@ function mapMatterRow<TMatter extends TenantMatterRecord = TenantMatterRecord>(
       costs.feeEstimateGbp !== undefined
         ? (costs.feeEstimateGbp as number | null)
         : ((opening.feeEstimateGbp as number | null) ?? null),
+    feeEstimatePence: feeEstimatePenceCol,
     agreedFeeCapGbp:
       costs.agreedFeeCapGbp !== undefined
         ? (costs.agreedFeeCapGbp as number | null)
         : ((opening.agreedFeeCapGbp as number | null) ?? null),
+    agreedFeeCapPence: agreedFeeCapPenceCol,
     retainerMoniesOnAccountPence: retainerPence,
     retainerMoniesOnAccountGbp:
       retainerPence !== null ? minorUnitsToPounds(retainerPence) : null,
@@ -953,6 +971,23 @@ function buildMatterDbParameters(
     retainerPence !== null ? minorUnitsToPounds(retainerPence) : null;
   const retainerMoniesOnAccountPence =
     retainerPence !== null ? minorUnitsToPgBigInt(retainerPence) : null;
+
+  const feeEstimatePenceParam =
+    matter.feeEstimatePence !== undefined &&
+    matter.feeEstimatePence !== null &&
+    typeof matter.feeEstimatePence === 'number' &&
+    Number.isSafeInteger(matter.feeEstimatePence) &&
+    matter.feeEstimatePence >= 0
+      ? minorUnitsToPgBigInt(matter.feeEstimatePence)
+      : null;
+  const agreedFeeCapPenceParam =
+    matter.agreedFeeCapPence !== undefined &&
+    matter.agreedFeeCapPence !== null &&
+    typeof matter.agreedFeeCapPence === 'number' &&
+    Number.isSafeInteger(matter.agreedFeeCapPence) &&
+    matter.agreedFeeCapPence >= 0
+      ? minorUnitsToPgBigInt(matter.agreedFeeCapPence)
+      : null;
 
   const costsJson: Record<string, unknown> = {
     billingBasisId: matter.billingBasisId ?? '',
@@ -1117,6 +1152,8 @@ function buildMatterDbParameters(
       ? JSON.stringify(riskAssessmentJson)
       : null,
     costsJson: JSON.stringify(costsJson),
+    feeEstimatePence: feeEstimatePenceParam,
+    agreedFeeCapPence: agreedFeeCapPenceParam,
     retainerMoniesOnAccountPence,
     openingRecordJson: JSON.stringify(openingRecordJson),
     milestonesJson: JSON.stringify(milestonesJson),
@@ -2198,6 +2235,22 @@ export class TenantMatterRepository extends TenantScopedRepository {
           p.numberSequenceKey,
           p.numberSequenceValue,
         );
+        await this.backfillInitialEstimateRevisionInTx(tx, ctx, {
+          matterId: p.id,
+          matterNumber: p.matterNumber,
+          createdAt: p.createdAt,
+          costsJson: matter.feeEstimateGbp !== undefined || matter.agreedFeeCapGbp !== undefined
+            ? {
+                feeEstimateGbp: matter.feeEstimateGbp ?? null,
+                agreedFeeCapGbp: matter.agreedFeeCapGbp ?? null,
+              }
+            : null,
+          openingRecordJson: {
+            feeEstimateGbp: matter.feeEstimateGbp ?? null,
+            agreedFeeCapGbp: matter.agreedFeeCapGbp ?? null,
+          },
+          fieldValues: matter.fieldValues ?? {},
+        });
         out.push(mapMatterRow<TMatter>(saved, partyRows));
 
         const idMatch = /^M-(\d+)$/.exec(matter.id);
@@ -2219,6 +2272,334 @@ export class TenantMatterRepository extends TenantScopedRepository {
 
       return out;
     });
+  }
+
+  /**
+   * Exact BigInt decimal-to-pence parser matching migration `0038` (`R1226`).
+   * Never uses floating-point arithmetic; returns `null` for empty/invalid/negative/overflow values.
+   */
+  private parseNonNegativeDecimalToScaledInt(
+    raw: unknown,
+    maxWhole: bigint,
+  ): { readonly ok: true; readonly value: bigint | null } | { readonly ok: false } {
+    if (raw === null || raw === undefined) return { ok: true, value: null };
+    const text = String(raw).trim();
+    if (!text) return { ok: true, value: null };
+    const match = /^([0-9]+)(?:\.([0-9]+))?$/.exec(text);
+    if (!match) return { ok: false };
+    const whole = BigInt(match[1]!);
+    const frac = match[2] ?? '';
+    if (whole > maxWhole) return { ok: false };
+    if (whole === maxWhole && frac.length > 0 && /^0*[1-9]/.test(frac)) {
+      return { ok: false };
+    }
+    const fracPadded = (frac + '00').slice(0, 2);
+    const thirdDigit = frac.length >= 3 ? Number(frac[2]) : 0;
+    let scaled = whole * BigInt(100) + BigInt(fracPadded);
+    if (thirdDigit >= 5) {
+      scaled += BigInt(1);
+    }
+    const maxScaled = maxWhole * BigInt(100) + (maxWhole === BigInt(100) ? BigInt(0) : BigInt(91));
+    if (scaled > maxScaled) return { ok: false };
+    return { ok: true, value: scaled };
+  }
+
+  /**
+   * Backfills immutable `v1` (`source_kind = 'migrated'`) for an imported non-draft matter
+   * carrying an estimate or cap when no revision exists yet (`R1219`, `R1226`).
+   * Matches migration `0038`'s PL/pgSQL backfill identically.
+   */
+  private async backfillInitialEstimateRevisionInTx(
+    tx: TenantSqlClient,
+    ctx: TenantContext,
+    input: {
+      readonly matterId: string;
+      readonly matterNumber: string;
+      readonly createdAt: string;
+      readonly costsJson: Record<string, unknown> | null;
+      readonly openingRecordJson: Record<string, unknown> | null;
+      readonly fieldValues: Record<string, unknown>;
+    },
+  ): Promise<void> {
+    if (!isNonDraftMatterNumber(input.matterNumber)) return;
+    const revTbl = await tx.query<{ reg: string | null }>(
+      "SELECT to_regclass('public.matter_estimate_revisions')::text AS reg",
+    );
+    if (!revTbl.rows[0]?.reg) return;
+
+    const existing = await tx.query<{ exists_flag: number }>(
+      `SELECT 1 AS exists_flag
+         FROM public.matter_estimate_revisions
+        WHERE tenant_id = $1 AND matter_id = $2
+        LIMIT 1`,
+      [ctx.tenantId, input.matterId],
+    );
+    if (existing.rows.length > 0) return;
+
+    const MAX_GBP = BigInt('90071992547409');
+    const MAX_VAT = BigInt(100);
+    const notes: string[] = [];
+    const mcRaw = input.fieldValues['matterCosts'];
+    const mc =
+      mcRaw && typeof mcRaw === 'object' && !Array.isArray(mcRaw)
+        ? (mcRaw as Record<string, unknown>)
+        : null;
+
+    const estMc = this.parseNonNegativeDecimalToScaledInt(mc?.totalEstimateGbp, MAX_GBP);
+    if (!estMc.ok) notes.push('invalid_matter_costs_estimate');
+    const estCosts = this.parseNonNegativeDecimalToScaledInt(
+      input.costsJson?.feeEstimateGbp,
+      MAX_GBP,
+    );
+    if (!estCosts.ok) notes.push('invalid_costs_json_estimate');
+    const estOpen = this.parseNonNegativeDecimalToScaledInt(
+      input.openingRecordJson?.feeEstimateGbp,
+      MAX_GBP,
+    );
+    if (!estOpen.ok) notes.push('invalid_opening_estimate');
+
+    const estMcVal = estMc.ok ? estMc.value : null;
+    const estCostsVal = estCosts.ok ? estCosts.value : null;
+    const estOpenVal = estOpen.ok ? estOpen.value : null;
+    if (estMcVal !== null && estCostsVal !== null && estMcVal !== estCostsVal) {
+      notes.push('json_estimate_mismatch');
+    }
+    const estPence = estMcVal ?? estCostsVal ?? estOpenVal;
+
+    const capMc = this.parseNonNegativeDecimalToScaledInt(mc?.agreedCapGbp, MAX_GBP);
+    let capPence: bigint | null = null;
+    if (mc?.agreedCapGbp !== null && mc?.agreedCapGbp !== undefined && String(mc.agreedCapGbp).trim() !== '') {
+      if (capMc.ok) capPence = capMc.value;
+      else notes.push('invalid_matter_costs_cap');
+    } else if (
+      input.costsJson?.agreedFeeCapGbp !== null &&
+      input.costsJson?.agreedFeeCapGbp !== undefined &&
+      String(input.costsJson.agreedFeeCapGbp).trim() !== ''
+    ) {
+      const parsed = this.parseNonNegativeDecimalToScaledInt(
+        input.costsJson.agreedFeeCapGbp,
+        MAX_GBP,
+      );
+      if (parsed.ok) capPence = parsed.value;
+      else notes.push('invalid_costs_json_cap');
+    } else if (
+      input.openingRecordJson?.agreedFeeCapGbp !== null &&
+      input.openingRecordJson?.agreedFeeCapGbp !== undefined &&
+      String(input.openingRecordJson.agreedFeeCapGbp).trim() !== ''
+    ) {
+      const parsed = this.parseNonNegativeDecimalToScaledInt(
+        input.openingRecordJson.agreedFeeCapGbp,
+        MAX_GBP,
+      );
+      if (parsed.ok) capPence = parsed.value;
+      else notes.push('invalid_opening_cap');
+    }
+
+    if (estPence === null && capPence === null) return;
+
+    const rawBasis =
+      typeof mc?.workBasis === 'string' ? mc.workBasis.trim() : '';
+    let workBasis = normalizeStoredWorkBasis(rawBasis);
+    if (rawBasis && !workBasis) {
+      workBasis = null;
+      notes.push('invalid_work_basis');
+    }
+
+    const vatParsed = this.parseNonNegativeDecimalToScaledInt(
+      mc?.vatRatePercent,
+      MAX_VAT,
+    );
+    let vatBps: number | null = null;
+    if (vatParsed.ok && vatParsed.value !== null) {
+      vatBps = Number(vatParsed.value);
+    } else if (!vatParsed.ok) {
+      notes.push('invalid_vat_rate');
+    }
+
+    const vatHalfAway = (amt: bigint, bps: number): bigint =>
+      (amt * BigInt(bps) + BigInt(5000)) / BigInt(10000);
+
+    let disbExVatPence: bigint | null = null;
+    let disbVatPence: bigint | null = null;
+    let disbVatKnown = false;
+    const disbArr =
+      mc && Array.isArray(mc.disbursements)
+        ? (mc.disbursements as Record<string, unknown>[])
+        : [];
+
+    if (disbArr.length > 0) {
+      disbExVatPence = BigInt(0);
+      disbVatPence = BigInt(0);
+      disbVatKnown = true;
+      for (const item of disbArr) {
+        const amtParsed = this.parseNonNegativeDecimalToScaledInt(
+          item?.amountGbp,
+          MAX_GBP,
+        );
+        if (!amtParsed.ok || amtParsed.value === null) {
+          disbExVatPence = null;
+          disbVatPence = null;
+          disbVatKnown = false;
+          notes.push('invalid_disbursement_value');
+          break;
+        }
+        disbExVatPence += amtParsed.value;
+        if (disbVatKnown) {
+          let itemVatBps: number | null = null;
+          if (item?.vatApplicable === false) {
+            itemVatBps = 0;
+          } else if (
+            item?.vatRateOverridePercent !== null &&
+            item?.vatRateOverridePercent !== undefined &&
+            String(item.vatRateOverridePercent).trim() !== ''
+          ) {
+            const ov = this.parseNonNegativeDecimalToScaledInt(
+              item.vatRateOverridePercent,
+              MAX_VAT,
+            );
+            if (ov.ok && ov.value !== null) {
+              itemVatBps = Number(ov.value);
+            } else {
+              disbVatKnown = false;
+              disbVatPence = null;
+            }
+          } else if (vatBps !== null) {
+            itemVatBps = vatBps;
+          } else {
+            disbVatKnown = false;
+            disbVatPence = null;
+          }
+          if (disbVatKnown && itemVatBps !== null && disbVatPence !== null) {
+            disbVatPence += vatHalfAway(amtParsed.value, itemVatBps);
+          }
+        }
+      }
+    } else if (
+      mc &&
+      mc.disbursementsTotalGbp !== null &&
+      mc.disbursementsTotalGbp !== undefined &&
+      String(mc.disbursementsTotalGbp).trim() !== ''
+    ) {
+      const dtParsed = this.parseNonNegativeDecimalToScaledInt(
+        mc.disbursementsTotalGbp,
+        MAX_GBP,
+      );
+      if (dtParsed.ok && dtParsed.value !== null) {
+        disbExVatPence = dtParsed.value;
+        if (vatBps !== null) {
+          disbVatPence = vatHalfAway(disbExVatPence, vatBps);
+          disbVatKnown = true;
+        }
+      } else {
+        notes.push('invalid_disbursement_value');
+      }
+    }
+
+    let feeVatPence: bigint | null = null;
+    let totalIncVatPence: bigint | null = null;
+    if (estPence !== null && vatBps !== null) {
+      feeVatPence = vatHalfAway(estPence, vatBps);
+      if (disbExVatPence === null) {
+        totalIncVatPence = estPence + feeVatPence;
+      } else if (disbVatKnown && disbVatPence !== null) {
+        totalIncVatPence = estPence + feeVatPence + disbExVatPence + disbVatPence;
+      }
+    }
+
+    let approvalStatus: 'not_required' | 'approved' = 'not_required';
+    let approvedById: string | null = null;
+    let approvedAt: string | null = null;
+    let approvalNote: string | null = null;
+    const signOffRaw = input.fieldValues['partnerCostSignOff'];
+    const signOffObj =
+      signOffRaw && typeof signOffRaw === 'object' && !Array.isArray(signOffRaw)
+        ? (signOffRaw as Record<string, unknown>)
+        : null;
+    if (input.fieldValues['partnerCostSignOffCompleted'] === true && signOffObj) {
+      const soEst = this.parseNonNegativeDecimalToScaledInt(
+        signOffObj.signedOffEstimateGbp,
+        MAX_GBP,
+      );
+      if (soEst.ok && soEst.value !== null && soEst.value === (estPence ?? capPence)) {
+        approvalStatus = 'approved';
+        approvedById =
+          typeof signOffObj.byId === 'string' && signOffObj.byId.trim()
+            ? signOffObj.byId.trim()
+            : null;
+        if (typeof signOffObj.at === 'string' && Number.isFinite(Date.parse(signOffObj.at))) {
+          approvedAt = new Date(Date.parse(signOffObj.at)).toISOString();
+        }
+        approvalNote =
+          typeof signOffObj.note === 'string' && signOffObj.note.trim()
+            ? signOffObj.note.trim()
+            : null;
+      }
+    }
+
+    const seqRes = await tx.query<{ last_value: string | number }>(
+      `INSERT INTO public.tenant_record_sequences (tenant_id, counter_key, last_value)
+       VALUES ($1, 'EST', 1)
+       ON CONFLICT (tenant_id, counter_key)
+       DO UPDATE SET last_value = public.tenant_record_sequences.last_value + 1
+       RETURNING last_value`,
+      [ctx.tenantId],
+    );
+    const revId = `EST-${String(Number(seqRes.rows[0]?.last_value ?? 1)).padStart(6, '0')}`;
+
+    await tx.query(
+      `INSERT INTO public.matter_estimate_revisions (
+         tenant_id, id, matter_id, version_number, status, source_kind,
+         work_basis,
+         fee_estimate_ex_vat_pence, agreed_cap_ex_vat_pence, disbursements_ex_vat_pence,
+         vat_rate_bps, fee_vat_pence, disbursements_vat_pence, total_inc_vat_pence,
+         disbursements_snapshot_json,
+         migration_note, recorded_by_id, recorded_at,
+         approval_status, approved_by_id, approved_at, approval_note,
+         client_acceptance_status
+       ) VALUES (
+         $1, $2, $3, 1, 'active', 'migrated',
+         $4,
+         $5::bigint, $6::bigint, $7::bigint,
+         $8::int, $9::bigint, $10::bigint, $11::bigint,
+         $12::jsonb,
+         $13, NULL, COALESCE($14::timestamptz, NOW()),
+         $15, $16, $17::timestamptz, $18,
+         'not_sent'
+       )`,
+      [
+        ctx.tenantId,
+        revId,
+        input.matterId,
+        workBasis,
+        estPence !== null ? estPence.toString() : null,
+        capPence !== null ? capPence.toString() : null,
+        disbExVatPence !== null ? disbExVatPence.toString() : null,
+        vatBps,
+        feeVatPence !== null ? feeVatPence.toString() : null,
+        disbVatPence !== null ? disbVatPence.toString() : null,
+        totalIncVatPence !== null ? totalIncVatPence.toString() : null,
+        JSON.stringify(disbArr),
+        notes.length > 0 ? notes.join(',') : null,
+        input.createdAt || null,
+        approvalStatus,
+        approvedById,
+        approvedAt,
+        approvalNote,
+      ],
+    );
+
+    await tx.query(
+      `UPDATE public.matters
+          SET fee_estimate_pence = $3::bigint,
+              agreed_fee_cap_pence = $4::bigint
+        WHERE tenant_id = $1 AND id = $2`,
+      [
+        ctx.tenantId,
+        input.matterId,
+        estPence !== null ? estPence.toString() : null,
+        capPence !== null ? capPence.toString() : null,
+      ],
+    );
   }
 
   // ============================================================================
@@ -4091,6 +4472,21 @@ export class TenantMatterRepository extends TenantScopedRepository {
         throw err;
       }
 
+      const estimateRevCheck = await tx.query<{ exists_flag: number }>(
+        `SELECT 1 AS exists_flag
+           FROM public.matter_estimate_revisions
+          WHERE tenant_id = $1 AND matter_id = $2
+          LIMIT 1`,
+        [ctx.tenantId, id],
+      );
+      if (estimateRevCheck.rows.length > 0) {
+        const err = new Error(
+          'This matter has estimate revision history records and cannot be deleted.',
+        ) as Error & { code: string };
+        err.code = 'MATTER_HAS_ESTIMATE_REVISIONS';
+        throw err;
+      }
+
       // R752: Auto-withdraw any pending High-Risk opening approvals when a prospective matter is deleted/abandoned
       // (approved records are historical and never withdrawn).
       const pendingHroRes = await tx.query<{
@@ -4518,9 +4914,19 @@ export class TenantMatterRepository extends TenantScopedRepository {
         'DELETE FROM public.matter_opening_gate_overrides WHERE tenant_id = $1',
         [ctx.tenantId],
       );
-      await tx.query('DELETE FROM public.matter_parties WHERE tenant_id = $1', [
-        ctx.tenantId,
-      ]);
+      await tx.query(
+        'DELETE FROM public.matter_parties WHERE tenant_id = $1',
+        [ctx.tenantId],
+      );
+      const resetEstReg = await tx.query<{ reg: string | null }>(
+        "SELECT to_regprocedure('public.reset_non_live_estimate_revisions(text)')::text AS reg",
+      );
+      if (resetEstReg.rows[0]?.reg) {
+        await tx.query(
+          'SELECT public.reset_non_live_estimate_revisions($1)',
+          [ctx.tenantId],
+        );
+      }
       await tx.query('DELETE FROM public.matters WHERE tenant_id = $1', [
         ctx.tenantId,
       ]);

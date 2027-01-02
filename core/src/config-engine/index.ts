@@ -1465,6 +1465,15 @@ const TenantConfigurationObjectSchema = z
           .describe(
             'Standard UK VAT percentage applied to legal fees and taxable disbursements unless overridden on a line',
           ),
+        pmsStaleWarningDays: z
+          .number()
+          .int()
+          .min(1)
+          .max(365)
+          .default(7)
+          .describe(
+            'Number of days after which a PMS extract triggers a stale-data warning beside 1Squared estimates (S2-07)',
+          ),
         rateCards: z
           .array(RateCardEntrySchema)
           .default([])

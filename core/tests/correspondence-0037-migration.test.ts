@@ -92,7 +92,7 @@ describe('Migration 0037: correspondence manual, search indexes, request_key and
   }, 90_000);
 
   it('1. bumps CORE_REQUIRED_SCHEMA_VERSION to 0037, installs all 3 GIN indexes + request_key index, and contains zero GRANT statements', async () => {
-    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0037');
+    expect(CORE_REQUIRED_SCHEMA_VERSION).toBe('0038');
     const mig = CORE_TENANT_MIGRATIONS.find((m) => m.version === '0037');
     expect(mig).toEqual(CORRESPONDENCE_MANUAL_AND_SEARCH_MIGRATION_0037);
     expect(mig!.upSql).not.toMatch(/\bGRANT\b/i);
@@ -575,7 +575,8 @@ describe('Migration 0037: correspondence manual, search indexes, request_key and
       }),
     );
 
-    // 0037 down -> up WITH rows present
+    // 0038 then 0037 down -> up WITH rows present
+    expect(await runner.rollbackVersion(ctxB, '0038')).toBe(true);
     expect(await runner.rollbackVersion(ctxB, '0037')).toBe(true);
 
     // Verify column and indexes are gone after down
@@ -592,10 +593,10 @@ describe('Migration 0037: correspondence manual, search indexes, request_key and
       await directB.end();
     }
 
-    // Reapply 0037
+    // Reapply 0037 & 0038
     expect(
       (await runner.applyUp(ctxB, CORE_TENANT_MIGRATIONS)).map((m) => m.version),
-    ).toEqual(['0037']);
+    ).toEqual(['0037', '0038']);
 
     // Previous-version-style conversion matter_id backfill still works under 0037
     const backfilled = await corrRepo.withTenantTransaction(ctxB, (tx) =>

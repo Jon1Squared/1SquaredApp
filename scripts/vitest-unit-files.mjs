@@ -24,6 +24,7 @@ export const UNIT_TEST_FILES = Object.freeze([
   'src/domain/__tests__/attention.test.ts',
   'src/domain/__tests__/authReturnTo.test.ts',
   'src/domain/__tests__/emailHtmlSanitizer.test.ts',
+  'src/domain/__tests__/estimateComparison.test.ts',
   'src/domain/__tests__/intakePreviewState.test.ts',
   'src/domain/__tests__/keyDateCalculator.test.ts',
   'src/domain/__tests__/keyDateReminders.test.ts',

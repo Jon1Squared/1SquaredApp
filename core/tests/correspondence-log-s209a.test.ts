@@ -1031,19 +1031,23 @@ describe('S2-09a: Permanent correspondence log (ADR 0048, R1155-R1158, R1172-R11
     // 0037 rolls back safely even while rows exist; 0036 rollback refuses while rows exist,
     // then re-up 0037 -> non-live reset -> 0037 & 0036 down -> up (0036, 0037) succeeds.
     const runner = new TenantMigrationRunner();
+    expect(await runner.rollbackVersion(ctxA, '0038')).toBe(true);
     expect(await runner.rollbackVersion(ctxA, '0037')).toBe(true);
     await expect(runner.rollbackVersion(ctxA, '0036')).rejects.toThrow(
       /SQLSTATE P0001|ROLLBACK_BLOCKED/i,
     );
     expect((await runner.applyUp(ctxA, CORE_TENANT_MIGRATIONS)).map((m) => m.version)).toEqual([
       '0037',
+      '0038',
     ]);
     await corrRepo.resetNonLiveCorrespondenceLog(ctxA);
+    expect(await runner.rollbackVersion(ctxA, '0038')).toBe(true);
     expect(await runner.rollbackVersion(ctxA, '0037')).toBe(true);
     expect(await runner.rollbackVersion(ctxA, '0036')).toBe(true);
     expect((await runner.applyUp(ctxA, CORE_TENANT_MIGRATIONS)).map((m) => m.version)).toEqual([
       '0036',
       '0037',
+      '0038',
     ]);
 
     // Live context refused at repository boundary
