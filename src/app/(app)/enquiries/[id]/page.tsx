@@ -8,12 +8,17 @@ export const dynamic = 'force-dynamic';
 
 export default async function EnquiryDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams?: Promise<{ tab?: string; entry?: string }>;
 }) {
   const { id } = await params;
+  const search = searchParams ? await searchParams : {};
   return withOptionalPageActor(async (actor) => {
-    const data = await loadEnquiryDetailPageData(actor.personId, id);
+    const data = await loadEnquiryDetailPageData(actor.personId, id, {
+      highlightEntryId: search.entry,
+    });
     if (!data) notFound();
 
     const { shell, enquiry } = data;
@@ -24,6 +29,7 @@ export default async function EnquiryDetailPage({
         <EnquiryFormClient
           mode={enquiry.status === 'Draft' ? 'draft' : 'saved'}
           enquiry={enquiry}
+          initialTab={search.tab}
           quotes={data.quotes}
           tasks={data.tasks}
           audit={data.audit}
@@ -44,6 +50,10 @@ export default async function EnquiryDetailPage({
           correspondenceEntries={data.correspondenceEntries}
           correspondenceHasMore={data.correspondenceHasMore}
           canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
+          canLogCorrespondence={data.canLogCorrespondence}
+          canEditCorrespondence={data.canEditCorrespondence}
+          allowedCorrespondenceCategories={data.allowedCorrespondenceCategories}
+          maxCorrespondenceAttachmentBytes={data.maxCorrespondenceAttachmentBytes}
           canSendNonEngagement={data.canSendNonEngagement}
           firmName={shell.firm.name}
           tenantId={shell.tenantId}

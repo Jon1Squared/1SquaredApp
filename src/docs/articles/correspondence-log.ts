@@ -2,30 +2,39 @@ import type { DocArticle } from '../registry';
 
 export const correspondenceLogArticle: DocArticle = {
   slug: 'correspondence-log',
-  title: 'Correspondence log (automatic email logging)',
+  title: 'Correspondence log (automatic and manual logging)',
   section: 'documents-dms',
   summary:
-    'How outbound client emails and attachments are logged permanently against matters, enquiries, and quotes with live delivery statuses, privacy controls, and safe PDF downloads.',
-  updated: '2027-01-01',
+    'How client emails are logged automatically, how to record older emails, letters, calls, and meetings by hand with attachments, how misfiled entries and refiling work, and how global search covers the log.',
+  updated: '2027-01-02',
   body: `
-Every client-facing email sent from 1Squared is now recorded automatically in the **Correspondence** tab on the relevant **Matter**, **Enquiry**, or **Quote**. The record stays permanent even after the temporary Email Outbox clears old message content.
+Every client-facing email sent from 1Squared is recorded automatically in the **Correspondence** tab on the relevant **Matter**, **Enquiry**, or **Quote**. You can also add older emails, letters, phone calls, meetings, portal messages, and other communications by hand — including on closed matters.
 
-## 1. What is logged automatically
+## 1. Automatic and manual logging
 
 Whenever someone sends a client-facing email from 1Squared, the correspondence entry is written in the **same database transaction** as the outbound email across all six client routes:
 
-- **Enquiry emails** sent from an enquiry record (now linked directly to the enquiry)
+- **Enquiry emails** sent from an enquiry record (linked directly to the enquiry)
 - **Fee quotes** (sent from an existing quote, saved and sent, or revised and sent)
 - **Client Care & engagement letters**
 - **Non-engagement letters**
 - **Money on account requests**
 - **Automated follow-up emails** (chases for quotes, client care letters, and money on account requests), recorded with the **firm name as sender** and the system chase actor rather than blaming the last editor
 
-> **When logging begins:** Automatic correspondence logging starts from deployment onwards. Emails sent before this feature was switched on are not imported into the log.
+> **When automatic logging begins:** Automatic correspondence logging starts from deployment onwards. Emails sent before this feature was switched on are not imported automatically, though you can record them by hand using **Log correspondence**.
+
+**Manual entries:** On any Matter, Enquiry, or Quote you are allowed to edit (including closed, completed, archived, or aborted matters), click **Log correspondence** on the **Correspondence** tab. You can record:
+
+- Channel (Email, Letter, Phone, Meeting, Portal, or Other), direction (Inbound, Outbound, or Internal note), and category (filtered to categories you are allowed to see)
+- Date and time in **UK time** (cannot be in the future)
+- Subject (required, up to 300 characters), optional summary (up to 2,000 characters), and optional plain-text message body (up to 20,000 characters — outside HTML is never rendered)
+- Up to **10 attachments** per entry
+
+Manual entries cannot be added to an enquiry that has been anonymised, or to a quote belonging to an anonymised enquiry. Entries logged on a converted enquiry or quote also appear on the linked matter automatically.
 
 ## 2. Plain delivery statuses
 
-The **Correspondence** tab shows the real delivery outcome kept automatically up to date by the database whenever the outbound Email Outbox changes state:
+The **Correspondence** tab shows the real delivery outcome kept automatically up to date whenever the outbound Email Outbox changes state:
 
 | Status shown | What it means |
 |---|---|
@@ -36,47 +45,53 @@ The **Correspondence** tab shows the real delivery outcome kept automatically up
 | **Not sent: information barrier** | Stopped by an active information barrier before sending |
 | **Not sent: chase stopped** | Cancelled because the underlying chase was stopped before sending |
 | **Failed** | Permanent delivery failure after retries ended |
-| **Logged** | Recorded entry with no outbound email delivery step |
+| **Logged** | Recorded entry with no outbound email delivery step (including manual entries and refiled copies) |
 
 When outbound email is turned off in an environment (for example on a demonstration system), the **Correspondence** tab displays a clear notice and queued items stay marked **Waiting to be sent**. They are never shown as **Sent**.
 
-## 3. Attachments and safe downloads
+## 3. Attachments, upload limits, and safe downloads
 
-- **Client Care and non-engagement PDFs** link directly to the existing stored document in **Documents** without making a duplicate copy.
-- **Quote and money on account PDFs** are stored safely in the tenant's correspondence storage area **before** the database transaction begins. If the transaction fails or the send is a repeat of one already queued, the temporary file is deleted automatically. If storing the PDF fails, the email is not sent.
-- **Downloads:** Authorised users with document view or download permission can download attached PDFs using short-lived scoped links that enforce safe download headers (\`Content-Disposition: attachment\`, \`X-Content-Type-Options: nosniff\`, \`Cache-Control: no-store\`). Each link is tied to the signed-in user who requested it. Any missing, hidden, expired, or cross-tenant link returns the same plain "not found" answer.
-- **Money on account bank details:** To keep sensitive details out of page payloads, the message text stored in the correspondence log masks sort code, account number, and IBAN so only the last two characters are shown, and shows the BIC as \`[redacted]\`. The attached PDF keeps the full bank details for users who are allowed to view money on account.
-- **Entry limit:** Each **Correspondence** tab displays up to 100 entries. When more than 100 entries are visible to you, the tab shows the message *"Showing the 100 most recent entries."* This check only counts entries you are allowed to see.
-- **Demonstration storage note:** On a demonstration site using local file storage (\`local-fs\`), stored correspondence PDFs live on the application replica's disk and may not survive a redeployment. Live deployments use per-tenant cloud storage.
+- **Allowed file types for manual uploads:** PDF, JPEG, PNG, HEIC/HEIF, Word (\`.doc\`, \`.docx\`), Excel (\`.xls\`, \`.xlsx\`), PowerPoint (\`.ppt\`, \`.pptx\`), plain text (\`.txt\`), and email files (\`.eml\`, \`.msg\`). Macro-enabled Office files, HTML, SVG, scripts, and executables are refused. When a browser sends an empty or generic file type for \`.eml\` or \`.msg\`, 1Squared works it out from the extension and still checks that the extension, type, and file contents agree.
+- **Size and count limits:** Up to **10 files** per entry, up to the firm's configured per-file limit (**10 MB** by default, adjustable up to 25 MB), and **25 MB combined** per request.
+- **Basic safety check:** Uploaded files receive a **basic safety check** covering the first 256 KB only. **This is not antivirus**, and it cannot inspect attachments tucked inside an \`.eml\` or \`.msg\` file. Always take care with files received from outside the firm.
+- **Opaque safe downloads:** Authorised users with document view or download permission can download attachments via short-lived scoped links enforcing \`Content-Disposition: attachment\`, \`X-Content-Type-Options: nosniff\`, and \`Cache-Control: no-store\`. Email files (\`.eml\` and \`.msg\`) are strictly download-only and are never displayed inside the page. Each link is tied to the signed-in user who requested it.
+- **Client Care and non-engagement PDFs** link directly to the existing stored document in **Documents** without duplicating file bytes.
+- **Upload failure note:** When saving a manual entry with files fails, 1Squared deletes every file stored for that request. However, if the server process crashes between writing a file and committing the database entry, an unused file can occasionally be left behind in storage.
+- **Money on account bank details:** Message text in the correspondence log masks sort code, account number, and IBAN so only the last two characters are visible, and shows BIC as \`[redacted]\`. Attached PDFs keep full bank details for authorised viewers.
+- **Entry limit:** Each **Correspondence** tab displays the 100 most recent visible entries. When more than 100 entries are visible to you, the tab shows *"Showing the 100 most recent entries."* Opening an older entry from global search pins it at the top of the tab marked **From search**.
+- **Demonstration storage note:** On a demonstration site using local file storage (\`local-fs\`), stored correspondence files live on the application replica's disk and may not survive a redeployment. Live deployments use per-tenant cloud storage.
 
-## 4. Permissions, barriers, and privacy
+## 4. Misfiled entries and refiling
+
+- **Entries cannot be edited or deleted.** Once saved, an entry's text, date, sender, recipients, and attachments stay permanently in the record.
+- **Flagging as misfiled:** If an entry was filed on the wrong record, click **Flag as misfiled** and enter a reason (at least 5 characters). **Everyone who can see the entry can read this reason.** The misfiled entry — including its text and files — stays permanently visible on the original record, dimmed with a **Misfiled** badge and the reason.
+- **Refiling to the right record:** Click **Refile** to place a new copy on the correct matter, enquiry, or quote (either immediately or after flagging). You must have edit permission and access to **both** records, plus permission for the entry's category. A refiled copy is always saved as a manual **Logged** entry labelled **Refiled copy** (never shown as **Sent**), with linked parties taken from the **new** record.
+- **Privacy on refiled links:** The original entry shows a link to the refiled copy **only** to users who are allowed to see the new copy. Everyone else sees **Misfiled** and the reason with no hint that it was refiled elsewhere.
+- **Generated document attachments on refiled copies:** A refiled copy shares the same stored file without duplicating bytes. Generated documents (\`document_ref\`) keep their own access rules, so people who can open the new record may not be able to open an attached generated document. If you cannot see an attachment when refiling, it is omitted silently.
+
+## 5. Searching the correspondence log
+
+Global search indexes correspondence entry IDs, subjects, summaries, attachment file names, and the **first 20,000 characters** of each message body (using full-text search on message text). Text beyond 20,000 characters is not searchable. Results show the subject, category, UK date, and any **Misfiled** badge — never message body text. Selecting a result opens the linked record directly at the **Correspondence** tab with that entry highlighted at the top.
+
+## 6. Permissions, barriers, and privacy
 
 No new user permission was added for the correspondence log. Visibility uses the same rules as the underlying records:
 
 - You must be allowed to see the linked **Matter**, **Enquiry**, or **Quote** (including staff-matter restrictions and information barriers).
 - Linked clients and organisations are recorded on each entry so a later information barrier on a client hides the entry straight away.
 - Category permissions apply automatically:
-  - **Quote** and **Quote follow-up** entries require \`quote:view\` (so legal secretaries and enquiries staff can see quotes they handle).
+  - **Quote** and **Quote follow-up** entries require \`quote:view\`.
   - **Money on account** and **Money on account follow-up** entries require \`money_on_account:view\`.
-  - **Costs update** entries require \`finance:view_matter\`.
+  - **Costs update** entries require \`finance:view_matter\` (holding \`finance:view\` alone is not enough).
   - All other categories follow the parent record's visibility.
-- **No hints about hidden entries:** If you cannot see an entry, there is no count, gap, or message suggesting that it exists.
-- **Permanent records:** Correspondence entries and attachment rows cannot be edited or deleted directly through the application role. Matters with logged correspondence cannot be deleted.
+- **No hints about hidden entries:** If you cannot see an entry or attachment, there is no count, gap, or message suggesting that it exists.
 
-## 5. How this compares with Documents and SharePoint
+## 7. Enquiry retention anonymisation
 
-| Store | Purpose |
-|---|---|
-| **Correspondence log** | Permanent chronological timeline of client communications and real delivery outcomes |
-| **Documents list** | Generated 1Squared documents such as Client Care letters and non-engagement letters |
-| **SharePoint correspondence folder** | Collaborative Microsoft 365 working files |
+When an **unconverted** enquiry is anonymised (by the daily scheduled job or from the web app button):
 
-## 6. Enquiry retention anonymisation
-
-When an **unconverted** enquiry is anonymised (either by the daily scheduled job or from the web app button):
-
-- Enquiry emails and any linked **unconverted** quotes and quote follow-ups have their subject, summary, body, sender, recipients, linked party IDs, and attachment file names scrubbed. Converted matters and converted quotes are never touched.
-- For **non-engagement letters**, the correspondence entry and attachment file name are scrubbed, while the stored document row, its PDF file, and the dispatch record are left alone because a firm may need proof that it declined to act. Retention policy for those stored letters and unconverted quotes is tracked as backlog item \`B50\`.
-- Quote and money on account PDF files are queued for deletion after the transaction commits. If a local file is not reachable from the running container, it is recorded honestly as unavailable on local disk (never falsely marked deleted) and retried automatically at the start of every anonymisation run.
+- Enquiry emails, manual enquiry entries, and any linked **unconverted** quotes and quote follow-ups have their subject, summary, body, sender, recipients, linked party IDs, attachment file names, and any misfiled reason scrubbed (flagged entries record \`Anonymised\` as the reason). Converted matters and converted quotes are never touched.
+- For **non-engagement letters**, the correspondence entry and attachment file name are scrubbed, while the stored document row, its PDF file, and the dispatch record are left alone because a firm may need proof that it declined to act (retention policy tracked as backlog item \`B50\`).
+- Shared uploaded files are deleted **only** once no remaining non-anonymised attachment still uses them. Missing local files on \`local-fs\` are recorded honestly as unavailable on local disk and retried at the start of every anonymisation run.
 `,
 };

@@ -218,6 +218,10 @@ interface MatterProfileClientProps {
   correspondenceEntries?: readonly CorrespondencePanelEntry[];
   correspondenceHasMore?: boolean;
   canDownloadCorrespondenceAttachments?: boolean;
+  canLogCorrespondence?: boolean;
+  canEditCorrespondence?: boolean;
+  allowedCorrespondenceCategories?: readonly string[];
+  maxCorrespondenceAttachmentBytes?: number;
   firmName?: string;
   notes: Note[];
   audit: AuditEntry[];
@@ -468,6 +472,10 @@ export function MatterProfileClient({
   correspondenceEntries = [],
   correspondenceHasMore = false,
   canDownloadCorrespondenceAttachments = false,
+  canLogCorrespondence = false,
+  canEditCorrespondence = false,
+  allowedCorrespondenceCategories = ['general'],
+  maxCorrespondenceAttachmentBytes,
   firmName,
   notes,
   audit,
@@ -6293,6 +6301,22 @@ export function MatterProfileClient({
           hasMore={correspondenceHasMore}
           emailProviderDisabled={emailProviderDisabled}
           canDownloadAttachments={canDownloadCorrespondenceAttachments}
+          parentType="matter"
+          parentId={matter.id}
+          canLogCorrespondence={canLogCorrespondence}
+          canEditCorrespondence={canEditCorrespondence}
+          allowedCategories={allowedCorrespondenceCategories}
+          maxAttachmentBytes={maxCorrespondenceAttachmentBytes}
+          linkablePeople={people
+            .filter((p) => !p.isEmployee)
+            .map((p) => ({
+              id: p.id,
+              label: `${p.firstName} ${p.surname}`.trim() || p.id,
+            }))}
+          linkableOrganisations={organisations.map((o) => ({
+            id: o.id,
+            label: o.legalName || o.id,
+          }))}
         />
       ) : null}
 

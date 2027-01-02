@@ -11,12 +11,14 @@ export default async function QuoteDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ action?: string }>;
+  searchParams: Promise<{ action?: string; tab?: string; entry?: string }>;
 }) {
   const { id } = await params;
   const sp = await searchParams;
   return withOptionalPageActor(async (actor) => {
-    const data = await loadQuoteDetailPageData(actor.personId, id);
+    const data = await loadQuoteDetailPageData(actor.personId, id, {
+      highlightEntryId: sp.entry,
+    });
     if (!data) notFound();
 
     const { shell, quote } = data;
@@ -39,11 +41,16 @@ export default async function QuoteDetailPage({
         workTypesConfig={shell.store.workTypesConfig}
         firmFeeArrangementCaps={shell.store.matterCostsConfig.feeArrangementCaps}
         initialAction={sp.action ?? null}
+        initialTab={sp.tab ?? null}
         quoteChases={data.quoteChases}
         emailProviderDisabled={data.emailProviderDisabled}
         correspondenceEntries={data.correspondenceEntries}
         correspondenceHasMore={data.correspondenceHasMore}
         canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
+        canLogCorrespondence={data.canLogCorrespondence}
+        canEditCorrespondence={data.canEditCorrespondence}
+        allowedCorrespondenceCategories={data.allowedCorrespondenceCategories}
+        maxCorrespondenceAttachmentBytes={data.maxCorrespondenceAttachmentBytes}
       />
     );
   }, buildRouteReturnTo(`/quotes/${encodeURIComponent(id)}`, sp));

@@ -13,12 +13,14 @@ export default async function MatterProfilePage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams?: Promise<{ tab?: string; lifecycleWarning?: string }>;
+  searchParams?: Promise<{ tab?: string; entry?: string; lifecycleWarning?: string }>;
 }) {
   const { id } = await params;
   const search = searchParams ? await searchParams : {};
   return withOptionalPageActor(async (actor) => {
-    const data = await loadMatterDetailPageData(actor.personId, id, search.tab);
+    const data = await loadMatterDetailPageData(actor.personId, id, search.tab, {
+      highlightEntryId: search.entry,
+    });
     if (!data) notFound();
 
     await recordRecentlyViewed(actor.personId, data.matter.id);
@@ -142,6 +144,10 @@ export default async function MatterProfilePage({
         correspondenceEntries={data.correspondenceEntries}
         correspondenceHasMore={data.correspondenceHasMore}
         canDownloadCorrespondenceAttachments={data.canDownloadCorrespondenceAttachments}
+        canLogCorrespondence={data.canLogCorrespondence}
+        canEditCorrespondence={data.canEditCorrespondence}
+        allowedCorrespondenceCategories={data.allowedCorrespondenceCategories}
+        maxCorrespondenceAttachmentBytes={data.maxCorrespondenceAttachmentBytes}
         firmName={shell.firm.name}
         notes={data.notes}
         audit={data.audit}

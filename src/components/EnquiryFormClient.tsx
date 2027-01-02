@@ -136,9 +136,14 @@ interface Props {
   canAnonymise?: boolean;
   nonEngagementDispatches?: EngagementDispatchRecord[];
   emailProviderDisabled?: boolean;
+  initialTab?: string;
   correspondenceEntries?: readonly CorrespondencePanelEntry[];
   correspondenceHasMore?: boolean;
   canDownloadCorrespondenceAttachments?: boolean;
+  canLogCorrespondence?: boolean;
+  canEditCorrespondence?: boolean;
+  allowedCorrespondenceCategories?: readonly string[];
+  maxCorrespondenceAttachmentBytes?: number;
   canSendNonEngagement?: boolean;
   firmName?: string;
   tenantId: string;
@@ -166,9 +171,14 @@ export function EnquiryFormClient({
   canAnonymise = false,
   nonEngagementDispatches = [],
   emailProviderDisabled = false,
+  initialTab,
   correspondenceEntries = [],
   correspondenceHasMore = false,
   canDownloadCorrespondenceAttachments = false,
+  canLogCorrespondence = false,
+  canEditCorrespondence = false,
+  allowedCorrespondenceCategories = ['general'],
+  maxCorrespondenceAttachmentBytes,
   canSendNonEngagement = false,
   firmName = 'the firm',
   tenantId: _tenantId,
@@ -1661,7 +1671,9 @@ export function EnquiryFormClient({
     [tasks, enquiry],
   );
 
-  const [savedPanelTab, setSavedPanelTab] = useState<'contact' | 'tasks' | 'audit' | 'correspondence'>('contact');
+  const [savedPanelTab, setSavedPanelTab] = useState<'contact' | 'tasks' | 'audit' | 'correspondence'>(
+    initialTab === 'correspondence' ? 'correspondence' : 'contact',
+  );
 
   const nextTask = useMemo(() => {
     const openTasks = enquiryTasks.filter(
@@ -3937,6 +3949,30 @@ export function EnquiryFormClient({
                 hasMore={correspondenceHasMore}
                 emailProviderDisabled={emailProviderDisabled}
                 canDownloadAttachments={canDownloadCorrespondenceAttachments}
+                parentType="enquiry"
+                parentId={enquiry?.id}
+                canLogCorrespondence={canLogCorrespondence}
+                canEditCorrespondence={canEditCorrespondence}
+                allowedCategories={allowedCorrespondenceCategories}
+                maxAttachmentBytes={maxCorrespondenceAttachmentBytes}
+                refileMatterOptions={matters.map((m) => ({
+                  id: m.id,
+                  label: `${m.matterNumber} — ${m.title}`,
+                }))}
+                refileQuoteOptions={quotes.map((q) => ({
+                  id: q.id,
+                  label: q.reference,
+                }))}
+                linkablePeople={people
+                  .filter((p) => !p.isEmployee)
+                  .map((p) => ({
+                    id: p.id,
+                    label: `${p.firstName} ${p.surname}`.trim() || p.id,
+                  }))}
+                linkableOrganisations={organisations.map((o) => ({
+                  id: o.id,
+                  label: o.legalName || o.id,
+                }))}
               />
             ) : null}
           </aside>
