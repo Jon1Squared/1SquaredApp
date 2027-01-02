@@ -6,6 +6,7 @@ import {
   TenantAuditRepository,
   TenantCatalogueRepository,
   TenantChasingRepository,
+  TenantEstimateRevisionRepository,
   TenantEvidenceArtifactRepository,
   TenantInformationBarrierRepository,
   TenantIntakeCheckRepository,
@@ -2892,9 +2893,23 @@ describe('S1-08 (ADR 0043): Money on Account Requests, Chasing, Manual/PMS Recei
             gateCase.expectedAllowed ? 'matter_status.active' : 'matter_status.prospective_enquiry',
           );
         } else if (pathKind === 'costs_sign_off') {
+          const revsForCell = await new TenantEstimateRevisionRepository().listRevisionsForMatter(
+            ctxFee,
+            created.id,
+          );
+          const approvableForCell =
+            revsForCell.find((r) => r.status === 'pending_approval') ??
+            revsForCell.find((r) => r.status === 'active' && !r.approvedById) ??
+            null;
           const costsRes = await runAsActionActor(
             'P-000001',
-            () => signOffMatterCostsRecord(created.id, 'P-000001', 'Partner costs approved'),
+            () =>
+              signOffMatterCostsRecord(
+                created.id,
+                'P-000001',
+                'Partner costs approved',
+                approvableForCell?.id,
+              ),
             { roles: ['partner'], mfaVerified: false },
           );
           expect(costsRes.matter).not.toBeNull();
