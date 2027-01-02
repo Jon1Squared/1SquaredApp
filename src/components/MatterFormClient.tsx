@@ -235,6 +235,14 @@ interface MatterFormClientProps {
   canSignOffCosts?: boolean;
   canManageMatterRateOverrides?: boolean;
   initialSignOffEstimateGbp?: number | null;
+  approvableEstimateRevision?: {
+    readonly id: string;
+    readonly versionNumber: number;
+    readonly status: 'pending_approval' | 'active';
+    readonly feeEstimateGbp: number | null;
+    readonly agreedCapGbp: number | null;
+    readonly authoritativeBudgetExVatGbp: number | null;
+  } | null;
   suggestedMatterGovernanceAssignees?: {
     riskReviewerId: string | null;
     practiceManagerId: string | null;
@@ -363,6 +371,7 @@ export function MatterFormClient({
   canSignOffCosts = false,
   canManageMatterRateOverrides = false,
   initialSignOffEstimateGbp = null,
+  approvableEstimateRevision = null,
   suggestedMatterGovernanceAssignees,
   eligibleBarrierApprovers,
   canManageBarriers = false,
@@ -4687,6 +4696,7 @@ export function MatterFormClient({
     }
     if (sectionCostsOpen) {
       keys.add('matterCosts');
+      keys.add('estimateReason');
     }
     return keys;
   }, [section1Open, sectionCostsOpen]);
@@ -4720,6 +4730,14 @@ export function MatterFormClient({
           | undefined) ?? null,
     );
   const [savedEstimateGbp, setSavedEstimateGbp] = useState<number | null>(() => {
+    if (approvableEstimateRevision) {
+      return (
+        approvableEstimateRevision.feeEstimateGbp ??
+        approvableEstimateRevision.agreedCapGbp ??
+        approvableEstimateRevision.authoritativeBudgetExVatGbp ??
+        0
+      );
+    }
     if (initialSignOffEstimateGbp != null) return initialSignOffEstimateGbp;
     if (!existing) return null;
     return Number(
@@ -4758,6 +4776,7 @@ export function MatterFormClient({
       const res = await signOffMatterCostsAction(
         targetId,
         signOffNote.trim() || undefined,
+        approvableEstimateRevision?.id,
       );
       setSigningOffCosts(false);
       if (isActionDenied(res)) {
@@ -8886,13 +8905,44 @@ export function MatterFormClient({
                       </span>
                     </div>
                   ) : null}
-                  {existing &&
-                  existing.matterNumber &&
-                  !existing.matterNumber.startsWith('DRAFT') &&
-                  ((feeEstimateGbp ? Number(feeEstimateGbp) : null) !==
-                    (existing.feeEstimateGbp ?? null) ||
-                    (agreedFeeCapGbp ? Number(agreedFeeCapGbp) : null) !==
-                      (existing.agreedFeeCapGbp ?? null)) ? (
+                  {(() => {
+                    if (!existing || !existing.matterNumber || existing.matterNumber.startsWith('DRAFT')) {
+                      return null;
+                    }
+                    const feeChanged =
+                      (feeEstimateGbp ? Number(feeEstimateGbp) : null) !==
+                        (existing.feeEstimateGbp ?? null) ||
+                      (agreedFeeCapGbp ? Number(agreedFeeCapGbp) : null) !==
+                        (existing.agreedFeeCapGbp ?? null);
+                    const basisChanged =
+                      costWorkBasis !== initialMatterCosts.workBasis;
+                    const vatChanged =
+                      matterVatRatePercent !==
+                      (initialMatterCosts.vatRatePercent ?? costsConfig.vatRatePercent ?? 20);
+                    const disbChanged =
+                      JSON.stringify(
+                        costDisbursements.map((d) => ({
+                          d: d.description,
+                          a: d.amountGbp,
+                          v: d.vatApplicable,
+                          va: d.vatAmountGbp ?? null,
+                          vo: d.vatOverridden ?? null,
+                        })),
+                      ) !==
+                      JSON.stringify(
+                        initialMatterCosts.disbursements.map((d) => ({
+                          d: d.description,
+                          a: d.amountGbp,
+                          v: d.vatApplicable,
+                          va: d.vatAmountGbp ?? null,
+                          vo: d.vatOverridden ?? null,
+                        })),
+                      );
+                    const serverNeedsReason = Boolean(serverSaveErrors.estimateReason);
+                    if (!feeChanged && !basisChanged && !vatChanged && !disbChanged && !serverNeedsReason) {
+                      return null;
+                    }
+                    return (
                     <div
                       style={{
                         gridColumn: '1 / -1',
@@ -8931,13 +8981,19 @@ export function MatterFormClient({
                         rows={2}
                         value={estimateChangeReason}
                         onChange={(e) => setEstimateChangeReason(e.target.value)}
-                        placeholder="Explain why the fee estimate or cap is changing"
+                        placeholder="Explain why the fee estimate, cap, basis, disbursements or VAT is changing"
                       />
+                      {serverSaveErrors.estimateReason ? (
+                        <span className="field-error" role="alert">
+                          {serverSaveErrors.estimateReason}
+                        </span>
+                      ) : null}
                       <span className="field-hint">
                         Everyone who can view this matter&apos;s fee terms can read this reason.
                       </span>
                     </div>
-                  ) : null}
+                    );
+                  })()}
                 </div>
 
                 {/* 4. Disbursements Costs (Description + Amount, multiple allowed) */}
@@ -9429,9 +9485,16 @@ export function MatterFormClient({
                       )}
                       {canSignOffCosts && (savedDraftMatterId || existing?.id) ? (
                         <span>
-                          {hasUnsavedEstimateChanges
-                            ? 'Save your changes before signing off'
-                            : `You're signing off ${formatGbp(savedEstimateGbp ?? 0)}`}
+                          {approvableEstimateRevision
+                            ? `You're signing off v${approvableEstimateRevision.versionNumber}: ${formatGbp(
+                                approvableEstimateRevision.authoritativeBudgetExVatGbp ??
+                                  approvableEstimateRevision.feeEstimateGbp ??
+                                  approvableEstimateRevision.agreedCapGbp ??
+                                  0,
+                              )}`
+                            : hasUnsavedEstimateChanges
+                              ? 'Save your changes before signing off'
+                              : `You're signing off ${formatGbp(savedEstimateGbp ?? 0)}`}
                         </span>
                       ) : null}
                     </div>

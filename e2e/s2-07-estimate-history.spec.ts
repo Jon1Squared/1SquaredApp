@@ -131,6 +131,51 @@ test.describe('S2-07: Estimate history, approval, client agreement & secretary v
       await expect(approvalBanner).toBeVisible();
       await approvalBanner.getByRole('button', { name: 'Approve estimate' }).click();
       await expect(approvalBanner).toBeHidden();
+
+      // R1231: Raising fixed-fee M-000001 (£8,500 / £9,000 -> £75,000 / £75,000) waits for client agreement
+      const m1ClientBanner = approverPage.getByTestId('estimate-awaiting-client');
+      await expect(m1ClientBanner).toBeVisible();
+      await m1ClientBanner
+        .getByPlaceholder('Client response note')
+        .fill('Client agreed £75,000 fixed fee.');
+      await m1ClientBanner.getByRole('button', { name: 'Record client agreement' }).click();
+      await expect(m1ClientBanner).toBeHidden();
+
+      // R1238: Lower fixed-fee revision (£70,000 / £70,000) activates immediately with "Awaiting client confirmation"
+      const m1Panel = approverPage.getByTestId('estimate-history-panel');
+      await m1Panel.getByRole('button', { name: 'Revise estimate' }).click();
+      await m1Panel.getByLabel('Fee estimate ex-VAT (£)').fill('70000');
+      await m1Panel.getByLabel('Agreed cap / fixed fee ex-VAT (£)').fill('70000');
+      await m1Panel.getByLabel(/Reason for change/).fill('Agreed fee reduction to £70,000.');
+      await m1Panel.getByRole('button', { name: 'Save revised estimate' }).click();
+      const awaitingConfirmBadge = approverPage.getByTestId('estimate-active-awaiting-confirmation');
+      await expect(awaitingConfirmBadge).toBeVisible();
+      const activeControls = approverPage.getByTestId('estimate-active-client-controls');
+      await expect(activeControls).toBeVisible();
+      await activeControls
+        .getByPlaceholder('Client response note')
+        .fill('Confirmed active estimate by phone.');
+      await activeControls.getByRole('button', { name: 'Record client agreement' }).click();
+      await expect(awaitingConfirmBadge).toBeHidden();
+
+      // R1237: Finance tab on PMS-linked M-000001 shows 1Squared authoritative budget and PMS comparison
+      await approverPage.goto('/matters/M-000001?tab=finance');
+      await expect(approverPage.locator('body')).toContainText('£70,000');
+      await expect(approverPage.locator('body')).toContainText(/1Squared.*vs PMS|PMS accepted/i);
+
+      // R1232: Disbursement-only edit on /matters/M-000003/edit shows reason box and saves cleanly
+      await approverPage.goto('/matters/M-000003/edit');
+      await approverPage.locator('#card-costs-heading').click();
+      const disbDesc = approverPage.getByPlaceholder(/Add disbursement description/i);
+      await expect(disbDesc).toBeVisible();
+      await disbDesc.fill('Land Registry search fee');
+      await approverPage.getByPlaceholder('Amount (£)').fill('250');
+      await approverPage.getByRole('button', { name: 'Add disbursement' }).click();
+      const reasonBox = approverPage.locator('#nm-estimate-change-reason');
+      await expect(reasonBox).toBeVisible();
+      await reasonBox.fill('Adding Land Registry disbursement fee via edit form.');
+      await approverPage.getByRole('button', { name: /Save changes/i }).click();
+      await approverPage.waitForURL(/\/matters\/M-000003(?:\?|$)/);
     } finally {
       await approverContext.close();
     }

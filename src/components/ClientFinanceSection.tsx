@@ -12,6 +12,7 @@ import {
   PMS_AS_AT_UNAVAILABLE_LABEL,
 } from '@/domain/pms';
 import type { AppRole } from '@/domain/types';
+import type { OneSquaredMatterBudgetMetrics } from '@/server/financeServices';
 import type { ClientPmsViewBundle } from '@/server/services';
 import { StatusPill } from './SearchBox';
 import { useToast } from './Toast';
@@ -20,6 +21,7 @@ interface Props {
   recordType: 'organisation' | 'person';
   recordName: string;
   pmsView: ClientPmsViewBundle;
+  oneSquaredBudgetByMatterId?: Record<string, OneSquaredMatterBudgetMetrics>;
   currentUserRole: AppRole;
 }
 
@@ -27,6 +29,7 @@ export function ClientFinanceSection({
   recordType,
   recordName,
   pmsView,
+  oneSquaredBudgetByMatterId,
   currentUserRole,
 }: Props) {
   const { showToast } = useToast();
@@ -430,16 +433,42 @@ export function ClientFinanceSection({
                     </td>
                     <td style={{ padding: '8px 10px', fontSize: 13 }}>{mf.billing_basis}</td>
                     <td style={{ padding: '8px 10px', textAlign: 'right' }}>
-                      {mf.fee_estimate !== null
-                        ? formatGbp(mf.fee_estimate)
-                        : mf.fixed_fee_amount !== null
-                          ? formatGbp(mf.fixed_fee_amount)
-                          : '—'}
-                      {mf.estimate_used_pct > 0 && (
-                        <div className="muted" style={{ fontSize: 11 }}>
-                          {formatWholePct(mf.estimate_used_pct)} used (PMS estimate)
-                        </div>
-                      )}
+                      {(() => {
+                        const osB = oneSqId ? oneSquaredBudgetByMatterId?.[oneSqId] : undefined;
+                        const pmsEst = mf.fee_estimate !== null ? mf.fee_estimate : mf.fixed_fee_amount;
+                        if (oneSqId && osB) {
+                          return (
+                            <>
+                              {osB.budgetExVatGbp !== null ? formatGbp(osB.budgetExVatGbp) : '—'}
+                              {osB.budgetUsedPct !== null ? (
+                                <div className="muted" style={{ fontSize: 11 }}>
+                                  {formatWholePct(osB.budgetUsedPct)} used
+                                </div>
+                              ) : pmsEst !== null ? (
+                                <div className="muted" style={{ fontSize: 11 }}>
+                                  PMS estimate: {formatGbp(pmsEst)}
+                                </div>
+                              ) : null}
+                              {osB.comparison.status === 'differs' &&
+                              osB.comparison.pmsAcceptedEstimateExVatGbp !== null ? (
+                                <div className="muted" style={{ fontSize: 10.5 }}>
+                                  PMS accepted: {formatGbp(osB.comparison.pmsAcceptedEstimateExVatGbp)}
+                                </div>
+                              ) : null}
+                            </>
+                          );
+                        }
+                        return (
+                          <>
+                            {pmsEst !== null ? formatGbp(pmsEst) : '—'}
+                            {mf.estimate_used_pct > 0 && (
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {formatWholePct(mf.estimate_used_pct)} used (PMS estimate)
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
                     </td>
                     <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 600 }}>
                       {formatGbp(mf.unbilled_wip)}

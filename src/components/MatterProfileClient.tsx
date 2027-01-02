@@ -1054,6 +1054,8 @@ export function MatterProfileClient({
   }, [
     canViewFinance,
     pmsFin,
+    oneSquaredBudget,
+    estimateHistory,
     matter.agreedFeeCapGbp,
     matter.feeEstimateGbp,
     matter.retainerMoniesOnAccountGbp,

@@ -67,6 +67,7 @@ export default async function MatterProfilePage({
           canSignOffCosts={data.canSignOffCosts}
           canManageMatterRateOverrides={data.canManageMatterRateOverrides}
           initialSignOffEstimateGbp={data.initialSignOffEstimateGbp}
+          approvableEstimateRevision={data.approvableEstimateRevision}
           suggestedMatterGovernanceAssignees={data.suggestedMatterGovernanceAssignees}
           eligibleBarrierApprovers={data.eligibleBarrierApprovers}
           canManageBarriers={shell.currentUserPermissions.includes('barrier:manage')}
@@ -126,6 +127,7 @@ export default async function MatterProfilePage({
         canViewFinance={shell.finance.canViewMatter}
         canViewFeeTerms={data.canViewFeeTerms}
         estimateHistory={data.estimateHistory}
+        oneSquaredBudget={data.oneSquaredBudget}
         canLiftRestriction={shell.currentUserPermissions.includes(
           'matter:restriction:lift',
         )}

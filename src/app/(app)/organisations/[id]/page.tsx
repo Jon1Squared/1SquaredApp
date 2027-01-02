@@ -44,6 +44,7 @@ export default async function OrganisationProfilePage({
         canTakeByTaskId={data.canTakeByTaskId}
         canViewFinance={shell.finance.canViewMatter}
         pmsView={data.pmsView}
+        oneSquaredBudgetByMatterId={data.oneSquaredBudgetByMatterId}
         canViewNegotiatedRates={data.canViewNegotiatedRates}
         canManageNegotiatedRates={data.canManageNegotiatedRates}
         clientRateOverrides={data.clientRateOverrides}

@@ -375,6 +375,7 @@ export function MatterEstimateHistoryPanel({
             <StatusChip status={active.status} />
             {active.clientAcceptanceStatus === 'pending' && (
               <span
+                data-testid="estimate-active-awaiting-confirmation"
                 style={{
                   marginLeft: 6,
                   padding: '2px 7px',
@@ -388,6 +389,63 @@ export function MatterEstimateHistoryPanel({
                 Awaiting client confirmation
               </span>
             )}
+            {active.clientAcceptanceStatus === 'declined' && (
+              <span
+                data-testid="estimate-active-client-declined"
+                style={{
+                  marginLeft: 6,
+                  padding: '2px 7px',
+                  borderRadius: 999,
+                  fontSize: 11,
+                  backgroundColor: '#fce8e6',
+                  color: '#c5221f',
+                  fontWeight: 600,
+                }}
+              >
+                Client declined (figure remains in use)
+              </span>
+            )}
+            {active.clientAcceptanceStatus === 'pending' &&
+              !pendingClient &&
+              history.canRecordClientResponse && (
+                <div
+                  data-testid="estimate-active-client-controls"
+                  style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}
+                >
+                  <input
+                    type="date"
+                    value={clientDate}
+                    onChange={(e) => setClientDate(e.target.value)}
+                    className="input"
+                    style={{ maxWidth: 145 }}
+                    aria-label="Client response date"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Client response note"
+                    value={clientNote}
+                    onChange={(e) => setClientNote(e.target.value)}
+                    className="input"
+                    style={{ maxWidth: 185 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={isPending}
+                    onClick={() => handleClientDecision(active, 'accepted')}
+                  >
+                    Record client agreement
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isPending}
+                    onClick={() => handleClientDecision(active, 'declined')}
+                  >
+                    Record refusal
+                  </button>
+                </div>
+              )}
           </div>
           <div>
             <div className="muted" style={{ fontSize: 11.5 }}>Effective basis</div>

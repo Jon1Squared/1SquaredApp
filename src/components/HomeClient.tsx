@@ -2274,7 +2274,12 @@ export function HomeClient({
                                   }}
                                 >
                                   <span>
-                                    {formatGbp(m.time_value_recorded)} of {formatGbp(m.fee_estimate)}
+                                    {formatGbp(m.time_value_recorded)} of{' '}
+                                    {osB !== undefined
+                                      ? osB.budgetExVatGbp !== null
+                                        ? formatGbp(osB.budgetExVatGbp)
+                                        : '—'
+                                      : formatGbp(m.fee_estimate)}
                                   </span>
                                   {pct !== null ? <strong>{pct}%</strong> : null}
                                 </div>
@@ -3870,7 +3875,13 @@ export function HomeClient({
               title: `${mf.matter_description} (${mf.client_name})`,
               pillLabel: `At ${estPct}% of estimate`,
               pillTone: estPct >= 100 ? 'alert' : 'warning',
-              meta: `Lead: ${mf.fee_earner_name} · Time recorded ${formatGbp(mf.time_value_recorded)} of ${formatGbp(mf.fee_estimate)} · Unbilled WIP ${formatGbp(mf.unbilled_wip)}`,
+              meta: `Lead: ${mf.fee_earner_name} · Time recorded ${formatGbp(mf.time_value_recorded)} of ${
+                osB !== undefined
+                  ? osB.budgetExVatGbp !== null
+                    ? formatGbp(osB.budgetExVatGbp)
+                    : '—'
+                  : formatGbp(mf.fee_estimate)
+              } · Unbilled WIP ${formatGbp(mf.unbilled_wip)}`,
               wip: mf.unbilled_wip,
               invoiceNumber: null,
               clientCode: mf.client_code,

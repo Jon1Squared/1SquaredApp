@@ -55,7 +55,12 @@ import {
   listFirmAuditEntriesPage,
 } from '@/server/informationBarrierServices';
 import { getMatterFinanceRows } from '@/server/financeServices';
-import { loadMatterDetailPageData, loadQuoteDetailPageData } from '@/server/pageLoaders';
+import {
+  loadMatterDetailPageData,
+  loadMatterFormPageData,
+  loadOrganisationDetailPageData,
+  loadQuoteDetailPageData,
+} from '@/server/pageLoaders';
 import {
   redactMatterFinancialsInBrowserPayload,
   isMatterFeeAuditEntry,
@@ -2054,6 +2059,81 @@ describe('S2-07: Estimate history, approvals, client agreement, redaction, DocGe
       expect(badConv.ok).toBe(false);
     } finally {
       await getPartyRepository().putPerson(ctxA, basePerson);
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1237 & R1233 loader: matter detail, organisation detail and form loader return 1Squared budget and waiting revision figure', async () => {
+    const govCfg: TenantConfiguration = {
+      ...baseCfg,
+      tenantId: tenantA,
+      featureFlags: { ...baseCfg.featureFlags, enableMatterCostsGovernance: true },
+    };
+    setActiveTenantConfigForTesting(govCfg as unknown as Record<string, unknown>);
+    try {
+      const m1 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000001'))!;
+      const detail = await runAsTestActor('P-000001', () =>
+        loadMatterDetailPageData('P-000001', 'M-000001', 'finance', { tenantCtx: ctxA }),
+      );
+      expect(detail?.kind).toBe('profile');
+      if (detail?.kind === 'profile') {
+        expect((detail as { oneSquaredBudget?: unknown }).oneSquaredBudget).toBeTruthy();
+      }
+
+      const orgDetail = await runAsTestActor('P-000001', () =>
+        loadOrganisationDetailPageData('P-000001', m1.clientId, { tenantCtx: ctxA }),
+      );
+      expect(orgDetail).toBeTruthy();
+      expect(
+        (orgDetail as { pmsView?: { oneSquaredBudgetByMatterId?: Record<string, unknown> } })?.pmsView
+          ? (orgDetail as { oneSquaredBudgetByMatterId?: Record<string, unknown> })?.oneSquaredBudgetByMatterId?.['M-000001']
+          : undefined,
+      ).toBeTruthy();
+
+      // Create a pending_approval revision on M-000015 and verify loadMatterFormPageData exposes it
+      const m15 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000015'))!;
+      const waitRes = await runAsTestActor(
+        'P-000002',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000015',
+              expectedRowVersion: m15.rowVersion ?? 1,
+              feeEstimateGbp: 88000,
+              reason: 'Waiting revision for R1233 form loader check',
+            },
+            'P-000002',
+            { tenantCtx: makeCtx(tenantA, 'P-000002', ['fee_earner']), tenantConfig: govCfg },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(waitRes.ok).toBe(true);
+      const formData = await runAsTestActor('P-000001', () =>
+        loadMatterFormPageData('P-000001', { editId: 'M-000015' }),
+      );
+      const approvable = (
+        formData as {
+          approvableEstimateRevision?: { id: string; feeEstimateGbp: number | null };
+        }
+      ).approvableEstimateRevision;
+      expect(approvable).toBeTruthy();
+      if (waitRes.ok) {
+        expect(approvable?.id).toBe(waitRes.revisionId);
+      }
+      expect(approvable?.feeEstimateGbp).toBe(88000);
+      if (waitRes.ok) {
+        await runAsTestActor(
+          'P-000001',
+          () =>
+            withdrawMatterEstimateRevisionRecord(
+              { matterId: 'M-000015', expectedRevisionId: waitRes.revisionId },
+              'P-000001',
+              { tenantCtx: ctxA, tenantConfig: govCfg },
+            ),
+          { roles: ['partner'] },
+        );
+      }
+    } finally {
       setActiveTenantConfigForTesting(null);
     }
   });
