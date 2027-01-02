@@ -367,28 +367,28 @@ export interface EnqueueClientEmailWithCorrespondenceInput {
 
 function maskBankDetailsInCorrespondenceBody(
   category: CorrespondenceCategory,
-  bodyText: string,
+  text: string,
 ): string {
   if (
     category !== 'money_on_account' &&
     category !== 'money_on_account_chase'
   ) {
-    return bodyText;
+    return text;
   }
-  return bodyText.replace(
-    /^(Sort code|Account number|IBAN|BIC):[ \t]*(.*)$/gim,
-    (_match, rawLabel: string, rawValue: string) => {
+  return text.replace(
+    /(^|[\s,;])(Sort code|Account number|IBAN|BIC):[ \t]*([^\r\n,;]*)/gim,
+    (_match, prefix: string, rawLabel: string, rawValue: string) => {
       const lower = rawLabel.toLowerCase();
       if (lower === 'sort code') {
-        return `${rawLabel}: ${maskBankDetailForAudit(rawValue, 'sortCode')}`;
+        return `${prefix}${rawLabel}: ${maskBankDetailForAudit(rawValue, 'sortCode')}`;
       }
       if (lower === 'account number') {
-        return `${rawLabel}: ${maskBankDetailForAudit(rawValue, 'accountNumber')}`;
+        return `${prefix}${rawLabel}: ${maskBankDetailForAudit(rawValue, 'accountNumber')}`;
       }
       if (lower === 'iban') {
-        return `${rawLabel}: ${maskBankDetailForAudit(rawValue, 'iban')}`;
+        return `${prefix}${rawLabel}: ${maskBankDetailForAudit(rawValue, 'iban')}`;
       }
-      return `${rawLabel}: [redacted]`;
+      return `${prefix}${rawLabel}: [redacted]`;
     },
   );
 }
@@ -537,6 +537,10 @@ export async function enqueueClientEmailWithCorrespondenceInTx(
     input.correspondence.loggedById?.trim() ||
     input.outbox.createdByPersonId?.trim() ||
     SYSTEM_CHASE_ACTOR_ID;
+  const safeSummary = maskBankDetailsInCorrespondenceBody(
+    input.correspondence.category,
+    input.correspondence.summary ?? '',
+  );
   const safeBodyText = maskBankDetailsInCorrespondenceBody(
     input.correspondence.category,
     input.correspondence.bodyText,
@@ -571,7 +575,7 @@ export async function enqueueClientEmailWithCorrespondenceInTx(
     enquiryId: resolvedEnquiryId,
     quoteId: resolvedQuoteId,
     subject: input.correspondence.subject,
-    summary: input.correspondence.summary ?? '',
+    summary: safeSummary,
     bodyText: safeBodyText,
     senderDisplay: input.correspondence.senderDisplay,
     recipients,
@@ -806,6 +810,7 @@ export function toCorrespondencePanelEntry(
     refiledTo: meta?.refiledTo ?? null,
     isRefiledCopy: Boolean(meta?.isRefiledCopy),
     ...(meta?.isFromSearch ? { isFromSearch: true } : {}),
+    isAnonymised: Boolean(entry.anonymisedAt),
     attachments: entry.attachments.map((att) => ({
       id: att.id,
       fileName: att.fileName,
@@ -999,7 +1004,32 @@ export async function loadCorrespondencePanelDataForParent(
   const allowedCorrespondenceCategories = Array.from(VALID_CATEGORIES).filter((cat) =>
     isCategoryAllowedForVisibility(cat, access.visibility),
   );
-  const canEditParent = canEditParentType(access, input.parentType);
+  // R1213: Hide Log / Flag / Refile controls on anonymised enquiries and their quotes.
+  let parentIsAnonymised = false;
+  if (input.parentType === 'enquiry') {
+    parentIsAnonymised = await corrRepo.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ anonymised_at: Date | string | null }>(
+        `SELECT anonymised_at FROM public.enquiries WHERE tenant_id = $1 AND id = $2 LIMIT 1`,
+        [ctx.tenantId, input.parentId],
+      );
+      return Boolean(res.rows[0]?.anonymised_at);
+    });
+  } else if (input.parentType === 'quote') {
+    parentIsAnonymised = await corrRepo.withTenantReadTransaction(ctx, async (tx) => {
+      const res = await tx.query<{ anonymised_at: Date | string | null }>(
+        `SELECT e.anonymised_at
+           FROM public.quotes q
+           JOIN public.enquiries e
+             ON e.tenant_id = q.tenant_id
+            AND e.id = q.source_enquiry_id
+          WHERE q.tenant_id = $1 AND q.id = $2
+          LIMIT 1`,
+        [ctx.tenantId, input.parentId],
+      );
+      return Boolean(res.rows[0]?.anonymised_at);
+    });
+  }
+  const canEditParent = canEditParentType(access, input.parentType) && !parentIsAnonymised;
 
   return {
     correspondenceEntries: visibleSlice.map((entry) =>
@@ -1211,6 +1241,9 @@ export type CorrespondenceParentType = 'matter' | 'enquiry' | 'quote';
 export const MANUAL_SUBJECT_MAX_CHARS = 300;
 export const MANUAL_SUMMARY_MAX_CHARS = 2_000;
 export const MANUAL_BODY_MAX_CHARS = 20_000;
+export const MANUAL_SENDER_MAX_CHARS = 300;
+export const MANUAL_RECIPIENTS_MAX_COUNT = 100;
+export const MANUAL_RECIPIENT_MAX_CHARS = 320;
 
 const VALID_CHANNELS = new Set<CorrespondenceChannel>([
   'email',
@@ -1496,6 +1529,30 @@ function validateManualInputFields(
       error: `Message text must be ${MANUAL_BODY_MAX_CHARS} characters or fewer.`,
     };
   }
+  const senderDisplay = (input.senderDisplay ?? '').trim();
+  if (senderDisplay.length > MANUAL_SENDER_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Sender must be ${MANUAL_SENDER_MAX_CHARS} characters or fewer.`,
+    };
+  }
+  if (input.recipients && input.recipients.length > 0) {
+    const cleanedRecipients = normaliseUniqueIds(input.recipients);
+    if (cleanedRecipients.length > MANUAL_RECIPIENTS_MAX_COUNT) {
+      return {
+        ok: false,
+        error: `Please enter ${MANUAL_RECIPIENTS_MAX_COUNT} recipients or fewer.`,
+      };
+    }
+    for (const recipient of cleanedRecipients) {
+      if (recipient.length > MANUAL_RECIPIENT_MAX_CHARS) {
+        return {
+          ok: false,
+          error: `Each recipient must be ${MANUAL_RECIPIENT_MAX_CHARS} characters or fewer.`,
+        };
+      }
+    }
+  }
   const rawOccurredAt = (input.occurredAt ?? '').trim();
   const parsedMs = rawOccurredAt ? Date.parse(rawOccurredAt) : NaN;
   if (!Number.isFinite(parsedMs)) {
@@ -1536,29 +1593,50 @@ async function lockAndCheckParentForWriteInTx(
       readonly quoteId: string | null;
       readonly linkedParties: LinkedPartyIds;
     }
-  | { readonly ok: false; readonly code: 'NOT_FOUND' | 'ANONYMISED_RECORD'; readonly error: string }
+  | {
+      readonly ok: false;
+      readonly code: 'NOT_FOUND' | 'ANONYMISED_RECORD' | 'VALIDATION_ERROR';
+      readonly error: string;
+    }
 > {
   const viewerId = access.visibility.viewerPersonId ?? '';
   const hasRestricted = access.visibility.hasRestrictedAccess;
 
   if (parentType === 'matter') {
+    const trimmedLookup = parentId.trim();
     const res = await tx.query<{
       id: string;
+      matter_number: string | null;
       client_id: string | null;
       client_type: string | null;
       additional_client_ids_json: unknown;
       instructing_contact_id: string | null;
     }>(
-      `SELECT m.id, m.client_id, m.client_type, m.additional_client_ids_json, m.instructing_contact_id
+      `SELECT m.id, m.matter_number, m.client_id, m.client_type, m.additional_client_ids_json, m.instructing_contact_id
          FROM public.matters m
         WHERE m.tenant_id = $1
-          AND m.id = $4
+          AND (
+            lower(btrim(m.id)) = lower(btrim($4))
+            OR (
+              COALESCE(btrim(m.matter_number), '') <> ''
+              AND lower(btrim(m.matter_number)) = lower(btrim($4))
+            )
+          )
           AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
-        LIMIT 1`,
-      [ctx.tenantId, viewerId, hasRestricted, parentId],
+        LIMIT 2`,
+      [ctx.tenantId, viewerId, hasRestricted, trimmedLookup],
     );
-    const row = res.rows[0];
-    if (!row) return UNIFORM_RECORD_NOT_FOUND;
+    if (res.rows.length === 0) return UNIFORM_RECORD_NOT_FOUND;
+    const lowerLookup = trimmedLookup.toLowerCase();
+    const exactIdRow = res.rows.find((r) => r.id.trim().toLowerCase() === lowerLookup);
+    if (res.rows.length > 1 && !exactIdRow) {
+      return {
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        error: 'More than one matter has that matter number. Please enter the matter ID instead.',
+      };
+    }
+    const row = exactIdRow ?? res.rows[0]!;
     return {
       ok: true,
       matterId: row.id,
@@ -1923,6 +2001,10 @@ export async function createManualCorrespondenceRecord(
 
   const pickedPeople = normaliseUniqueIds(input.linkedPersonIds);
   const pickedOrgs = normaliseUniqueIds(input.linkedOrganisationIds);
+  const safeSummary = maskBankDetailsInCorrespondenceBody(
+    input.category,
+    input.summary ?? '',
+  );
   const safeBodyText = maskBankDetailsInCorrespondenceBody(
     input.category,
     input.bodyText ?? '',
@@ -1998,7 +2080,7 @@ export async function createManualCorrespondenceRecord(
         enquiryId: parentCheck.enquiryId,
         quoteId: parentCheck.quoteId,
         subject: input.subject.trim(),
-        summary: input.summary ?? '',
+        summary: safeSummary,
         bodyText: safeBodyText,
         senderDisplay,
         recipients,
@@ -2347,13 +2429,21 @@ export async function refileCorrespondenceEntryRecord(
       if (source.anonymisedAt) {
         throw new RefileAbortError(
           'ANONYMISED_RECORD',
-          'An anonymised entry cannot be refiled.',
+          "This entry can't be refiled.",
         );
       }
       if (source.refiledToEntryId) {
+        const canSeeCopy = await corrRepo.isEntryVisibleInTx(
+          ctx,
+          tx,
+          source.refiledToEntryId,
+          access.visibility,
+        );
         throw new RefileAbortError(
           'CONFLICT',
-          'This entry has already been refiled.',
+          canSeeCopy
+            ? 'This entry has already been refiled.'
+            : "This entry can't be refiled.",
         );
       }
 
@@ -2373,28 +2463,8 @@ export async function refileCorrespondenceEntryRecord(
         }
       }
 
-      // Prevent refiling to the exact same single record.
-      const isSameSingleParent =
-        (input.targetParentType === 'matter' &&
-          source.matterId === targetParentId &&
-          !source.enquiryId &&
-          !source.quoteId) ||
-        (input.targetParentType === 'enquiry' &&
-          source.enquiryId === targetParentId &&
-          !source.matterId &&
-          !source.quoteId) ||
-        (input.targetParentType === 'quote' &&
-          source.quoteId === targetParentId &&
-          !source.matterId &&
-          !source.enquiryId);
-      if (isSameSingleParent) {
-        throw new RefileAbortError(
-          'VALIDATION_ERROR',
-          'Please choose a different record to refile this entry to.',
-        );
-      }
-
-      // R1200: Lock target enquiry/quote before checking anonymised state; uniform NOT_FOUND if hidden.
+      // R1200 / R1211: Lock target enquiry/quote before checking anonymised state;
+      // resolves matter number or ID inside visibility check; uniform NOT_FOUND if hidden.
       const targetParent = await lockAndCheckParentForWriteInTx(
         tx,
         ctx,
@@ -2404,6 +2474,31 @@ export async function refileCorrespondenceEntryRecord(
       );
       if (!targetParent.ok) {
         throw new RefileAbortError(targetParent.code, targetParent.error);
+      }
+
+      // Prevent refiling to the exact same single record (checked after matter-number resolution).
+      const resolvedTargetMatterId = targetParent.matterId;
+      const isSameSingleParent =
+        (input.targetParentType === 'matter' &&
+          resolvedTargetMatterId !== null &&
+          source.matterId === resolvedTargetMatterId &&
+          !source.enquiryId &&
+          !source.quoteId) ||
+        (input.targetParentType === 'enquiry' &&
+          targetParent.enquiryId !== null &&
+          source.enquiryId === targetParent.enquiryId &&
+          !source.matterId &&
+          !source.quoteId) ||
+        (input.targetParentType === 'quote' &&
+          targetParent.quoteId !== null &&
+          source.quoteId === targetParent.quoteId &&
+          !source.matterId &&
+          !source.enquiryId);
+      if (isSameSingleParent) {
+        throw new RefileAbortError(
+          'VALIDATION_ERROR',
+          'Please choose a different record to refile this entry to.',
+        );
       }
 
       // R1199 / R1203: Linked parties come from the NEW target record only, using shared R1188 helper.
@@ -2442,6 +2537,10 @@ export async function refileCorrespondenceEntryRecord(
             scanStatus: 'clean',
           }));
 
+      const safeSummary = maskBankDetailsInCorrespondenceBody(
+        source.category,
+        source.summary,
+      );
       const safeBodyText = maskBankDetailsInCorrespondenceBody(
         source.category,
         source.bodyText,
@@ -2456,7 +2555,7 @@ export async function refileCorrespondenceEntryRecord(
         enquiryId: targetParent.enquiryId,
         quoteId: targetParent.quoteId,
         subject: source.subject,
-        summary: source.summary,
+        summary: safeSummary,
         bodyText: safeBodyText,
         senderDisplay: source.senderDisplay,
         recipients: source.recipients,
@@ -2527,7 +2626,7 @@ export async function refileCorrespondenceEntryRecord(
       return {
         ok: false,
         code: 'CONFLICT',
-        error: 'This entry has already been refiled.',
+        error: "This entry can't be refiled.",
       };
     }
     if (coded?.code === CORRESPONDENCE_REQUEST_KEY_CONFLICT_CODE) {

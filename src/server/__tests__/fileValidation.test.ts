@@ -164,4 +164,69 @@ describe('fileValidation: evidence unchanged (11 types) and correspondence rules
       }),
     ).toMatchObject({ ok: false, code: 'CORRESPONDENCE_MALWARE_DETECTED' });
   });
+
+  it('R1213: accepts Windows-1252 (£, curly quotes), UTF-16LE/BE with BOM, and .eml headers without space after colon; still rejects binary', () => {
+    // Windows-1252: "Fee £500 “agreed”\r\n"
+    const win1252Bytes = new Uint8Array([
+      0x46, 0x65, 0x65, 0x20, 0xa3, 0x35, 0x30, 0x30, 0x20,
+      0x93, 0x61, 0x67, 0x72, 0x65, 0x65, 0x64, 0x94, 0x0d, 0x0a,
+    ]);
+    expect(
+      validateCorrespondenceAttachmentFile({
+        fileName: 'win1252.txt',
+        declaredContentType: 'text/plain',
+        bytes: win1252Bytes,
+        maxBytes: MAX_10MB,
+      }),
+    ).toMatchObject({ ok: true, mimeType: 'text/plain' });
+
+    // UTF-16LE with BOM: "Hi £"
+    const utf16LeBytes = new Uint8Array([
+      0xff, 0xfe, 0x48, 0x00, 0x69, 0x00, 0x20, 0x00, 0xa3, 0x00,
+    ]);
+    expect(
+      validateCorrespondenceAttachmentFile({
+        fileName: 'utf16le.txt',
+        declaredContentType: 'text/plain',
+        bytes: utf16LeBytes,
+        maxBytes: MAX_10MB,
+      }),
+    ).toMatchObject({ ok: true, mimeType: 'text/plain' });
+
+    // UTF-16BE with BOM: "Hi £"
+    const utf16BeBytes = new Uint8Array([
+      0xfe, 0xff, 0x00, 0x48, 0x00, 0x69, 0x00, 0x20, 0x00, 0xa3,
+    ]);
+    expect(
+      validateCorrespondenceAttachmentFile({
+        fileName: 'utf16be.txt',
+        declaredContentType: 'text/plain',
+        bytes: utf16BeBytes,
+        maxBytes: MAX_10MB,
+      }),
+    ).toMatchObject({ ok: true, mimeType: 'text/plain' });
+
+    // Undefined Windows-1252 control byte (0x81) still rejected
+    expect(
+      validateCorrespondenceAttachmentFile({
+        fileName: 'bad-win1252.txt',
+        declaredContentType: 'text/plain',
+        bytes: new Uint8Array([0x41, 0x81, 0x42]),
+        maxBytes: MAX_10MB,
+      }),
+    ).toMatchObject({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE' });
+
+    // .eml header with no space after colon
+    const noSpaceEml = new TextEncoder().encode(
+      'Subject:Hello\r\nFrom:a@example.test\r\n\r\nBody text.\r\n',
+    );
+    expect(
+      validateCorrespondenceAttachmentFile({
+        fileName: 'nospace.eml',
+        declaredContentType: 'message/rfc822',
+        bytes: noSpaceEml,
+        maxBytes: MAX_10MB,
+      }),
+    ).toMatchObject({ ok: true, mimeType: 'message/rfc822' });
+  });
 });

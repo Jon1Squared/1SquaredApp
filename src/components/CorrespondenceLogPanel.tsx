@@ -649,7 +649,7 @@ export function CorrespondenceLogPanel({
                       {isExpanded ? 'Hide message' : 'Show message'}
                     </button>
                   ) : null}
-                  {canEditCorrespondence && !entry.isMisfiled ? (
+                  {canEditCorrespondence && !entry.isMisfiled && !entry.isAnonymised ? (
                     <button
                       type="button"
                       className="btn btn--ghost btn--sm"
@@ -659,7 +659,7 @@ export function CorrespondenceLogPanel({
                       Flag as misfiled
                     </button>
                   ) : null}
-                  {canEditCorrespondence && !entry.refiledTo ? (
+                  {canEditCorrespondence && !entry.refiledTo && !entry.isAnonymised ? (
                     <button
                       type="button"
                       className="btn btn--ghost btn--sm"
@@ -1083,7 +1083,13 @@ export function CorrespondenceLogPanel({
                 </select>
               </label>
               <label className="field">
-                <span className="field__label">Target record ID</span>
+                <span className="field__label">
+                  {refileParentType === 'matter'
+                    ? 'Matter number'
+                    : refileParentType === 'enquiry'
+                      ? 'Enquiry reference'
+                      : 'Quote reference'}
+                </span>
                 <input
                   type="text"
                   className="input"
@@ -1091,7 +1097,13 @@ export function CorrespondenceLogPanel({
                   list={`refile-options-${refileParentType}`}
                   value={refileParentId}
                   onChange={(e) => setRefileParentId(e.target.value)}
-                  placeholder="Enter record ID"
+                  placeholder={
+                    refileParentType === 'matter'
+                      ? 'Enter matter number or ID'
+                      : refileParentType === 'enquiry'
+                        ? 'Enter enquiry reference'
+                        : 'Enter quote reference'
+                  }
                 />
                 {activeRefileOptions.length > 0 ? (
                   <datalist id={`refile-options-${refileParentType}`}>

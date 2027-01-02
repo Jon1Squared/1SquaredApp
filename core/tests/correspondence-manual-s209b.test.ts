@@ -1770,4 +1770,360 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
     expect(resp403.status).toBe(403);
     expect(formDataCalled).toBe(false);
   });
+
+  it('8. R1210, R1211, R1213: neutral refile conflict, refile by matterNumber, sender/recipient limits, summary bank masking, and anonymised UI flags', async () => {
+    const srcMatter = seedMattersA[0]!;
+    const dstMatter = seedMattersA[1]!;
+    const feeEarner = seedPeopleA.find((p) => p.isEmployee && p.id === 'P-000002')!;
+    const rcCtx = makeCtx(tenantA, 'P-000003', ['risk_compliance'], true);
+
+    // Create a barred target matter for R1210 & R1211
+    const barredTarget: Matter = {
+      ...dstMatter,
+      id: `M-R1210-BAR-${randomUUID().slice(0, 6)}`,
+      matterNumber: `R1210-${randomUUID().slice(0, 6).toUpperCase()}`,
+      title: 'R1210 Barred Target',
+    };
+    await getMatterRepository().putMatter(ctxA, barredTarget);
+    await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'R1210 Refile Target Barrier',
+            reason: 'R1210 test barrier',
+            targets: [{ targetType: 'matter', targetId: barredTarget.id }],
+            principals: [
+              { personId: 'P-000001', effect: 'allow' },
+              { personId: feeEarner.id, effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx },
+        ),
+      rcCtx,
+    );
+
+    // Seed an entry on srcMatter, then refile it to barredTarget as P-000001
+    const origEntry = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'general',
+        matterId: srcMatter.id,
+        subject: 'R1210 source entry',
+        bodyText: 'Body',
+        senderDisplay: 'Firm',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    const r1210Refile = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: origEntry.entry.id,
+        targetParentType: 'matter',
+        targetParentId: barredTarget.id,
+        reason: 'Refiling to barred matter',
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(r1210Refile.ok).toBe(true);
+
+    // Allowed editor gets the clearer message
+    const allowedRepeat = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: origEntry.entry.id,
+        targetParentType: 'matter',
+        targetParentId: srcMatter.id,
+        reason: 'Retry allowed editor',
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(allowedRepeat).toMatchObject({
+      ok: false,
+      code: 'CONFLICT',
+      error: 'This entry has already been refiled.',
+    });
+
+    // Barred editor gets neutral message matching anonymised source
+    const deniedRepeat = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: origEntry.entry.id,
+        targetParentType: 'matter',
+        targetParentId: srcMatter.id,
+        reason: 'Retry denied editor',
+      },
+      feeEarner.id,
+      { tenantCtx: makeCtx(tenantA, feeEarner.id, ['fee_earner'], false), tenantConfig: cfgA },
+    );
+    expect(deniedRepeat).toMatchObject({
+      ok: false,
+      code: 'CONFLICT',
+      error: "This entry can't be refiled.",
+    });
+
+    // Anonymised entry gives the exact same neutral message
+    const anonEnqForRefile: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1210-${randomUUID().slice(0, 6)}`,
+      reference: `ENQ-R1210-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: null,
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, anonEnqForRefile);
+    const anonEntry = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'inbound',
+        category: 'enquiry',
+        enquiryId: anonEnqForRefile.id,
+        subject: 'Will anonymise',
+        bodyText: 'Personal details',
+        senderDisplay: 'Prospect',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.anonymiseEnquiryCorrespondenceInTx(ctxA, tx, {
+        enquiryId: anonEnqForRefile.id,
+        nowIso: new Date().toISOString(),
+      }),
+    );
+    const anonRepeat = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: anonEntry.entry.id,
+        targetParentType: 'matter',
+        targetParentId: dstMatter.id,
+        reason: 'Attempt on anonymised',
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(anonRepeat).toMatchObject({
+      ok: false,
+      error: "This entry can't be refiled.",
+    });
+
+    // R1211: refile by matterNumber (mixed case + surrounding spaces)
+    const entryForNumber = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'letter',
+        direction: 'inbound',
+        category: 'general',
+        matterId: srcMatter.id,
+        subject: 'R1211 matter number refile',
+        bodyText: 'Body',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    const byNumRes = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: entryForNumber.entry.id,
+        targetParentType: 'matter',
+        targetParentId: `  ${dstMatter.matterNumber.toLowerCase()}  `,
+        reason: 'Refile by matter number',
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(byNumRes.ok).toBe(true);
+    if (!byNumRes.ok) throw new Error('Expected refile by matterNumber to succeed');
+    expect(byNumRes.entry.matterId).toBe(dstMatter.id);
+
+    // Hidden matter number and invented matter number give identical NOT_FOUND
+    const entryForHiddenNum = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'letter',
+        direction: 'inbound',
+        category: 'general',
+        matterId: srcMatter.id,
+        subject: 'R1211 hidden matter number source',
+        bodyText: 'Body',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    const hiddenNumRes = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: entryForHiddenNum.entry.id,
+        targetParentType: 'matter',
+        targetParentId: barredTarget.matterNumber,
+        reason: 'Hidden matter number',
+      },
+      feeEarner.id,
+      { tenantCtx: makeCtx(tenantA, feeEarner.id, ['fee_earner'], false), tenantConfig: cfgA },
+    );
+    const unknownNumRes = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: entryForHiddenNum.entry.id,
+        targetParentType: 'matter',
+        targetParentId: 'NOPE-999999',
+        reason: 'Invented matter number',
+      },
+      feeEarner.id,
+      { tenantCtx: makeCtx(tenantA, feeEarner.id, ['fee_earner'], false), tenantConfig: cfgA },
+    );
+    expect(hiddenNumRes).toEqual({ ok: false, code: 'NOT_FOUND', error: 'Record not found.' });
+    expect(unknownNumRes).toEqual(hiddenNumRes);
+
+    // Duplicate visible matterNumber asks for the matter ID
+    const dupNum = `DUP-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const dup1: Matter = { ...dstMatter, id: `M-DUP1-${randomUUID().slice(0, 5)}`, matterNumber: dupNum };
+    const dup2: Matter = { ...dstMatter, id: `M-DUP2-${randomUUID().slice(0, 5)}`, matterNumber: dupNum };
+    await getMatterRepository().putMatter(ctxA, dup1);
+    await getMatterRepository().putMatter(ctxA, dup2);
+    const dupEntry = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'letter',
+        direction: 'inbound',
+        category: 'general',
+        matterId: srcMatter.id,
+        subject: 'R1211 duplicate number source',
+        bodyText: 'Body',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    const dupRes = await refileCorrespondenceEntryRecord(
+      {
+        sourceEntryId: dupEntry.entry.id,
+        targetParentType: 'matter',
+        targetParentId: dupNum,
+        reason: 'Duplicate matter number',
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(dupRes).toMatchObject({ ok: false, code: 'VALIDATION_ERROR' });
+    expect((dupRes as { error?: string }).error).toMatch(/ID/i);
+
+    // R1213: sender > 300, > 100 recipients, recipient > 320 rejected
+    expect(
+      await createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: srcMatter.id,
+          channel: 'email',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'Sender too long',
+          senderDisplay: 'S'.repeat(301),
+          occurredAt: pastIso(),
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+    ).toMatchObject({ ok: false, code: 'VALIDATION_ERROR' });
+
+    expect(
+      await createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: srcMatter.id,
+          channel: 'email',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'Too many recipients',
+          recipients: Array.from({ length: 101 }, (_, i) => `u${i}@example.test`),
+          occurredAt: pastIso(),
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+    ).toMatchObject({ ok: false, code: 'VALIDATION_ERROR' });
+
+    expect(
+      await createManualCorrespondenceRecord(
+        {
+          parentType: 'matter',
+          parentId: srcMatter.id,
+          channel: 'email',
+          direction: 'inbound',
+          category: 'general',
+          subject: 'Recipient too long',
+          recipients: ['r'.repeat(321)],
+          occurredAt: pastIso(),
+        },
+        'P-000001',
+        { tenantCtx: ctxA, tenantConfig: cfgA },
+      ),
+    ).toMatchObject({ ok: false, code: 'VALIDATION_ERROR' });
+
+    // R1213: MOA summary bank detail masking
+    const moaSum = await createManualCorrespondenceRecord(
+      {
+        parentType: 'matter',
+        parentId: srcMatter.id,
+        channel: 'letter',
+        direction: 'outbound',
+        category: 'money_on_account',
+        subject: 'MOA summary masking check',
+        summary: 'Sort code: 12-34-56, Account number: 12345678, IBAN: GB82WEST12345698765432, BIC: WESTGB2L',
+        occurredAt: pastIso(),
+      },
+      'P-000001',
+      { tenantCtx: ctxA, tenantConfig: cfgA },
+    );
+    expect(moaSum.ok).toBe(true);
+    if (!moaSum.ok) throw new Error('Expected moaSum.ok to be true');
+    expect(moaSum.entry.summary).not.toContain('12-34-56');
+    expect(moaSum.entry.summary).not.toContain('12345678');
+    expect(moaSum.entry.summary).not.toContain('GB82WEST12345698765432');
+    expect(moaSum.entry.summary).not.toContain('WESTGB2L');
+    expect(moaSum.entry.summary).toContain('[redacted]');
+
+    // R1213: anonymised enquiry and its quote hide Log/Flag/Refile flags; anonymised entry has isAnonymised: true
+    const anonEnqPanel: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1213-UI-${randomUUID().slice(0, 6)}`,
+      reference: `ENQ-R1213-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: pastIso(),
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, anonEnqPanel);
+    const anonQuotePanel: Quote = {
+      ...seedQuotesA[0]!,
+      id: `Q-R1213-UI-${randomUUID().slice(0, 6)}`,
+      reference: `Q-R1213-${randomUUID().slice(0, 4)}`,
+      linkedEnquiryId: anonEnqPanel.id,
+      convertedMatterId: null,
+    };
+    await getIntakeQuoteRepository().putQuote(ctxA, anonQuotePanel);
+
+    const enqPanelData = await loadCorrespondencePanelDataForParent(ctxA, 'P-000001', {
+      parentType: 'enquiry',
+      parentId: anonEnqPanel.id,
+      tenantConfig: cfgA,
+    });
+    expect(enqPanelData.canLogCorrespondence).toBe(false);
+    expect(enqPanelData.canEditCorrespondence).toBe(false);
+
+    const quotePanelData = await loadCorrespondencePanelDataForParent(ctxA, 'P-000001', {
+      parentType: 'quote',
+      parentId: anonQuotePanel.id,
+      tenantConfig: cfgA,
+    });
+    expect(quotePanelData.canLogCorrespondence).toBe(false);
+    expect(quotePanelData.canEditCorrespondence).toBe(false);
+
+    const anonEntryPanel = await loadCorrespondencePanelDataForParent(ctxA, 'P-000001', {
+      parentType: 'enquiry',
+      parentId: anonEnqForRefile.id,
+      highlightEntryId: anonEntry.entry.id,
+      tenantConfig: cfgA,
+    });
+    const anonPanelRow = anonEntryPanel.correspondenceEntries.find(
+      (e) => e.id === anonEntry.entry.id,
+    );
+    expect(anonPanelRow).toBeDefined();
+    expect(anonPanelRow?.isAnonymised).toBe(true);
+  });
 });

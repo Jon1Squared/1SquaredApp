@@ -250,15 +250,77 @@ function hasBinaryControlBytes(bytes: Uint8Array): boolean {
   return false;
 }
 
+const UNDEFINED_WIN1252_BYTES = new Set<number>([0x81, 0x8d, 0x8f, 0x90, 0x9d]);
+
+function hasKnownBinaryMagic(bytes: Uint8Array): boolean {
+  if (bytes.byteLength >= 4) {
+    // PDF, PNG, ZIP/Office, OLE2, ELF, Mach-O
+    if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) return true;
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return true;
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) return true;
+    if (hasOle2Signature(bytes)) return true;
+    if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) return true;
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return true; // JPEG
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+    return true; // MZ / PE executable
+  }
+  return false;
+}
+
+function hasDisallowedDecodedControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x00) return true;
+    if (code < 0x09 || code === 0x0b || (code >= 0x0e && code < 0x20) || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isValidPlainTextBytes(bytes: Uint8Array): boolean {
   if (bytes.byteLength === 0) return false;
+
+  // R1213: Accept UTF-16LE / UTF-16BE when a byte order mark is present.
+  if (
+    bytes.byteLength >= 2 &&
+    ((bytes[0] === 0xff && bytes[1] === 0xfe) ||
+      (bytes[0] === 0xfe && bytes[1] === 0xff))
+  ) {
+    if (bytes.byteLength % 2 !== 0) return false;
+    const encoding = bytes[0] === 0xff ? 'utf-16le' : 'utf-16be';
+    try {
+      const decoded = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+      return !hasDisallowedDecodedControlChars(decoded);
+    } catch {
+      return false;
+    }
+  }
+
   if (hasBinaryControlBytes(bytes)) return false;
+  if (hasKnownBinaryMagic(bytes)) return false;
+
+  // Strict UTF-8 check first.
   try {
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    decoder.decode(bytes);
-    return true;
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return !hasDisallowedDecodedControlChars(decoded);
   } catch {
-    return false;
+    // R1213: Fall back to Windows-1252 (handles £, curly quotes, em-dashes, etc.).
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      const b = bytes[i]!;
+      if (b === 0x7f || UNDEFINED_WIN1252_BYTES.has(b)) {
+        return false;
+      }
+    }
+    try {
+      const decoded = new TextDecoder('windows-1252', { fatal: true }).decode(bytes);
+      return !hasDisallowedDecodedControlChars(decoded);
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -291,7 +353,7 @@ function isValidEmlBytes(bytes: Uint8Array): boolean {
       if (!seenHeader) return false;
       continue;
     }
-    const headerMatch = /^([A-Za-z][A-Za-z0-9-]*):(?:[ \t]|$)/.exec(line);
+    const headerMatch = /^([A-Za-z][A-Za-z0-9-]*):/.exec(line);
     if (!headerMatch) {
       // Allow optional mbox "From " envelope line only as the very first line
       if (!seenHeader && /^From \S+/.test(line)) {

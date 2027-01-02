@@ -118,5 +118,6 @@ export interface CorrespondencePanelEntry {
   readonly refiledTo: CorrespondenceRefiledToLink | null;
   readonly isRefiledCopy: boolean;
   readonly isFromSearch?: boolean;
+  readonly isAnonymised?: boolean;
   readonly attachments: readonly CorrespondencePanelAttachment[];
 }
