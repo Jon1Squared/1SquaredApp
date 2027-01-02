@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { expect, test } from '@playwright/test';
 import { resolveTenantFromVerifiedToken } from '../core/src/tenancy/index';
@@ -45,7 +46,7 @@ test.describe('S2-09b: Manual correspondence, uploads, misfiled/refiling, and se
     const suffix = Date.now();
     const manualSubject = `E2E Manual Call ${suffix}`;
     const olderSubject = `E2E Older Search Entry ${suffix}`;
-    const costsSubject = `E2E Restricted Costs ${suffix}`;
+    const costsSubject = `ZxcvCostsOnly${crypto.randomBytes(6).toString('hex')}`;
 
     // Seed an older entry genuinely outside the 100 most recent, 101 newer entries, and a costs_update entry
     let olderEntryId = '';
@@ -182,6 +183,13 @@ test.describe('S2-09b: Manual correspondence, uploads, misfiled/refiling, and se
       await page.getByTestId(`correspondence-refiled-link-${olderEntryId}`).click();
       await expect(page.getByText('Refiled copy').first()).toBeVisible({ timeout: 15_000 });
       await expect(page.getByText('Logged').first()).toBeVisible();
+      // Positive control: partner can find the costs_update entry via global search
+      await page.getByRole('button', { name: 'Clear search' }).click().catch(() => {});
+      const partnerCostsSearch = page.getByRole('combobox', { name: 'Global search' }).first();
+      await partnerCostsSearch.fill(costsSubject);
+      await expect(
+        page.getByRole('option').filter({ hasText: costsSubject }).first(),
+      ).toBeVisible({ timeout: 10_000 });
     } finally {
       await partnerContext.close();
     }
