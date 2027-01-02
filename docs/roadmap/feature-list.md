@@ -6,7 +6,7 @@ Stage 0 exit signed off on 22 November 2026; see [`stage-0-exit-report.md`](stag
 
 ## How to maintain this file (people and AI tools)
 
-- **Never renumber.** IDs (1–46, F1–F27, P1–P14, B1–B48, E1–E9, Q1–Q2) are stable references used in plans, branches and pull requests. New items take the next free number in their series.
+- **Never renumber.** IDs (1–46, F1–F27, P1–P14, B1–B51, E1–E9, Q1–Q2) are stable references used in plans, branches and pull requests. New items take the next free number in their series.
 - **Update statuses in the same pull request** that changes the code, and add the PR number to the item's "What exists" text where useful.
 - **Use the strict bar.** Completed means the item works end to end, with server-side permission checks, tests (including two-tenant tests where it touches data) and a help article. Otherwise use Partly built.
 - **Statuses:** Completed · Partly built · Built differently (exists in another form, often read-only from the PMS) · Not started · Suggested (future idea, not agreed) · Open (questions).
@@ -144,6 +144,7 @@ Fix the High items in stage 0, before any real client data goes in.
 | B48 | Finance loaders re-read every PMS-linked matter on each call | B15, B40 | `verifyFinanceActorAndPermission` (`src/server/financeServices.ts:249`) loads every PMS-linked matter in full via `listMattersUnfilteredByIdsOrSources` and `hydrateViewerBarrierContextForRecords` on each call. Per `loadHomePageData`, it runs 3× for firm-finance roles (`partner`, `finance`, `managing_partner`, `admin`), 2× for matter-finance roles (`fee_earner`, `legal_secretary`), and 0× otherwise (`enquiries_coordinator`, `risk_compliance`). | Fetch only the matter IDs and visibility fields needed for the finance check, or share one loaded visibility map across the calls within a single page load. | Medium | Later stage | Not started |
 | B49 | Aborting a matter that was never opened | – | No route can move an unopened `Draft` or `Prospective` matter to `aborted_lost` (`updateMatterLifecycleStatusRecord` returns `MATTER_NOT_OPENED`; `resolveNextMatterStatusId` forces `prospective`/`active`; `syncHighRiskOpeningForMatterInTx` `isAborted` branch unreachable). | Add an audited abandon/abort action for unopened matters that withdraws pending `high_risk_opening` sign-offs and stops chases. | Low | Later stage | Not started |
 | B50 | Retention period for non-engagement letters and unconverted quotes after enquiry anonymisation | 1, 3, 5, 10 | `S2-09a` (`R1174`) scrubs the correspondence entry and attachment file name on enquiry anonymisation, while leaving the stored non-engagement `public.documents` row, its file, and `engagement_dispatches` untouched because a firm may need proof it declined to act. | Decide how long non-engagement letters and quotes that never became matters are kept after an enquiry is anonymised, and build the approved retention rule. | Low | Later stage | Not started |
+| B51 | Rate limits on file uploads (evidence and correspondence) | 4, 5, 6, 10, 12 | Platform Architecture Standard §8 rule 12 asks for per-tenant rate limits, and `POST /api/evidence/upload` and `POST /api/correspondence/upload` have none. | Add per-tenant and per-user rate limiting to both upload routes. | Medium | Later stage | Not started |
 
 ## Platform-wide gaps
 

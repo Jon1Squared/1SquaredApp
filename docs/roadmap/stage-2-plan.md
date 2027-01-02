@@ -186,7 +186,7 @@ Everything else in the Stage 1 process stays: slice plans first, one review per 
 Note: WP5 may need a deployed site to test Microsoft 365; settle this when WP5 is planned.
 
 ## 10. Notes for slice plans
-- **Next free fix ID:** `R1218`. Next free backlog ID: `B51`.
+- **Next free fix ID:** `R1230`. Next free backlog ID: `B52`.
 - **Reserved settings:** `tenant-config-usage.test.ts:518` only accepts `S0-*` or `backlog` markers. Extend it if a slice reserves a setting.
 - **In-app setting:** The plan review's suggestion to check in-app preferences on write isn't needed. The page loader already respects it (`pageLoaders.ts:948`).
 - **Permissions:** The plan review's slice sizing table lists the likely new permissions and migrations. Each slice plan confirms its own.
