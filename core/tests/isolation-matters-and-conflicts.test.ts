@@ -3148,9 +3148,8 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
         /partner cost sign-off/i,
       );
 
-      // 4. S2-07 (R1220/R1221): Raising the cap from £10,000 (v1) to £75,000 (v2) waits for partner
-      //    sign-off AND then client agreement before v2 becomes active. Once the partner signs off v2
-      //    and client agreement is recorded, the matter transitions to Active.
+      // 4. S2-07 (R1235): Unopened matter whose engagement letter has NOT been sent skips
+      //    client agreement, so partner sign-off activates v2 and opens the matter directly.
       const partnerSignOffRes = await runWithActiveActorSession(
         partnerSession,
         async () =>
@@ -3161,35 +3160,8 @@ describe('Platform Architecture Standard — Two-Tenant Isolation & Contract Tes
           ),
       );
       expect(partnerSignOffRes.errors).toBeUndefined();
-      const { getEstimateRevisionRepository } = await import('@/platform/tenantRuntime');
-      const { recordMatterEstimateClientResponseRecord } = await import('@/server/estimateRevisionServices');
-      const revsAfterPartner = await getEstimateRevisionRepository().listRevisionsForMatter(
-        testTenantCtx(partner.id),
-        matterId,
-      );
-      const pendingClientRev = revsAfterPartner.find((r) => r.status === 'pending_client_agreement');
-      expect(pendingClientRev).toBeDefined();
-      expect(partnerSignOffRes.matter?.matterStatusId).toBe(prospectiveStatusId);
-      const clientAcceptRes = await runWithActiveActorSession(
-        partnerSession,
-        async () =>
-          recordMatterEstimateClientResponseRecord(
-            {
-              matterId,
-              expectedRevisionId: pendingClientRev!.id,
-              decision: 'accepted',
-              note: 'Client agreed to £75,000 cap.',
-            },
-            partner.id,
-          ),
-      );
-      expect(clientAcceptRes.ok).toBe(true);
-      const { openProspectiveMatterRecord } = await import('@/server/services');
-      const openRes = await runWithActiveActorSession(
-        partnerSession,
-        async () => openProspectiveMatterRecord(matterId, partner.id),
-      );
-      expect(openRes.ok).toBe(true);
+      expect(partnerSignOffRes.matter?.matterStatusId).not.toBe(prospectiveStatusId);
+      const openRes = { ok: true as const, matter: partnerSignOffRes.matter! };
       expect(
         (openRes as { ok: true; matter: { matterStatusId: string } }).matter
           .matterStatusId,

@@ -22,7 +22,9 @@ import 'server-only';
 
 import {
   doesRevisionRequireClientAgreement,
+  isEngagementLetterSent,
   isNonDraftMatterNumber,
+  mapEffectiveWorkBasisToBillingBasisId,
   minorUnitsToPounds,
   normalizeStoredWorkBasis,
   percentToBasisPoints,
@@ -490,6 +492,55 @@ function toDto(
   };
 }
 
+function isMatterOpenedForEstimateRules(matter: Matter): boolean {
+  if (!isNonDraftMatterNumber(matter.matterNumber)) return false;
+  const sid = (matter.matterStatusId ?? '').trim();
+  return (
+    sid !== '' &&
+    sid !== 'matter_status.prospective' &&
+    sid !== 'matter_status.prospective_enquiry' &&
+    sid !== 'matter_status.cmi_incomplete'
+  );
+}
+
+function sumDisbursementSnapshotPence(
+  snapshot: readonly Record<string, unknown>[],
+): bigint | null {
+  if (snapshot.length === 0) return BigInt(0);
+  let total = BigInt(0);
+  for (const item of snapshot) {
+    const amt = parseGbpToBigIntPence(item.amountGbp);
+    if (amt === null) return null;
+    total += amt;
+  }
+  return total;
+}
+
+function resolveNextDisbursementsSnapshot(input: {
+  readonly submittedTotalProvided: boolean;
+  readonly nextDisbPence: bigint | null;
+  readonly submittedSnapshot?: readonly Record<string, unknown>[];
+  readonly baselineSnapshot: readonly Record<string, unknown>[];
+}): readonly Record<string, unknown>[] {
+  if (input.submittedSnapshot !== undefined) {
+    return input.submittedSnapshot;
+  }
+  if (!input.submittedTotalProvided) {
+    return input.baselineSnapshot;
+  }
+  if (input.baselineSnapshot.length === 0) {
+    return [];
+  }
+  const prevSum = sumDisbursementSnapshotPence(input.baselineSnapshot);
+  if (
+    prevSum !== null &&
+    (input.nextDisbPence ?? BigInt(0)) === prevSum
+  ) {
+    return input.baselineSnapshot;
+  }
+  return [];
+}
+
 /**
  * Syncs `public.matters` pence columns, `costs_json`, `opening_record_json`, and `fields_json`
  * from a revision that is becoming (or staying) active, optionally carrying approval metadata.
@@ -502,6 +553,7 @@ async function syncMatterActiveRevisionMirrorInTx(
     readonly revision: MatterEstimateRevisionRecord;
     readonly signOffRecord?: PartnerCostSignOffRecord | null;
     readonly bumpRowVersion?: boolean;
+    readonly syncBillingBasisId?: boolean;
   },
 ): Promise<number> {
   const estGbp = bigIntPenceToGbp(input.revision.feeEstimateExVatPence);
@@ -510,6 +562,25 @@ async function syncMatterActiveRevisionMirrorInTx(
   const vatPct =
     input.revision.vatRateBps !== null ? input.revision.vatRateBps / 100 : null;
   const totalIncVatGbp = bigIntPenceToGbp(input.revision.totalIncVatPence);
+
+  const existingEffBasis = resolveEffectiveWorkBasis({
+    storedWorkBasis: null,
+    billingBasisId: input.matter.billingBasisId,
+    agreedCapExVatPence: parseGbpToBigIntPence(input.matter.agreedFeeCapGbp),
+  });
+  const revEffBasis = input.revision.workBasis
+    ? resolveEffectiveWorkBasis({
+        storedWorkBasis: input.revision.workBasis,
+        billingBasisId: input.matter.billingBasisId,
+        agreedCapExVatPence: input.revision.agreedCapExVatPence,
+      })
+    : existingEffBasis;
+  const nextBillingBasisId =
+    input.syncBillingBasisId !== false &&
+    input.revision.workBasis &&
+    revEffBasis !== existingEffBasis
+      ? mapEffectiveWorkBasisToBillingBasisId(revEffBasis)
+      : input.matter.billingBasisId;
 
   const curFields = { ...(input.matter.fieldValues ?? {}) };
   const curMcRaw = curFields['matterCosts'];
@@ -546,11 +617,13 @@ async function syncMatterActiveRevisionMirrorInTx(
             agreed_fee_cap_pence = $4::bigint,
             costs_json = COALESCE(costs_json, '{}'::jsonb) || jsonb_build_object(
               'feeEstimateGbp', to_jsonb($5::double precision),
-              'agreedFeeCapGbp', to_jsonb($6::double precision)
+              'agreedFeeCapGbp', to_jsonb($6::double precision),
+              'billingBasisId', to_jsonb($8::text)
             ),
             opening_record_json = COALESCE(opening_record_json, '{}'::jsonb) || jsonb_build_object(
               'feeEstimateGbp', to_jsonb($5::double precision),
-              'agreedFeeCapGbp', to_jsonb($6::double precision)
+              'agreedFeeCapGbp', to_jsonb($6::double precision),
+              'billingBasisId', to_jsonb($8::text)
             ),
             fields_json = $7::jsonb,
             updated_at = NOW()
@@ -568,6 +641,7 @@ async function syncMatterActiveRevisionMirrorInTx(
       estGbp,
       capGbp,
       JSON.stringify(curFields),
+      nextBillingBasisId,
     ],
   );
   return Number(updRes.rows[0]?.row_version ?? input.matter.rowVersion ?? 1);
@@ -789,9 +863,36 @@ export async function reconcileMatterEstimateDriftInTx(
   activeRevision: MatterEstimateRevisionRecord,
 ): Promise<MatterEstimateRevisionRecord> {
   const jsonTerms = extractMatterJsonFeeTerms(lockedMatter);
+  const mcRaw = lockedMatter.fieldValues?.['matterCosts'];
+  const mcObj =
+    mcRaw && typeof mcRaw === 'object' && !Array.isArray(mcRaw)
+      ? (mcRaw as Record<string, unknown>)
+      : null;
+  const jsonDisbLines = Array.isArray(mcObj?.disbursements)
+    ? (mcObj!.disbursements as Record<string, unknown>[])
+    : undefined;
+  const resolvedDisbSnapshot = resolveNextDisbursementsSnapshot({
+    submittedTotalProvided: jsonTerms.disbursementsExVatPence !== null,
+    nextDisbPence: jsonTerms.disbursementsExVatPence ?? activeRevision.disbursementsExVatPence,
+    submittedSnapshot: jsonDisbLines,
+    baselineSnapshot: activeRevision.disbursementsSnapshot,
+  });
+  const activeEffBasis = resolveEffectiveWorkBasis({
+    storedWorkBasis: activeRevision.workBasis,
+    billingBasisId: lockedMatter.billingBasisId,
+    agreedCapExVatPence: activeRevision.agreedCapExVatPence,
+  });
+  const jsonEffBasis =
+    jsonTerms.workBasis !== null
+      ? jsonTerms.workBasis
+      : activeEffBasis;
   const drifted =
     jsonTerms.feeEstimateExVatPence !== activeRevision.feeEstimateExVatPence ||
-    jsonTerms.agreedCapExVatPence !== activeRevision.agreedCapExVatPence;
+    jsonTerms.agreedCapExVatPence !== activeRevision.agreedCapExVatPence ||
+    (jsonTerms.workBasis !== null && jsonEffBasis !== activeEffBasis) ||
+    (jsonTerms.disbursementsExVatPence !== null &&
+      jsonTerms.disbursementsExVatPence !== (activeRevision.disbursementsExVatPence ?? BigInt(0))) ||
+    (jsonTerms.vatRateBps !== null && jsonTerms.vatRateBps !== activeRevision.vatRateBps);
   if (!drifted) return activeRevision;
   if (
     jsonTerms.feeEstimateExVatPence === null &&
@@ -803,10 +904,13 @@ export async function reconcileMatterEstimateDriftInTx(
   const revRepo = getEstimateRevisionRepository();
   const nextVer = await revRepo.nextVersionNumberInTx(ctx, tx, lockedMatter.id);
   const reconciledId = await revRepo.allocateRevisionIdInTx(ctx, tx);
+  const effDisbPence = jsonTerms.disbursementsExVatPence ?? activeRevision.disbursementsExVatPence;
+  const effVatBps = jsonTerms.vatRateBps ?? activeRevision.vatRateBps;
   const totals = computeTotalsForRevision({
     feeEstimateExVatPence: jsonTerms.feeEstimateExVatPence,
-    disbursementsExVatPence: jsonTerms.disbursementsExVatPence,
-    vatRateBps: jsonTerms.vatRateBps,
+    disbursementsExVatPence: effDisbPence,
+    vatRateBps: effVatBps,
+    disbursementsSnapshot: resolvedDisbSnapshot,
   });
   // Supersede BEFORE inserting the new active revision so uq_matter_estimate_revisions_one_active never collides.
   await revRepo.supersedeActiveRevisionInTx(ctx, tx, {
@@ -819,11 +923,12 @@ export async function reconcileMatterEstimateDriftInTx(
     versionNumber: nextVer,
     status: 'active',
     sourceKind: 'reconciled_from_matter',
-    workBasis: jsonTerms.workBasis,
+    workBasis: jsonTerms.workBasis ?? activeRevision.workBasis,
     feeEstimateExVatPence: jsonTerms.feeEstimateExVatPence,
     agreedCapExVatPence: jsonTerms.agreedCapExVatPence,
-    disbursementsExVatPence: jsonTerms.disbursementsExVatPence,
-    vatRateBps: jsonTerms.vatRateBps,
+    disbursementsExVatPence: effDisbPence,
+    disbursementsSnapshot: resolvedDisbSnapshot,
+    vatRateBps: effVatBps,
     feeVatPence: totals.feeVatPence,
     disbursementsVatPence: totals.disbursementsVatPence,
     totalIncVatPence: totals.totalIncVatPence,
@@ -1064,22 +1169,33 @@ export async function evaluateAndPersistMatterEstimateInTx(
     };
   }
 
-  // Compare submitted monetary & basis fields with baseline.
+  // Compare submitted monetary & basis fields with baseline (R1230a: compare EFFECTIVE bases).
+  const existingBillingBasisId = input.existingMatter?.billingBasisId ?? matter.billingBasisId;
+  const baselineEffectiveBasis = resolveEffectiveWorkBasis({
+    storedWorkBasis: baseline.workBasis,
+    billingBasisId: existingBillingBasisId,
+    agreedCapExVatPence: baseline.agreedCapExVatPence,
+  });
+  const nextEffectiveBasis =
+    nextBasis !== null
+      ? nextBasis
+      : resolveEffectiveWorkBasis({
+          storedWorkBasis: baseline.workBasis,
+          billingBasisId: matter.billingBasisId,
+          agreedCapExVatPence: nextCapPence,
+        });
   // Treat null and 0 disbursements identically so snapshot defaults don't trigger false diffs (R1222).
   const priceChanged =
     nextEstPence !== baseline.feeEstimateExVatPence ||
     nextCapPence !== baseline.agreedCapExVatPence ||
     (nextDisbPence ?? BigInt(0)) !== (baseline.disbursementsExVatPence ?? BigInt(0));
-  const basisChanged =
-    nextBasis !== null &&
-    baseline.workBasis !== null &&
-    nextBasis !== baseline.workBasis;
+  const basisChanged = nextEffectiveBasis !== baselineEffectiveBasis;
   const vatChanged =
     nextVatBps !== null &&
     baseline.vatRateBps !== null &&
     nextVatBps !== baseline.vatRateBps;
 
-  // One-time NULL -> value metadata completion on migrated v1 without demanding a reason (R1154, R1222).
+  // One-time NULL -> value metadata completion on migrated v1 ONLY when submitted basis equals effective basis (R1230a).
   if (
     !priceChanged &&
     !basisChanged &&
@@ -1087,7 +1203,7 @@ export async function evaluateAndPersistMatterEstimateInTx(
     baseline.status === 'active' &&
     baseline.sourceKind === 'migrated' &&
     baseline.versionNumber === 1 &&
-    ((baseline.workBasis === null && nextBasis !== null) ||
+    ((baseline.workBasis === null && nextBasis !== null && nextBasis === baselineEffectiveBasis) ||
       (baseline.vatRateBps === null && nextVatBps !== null))
   ) {
     const totals = computeTotalsForRevision({
@@ -1143,22 +1259,33 @@ export async function evaluateAndPersistMatterEstimateInTx(
     };
   }
 
-  const effectiveNextBasis = nextBasis ?? baseline.workBasis;
+  const effectiveNextBasis = nextBasis ?? nextEffectiveBasis;
   const effectiveNextVat = nextVatBps ?? baseline.vatRateBps;
+  const nextDisbursementsSnapshot = resolveNextDisbursementsSnapshot({
+    submittedTotalProvided: input.submittedDisbursementsTotalGbp !== undefined,
+    nextDisbPence,
+    submittedSnapshot: input.submittedDisbursementsSnapshot,
+    baselineSnapshot: activeRev?.disbursementsSnapshot ?? baseline.disbursementsSnapshot,
+  });
   const totals = computeTotalsForRevision({
     feeEstimateExVatPence: nextEstPence,
     disbursementsExVatPence: nextDisbPence,
     vatRateBps: effectiveNextVat,
-    disbursementsSnapshot: input.submittedDisbursementsSnapshot,
+    disbursementsSnapshot: nextDisbursementsSnapshot,
   });
 
+  const matterForGate = input.existingMatter ?? matter;
+  const matterOpened = isMatterOpenedForEstimateRules(matterForGate);
+  const engagementLetterSent = isEngagementLetterSent(matterForGate);
   const needsApproval = input.hookRequiresPartnerSignOff;
   const autoApproved = needsApproval && input.actorCanSignOff;
   const requiresClientAgreement = doesRevisionRequireClientAgreement({
     isFirstVersion: false,
+    matterOpened,
+    engagementLetterSent,
     current: {
       storedWorkBasis: activeRev?.workBasis ?? baseline.workBasis,
-      billingBasisId: matter.billingBasisId,
+      billingBasisId: existingBillingBasisId,
       feeEstimateExVatPence: activeRev?.feeEstimateExVatPence ?? baseline.feeEstimateExVatPence,
       agreedCapExVatPence: activeRev?.agreedCapExVatPence ?? baseline.agreedCapExVatPence,
     },
@@ -1182,7 +1309,8 @@ export async function evaluateAndPersistMatterEstimateInTx(
       ? 'pending'
       : 'not_required';
   const clientAcceptanceStatus: EstimateRevisionClientAcceptanceStatus =
-    nextStatus === 'pending_client_agreement' || nextStatus === 'active'
+    nextStatus === 'pending_client_agreement' ||
+    (nextStatus === 'active' && (matterOpened || engagementLetterSent))
       ? 'pending'
       : 'not_sent';
 
@@ -1217,7 +1345,7 @@ export async function evaluateAndPersistMatterEstimateInTx(
     feeVatPence: totals.feeVatPence,
     disbursementsVatPence: totals.disbursementsVatPence,
     totalIncVatPence: totals.totalIncVatPence,
-    disbursementsSnapshot: input.submittedDisbursementsSnapshot,
+    disbursementsSnapshot: nextDisbursementsSnapshot,
     reason: trimmedReason,
     reasonCategory: input.reasonCategory?.trim() || 'other',
     recordedById: input.actorId,
@@ -1245,13 +1373,54 @@ export async function evaluateAndPersistMatterEstimateInTx(
       matter,
       revision: inserted,
       signOffRecord: signOff,
+      syncBillingBasisId: true,
     });
   } else if (activeRev) {
-    // R1221: Open matter keeps active figure & existing partnerCostSignOff until new version activates.
+    // R1221 / R1230c / R1232: Keep non-fee fields from this save (title, stageId, matterOpeningGate),
+    // while restoring EVERY fee field (matterCosts, billingBasisId, partnerCostSignOff*) from before the save.
+    const restoredFields = { ...(matter.fieldValues ?? {}) };
+    const prevMc = matterForGate.fieldValues?.['matterCosts'];
+    if (prevMc !== undefined) {
+      restoredFields['matterCosts'] = prevMc;
+    } else {
+      delete restoredFields['matterCosts'];
+    }
+    if (matterForGate.fieldValues?.['partnerCostSignOffCompleted'] !== undefined) {
+      restoredFields['partnerCostSignOffCompleted'] =
+        matterForGate.fieldValues['partnerCostSignOffCompleted'];
+    }
+    if (matterForGate.fieldValues?.['partnerCostSignOff'] !== undefined) {
+      restoredFields['partnerCostSignOff'] =
+        matterForGate.fieldValues['partnerCostSignOff'];
+    } else {
+      delete restoredFields['partnerCostSignOff'];
+    }
     await syncMatterActiveRevisionMirrorInTx(tx, ctx, {
-      matter,
+      matter: {
+        ...matter,
+        billingBasisId: matterForGate.billingBasisId,
+        feeEstimateGbp: matterForGate.feeEstimateGbp,
+        agreedFeeCapGbp: matterForGate.agreedFeeCapGbp,
+        fieldValues: restoredFields,
+      },
       revision: activeRev,
+      syncBillingBasisId: false,
     });
+  } else if (!matterOpened) {
+    // R1235 / R1221: Unopened matter with no active version always mirrors the latest proposed figure.
+    await tx.query(
+      `UPDATE public.matters
+          SET fee_estimate_pence = $3::bigint,
+              agreed_fee_cap_pence = $4::bigint,
+              updated_at = NOW()
+        WHERE tenant_id = $1 AND id = $2`,
+      [
+        ctx.tenantId,
+        matter.id,
+        nextEstPence !== null ? nextEstPence.toString() : null,
+        nextCapPence !== null ? nextCapPence.toString() : null,
+      ],
+    );
   }
 
   // Zero-PII audit row (never stores free-text reason, R1228).
@@ -1285,6 +1454,7 @@ export async function approveRevisionDuringSignOffInTx(input: {
   readonly freshMatter: Matter;
   readonly targetRev: MatterEstimateRevisionRecord;
   readonly activeRev: MatterEstimateRevisionRecord | null;
+  readonly wasProspectiveBeforeSignOff?: boolean;
   readonly byId: string;
   readonly nowIso: string;
   readonly note: string | null;
@@ -1318,6 +1488,11 @@ export async function approveRevisionDuringSignOffInTx(input: {
     }
     const waitClient = doesRevisionRequireClientAgreement({
       isFirstVersion: targetRev.sourceKind === 'initial' || !activeRev,
+      matterOpened:
+        input.wasProspectiveBeforeSignOff !== undefined
+          ? !input.wasProspectiveBeforeSignOff
+          : isMatterOpenedForEstimateRules(freshMatter),
+      engagementLetterSent: isEngagementLetterSent(freshMatter),
       current: activeRev
         ? {
             storedWorkBasis: activeRev.workBasis,
@@ -1328,7 +1503,9 @@ export async function approveRevisionDuringSignOffInTx(input: {
         : null,
       next: {
         storedWorkBasis: targetRev.workBasis,
-        billingBasisId: freshMatter.billingBasisId,
+        billingBasisId: targetRev.workBasis
+          ? mapEffectiveWorkBasisToBillingBasisId(targetRev.workBasis)
+          : freshMatter.billingBasisId,
         feeEstimateExVatPence: targetRev.feeEstimateExVatPence,
         agreedCapExVatPence: targetRev.agreedCapExVatPence,
       },
@@ -1816,6 +1993,8 @@ export async function approveMatterEstimateRevisionRecord(
     if (target.status === 'pending_approval') {
       const waitClient = doesRevisionRequireClientAgreement({
         isFirstVersion: target.sourceKind === 'initial' || !currentActive,
+        matterOpened: isMatterOpenedForEstimateRules(matter),
+        engagementLetterSent: isEngagementLetterSent(matter),
         current: currentActive
           ? {
               storedWorkBasis: currentActive.workBasis,
@@ -1826,7 +2005,9 @@ export async function approveMatterEstimateRevisionRecord(
           : null,
         next: {
           storedWorkBasis: target.workBasis,
-          billingBasisId: matter.billingBasisId,
+          billingBasisId: target.workBasis
+            ? mapEffectiveWorkBasisToBillingBasisId(target.workBasis)
+            : matter.billingBasisId,
           feeEstimateExVatPence: target.feeEstimateExVatPence,
           agreedCapExVatPence: target.agreedCapExVatPence,
         },

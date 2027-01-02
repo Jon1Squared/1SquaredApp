@@ -10933,6 +10933,7 @@ export async function signOffMatterCostsRecord(
         if (targetRev) {
           const revRes = await approveRevisionDuringSignOffInTx({
             tx, ctx: extensionCtx, tenantConfig: effectiveTenantCfg, freshMatter, targetRev, activeRev: inTxActiveRev,
+            wasProspectiveBeforeSignOff: wasFreshProspectiveBeforeSignOff,
             byId, nowIso: now, note: signOffRecord.note || null,
           });
           if (!revRes.ok) {

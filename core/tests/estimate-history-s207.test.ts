@@ -779,7 +779,8 @@ describe('S2-07: Estimate history, approvals, client agreement, redaction, DocGe
     // R1224: DocGen shared helper
     expect(getRequiredPermissionForFinancialCatalogueKey('financial.feeEstimate')).toBe('document:generate');
     expect(getRequiredPermissionForFinancialCatalogueKey('financial.agreedFeeCap')).toBe('document:generate');
-    expect(getRequiredPermissionForFinancialCatalogueKey('financial.hourlyRate')).toBe('document:generate');
+    expect(getRequiredPermissionForFinancialCatalogueKey('financial.retainerAmount')).toBe('document:generate');
+    expect(getRequiredPermissionForFinancialCatalogueKey('financial.hourlyRate')).toBe('finance:view');
     expect(getRequiredPermissionForFinancialCatalogueKey('financial.wipBalance')).toBe('finance:view');
     expect(getRequiredPermissionForFinancialCatalogueKey('financial.unknownCustom')).toBe('finance:view');
 
@@ -941,6 +942,526 @@ describe('S2-07: Estimate history, approvals, client agreement, redaction, DocGe
       expect(_pRepo).toBeDefined();
       const _people = await _pRepo.listAllPeople<Person>(ctxA);
       expect(_people.length).toBeGreaterThan(0);
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1230: compares effective basis, uses locked pre-save billingBasisId, and keeps billingBasisId aligned with active version', async () => {
+    setActiveTenantConfigForTesting({ ...baseCfg, tenantId: tenantA });
+    try {
+      // (a) M-000004 (migrated fixed fee £1,350, empty stored work_basis) revised to hourly_rates at same figure
+      const m4Before = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000004'))!;
+      expect(m4Before.billingBasisId).toBe('billing_basis.fixed_fee');
+      const m4RevRes = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000004',
+              expectedRowVersion: m4Before.rowVersion ?? 1,
+              workBasis: 'hourly_rates',
+              feeEstimateGbp: 1350,
+              agreedCapGbp: null,
+              reason: 'Switching migrated fixed fee to hourly rates',
+              reasonCategory: 'scope_change',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(m4RevRes.ok).toBe(true);
+      if (m4RevRes.ok) {
+        expect(m4RevRes.status).toBe('pending_client_agreement');
+        expect(m4RevRes.versionNumber).toBe(2);
+      }
+      const m4WhileWaiting = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000004'))!;
+      expect(m4WhileWaiting.billingBasisId).toBe('billing_basis.fixed_fee');
+
+      // Withdraw v2 on M-000004 and confirm filling in the SAME effective basis creates NO new version
+      if (m4RevRes.ok && m4RevRes.status === 'pending_client_agreement') {
+        await runAsTestActor(
+          'P-000001',
+          () =>
+            withdrawMatterEstimateRevisionRecord(
+              { matterId: 'M-000004', expectedRevisionId: m4RevRes.revisionId },
+              'P-000001',
+              { tenantCtx: ctxA },
+            ),
+          { roles: ['partner'] },
+        );
+      }
+      const m4Reloaded = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000004'))!;
+      const m4SameBasisSave = await runAsTestActor(
+        'P-000001',
+        () =>
+          saveMatterRecord(
+            {
+              ...m4Reloaded,
+              fieldValues: {
+                ...(m4Reloaded.fieldValues ?? {}),
+                matterCosts: {
+                  ...((m4Reloaded.fieldValues?.['matterCosts'] as Record<string, unknown>) ?? {}),
+                  workBasis: 'fixed_fee',
+                  totalEstimateGbp: 1350,
+                },
+              },
+            },
+            { id: 'M-000004', byId: 'P-000001' },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(m4SameBasisSave.errors).toBeUndefined();
+      const m4RevsAfterFill = await revRepo.listRevisionsForMatter(ctxA, 'M-000004');
+      expect(m4RevsAfterFill.find((r) => r.versionNumber === 1)?.workBasis).toBe('fixed_fee');
+      expect(m4RevsAfterFill.filter((r) => r.sourceKind !== 'migrated' && r.status === 'active').length).toBe(0);
+      const m4BudgetAfterFill = resolveAuthoritativeBudgetExVatPence({
+        storedWorkBasis: m4RevsAfterFill.find((r) => r.versionNumber === 1)?.workBasis,
+        billingBasisId: m4Reloaded.billingBasisId,
+        feeEstimateExVatPence: m4RevsAfterFill.find((r) => r.versionNumber === 1)?.feeEstimateExVatPence,
+        agreedCapExVatPence: m4RevsAfterFill.find((r) => r.versionNumber === 1)?.agreedCapExVatPence,
+      });
+      expect(m4BudgetAfterFill).toEqual({
+        effectiveWorkBasis: 'fixed_fee',
+        budgetExVatPence: BigInt(135000),
+      });
+
+      // (c) Capped M-000003 (£145k/£160k) -> hourly_rates waits for client; hourly-with-cap M-000005 (£185k/£210k) price-only keeps billing_basis.hourly_rate
+      const m3 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000003'))!;
+      const m3DropCap = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000003',
+              expectedRowVersion: m3.rowVersion ?? 1,
+              workBasis: 'hourly_rates',
+              feeEstimateGbp: 145000,
+              agreedCapGbp: null,
+              reason: 'Dropping cap on M-000003 to test R1230c',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(m3DropCap.ok).toBe(true);
+      if (m3DropCap.ok) {
+        expect(m3DropCap.status).toBe('pending_client_agreement');
+        await runAsTestActor(
+          'P-000001',
+          () =>
+            withdrawMatterEstimateRevisionRecord(
+              { matterId: 'M-000003', expectedRevisionId: m3DropCap.revisionId },
+              'P-000001',
+              { tenantCtx: ctxA },
+            ),
+          { roles: ['partner'] },
+        );
+      }
+      const m3After = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000003'))!;
+      expect(m3After.billingBasisId).toBe('billing_basis.capped_fee');
+
+      const m5 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000005'))!;
+      const m5PriceOnly = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000005',
+              expectedRowVersion: m5.rowVersion ?? 1,
+              feeEstimateGbp: 195000,
+              agreedCapGbp: 210000,
+              reason: 'Price-only estimate bump on hourly-with-cap M-000005',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(m5PriceOnly.ok).toBe(true);
+      if (m5PriceOnly.ok) expect(m5PriceOnly.status).toBe('active');
+      const m5After = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000005'))!;
+      expect(m5After.billingBasisId).toBe('billing_basis.hourly_rate');
+
+      // (b) M-000016 (fixed fee £28,500, no cap, prospective, engagementLetterStatus='Sent') saved as hourly £40,000
+      const m16Reloaded = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000016'))!;
+      expect(m16Reloaded.billingBasisId).toBe('billing_basis.fixed_fee');
+      expect(m16Reloaded.engagementLetterStatus).toBe('Sent');
+      const m16Save = await runAsTestActor(
+        'P-000001',
+        () =>
+          saveMatterRecord(
+            {
+              ...m16Reloaded,
+              billingBasisId: 'billing_basis.hourly_rate',
+              feeEstimateGbp: 40000,
+              agreedFeeCapGbp: null,
+              fieldValues: {
+                ...(m16Reloaded.fieldValues ?? {}),
+                matterCosts: {
+                  workBasis: 'hourly_rates',
+                  totalEstimateGbp: 40000,
+                  agreedCapGbp: null,
+                },
+              },
+            },
+            {
+              id: 'M-000016',
+              byId: 'P-000001',
+              saveMode: 'draft',
+              estimateChangeReason: 'Converting fixed fee to hourly rates after letter sent',
+            },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(m16Save.errors).toBeUndefined();
+      const m16Revs = await revRepo.listRevisionsForMatter(ctxA, 'M-000016');
+      const m16Waiting = m16Revs.find((r) => r.status === 'pending_client_agreement');
+      expect(m16Waiting).toBeTruthy();
+      const m16WhileWaiting = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000016'))!;
+      expect(m16WhileWaiting.billingBasisId).toBe('billing_basis.fixed_fee');
+
+      // Activate via client agreement -> billingBasisId must update to billing_basis.hourly_rate
+      const m16ClientOk = await runAsTestActor(
+        'P-000001',
+        () =>
+          recordMatterEstimateClientResponseRecord(
+            {
+              matterId: 'M-000016',
+              expectedRevisionId: m16Waiting!.id,
+              decision: 'accepted',
+              respondedAt: '2027-01-02',
+              note: 'Client agreed hourly rates',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(m16ClientOk.ok).toBe(true);
+      const m16AfterActive = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000016'))!;
+      expect(m16AfterActive.billingBasisId).toBe('billing_basis.hourly_rate');
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1231: fixed-fee matter waits for client when estimate alone is raised above current estimate', async () => {
+    setActiveTenantConfigForTesting({ ...baseCfg, tenantId: tenantA });
+    try {
+      // M-000001 is fixed_fee with estimate £8,500 and agreed cap £9,000
+      const m1 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000001'))!;
+      const res = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000001',
+              expectedRowVersion: m1.rowVersion ?? 1,
+              workBasis: 'fixed_fee',
+              feeEstimateGbp: 20000,
+              agreedCapGbp: 9000,
+              reason: 'Raising fixed-fee estimate alone from 8500 to 20000',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.status).toBe('pending_client_agreement');
+        await runAsTestActor(
+          'P-000001',
+          () =>
+            withdrawMatterEstimateRevisionRecord(
+              { matterId: 'M-000001', expectedRevisionId: res.revisionId },
+              'P-000001',
+              { tenantCtx: ctxA },
+            ),
+          { roles: ['partner'] },
+        );
+      }
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1235: unopened matter skips client agreement while engagement letter is unsent, and waits once sent', async () => {
+    setActiveTenantConfigForTesting({ ...baseCfg, tenantId: tenantA });
+    try {
+      // M-000008 is prospective_enquiry; clear sent date so engagement letter is genuinely unsent
+      const m8Base = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000008'))!;
+      await matterRepo.updateMatter(
+        ctxA,
+        {
+          ...m8Base,
+          engagementLetterStatus: 'Drafting',
+          engagementLetterSentAt: null,
+          engagementLetterSignedAt: null,
+        },
+        m8Base.rowVersion ?? 1,
+      );
+      const m8 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000008'))!;
+      const raiseUnsent = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000008',
+              expectedRowVersion: m8.rowVersion ?? 1,
+              workBasis: 'capped',
+              feeEstimateGbp: 6500,
+              agreedCapGbp: 7500,
+              reason: 'Pre-opening increase before engagement letter is sent',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(raiseUnsent.ok).toBe(true);
+      if (raiseUnsent.ok) {
+        expect(raiseUnsent.status).toBe('active');
+        expect(raiseUnsent.pendingClientAgreement).toBe(false);
+      }
+
+      // Now mark M-000008 engagement letter as Sent -> next higher cap MUST wait for client
+      const m8After = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000008'))!;
+      await matterRepo.updateMatter(
+        ctxA,
+        {
+          ...m8After,
+          engagementLetterStatus: 'Sent',
+          engagementLetterSentAt: '2027-01-02T10:00:00.000Z',
+        },
+        m8After.rowVersion ?? 1,
+      );
+      const m8Sent = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000008'))!;
+      const raiseSent = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000008',
+              expectedRowVersion: m8Sent.rowVersion ?? 1,
+              workBasis: 'capped',
+              feeEstimateGbp: 9000,
+              agreedCapGbp: 10000,
+              reason: 'Pre-opening increase after engagement letter is sent',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(raiseSent.ok).toBe(true);
+      if (raiseSent.ok) {
+        expect(raiseSent.status).toBe('pending_client_agreement');
+        await runAsTestActor(
+          'P-000001',
+          () =>
+            withdrawMatterEstimateRevisionRecord(
+              { matterId: 'M-000008', expectedRevisionId: raiseSent.revisionId },
+              'P-000001',
+              { tenantCtx: ctxA },
+            ),
+          { roles: ['partner'] },
+        );
+      }
+
+      // Waiting v1 on unopened matter with engagement letter unsent:
+      // fee earner creates numbered prospective matter with no estimate yet -> revise creates pending_approval v1
+      // -> fee earner raises -> v1 withdrawn, v2 pending_approval & matter mirrors v2
+      // -> partner raises -> v2 withdrawn, v3 active immediately (no client wait)
+      const feCreate = await runAsTestActor(
+        'P-000002',
+        () =>
+          saveMatterRecord(
+            {
+              title: 'R1235 Unopened Waiting v1 Matter',
+              clientId: 'O-000001',
+              practiceAreaId: 'work_type.corporate_and_commercial',
+              workTypeSubcategoryId: 'work_type.corporate_and_commercial_commercial_contracts',
+              responsiblePartnerId: 'P-000001',
+              supervisingPartnerId: 'P-000001',
+              leadFeeEarnerId: 'P-000002',
+              teamMemberIds: ['P-000001', 'P-000002'],
+            },
+            { byId: 'P-000002', saveMode: 'submit_referred' },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(feCreate.matter).toBeTruthy();
+      const newId = feCreate.matter!.id;
+      const govCfg: TenantConfiguration = {
+        ...baseCfg,
+        tenantId: tenantA,
+        featureFlags: {
+          ...baseCfg.featureFlags,
+          enableMatterCostsGovernance: true,
+        },
+      };
+      setActiveTenantConfigForTesting(govCfg);
+      const feV1 = await runAsTestActor(
+        'P-000002',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: newId,
+              expectedRowVersion: feCreate.matter!.rowVersion ?? 1,
+              feeEstimateGbp: 60000,
+              agreedCapGbp: 60000,
+              reason: 'Initial estimate above threshold awaiting partner approval',
+            },
+            'P-000002',
+            { tenantCtx: makeCtx(tenantA, 'P-000002', ['fee_earner']), tenantConfig: govCfg },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(feV1.ok).toBe(true);
+      if (feV1.ok) expect(feV1.status).toBe('pending_approval');
+      const mAfterV1 = (await matterRepo.getMatterById<Matter>(ctxA, newId))!;
+      const feRaise = await runAsTestActor(
+        'P-000002',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: newId,
+              expectedRowVersion: mAfterV1.rowVersion ?? 1,
+              feeEstimateGbp: 70000,
+              agreedCapGbp: 70000,
+              reason: 'Fee earner raising waiting v1 on unopened matter',
+            },
+            'P-000002',
+            { tenantCtx: makeCtx(tenantA, 'P-000002', ['fee_earner']), tenantConfig: govCfg },
+          ),
+        { roles: ['fee_earner'] },
+      );
+      expect(feRaise.ok).toBe(true);
+      if (feRaise.ok) expect(feRaise.status).toBe('pending_approval');
+      const mAfterFeRaise = (await matterRepo.getMatterById<Matter>(ctxA, newId))!;
+      const feRaisePence = await matterRepo.withTenantReadTransaction(ctxA, async (tx) => {
+        const res = await tx.query<{ fee_estimate_pence: string | null }>(
+          'SELECT fee_estimate_pence FROM public.matters WHERE tenant_id = $1 AND id = $2',
+          [ctxA.tenantId, newId],
+        );
+        return res.rows[0]?.fee_estimate_pence ?? null;
+      });
+      expect(Number(feRaisePence)).toBe(7000000);
+      const partnerRaise = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: newId,
+              expectedRowVersion: mAfterFeRaise.rowVersion ?? 1,
+              feeEstimateGbp: 80000,
+              agreedCapGbp: 80000,
+              reason: 'Partner raising unsent unopened matter straight to active',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(partnerRaise.ok).toBe(true);
+      if (partnerRaise.ok) {
+        expect(partnerRaise.status).toBe('active');
+        expect(partnerRaise.pendingClientAgreement).toBe(false);
+      }
+      const mFinal = (await matterRepo.getMatterById<Matter>(ctxA, newId))!;
+      expect(mFinal.feeEstimateGbp).toBe(80000);
+    } finally {
+      setActiveTenantConfigForTesting(null);
+    }
+  });
+
+  it('R1236: price-only revision preserves disbursement lines and per-line VAT overrides', async () => {
+    setActiveTenantConfigForTesting({ ...baseCfg, tenantId: tenantA });
+    try {
+      // Save M-000009 (opened active matter — omit saveMode) with £1,000 non-VAT + £500 VAT disbursement lines (20% VAT)
+      const m9 = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000009'))!;
+      const seedDisb = await runAsTestActor(
+        'P-000001',
+        () =>
+          saveMatterRecord(
+            {
+              ...m9,
+              feeEstimateGbp: 12000,
+              fieldValues: {
+                ...(m9.fieldValues ?? {}),
+                matterCosts: {
+                  workBasis: 'hourly_rates',
+                  totalEstimateGbp: 12000,
+                  vatRatePercent: 20,
+                  disbursementsTotalGbp: 1500,
+                  disbursements: [
+                    { id: 'D1', description: 'Court fee', amountGbp: 1000, vatApplicable: false },
+                    { id: 'D2', description: 'Counsel fee', amountGbp: 500, vatApplicable: true },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'M-000009',
+              byId: 'P-000001',
+              estimateChangeReason: 'Adding mixed-VAT disbursement lines for R1236',
+            },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(seedDisb.errors).toBeUndefined();
+
+      // Now revise PRICE ONLY (£12,000 -> £13,000) via history panel (no disbursements passed)
+      const m9AfterDisb = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000009'))!;
+      const priceOnly = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000009',
+              expectedRowVersion: m9AfterDisb.rowVersion ?? 1,
+              feeEstimateGbp: 13000,
+              reason: 'Price-only change preserving disbursement lines',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(priceOnly.ok).toBe(true);
+      const revs = await revRepo.listRevisionsForMatter(ctxA, 'M-000009');
+      const latest = revs.find((r) => r.status === 'active')!;
+      // £13,000 fee (+ £2,600 VAT = £15,600) + £1,500 disb (+ £100 VAT = £1,600) = £17,200 (1720000p), NOT £17,400!
+      expect(latest.disbursementsSnapshot.length).toBe(2);
+      expect(latest.disbursementsVatPence).toBe(BigInt(10000));
+      expect(latest.totalIncVatPence).toBe(BigInt(1720000));
+
+      // Sending a new disbursement total without lines that doesn't sum to old lines clears lines
+      const m9AfterPrice = (await matterRepo.getMatterById<Matter>(ctxA, 'M-000009'))!;
+      const changedDisbNoLines = await runAsTestActor(
+        'P-000001',
+        () =>
+          reviseMatterEstimateRecord(
+            {
+              matterId: 'M-000009',
+              expectedRowVersion: m9AfterPrice.rowVersion ?? 1,
+              feeEstimateGbp: 13000,
+              disbursementsTotalGbp: 2000,
+              reason: 'New disbursement total without line breakdown',
+            },
+            'P-000001',
+            { tenantCtx: ctxA },
+          ),
+        { roles: ['partner'] },
+      );
+      expect(changedDisbNoLines.ok).toBe(true);
+      const revs2 = await revRepo.listRevisionsForMatter(ctxA, 'M-000009');
+      const latest2 = revs2.find((r) => r.status === 'active')!;
+      expect(latest2.disbursementsSnapshot.length).toBe(0);
     } finally {
       setActiveTenantConfigForTesting(null);
     }

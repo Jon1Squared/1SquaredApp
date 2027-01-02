@@ -37,7 +37,7 @@ import {
 export const MATTER_FEE_TERM_CATALOGUE_KEYS: ReadonlySet<string> = new Set([
   'financial.feeEstimate',
   'financial.agreedFeeCap',
-  'financial.hourlyRate',
+  'financial.retainerAmount',
 ]);
 
 export function getRequiredPermissionForFinancialCatalogueKey(
@@ -534,7 +534,7 @@ export const CORE_FIELD_CATALOGUE: readonly FieldCatalogueEntry[] = Object.freez
     description: 'Applicable matter hourly charge-out rate for the responsible fee earner',
     group: 'Financial',
     dataType: 'currency',
-    requiredPermission: 'document:generate',
+    requiredPermission: 'finance:view',
     sinceVersion: '1.0.0',
     sampleValue: '350.00',
     resolve: (ctx) => readProp(ctx.financial, 'hourlyRate', 'hourlyRateGbp', 'chargeOutRateGbp'),
@@ -611,7 +611,7 @@ export const CORE_FIELD_CATALOGUE: readonly FieldCatalogueEntry[] = Object.freez
     description: 'Requested payment on account of costs and disbursements',
     group: 'Financial',
     dataType: 'currency',
-    requiredPermission: 'finance:view',
+    requiredPermission: 'document:generate',
     sinceVersion: '1.0.0',
     sampleValue: '2500.00',
     resolve: (ctx) => readProp(ctx.financial, 'retainerAmount', 'moniesOnAccountGbp'),

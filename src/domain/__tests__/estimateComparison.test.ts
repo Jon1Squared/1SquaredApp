@@ -3,7 +3,9 @@ import {
   compareOneSquaredAndPmsEstimates,
   computeEstimateUsedPct,
   doesRevisionRequireClientAgreement,
+  isEngagementLetterSent,
   isNonDraftMatterNumber,
+  mapEffectiveWorkBasisToBillingBasisId,
   resolveAuthoritativeBudgetExVatPence,
   resolveEffectiveWorkBasis,
 } from '@platform/core';
@@ -169,6 +171,102 @@ describe('S2-07: estimateBudget & estimateComparison helpers (R1219, R1220, R122
         isFirstVersion: false,
         current: { storedWorkBasis: 'fixed_fee', feeEstimateExVatPence: BigInt(500000), agreedCapExVatPence: BigInt(500000) },
         next: { storedWorkBasis: 'hourly_rates', feeEstimateExVatPence: BigInt(500000), agreedCapExVatPence: null },
+      }),
+    ).toBe(true);
+  });
+
+  it('requires client agreement when either estimate or agreed fixed fee rises on a fixed-fee matter (R1231)', () => {
+    const base = {
+      storedWorkBasis: 'fixed_fee',
+      billingBasisId: 'billing_basis.fixed_fee',
+      feeEstimateExVatPence: BigInt(850000),
+      agreedCapExVatPence: BigInt(900000),
+    };
+    // Raise estimate alone (£8,500 -> £20,000, cap unchanged at £9,000) -> waits
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        current: base,
+        next: { ...base, feeEstimateExVatPence: BigInt(2000000) },
+      }),
+    ).toBe(true);
+    // Raise agreed fixed fee alone (£9,000 -> £12,000, estimate unchanged at £8,500) -> waits
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        current: base,
+        next: { ...base, agreedCapExVatPence: BigInt(1200000) },
+      }),
+    ).toBe(true);
+    // Raise both -> waits
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        current: base,
+        next: { ...base, feeEstimateExVatPence: BigInt(1500000), agreedCapExVatPence: BigInt(1600000) },
+      }),
+    ).toBe(true);
+    // Lower estimate alone -> straight away
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        current: base,
+        next: { ...base, feeEstimateExVatPence: BigInt(700000) },
+      }),
+    ).toBe(false);
+    // Lower agreed fixed fee alone -> straight away
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        current: base,
+        next: { ...base, agreedCapExVatPence: BigInt(800000) },
+      }),
+    ).toBe(false);
+    // Lower both -> straight away
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        current: base,
+        next: { ...base, feeEstimateExVatPence: BigInt(700000), agreedCapExVatPence: BigInt(750000) },
+      }),
+    ).toBe(false);
+
+    // R1230c: stable billingBasisId mapping
+    expect(mapEffectiveWorkBasisToBillingBasisId('hourly_rates')).toBe('billing_basis.hourly_rate');
+    expect(mapEffectiveWorkBasisToBillingBasisId('fixed_fee')).toBe('billing_basis.fixed_fee');
+    expect(mapEffectiveWorkBasisToBillingBasisId('capped')).toBe('billing_basis.capped_fee');
+    expect(mapEffectiveWorkBasisToBillingBasisId('conditional_fee_agreement')).toBe('billing_basis.conditional_fee_cfa');
+    expect(mapEffectiveWorkBasisToBillingBasisId('damages_based_agreement')).toBe('billing_basis.damages_based_agreement_dba');
+
+    // R1235: pre-opening while engagement letter unsent skips client agreement; once sent or opened, R1220 applies
+    expect(isEngagementLetterSent({ engagementLetterStatus: 'Drafting', engagementLetterSentAt: null })).toBe(false);
+    expect(isEngagementLetterSent({ engagementLetterStatus: 'Sent', engagementLetterSentAt: null })).toBe(true);
+    expect(isEngagementLetterSent({ engagementLetterStatus: 'Drafting', engagementLetterSentAt: '2027-01-01' })).toBe(true);
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        matterOpened: false,
+        engagementLetterSent: false,
+        current: base,
+        next: { ...base, feeEstimateExVatPence: BigInt(2000000) },
+      }),
+    ).toBe(false);
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        matterOpened: false,
+        engagementLetterSent: true,
+        current: base,
+        next: { ...base, feeEstimateExVatPence: BigInt(2000000) },
+      }),
+    ).toBe(true);
+    expect(
+      doesRevisionRequireClientAgreement({
+        isFirstVersion: false,
+        matterOpened: true,
+        engagementLetterSent: false,
+        current: base,
+        next: { ...base, feeEstimateExVatPence: BigInt(2000000) },
       }),
     ).toBe(true);
   });

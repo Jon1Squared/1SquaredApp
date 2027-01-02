@@ -529,7 +529,7 @@ describe('Document Generation — Unit, Contract, Isolation, Record-Access & Sec
     expect(secretaryFinancialKeys).toEqual([
       'financial.agreedFeeCap',
       'financial.feeEstimate',
-      'financial.hourlyRate',
+      'financial.retainerAmount',
     ]);
 
     const partnerFields = getReadableCatalogueFieldsForActor(

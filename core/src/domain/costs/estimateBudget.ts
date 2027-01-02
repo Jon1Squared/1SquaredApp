@@ -109,6 +109,49 @@ export function resolveAuthoritativeBudgetExVatPence(input: {
 }
 
 /**
+ * Maps a canonical `MatterEstimateWorkBasis` to its stable `billing_basis.*` choice ID (`R1230c`).
+ * Never uses display labels.
+ */
+export function mapEffectiveWorkBasisToBillingBasisId(
+  workBasis: MatterEstimateWorkBasis,
+): string {
+  switch (workBasis) {
+    case 'conditional_fee_agreement':
+      return 'billing_basis.conditional_fee_cfa';
+    case 'damages_based_agreement':
+      return 'billing_basis.damages_based_agreement_dba';
+    case 'fixed_fee':
+      return 'billing_basis.fixed_fee';
+    case 'capped':
+      return 'billing_basis.capped_fee';
+    case 'hourly_rates':
+    default:
+      return 'billing_basis.hourly_rate';
+  }
+}
+
+const SENT_ENGAGEMENT_LETTER_STATUSES = new Set([
+  'sent',
+  'sent to client',
+  'signed',
+  'signed & returned',
+]);
+
+/**
+ * Returns `true` when the engagement / client-care letter has already been sent or signed (`R1235`).
+ */
+export function isEngagementLetterSent(matter: {
+  readonly engagementLetterStatus?: string | null;
+  readonly engagementLetterSentAt?: string | null;
+  readonly engagementLetterSignedAt?: string | null;
+}): boolean {
+  if ((matter.engagementLetterSentAt ?? '').trim()) return true;
+  if ((matter.engagementLetterSignedAt ?? '').trim()) return true;
+  const status = (matter.engagementLetterStatus ?? '').trim().toLowerCase();
+  return SENT_ENGAGEMENT_LETTER_STATUSES.has(status);
+}
+
+/**
  * Returns unclipped ratio `used / budget`, or `null` when budget is missing or `<= 0`
  * (never `Infinity`, `NaN`, or misleading `0%`, `R1154`).
  */
@@ -150,9 +193,11 @@ function resolveCapOrFixedLimitPence(
 }
 
 /**
- * Product-owner-approved client-agreement table (`R1220`, 2 January 2027):
+ * Product-owner-approved client-agreement table (`R1220`, `R1231`, `R1235`):
+ * - Pre-opening while engagement letter has NOT been sent: never waits for the client (`R1235`).
  * - First version on a matter: never waits for the client (covered by engagement letter).
- * - New estimate with cap & basis unchanged: straight away.
+ * - Fixed-fee -> fixed-fee: waits if EITHER the estimate OR the agreed fixed fee goes up (`R1231`).
+ * - New estimate with cap & basis unchanged (capped / hourly): straight away.
  * - Lower cap or lower fixed fee: straight away.
  * - First cap or fixed fee on a matter with only an estimate: straight away if <= current budget, else waits.
  * - Higher cap or higher fixed fee: waits.
@@ -163,12 +208,46 @@ export function doesRevisionRequireClientAgreement(input: {
   readonly isFirstVersion: boolean;
   readonly current: ClientAgreementCandidate | null;
   readonly next: ClientAgreementCandidate;
+  readonly matterOpened?: boolean;
+  readonly engagementLetterSent?: boolean;
 }): boolean {
   if (input.isFirstVersion || !input.current) {
     return false;
   }
+  if (input.matterOpened === false && input.engagementLetterSent === false) {
+    return false;
+  }
   const prevResolved = resolveAuthoritativeBudgetExVatPence(input.current);
   const nextResolved = resolveAuthoritativeBudgetExVatPence(input.next);
+
+  // R1231: On a fixed-fee matter, wait for the client if EITHER estimate OR agreed fixed fee goes up.
+  if (
+    prevResolved.effectiveWorkBasis === 'fixed_fee' &&
+    nextResolved.effectiveWorkBasis === 'fixed_fee'
+  ) {
+    const prevEst = input.current.feeEstimateExVatPence ?? null;
+    const nextEst = input.next.feeEstimateExVatPence ?? null;
+    const prevCap = input.current.agreedCapExVatPence ?? null;
+    const nextCap = input.next.agreedCapExVatPence ?? null;
+    const estIncreased =
+      nextEst !== null &&
+      (prevEst !== null
+        ? nextEst > prevEst
+        : prevCap !== null
+          ? nextEst > prevCap
+          : false);
+    const capIncreased =
+      nextCap !== null &&
+      (prevCap !== null
+        ? nextCap > prevCap
+        : prevEst !== null
+          ? nextCap > prevEst
+          : false);
+    if (estIncreased || capIncreased) {
+      return true;
+    }
+    return false;
+  }
 
   const prevLimit = resolveCapOrFixedLimitPence(
     prevResolved.effectiveWorkBasis,
