@@ -1585,6 +1585,7 @@ async function lockAndCheckParentForWriteInTx(
   access: ViewerFullCorrespondenceAccess,
   parentType: CorrespondenceParentType,
   parentId: string,
+  options: { readonly lock: boolean },
 ): Promise<
   | {
       readonly ok: true;
@@ -1654,7 +1655,9 @@ async function lockAndCheckParentForWriteInTx(
   }
 
   if (parentType === 'enquiry') {
-    // R1200: Lock enquiry row first so logging and anonymisation cannot pass each other.
+    // R1200: Lock enquiry row first when writing so logging and anonymisation cannot pass each other.
+    // R1214: Precheck passes lock: false so it can stay inside a read-only transaction.
+    const lockClause = options.lock ? 'FOR UPDATE' : '';
     const lockRes = await tx.query<{
       id: string;
       anonymised_at: Date | string | null;
@@ -1666,7 +1669,7 @@ async function lockAndCheckParentForWriteInTx(
          FROM public.enquiries e
         WHERE e.tenant_id = $1
           AND e.id = $2
-        FOR UPDATE`,
+        ${lockClause}`,
       [ctx.tenantId, parentId],
     );
     const locked = lockRes.rows[0];
@@ -1708,6 +1711,7 @@ async function lockAndCheckParentForWriteInTx(
   const qPeek = qPeekRes.rows[0];
   if (!qPeek) return UNIFORM_RECORD_NOT_FOUND;
 
+  const lockClause = options.lock ? 'FOR UPDATE' : '';
   let sourceEnquiryAnonymised = false;
   if (qPeek.source_enquiry_id) {
     const eLockRes = await tx.query<{
@@ -1717,7 +1721,7 @@ async function lockAndCheckParentForWriteInTx(
       `SELECT id, anonymised_at
          FROM public.enquiries
         WHERE tenant_id = $1 AND id = $2
-        FOR UPDATE`,
+        ${lockClause}`,
       [ctx.tenantId, qPeek.source_enquiry_id],
     );
     if (eLockRes.rows[0]?.anonymised_at) {
@@ -1735,7 +1739,7 @@ async function lockAndCheckParentForWriteInTx(
     `SELECT id, source_enquiry_id, converted_matter_id, client_person_id, client_organisation_id
        FROM public.quotes
       WHERE tenant_id = $1 AND id = $2
-      FOR UPDATE`,
+      ${lockClause}`,
     [ctx.tenantId, parentId],
   );
   const lockedQuote = qLockRes.rows[0];
@@ -1868,6 +1872,7 @@ export async function precheckManualCorrespondenceAccess(
       access,
       input.parentType,
       input.parentId.trim(),
+      { lock: false },
     );
     if (!parentOk.ok) return parentOk;
 
@@ -2037,6 +2042,7 @@ export async function createManualCorrespondenceRecord(
         access,
         input.parentType,
         input.parentId.trim(),
+        { lock: true },
       );
       if (!parentCheck.ok) {
         throw new ManualAbortError(parentCheck.code, parentCheck.error);
@@ -2471,6 +2477,7 @@ export async function refileCorrespondenceEntryRecord(
         access,
         input.targetParentType,
         targetParentId,
+        { lock: true },
       );
       if (!targetParent.ok) {
         throw new RefileAbortError(targetParent.code, targetParent.error);

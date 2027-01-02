@@ -2182,4 +2182,208 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
     expect(res.countsByType.correspondence).toBe(2);
     expect(res.hits.map((h) => h.id)).toEqual([subjMatch.entry.id, bodyOnly.entry.id]);
   });
+
+  it('10. R1214: POST /api/correspondence/upload saves PDF on matter, enquiry, and quote, and refuses anonymised (409) and barred/cross-tenant/invented (identical 404) without storing files', async () => {
+    const putSpy = vi.spyOn(LocalTenantStorageProvider.prototype, 'putObject');
+    const rcCtx = makeCtx(tenantA, 'P-000003', ['risk_compliance'], true);
+    const matter = seedMattersA[0]!;
+
+    const liveEnq: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1214-LIVE-${randomUUID().slice(0, 6)}`,
+      reference: `ENQ-R1214-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: undefined,
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, liveEnq);
+
+    const liveQuote: Quote = {
+      ...seedQuotesA[0]!,
+      id: `Q-R1214-LIVE-${randomUUID().slice(0, 6)}`,
+      reference: `Q-R1214-${randomUUID().slice(0, 4)}`,
+      linkedEnquiryId: liveEnq.id,
+      convertedMatterId: null,
+    };
+    await getIntakeQuoteRepository().putQuote(ctxA, liveQuote);
+
+    const anonEnq: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1214-ANON-${randomUUID().slice(0, 6)}`,
+      reference: `ENQ-R1214A-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: pastIso(),
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, anonEnq);
+
+    const anonQuote: Quote = {
+      ...seedQuotesA[0]!,
+      id: `Q-R1214-ANON-${randomUUID().slice(0, 6)}`,
+      reference: `Q-R1214A-${randomUUID().slice(0, 4)}`,
+      linkedEnquiryId: anonEnq.id,
+      convertedMatterId: null,
+    };
+    await getIntakeQuoteRepository().putQuote(ctxA, anonQuote);
+
+    const barredPersonBase = seedPeopleA.find((p) => !p.isEmployee)!;
+    const barredClientId = `P-R1214-BAR-${randomUUID().slice(0, 6)}`;
+    const barredClient: Person = {
+      ...barredPersonBase,
+      id: barredClientId,
+      isEmployee: false,
+      firstName: 'Barred',
+      surname: 'EnquiryClient',
+    };
+    await getPartyRepository().putPerson(ctxA, barredClient);
+
+    const barredEnq: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1214-BAR-${randomUUID().slice(0, 6)}`,
+      reference: `ENQ-R1214B-${randomUUID().slice(0, 4)}`,
+      linkedPersonId: barredClientId,
+      linkedOrganisationId: null,
+      convertedMatterId: null,
+      anonymisedAt: undefined,
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxA, barredEnq);
+
+    const barredQuote: Quote = {
+      ...seedQuotesA[0]!,
+      id: `Q-R1214-BAR-${randomUUID().slice(0, 6)}`,
+      reference: `Q-R1214B-${randomUUID().slice(0, 4)}`,
+      linkedEnquiryId: liveEnq.id,
+      clientType: 'existing',
+      linkedPersonId: barredClientId,
+      linkedOrganisationId: null,
+      convertedMatterId: null,
+    };
+    await getIntakeQuoteRepository().putQuote(ctxA, barredQuote);
+
+    const bravoOnlyEnq: Enquiry = {
+      ...seedEnquiriesA[0]!,
+      id: `ENQ-R1214-BRAVO-${randomUUID().slice(0, 6)}`,
+      reference: `ENQ-R1214BR-${randomUUID().slice(0, 4)}`,
+      convertedMatterId: null,
+      anonymisedAt: undefined,
+    };
+    await getIntakeQuoteRepository().putEnquiry(ctxB, bravoOnlyEnq);
+
+    const barrierRes = await runAsTestActor(
+      'P-000003',
+      () =>
+        createInformationBarrierRecord(
+          {
+            name: 'R1214 Barred Enquiry Client',
+            reason: 'R1214 upload precheck test',
+            targets: [{ targetType: 'person', targetId: barredClientId }],
+            principals: [
+              { personId: 'P-000003', effect: 'allow' },
+              { personId: 'P-000001', effect: 'deny' },
+            ],
+            approvedByPersonId: 'P-000003',
+          },
+          'P-000003',
+          { tenantCtx: rcCtx },
+        ),
+      rcCtx,
+    );
+    expect(barrierRes.ok).toBe(true);
+
+    setTestActorSession('P-000001', {
+      tenantId: tenantA,
+      roles: ['partner', 'admin'],
+      mfaVerified: true,
+    });
+
+    const postPdf = async (
+      parentType: 'matter' | 'enquiry' | 'quote',
+      parentId: string,
+      subject: string,
+    ) => {
+      const fd = new FormData();
+      fd.append('parentType', parentType);
+      fd.append('parentId', parentId);
+      fd.append('channel', 'letter');
+      fd.append('direction', 'inbound');
+      fd.append('category', 'general');
+      fd.append('subject', subject);
+      fd.append('occurredAt', pastIso());
+      fd.append('files', new File([PDF_BYTES], 'note.pdf', { type: 'application/pdf' }));
+      const req = new NextRequest('http://localhost/api/correspondence/upload', {
+        method: 'POST',
+        headers: { 'content-length': '2048' },
+        body: fd,
+      });
+      const res = await correspondenceUploadPOST(req, { params: Promise.resolve({}) });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        entryId?: string;
+        attachmentCount?: number;
+        code?: string;
+        error?: string;
+      };
+      return { status: res.status, json };
+    };
+
+    // Positive: matter, enquiry, quote each return 200 with attachmentCount: 1 and land on the right record.
+    const positiveTargets = [
+      { type: 'matter' as const, id: matter.id, subject: 'R1214 matter PDF' },
+      { type: 'enquiry' as const, id: liveEnq.id, subject: 'R1214 enquiry PDF' },
+      { type: 'quote' as const, id: liveQuote.id, subject: 'R1214 quote PDF' },
+    ];
+    const positiveResults = [];
+    for (const target of positiveTargets) {
+      positiveResults.push({ target, res: await postPdf(target.type, target.id, target.subject) });
+    }
+    expect.soft(
+      positiveResults.map((r) => ({ type: r.target.type, status: r.res.status, code: r.res.json.code })),
+    ).toEqual([
+      { type: 'matter', status: 200, code: undefined },
+      { type: 'enquiry', status: 200, code: undefined },
+      { type: 'quote', status: 200, code: undefined },
+    ]);
+    for (const { target, res } of positiveResults) {
+      expect(res.status, `${target.type}: ${JSON.stringify(res.json)}`).toBe(200);
+      expect(res.json.ok).toBe(true);
+      expect(res.json.attachmentCount).toBe(1);
+      expect(res.json.entryId).toMatch(/^COR-/);
+      const saved = await corrRepo.withTenantReadTransaction(ctxA, (tx) =>
+        corrRepo.getEntryByIdInTx(ctxA, tx, res.json.entryId!),
+      );
+      expect(saved).not.toBeNull();
+      if (target.type === 'matter') {
+        expect(saved?.matterId).toBe(target.id);
+        expect(saved?.enquiryId).toBeNull();
+        expect(saved?.quoteId).toBeNull();
+      } else if (target.type === 'enquiry') {
+        expect(saved?.enquiryId).toBe(target.id);
+        expect(saved?.quoteId).toBeNull();
+      } else {
+        expect(saved?.quoteId).toBe(target.id);
+        expect(saved?.enquiryId).toBeNull();
+      }
+    }
+    expect(putSpy).toHaveBeenCalledTimes(3);
+    putSpy.mockClear();
+
+    // Negative: anonymised enquiry and its quote return 409 and store 0 files.
+    const anonEnqRes = await postPdf('enquiry', anonEnq.id, 'R1214 anon enquiry');
+    expect(anonEnqRes.status).toBe(409);
+    const anonQuoteRes = await postPdf('quote', anonQuote.id, 'R1214 anon quote');
+    expect(anonQuoteRes.status).toBe(409);
+
+    // Negative: barred enquiry, barred quote, cross-tenant enquiry, and invented enquiry return identical 404 and store 0 files.
+    const inventedRes = await postPdf('enquiry', `ENQ-INVENTED-${randomUUID().slice(0, 6)}`, 'R1214 invented');
+    const barredEnqRes = await postPdf('enquiry', barredEnq.id, 'R1214 barred enquiry');
+    const barredQuoteRes = await postPdf('quote', barredQuote.id, 'R1214 barred quote');
+    const bravoEnqRes = await postPdf('enquiry', bravoOnlyEnq.id, 'R1214 bravo enquiry');
+
+    expect(inventedRes.status).toBe(404);
+    expect(barredEnqRes.status).toBe(404);
+    expect(barredQuoteRes.status).toBe(404);
+    expect(bravoEnqRes.status).toBe(404);
+    expect(barredEnqRes.json).toEqual(inventedRes.json);
+    expect(barredQuoteRes.json).toEqual(inventedRes.json);
+    expect(bravoEnqRes.json).toEqual(inventedRes.json);
+    expect(putSpy).toHaveBeenCalledTimes(0);
+  });
 });
