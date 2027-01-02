@@ -44,7 +44,6 @@ import {
   withdrawMatterEstimateRevisionRecord,
 } from '@/server/estimateRevisionServices';
 import {
-  createRecordFromPms,
   getMatterOpeningGateStateRecord,
   prepareQuoteConversionRecord,
   saveMatterRecord,
@@ -941,9 +940,6 @@ describe('S2-07: Estimate history, approvals, client agreement, redaction, DocGe
       } finally {
         await getPartyRepository().putPerson(ctxA, basePerson);
       }
-      // R1243: Real checks replacing the old typeof placeholders (see dedicated R1243 tests below).
-      expect(typeof listFirmAuditEntriesPage).toBe('function');
-      expect(typeof createRecordFromPms).toBe('function');
     } finally {
       setActiveTenantConfigForTesting(null);
     }
