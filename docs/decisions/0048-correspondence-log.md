@@ -1,7 +1,7 @@
 # ADR 0048: Permanent Correspondence Log and Costs Update Record (`S2-09a`, `S2-09b`, `S2-10`)
 
 - **Date:** 2027-01-01
-- **Status:** Accepted (1 January 2027; incorporates `R1155`–`R1159`, `R1162`, `R1164`, `R1166`–`R1171`, and `R1193`–`R1206` for `S2-09b`)
+- **Status:** Accepted (1 January 2027; incorporates `R1155`–`R1159`, `R1162`, `R1164`, `R1166`–`R1171`, and `R1193`–`R1213` for `S2-09b`)
 - **Roadmap:** Stage 2 Work Package 3, slices `S2-09a` ([docs/roadmap/slices/s2-09a-correspondence-log.md](../roadmap/slices/s2-09a-correspondence-log.md)), `S2-09b` ([docs/roadmap/slices/s2-09b-manual-correspondence.md](../roadmap/slices/s2-09b-manual-correspondence.md)), and `S2-10` ([docs/roadmap/slices/s2-10-costs-updates.md](../roadmap/slices/s2-10-costs-updates.md)); Stage 2 decisions `S2-D3`, `S2-D4`, `S2-D5`, and `S2-D11`; backlog items `10` (*Document and correspondence management*) and `14` (*Costs updates*)
 - **Builds on:** [ADR 0008](./0008-document-storage-provider-abstraction.md) (amended for `'correspondence'` category), [ADR 0027](./0027-email-sender-interface.md) (transactional email outbox), [ADR 0028](./0028-tenant-database-and-repositories.md) (tenant databases and repositories), [ADR 0030](./0030-tenant-aware-scheduler.md) (tenant-aware scheduler), [ADR 0041](./0041-pms-money-as-integer-pence.md) (integer pence), [ADR 0044](./0044-information-barriers.md) (information barriers), [ADR 0047](./0047-estimate-history-and-phase-budgets.md) (estimate history)
 
@@ -29,7 +29,7 @@ Verified against `develop` (`0e062f9`), outbound client communication cannot ser
 #### 2.1 Delivery split (`R1164`)
 
 - **`S2-09a` (migration `0036`, `@platform/core-api` `2.12.0`):** `R1151` and `R1152`, all three `0036` tables, triggers on entries and attachments, non-live reset function, shared client email writer across all 6 routes, real delivery-status sync, existing PDF `document_ref` links, per-category visibility, conversion, merge, anonymisation, and read-only list with safe download of auto-logged attachments.
-- **`S2-09b` (migration `0037_correspondence_manual_and_search_expand`, no API bump):** manual entry form (including closed matters, `R1197`–`R1201`), scanned uploads and downloads, misfiled and refiled entries (`R1193`, `R1194`, `R1202`, `R1203`), idempotent `request_key` (`R1196`), and indexed global search (`R1195`, `R1204`–`R1206`).
+- **`S2-09b` (migration `0037_correspondence_manual_and_search_expand`, no API bump):** manual entry form (including closed matters, `R1197`–`R1201`, `R1207`, `R1213`), scanned uploads and downloads, misfiled and refiled entries (`R1193`, `R1194`, `R1202`, `R1203`, `R1210`, `R1211`), idempotent `request_key` (`R1196`), and indexed global search (`R1195`, `R1204`–`R1206`, `R1208`, `R1209`). Manual, misfiled, and refile server actions return only `{ ok, entryId, created }` or error (`R1207`).
 
 #### 2.2 Tables (`0036_correspondence_log_expand`)
 
@@ -105,7 +105,7 @@ Identical in `single_tenant` and `multi_tenant` modes. `S2-10` adds one Bicep Co
 ## 4. Migration and Rollback (Rule 8)
 
 - **`0036_correspondence_log_expand` (`S2-09a`):** Additive tables, triggers (entries, attachments, and `email_outbox` status sync), sequence `'COR'`, and non-live `public.reset_non_live_correspondence_log(TEXT)` (`R1177`: non-live only, `REVOKE ALL FROM PUBLIC`, fixed `search_path`). `downSql` refuses rollback if any row exists in `public.correspondence_entries` (matching `0034`); older app versions work with `0036` in place.
-- **`0037_correspondence_manual_and_search_expand` (`S2-09b`, `R1193`–`R1196`):** Replaces `fn_correspondence_entries_permanent()` (leaving `0036` untouched), adds nullable immutable `request_key` + unique partial index on `(tenant_id, request_key) WHERE request_key IS NOT NULL AND request_key <> ''`, and adds trigram/FTS GIN indexes (`simple` FTS capped at `left(COALESCE(body_text, ''), 20000)`). `downSql` restores the exact `0036` trigger function, then drops the new indexes and `request_key` (safe with entries present).
+- **`0037_correspondence_manual_and_search_expand` (`S2-09b`, `R1193`–`R1196`):** Replaces `fn_correspondence_entries_permanent()` (leaving `0036` untouched), adds nullable immutable `request_key` + unique partial index on `(tenant_id, request_key) WHERE request_key IS NOT NULL AND request_key <> ''`, and adds trigram/FTS GIN indexes (`simple` FTS capped at `left(COALESCE(body_text, ''), 20000)`). Because the migration runs inside a transaction, the three `CREATE INDEX` statements briefly block writes to the correspondence log (acceptable while the tables are new and not live). `downSql` restores the exact looser `0036` trigger function, then drops the new indexes and `request_key` (discarding stored idempotency keys; safe with entries present).
 - **`0040_costs_updates_expand` (`S2-10`):** Additive tables, sequences `'CUP'`/`'CU'`, nullable `matters.costs_update_thresholds_json`, and non-live `public.reset_non_live_costs_updates(TEXT)`. `downSql` drops function, tables, sequences, and column.
 - **Demo reset order (`storePostgresImport.ts`, `R1177`):** Calls `reset_non_live_costs_updates(tenantId)` and `reset_non_live_correspondence_log(tenantId)` **before** clearing `documents`, `quotes`, `enquiries`, and `matters`.
 

@@ -25,7 +25,7 @@ Migration \`0018_tenant_search_indexes_expand\` (extended for correspondence by 
 | **Documents** | Title, file name, document type, output format, template name, generator name, ID (excluding soft-deleted documents) | Linked matter, client, enquiry or quote |
 | **Key dates** | Title, category, key date type, status, notes, ID | Linked matter/enquiry or \`/key-dates\` |
 | **Registers** | Reference, title, register type, status, ID | \`/registers?record=[id]\` |
-| **Correspondence** | Entry ID, subject, summary, attachment file name (trigram/full-text), and first **20,000 characters** of message text (full-text only). Message text is never shown in results. | Linked matter, enquiry or quote with \`?tab=correspondence&entry=COR-…\` (pinned at the top) |
+| **Correspondence** | Entry ID, subject, summary, attachment file name (trigram/full-text), and first **20,000 characters** of message text (full-text only; ranked on ID, subject and summary for speed). Message text is never shown in results. | Linked matter, enquiry or quote with \`?tab=correspondence&entry=COR-…\` (switches tab even if already on that record, pinned at the top) |
 
 ## 2. Matching, ranking and pagination
 
