@@ -14,7 +14,13 @@ import 'server-only';
  * - Visibility-enforced list, download token, and audit-filtering helpers (`R1157`, `R1178`).
  */
 
+import { randomUUID } from 'node:crypto';
 import {
+  buildEnquiryVisibleSqlPredicate,
+  buildMatterHiddenFromViewerSql,
+  buildOrganisationVisibleSql,
+  buildPersonVisibleSql,
+  buildQuoteVisibleSqlPredicate,
   isInternalOutboxTemplateKey,
   SYSTEM_CHASE_ACTOR_ID,
   TenantDocumentRepository,
@@ -35,11 +41,13 @@ import {
   type TenantContext,
   type TenantSqlClient,
 } from '@platform/core';
+import { CORRESPONDENCE_REQUEST_KEY_CONFLICT_CODE } from '@platform/core';
 import { buildActionDenied, type ActionDenied } from '@/domain/actionResult';
 import type { CorrespondencePanelEntry } from '@/domain/correspondenceLabels';
 import { maskBankDetailForAudit } from '@/domain/moneyOnAccount';
 import {
   getActiveTenantConfiguration,
+  getAuditRepository,
   getCorrespondenceRepository,
   getHrAndRbacRepository,
   getOutboxRepository,
@@ -48,6 +56,11 @@ import {
   resolveVerifiedTenantConfiguration,
 } from '@/platform/tenantRuntime';
 import { getDocumentStorage } from './documentGenerationServices';
+import {
+  CORRESPONDENCE_DEFAULT_MAX_ATTACHMENT_BYTES,
+  CORRESPONDENCE_MAX_CONFIGURABLE_ATTACHMENT_BYTES,
+  CORRESPONDENCE_MIN_ATTACHMENT_BYTES,
+} from './fileValidation';
 import {
   getDefaultTenantRbacConfig,
   mergeRbacConfigOverlay,
@@ -381,6 +394,112 @@ function maskBankDetailsInCorrespondenceBody(
 }
 
 /**
+ * Shared `R1188` / `R1199` helper: resolves a converted matter ID for an enquiry or quote
+ * inside the caller's transaction and merges linked person/organisation IDs from the
+ * resolved matter so information barriers propagate consistently across automatic emails,
+ * manual entries, and refiled copies.
+ */
+async function resolveConvertedMatterAndLinkedPartiesInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  input: {
+    readonly matterId?: string | null;
+    readonly enquiryId?: string | null;
+    readonly quoteId?: string | null;
+    readonly linkedPersonIds?: readonly string[];
+    readonly linkedOrganisationIds?: readonly string[];
+  },
+): Promise<{
+  readonly matterId: string | null;
+  readonly linkedPersonIds: readonly string[];
+  readonly linkedOrganisationIds: readonly string[];
+}> {
+  let resolvedMatterId = input.matterId?.trim() || null;
+  const resolvedEnquiryId = input.enquiryId?.trim() || null;
+  const resolvedQuoteId = input.quoteId?.trim() || null;
+
+  if (!resolvedMatterId && resolvedQuoteId) {
+    const qRes = await tx.query<{
+      converted_matter_id: string | null;
+      source_enquiry_id: string | null;
+    }>(
+      `SELECT converted_matter_id, source_enquiry_id
+         FROM public.quotes
+        WHERE tenant_id = $1 AND id = $2
+        LIMIT 1`,
+      [ctx.tenantId, resolvedQuoteId],
+    );
+    const qRow = qRes.rows[0];
+    if (qRow?.converted_matter_id) {
+      resolvedMatterId = qRow.converted_matter_id;
+    } else if (qRow?.source_enquiry_id) {
+      const eFromQRes = await tx.query<{ converted_matter_id: string | null }>(
+        `SELECT converted_matter_id
+           FROM public.enquiries
+          WHERE tenant_id = $1 AND id = $2
+          LIMIT 1`,
+        [ctx.tenantId, qRow.source_enquiry_id],
+      );
+      if (eFromQRes.rows[0]?.converted_matter_id) {
+        resolvedMatterId = eFromQRes.rows[0].converted_matter_id;
+      }
+    }
+  }
+  if (!resolvedMatterId && resolvedEnquiryId) {
+    const eRes = await tx.query<{ converted_matter_id: string | null }>(
+      `SELECT converted_matter_id
+         FROM public.enquiries
+        WHERE tenant_id = $1 AND id = $2
+        LIMIT 1`,
+      [ctx.tenantId, resolvedEnquiryId],
+    );
+    if (eRes.rows[0]?.converted_matter_id) {
+      resolvedMatterId = eRes.rows[0].converted_matter_id;
+    }
+  }
+
+  let linkedPersonIds: readonly string[] = input.linkedPersonIds ?? [];
+  let linkedOrganisationIds: readonly string[] =
+    input.linkedOrganisationIds ?? [];
+  if (resolvedMatterId) {
+    const mRes = await tx.query<{
+      client_id: string | null;
+      client_type: string | null;
+      additional_client_ids_json: unknown;
+      instructing_contact_id: string | null;
+    }>(
+      `SELECT client_id, client_type, additional_client_ids_json, instructing_contact_id
+         FROM public.matters
+        WHERE tenant_id = $1 AND id = $2
+        LIMIT 1`,
+      [ctx.tenantId, resolvedMatterId],
+    );
+    const mRow = mRes.rows[0];
+    if (mRow) {
+      const merged = mergeLinkedParties(
+        { personIds: linkedPersonIds, organisationIds: linkedOrganisationIds },
+        collectMatterLinkedParties({
+          clientId: mRow.client_id,
+          clientType: mRow.client_type,
+          additionalClientIds: Array.isArray(mRow.additional_client_ids_json)
+            ? (mRow.additional_client_ids_json as string[])
+            : null,
+          instructingContactId: mRow.instructing_contact_id,
+        }),
+      );
+      linkedPersonIds = merged.personIds;
+      linkedOrganisationIds = merged.organisationIds;
+    }
+  }
+
+  return {
+    matterId: resolvedMatterId,
+    linkedPersonIds,
+    linkedOrganisationIds,
+  };
+}
+
+/**
  * Single shared writer for all client-facing outbound emails (`ADR 0048 §2.4`).
  * Queues the `public.email_outbox` row and inserts its permanent `public.correspondence_entries`
  * record inside the SAME PostgreSQL transaction (`delivery_status = 'queued'`).
@@ -427,85 +546,20 @@ export async function enqueueClientEmailWithCorrespondenceInTx(
     input.correspondence.enquiryId ?? input.outbox.enquiryId ?? null;
   const resolvedQuoteId =
     input.correspondence.quoteId ?? input.outbox.quoteId ?? null;
-  let resolvedMatterId =
-    input.correspondence.matterId ?? input.outbox.matterId ?? null;
-
-  // R1188: If no matterId was given, link correspondence to the enquiry's or quote's
-  // already-converted matter inside the same transaction without altering the outbox row.
-  if (!resolvedMatterId && resolvedQuoteId) {
-    const qRes = await tx.query<{
-      converted_matter_id: string | null;
-      source_enquiry_id: string | null;
-    }>(
-      `SELECT converted_matter_id, source_enquiry_id
-         FROM public.quotes
-        WHERE tenant_id = $1 AND id = $2
-        LIMIT 1`,
-      [ctx.tenantId, resolvedQuoteId],
-    );
-    const qRow = qRes.rows[0];
-    if (qRow?.converted_matter_id) {
-      resolvedMatterId = qRow.converted_matter_id;
-    } else if (qRow?.source_enquiry_id) {
-      const eFromQRes = await tx.query<{ converted_matter_id: string | null }>(
-        `SELECT converted_matter_id
-           FROM public.enquiries
-          WHERE tenant_id = $1 AND id = $2
-          LIMIT 1`,
-        [ctx.tenantId, qRow.source_enquiry_id],
-      );
-      if (eFromQRes.rows[0]?.converted_matter_id) {
-        resolvedMatterId = eFromQRes.rows[0].converted_matter_id;
-      }
-    }
-  }
-  if (!resolvedMatterId && resolvedEnquiryId) {
-    const eRes = await tx.query<{ converted_matter_id: string | null }>(
-      `SELECT converted_matter_id
-         FROM public.enquiries
-        WHERE tenant_id = $1 AND id = $2
-        LIMIT 1`,
-      [ctx.tenantId, resolvedEnquiryId],
-    );
-    if (eRes.rows[0]?.converted_matter_id) {
-      resolvedMatterId = eRes.rows[0].converted_matter_id;
-    }
-  }
-
-  let linkedPersonIds: readonly string[] =
-    input.correspondence.linkedPersonIds ?? [];
-  let linkedOrganisationIds: readonly string[] =
-    input.correspondence.linkedOrganisationIds ?? [];
-  if (resolvedMatterId) {
-    const mRes = await tx.query<{
-      client_id: string | null;
-      client_type: string | null;
-      additional_client_ids_json: unknown;
-      instructing_contact_id: string | null;
-    }>(
-      `SELECT client_id, client_type, additional_client_ids_json, instructing_contact_id
-         FROM public.matters
-        WHERE tenant_id = $1 AND id = $2
-        LIMIT 1`,
-      [ctx.tenantId, resolvedMatterId],
-    );
-    const mRow = mRes.rows[0];
-    if (mRow) {
-      const merged = mergeLinkedParties(
-        { personIds: linkedPersonIds, organisationIds: linkedOrganisationIds },
-        collectMatterLinkedParties({
-          clientId: mRow.client_id,
-          clientType: mRow.client_type,
-          additionalClientIds: Array.isArray(mRow.additional_client_ids_json)
-            ? (mRow.additional_client_ids_json as string[])
-            : null,
-          instructingContactId: mRow.instructing_contact_id,
-        }),
-      );
-      linkedPersonIds = merged.personIds;
-      linkedOrganisationIds = merged.organisationIds;
-    }
-  }
+  const resolvedLinkage = await resolveConvertedMatterAndLinkedPartiesInTx(
+    tx,
+    ctx,
+    {
+      matterId: input.correspondence.matterId ?? input.outbox.matterId ?? null,
+      enquiryId: resolvedEnquiryId,
+      quoteId: resolvedQuoteId,
+      linkedPersonIds: input.correspondence.linkedPersonIds ?? [],
+      linkedOrganisationIds: input.correspondence.linkedOrganisationIds ?? [],
+    },
+  );
+  const resolvedMatterId = resolvedLinkage.matterId;
+  const linkedPersonIds = resolvedLinkage.linkedPersonIds;
+  const linkedOrganisationIds = resolvedLinkage.linkedOrganisationIds;
 
   const { entry, created } = await corrRepo.insertAutoOutboxEntryInTx(ctx, tx, {
     outboxId: outbox.record.id,
@@ -951,5 +1005,840 @@ export async function resolveCorrespondenceAttachmentDownload(
     return { ok: true, bytes, attachment: found.attachment };
   } catch {
     return notFound;
+  }
+}
+
+// ============================================================================
+// S2-09b: Config limit, manual entries, uploads, misfiled & refiling
+// ============================================================================
+
+export type CorrespondenceParentType = 'matter' | 'enquiry' | 'quote';
+
+export const MANUAL_SUBJECT_MAX_CHARS = 300;
+export const MANUAL_SUMMARY_MAX_CHARS = 2_000;
+export const MANUAL_BODY_MAX_CHARS = 20_000;
+
+const VALID_CHANNELS = new Set<CorrespondenceChannel>([
+  'email',
+  'letter',
+  'phone',
+  'meeting',
+  'portal',
+  'other',
+]);
+
+const VALID_DIRECTIONS = new Set<CorrespondenceDirection>([
+  'outbound',
+  'inbound',
+  'internal_note',
+]);
+
+const VALID_CATEGORIES = new Set<CorrespondenceCategory>([
+  'general',
+  'enquiry',
+  'quote',
+  'quote_chase',
+  'client_care',
+  'non_engagement',
+  'money_on_account',
+  'money_on_account_chase',
+  'chase',
+  'costs_update',
+  'third_party',
+]);
+
+export function resolveEffectiveCorrespondenceMaxAttachmentBytes(
+  tenantConfig?: TenantConfiguration | null,
+): number {
+  const cfg = tenantConfig ?? getActiveTenantConfiguration();
+  const raw = cfg.correspondence?.maxAttachmentSizeBytes;
+  if (
+    typeof raw !== 'number' ||
+    !Number.isFinite(raw) ||
+    !Number.isInteger(raw)
+  ) {
+    return CORRESPONDENCE_DEFAULT_MAX_ATTACHMENT_BYTES;
+  }
+  return Math.min(
+    Math.max(raw, CORRESPONDENCE_MIN_ATTACHMENT_BYTES),
+    CORRESPONDENCE_MAX_CONFIGURABLE_ATTACHMENT_BYTES,
+  );
+}
+
+export function isCategoryAllowedForVisibility(
+  category: CorrespondenceCategory,
+  visibility: CorrespondenceVisibilityContext,
+): boolean {
+  if (category === 'quote' || category === 'quote_chase') {
+    return visibility.canViewQuotes;
+  }
+  if (
+    category === 'money_on_account' ||
+    category === 'money_on_account_chase'
+  ) {
+    return visibility.canViewMoneyOnAccount;
+  }
+  if (category === 'costs_update') {
+    return visibility.canViewFinanceMatter;
+  }
+  return true;
+}
+
+interface ViewerFullCorrespondenceAccess {
+  readonly actor: Person | null;
+  readonly visibility: CorrespondenceVisibilityContext;
+  readonly canDownloadAttachments: boolean;
+  readonly canEditMatter: boolean;
+  readonly canEditEnquiry: boolean;
+  readonly canEditQuote: boolean;
+}
+
+async function resolveViewerFullCorrespondenceAccess(
+  ctx: TenantContext,
+  actorId: string | null | undefined,
+  tenantConfig?: TenantConfiguration,
+): Promise<ViewerFullCorrespondenceAccess> {
+  if (!actorId?.trim()) {
+    return {
+      actor: null,
+      visibility: {
+        viewerPersonId: null,
+        hasRestrictedAccess: false,
+        canViewQuotes: false,
+        canViewMoneyOnAccount: false,
+        canViewFinanceMatter: false,
+      },
+      canDownloadAttachments: false,
+      canEditMatter: false,
+      canEditEnquiry: false,
+      canEditQuote: false,
+    };
+  }
+  const hrRepo = getHrAndRbacRepository();
+  const [people, teams, rbacOverride] = await Promise.all([
+    getPartyRepository().listAllPeople<Person>(ctx, {
+      employeesAndLeaversOnly: true,
+    }),
+    hrRepo.listAllTeams<Team>(ctx),
+    hrRepo.getRbacConfigOverride<RbacConfiguration>(ctx),
+  ]);
+  const effectiveCfg = tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, tenantConfig)
+    : getActiveTenantConfiguration();
+  void effectiveCfg;
+  const baseRbac = getDefaultTenantRbacConfig(ctx.tenantId);
+  const rbac = rbacOverride
+    ? mergeRbacConfigOverlay(baseRbac, rbacOverride)
+    : baseRbac;
+  const actor = people.find((p) => p.id === actorId) ?? null;
+  const permSet = resolvePersonPermissionSet(actor, {
+    tenantId: ctx.tenantId,
+    context: ctx,
+    allPeople: people,
+    teams,
+    config: { rbac },
+    tokenRoles: ctx.actorRoles,
+  });
+  return {
+    actor,
+    visibility: {
+      viewerPersonId: actorId,
+      hasRestrictedAccess: permSet.permissions.has('matter:restricted:access'),
+      canViewQuotes: permSet.permissions.has('quote:view'),
+      canViewMoneyOnAccount: permSet.permissions.has('money_on_account:view'),
+      canViewFinanceMatter: permSet.permissions.has('finance:view_matter'),
+    },
+    canDownloadAttachments:
+      permSet.permissions.has('document:download') ||
+      permSet.permissions.has('document:view'),
+    canEditMatter: permSet.permissions.has('matter:edit'),
+    canEditEnquiry: permSet.permissions.has('enquiry:edit'),
+    canEditQuote: permSet.permissions.has('quote:edit'),
+  };
+}
+
+function canEditParentType(
+  access: ViewerFullCorrespondenceAccess,
+  parentType: CorrespondenceParentType,
+): boolean {
+  if (parentType === 'matter') return access.canEditMatter;
+  if (parentType === 'enquiry') return access.canEditEnquiry;
+  return access.canEditQuote;
+}
+
+export interface ManualCorrespondenceInput {
+  readonly parentType: CorrespondenceParentType;
+  readonly parentId: string;
+  readonly channel: CorrespondenceChannel;
+  readonly direction: CorrespondenceDirection;
+  readonly category: CorrespondenceCategory;
+  readonly subject: string;
+  readonly summary?: string;
+  readonly bodyText?: string;
+  readonly senderDisplay?: string;
+  readonly recipients?: readonly string[];
+  readonly linkedPersonIds?: readonly string[];
+  readonly linkedOrganisationIds?: readonly string[];
+  readonly occurredAt: string;
+  readonly requestKey?: string | null;
+}
+
+export interface CorrespondenceFilePayload {
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+}
+
+export type ManualCorrespondenceFailureCode =
+  | 'VALIDATION_ERROR'
+  | 'NOT_FOUND'
+  | 'ANONYMISED_RECORD'
+  | 'CONFLICT';
+
+export type ManualCorrespondenceResult =
+  | {
+      readonly ok: true;
+      readonly entry: CorrespondenceEntryRecord;
+      readonly created: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code: ManualCorrespondenceFailureCode;
+      readonly error: string;
+    }
+  | ActionDenied;
+
+const UNIFORM_RECORD_NOT_FOUND = {
+  ok: false as const,
+  code: 'NOT_FOUND' as const,
+  error: 'Record not found.',
+};
+
+const ANONYMISED_PARENT_ERROR = {
+  ok: false as const,
+  code: 'ANONYMISED_RECORD' as const,
+  error:
+    'Correspondence cannot be logged on or refiled to an anonymised enquiry or quote.',
+};
+
+function normaliseUniqueIds(ids: readonly string[] | undefined): string[] {
+  if (!ids) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    const trimmed = typeof id === 'string' ? id.trim() : '';
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function validateManualInputFields(
+  input: ManualCorrespondenceInput,
+): { ok: true; occurredAtIso: string } | { ok: false; error: string } {
+  if (!VALID_CHANNELS.has(input.channel)) {
+    return { ok: false, error: 'Please choose a valid channel.' };
+  }
+  if (!VALID_DIRECTIONS.has(input.direction)) {
+    return { ok: false, error: 'Please choose a valid direction.' };
+  }
+  if (!VALID_CATEGORIES.has(input.category)) {
+    return { ok: false, error: 'Please choose a valid category.' };
+  }
+  const subject = (input.subject ?? '').trim();
+  if (!subject) {
+    return { ok: false, error: 'Please enter a subject.' };
+  }
+  if (subject.length > MANUAL_SUBJECT_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Subject must be ${MANUAL_SUBJECT_MAX_CHARS} characters or fewer.`,
+    };
+  }
+  const summary = input.summary ?? '';
+  if (summary.length > MANUAL_SUMMARY_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Summary must be ${MANUAL_SUMMARY_MAX_CHARS} characters or fewer.`,
+    };
+  }
+  const bodyText = input.bodyText ?? '';
+  if (bodyText.length > MANUAL_BODY_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Message text must be ${MANUAL_BODY_MAX_CHARS} characters or fewer.`,
+    };
+  }
+  const rawOccurredAt = (input.occurredAt ?? '').trim();
+  const parsedMs = rawOccurredAt ? Date.parse(rawOccurredAt) : NaN;
+  if (!Number.isFinite(parsedMs)) {
+    return { ok: false, error: 'Please enter a valid date and time.' };
+  }
+  if (parsedMs > Date.now()) {
+    return { ok: false, error: 'The date and time cannot be in the future.' };
+  }
+  if (
+    input.parentType !== 'matter' &&
+    input.parentType !== 'enquiry' &&
+    input.parentType !== 'quote'
+  ) {
+    return { ok: false, error: 'Please choose a valid parent record.' };
+  }
+  if (!input.parentId?.trim()) {
+    return { ok: false, error: 'A parent record is required.' };
+  }
+  return { ok: true, occurredAtIso: new Date(parsedMs).toISOString() };
+}
+
+/**
+ * Locks and verifies a parent record (`matter`, `enquiry`, or `quote`) inside the caller's
+ * transaction following existing lock order (`enquiries` before `quotes`, `R1200`), checks
+ * visibility and non-anonymised state, and returns the parent's linked parties.
+ */
+async function lockAndCheckParentForWriteInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  access: ViewerFullCorrespondenceAccess,
+  parentType: CorrespondenceParentType,
+  parentId: string,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly matterId: string | null;
+      readonly enquiryId: string | null;
+      readonly quoteId: string | null;
+      readonly linkedParties: LinkedPartyIds;
+    }
+  | { readonly ok: false; readonly code: 'NOT_FOUND' | 'ANONYMISED_RECORD'; readonly error: string }
+> {
+  const viewerId = access.visibility.viewerPersonId ?? '';
+  const hasRestricted = access.visibility.hasRestrictedAccess;
+
+  if (parentType === 'matter') {
+    const res = await tx.query<{
+      id: string;
+      client_id: string | null;
+      client_type: string | null;
+      additional_client_ids_json: unknown;
+      instructing_contact_id: string | null;
+    }>(
+      `SELECT m.id, m.client_id, m.client_type, m.additional_client_ids_json, m.instructing_contact_id
+         FROM public.matters m
+        WHERE m.tenant_id = $1
+          AND m.id = $4
+          AND NOT ${buildMatterHiddenFromViewerSql('m', 2, 3)}
+        LIMIT 1`,
+      [ctx.tenantId, viewerId, hasRestricted, parentId],
+    );
+    const row = res.rows[0];
+    if (!row) return UNIFORM_RECORD_NOT_FOUND;
+    return {
+      ok: true,
+      matterId: row.id,
+      enquiryId: null,
+      quoteId: null,
+      linkedParties: collectMatterLinkedParties({
+        clientId: row.client_id,
+        clientType: row.client_type,
+        additionalClientIds: Array.isArray(row.additional_client_ids_json)
+          ? (row.additional_client_ids_json as string[])
+          : null,
+        instructingContactId: row.instructing_contact_id,
+      }),
+    };
+  }
+
+  if (parentType === 'enquiry') {
+    // R1200: Lock enquiry row first so logging and anonymisation cannot pass each other.
+    const lockRes = await tx.query<{
+      id: string;
+      anonymised_at: Date | string | null;
+      linked_person_id: string | null;
+      linked_organisation_id: string | null;
+      converted_matter_id: string | null;
+    }>(
+      `SELECT e.id, e.anonymised_at, e.linked_person_id, e.linked_organisation_id, e.converted_matter_id
+         FROM public.enquiries e
+        WHERE e.tenant_id = $1
+          AND e.id = $2
+        FOR UPDATE`,
+      [ctx.tenantId, parentId],
+    );
+    const locked = lockRes.rows[0];
+    if (!locked) return UNIFORM_RECORD_NOT_FOUND;
+
+    const visRes = await tx.query<{ id: string }>(
+      `SELECT e.id
+         FROM public.enquiries e
+        WHERE e.tenant_id = $1
+          AND e.id = $4
+          AND ${buildEnquiryVisibleSqlPredicate(2, 3, 'e')}
+        LIMIT 1`,
+      [ctx.tenantId, viewerId, hasRestricted, parentId],
+    );
+    if (!visRes.rows[0]) return UNIFORM_RECORD_NOT_FOUND;
+    if (locked.anonymised_at) return ANONYMISED_PARENT_ERROR;
+
+    return {
+      ok: true,
+      matterId: locked.converted_matter_id ?? null,
+      enquiryId: locked.id,
+      quoteId: null,
+      linkedParties: collectEnquiryLinkedParties({
+        linkedPersonId: locked.linked_person_id,
+        linkedOrganisationId: locked.linked_organisation_id,
+      }),
+    };
+  }
+
+  // parentType === 'quote'
+  // Follow lock order: read source_enquiry_id first, lock enquiry (if any), then lock quote (`R1200`).
+  const qPeekRes = await tx.query<{ source_enquiry_id: string | null }>(
+    `SELECT source_enquiry_id
+       FROM public.quotes
+      WHERE tenant_id = $1 AND id = $2
+      LIMIT 1`,
+    [ctx.tenantId, parentId],
+  );
+  const qPeek = qPeekRes.rows[0];
+  if (!qPeek) return UNIFORM_RECORD_NOT_FOUND;
+
+  let sourceEnquiryAnonymised = false;
+  if (qPeek.source_enquiry_id) {
+    const eLockRes = await tx.query<{
+      id: string;
+      anonymised_at: Date | string | null;
+    }>(
+      `SELECT id, anonymised_at
+         FROM public.enquiries
+        WHERE tenant_id = $1 AND id = $2
+        FOR UPDATE`,
+      [ctx.tenantId, qPeek.source_enquiry_id],
+    );
+    if (eLockRes.rows[0]?.anonymised_at) {
+      sourceEnquiryAnonymised = true;
+    }
+  }
+
+  const qLockRes = await tx.query<{
+    id: string;
+    source_enquiry_id: string | null;
+    converted_matter_id: string | null;
+    client_person_id: string | null;
+    client_organisation_id: string | null;
+  }>(
+    `SELECT id, source_enquiry_id, converted_matter_id, client_person_id, client_organisation_id
+       FROM public.quotes
+      WHERE tenant_id = $1 AND id = $2
+      FOR UPDATE`,
+    [ctx.tenantId, parentId],
+  );
+  const lockedQuote = qLockRes.rows[0];
+  if (!lockedQuote) return UNIFORM_RECORD_NOT_FOUND;
+
+  const visRes = await tx.query<{ id: string }>(
+    `SELECT q.id
+       FROM public.quotes q
+      WHERE q.tenant_id = $1
+        AND q.id = $4
+        AND ${buildQuoteVisibleSqlPredicate(2, 3, 'q')}
+      LIMIT 1`,
+    [ctx.tenantId, viewerId, hasRestricted, parentId],
+  );
+  if (!visRes.rows[0]) return UNIFORM_RECORD_NOT_FOUND;
+
+  if (sourceEnquiryAnonymised) return ANONYMISED_PARENT_ERROR;
+
+  return {
+    ok: true,
+    matterId: lockedQuote.converted_matter_id ?? null,
+    enquiryId: null,
+    quoteId: lockedQuote.id,
+    linkedParties: collectQuoteLinkedParties({
+      clientPersonId: lockedQuote.client_person_id,
+      clientOrganisationId: lockedQuote.client_organisation_id,
+    }),
+  };
+}
+
+async function verifyPickedLinkedPartiesVisibleInTx(
+  tx: TenantSqlClient,
+  ctx: TenantContext,
+  viewerPersonId: string,
+  personIds: readonly string[],
+  organisationIds: readonly string[],
+): Promise<boolean> {
+  if (personIds.length > 0) {
+    const pRes = await tx.query<{ id: string }>(
+      `SELECT p.id
+         FROM public.people p
+        WHERE p.tenant_id = $1
+          AND p.id = ANY($3::text[])
+          AND ${buildPersonVisibleSql('p', 2)}`,
+      [ctx.tenantId, viewerPersonId, [...personIds]],
+    );
+    if (pRes.rows.length !== personIds.length) return false;
+  }
+  if (organisationIds.length > 0) {
+    const oRes = await tx.query<{ id: string }>(
+      `SELECT o.id
+         FROM public.organisations o
+        WHERE o.tenant_id = $1
+          AND o.id = ANY($3::text[])
+          AND ${buildOrganisationVisibleSql('o', 2)}`,
+      [ctx.tenantId, viewerPersonId, [...organisationIds]],
+    );
+    if (oRes.rows.length !== organisationIds.length) return false;
+  }
+  return true;
+}
+
+/**
+ * Checks permission, parent access, category permission, and non-anonymised state
+ * **before** `POST /api/correspondence/upload` reads file bytes or stores any file (`R1197`).
+ */
+export async function precheckManualCorrespondenceAccess(
+  input: Pick<
+    ManualCorrespondenceInput,
+    'parentType' | 'parentId' | 'category' | 'linkedPersonIds' | 'linkedOrganisationIds'
+  >,
+  byId?: string,
+  options?: {
+    readonly tenantCtx?: TenantContext | null;
+    readonly tenantConfig?: TenantConfiguration;
+  },
+): Promise<
+  | { readonly ok: true; readonly maxAttachmentSizeBytes: number }
+  | { readonly ok: false; readonly code: ManualCorrespondenceFailureCode; readonly error: string }
+  | ActionDenied
+> {
+  const ctx = options?.tenantCtx ?? resolveCurrentTenantContext();
+  if (!ctx || !byId?.trim()) {
+    return buildActionDenied(
+      'UNAUTHENTICATED',
+      'Authentication required to log correspondence.',
+    );
+  }
+  if (
+    input.parentType !== 'matter' &&
+    input.parentType !== 'enquiry' &&
+    input.parentType !== 'quote'
+  ) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Please choose a valid parent record.',
+    };
+  }
+  if (!VALID_CATEGORIES.has(input.category)) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Please choose a valid category.',
+    };
+  }
+
+  const tenantCfg = options?.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
+    : getActiveTenantConfiguration();
+  const access = await resolveViewerFullCorrespondenceAccess(
+    ctx,
+    byId,
+    tenantCfg,
+  );
+  if (!canEditParentType(access, input.parentType)) {
+    return UNIFORM_RECORD_NOT_FOUND;
+  }
+  if (!isCategoryAllowedForVisibility(input.category, access.visibility)) {
+    return UNIFORM_RECORD_NOT_FOUND;
+  }
+
+  const pickedPeople = normaliseUniqueIds(input.linkedPersonIds);
+  const pickedOrgs = normaliseUniqueIds(input.linkedOrganisationIds);
+  const corrRepo = getCorrespondenceRepository();
+  const check = await corrRepo.withTenantReadTransaction(ctx, async (tx) => {
+    const parentOk = await lockAndCheckParentForWriteInTx(
+      tx,
+      ctx,
+      access,
+      input.parentType,
+      input.parentId.trim(),
+    );
+    if (!parentOk.ok) return parentOk;
+
+    const partiesOk = await verifyPickedLinkedPartiesVisibleInTx(
+      tx,
+      ctx,
+      byId,
+      pickedPeople,
+      pickedOrgs,
+    );
+    if (!partiesOk) return UNIFORM_RECORD_NOT_FOUND;
+
+    return { ok: true as const };
+  });
+
+  if (!check.ok) return check;
+  return {
+    ok: true,
+    maxAttachmentSizeBytes:
+      resolveEffectiveCorrespondenceMaxAttachmentBytes(tenantCfg),
+  };
+}
+
+/**
+ * Shared service function used by both `logManualCorrespondenceAction` (no files) and
+ * `POST /api/correspondence/upload` (form + files together, `R1197`).
+ *
+ * - Stores files with a fresh random `objectId` per file BEFORE opening the transaction (`R1201`).
+ * - If any file fails post-storage scan, the DB save fails, the pre-commit visibility check fails,
+ *   or a same-actor `request_key` replay returns the original entry, every file stored by this
+ *   request is deleted best-effort (`evidenceUploadStore.ts` pattern).
+ */
+export async function createManualCorrespondenceRecord(
+  input: ManualCorrespondenceInput,
+  byId?: string,
+  options?: {
+    readonly files?: readonly CorrespondenceFilePayload[];
+    readonly tenantCtx?: TenantContext | null;
+    readonly tenantConfig?: TenantConfiguration;
+    readonly storageProvider?: DocumentStorageProvider;
+  },
+): Promise<ManualCorrespondenceResult> {
+  const ctx = options?.tenantCtx ?? resolveCurrentTenantContext();
+  if (!ctx || !byId?.trim()) {
+    return buildActionDenied(
+      'UNAUTHENTICATED',
+      'Authentication required to log correspondence.',
+    );
+  }
+
+  const fieldCheck = validateManualInputFields(input);
+  if (!fieldCheck.ok) {
+    return { ok: false, code: 'VALIDATION_ERROR', error: fieldCheck.error };
+  }
+
+  const tenantCfg = options?.tenantConfig
+    ? resolveVerifiedTenantConfiguration(ctx, options.tenantConfig)
+    : getActiveTenantConfiguration();
+  const access = await resolveViewerFullCorrespondenceAccess(
+    ctx,
+    byId,
+    tenantCfg,
+  );
+  if (!canEditParentType(access, input.parentType)) {
+    return UNIFORM_RECORD_NOT_FOUND;
+  }
+  if (!isCategoryAllowedForVisibility(input.category, access.visibility)) {
+    return UNIFORM_RECORD_NOT_FOUND;
+  }
+
+  const files = options?.files ?? [];
+  const storedRefs: StoredBlobMetadata[] = [];
+  const storage =
+    files.length > 0
+      ? (options?.storageProvider ?? getDocumentStorage(tenantCfg))
+      : null;
+
+  const cleanupAllStored = async (reasonEvent: string) => {
+    if (!storage || storedRefs.length === 0) return;
+    for (const ref of storedRefs) {
+      await deleteOrphanCorrespondenceBlobBestEffort(storage, ctx, ref, {
+        subjectKind: 'correspondence_manual',
+        subjectId: reasonEvent,
+      });
+    }
+  };
+
+  // Pre-store all files outside the DB transaction with a unique random objectId per file (R1201).
+  const attachmentInputs: CreateCorrespondenceAttachmentInput[] = [];
+  if (files.length > 0 && storage) {
+    for (const file of files) {
+      const objectId = `cor-${randomUUID()}`;
+      try {
+        const stored = await storage.putObject(ctx, {
+          category: 'correspondence',
+          objectId,
+          fileName: file.fileName,
+          contentType: file.mimeType,
+          bytes: file.bytes,
+        });
+        storedRefs.push(stored);
+        if (stored.scanStatus !== 'clean') {
+          await cleanupAllStored('post_scan_rejected');
+          return {
+            ok: false,
+            code: 'VALIDATION_ERROR',
+            error: `"${file.fileName}" failed a basic safety check and cannot be attached.`,
+          };
+        }
+        attachmentInputs.push({
+          storageMode: 'correspondence_blob',
+          storageProvider: stored.storageProvider,
+          storageKey: stored.blobKey,
+          fileName: file.fileName,
+          mimeType: file.mimeType,
+          sizeBytes: stored.sizeBytes,
+          sha256: stored.sha256,
+          scanStatus: 'clean',
+        });
+      } catch {
+        await cleanupAllStored('storage_put_failed');
+        return {
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error:
+            'One or more attachments could not be saved. No correspondence entry was recorded. Please try again.',
+        };
+      }
+    }
+  }
+
+  const pickedPeople = normaliseUniqueIds(input.linkedPersonIds);
+  const pickedOrgs = normaliseUniqueIds(input.linkedOrganisationIds);
+  const safeBodyText = maskBankDetailsInCorrespondenceBody(
+    input.category,
+    input.bodyText ?? '',
+  );
+  const senderDisplay =
+    (input.senderDisplay ?? '').trim() ||
+    (access.actor
+      ? `${access.actor.firstName ?? ''} ${access.actor.surname ?? ''}`.trim()
+      : '') ||
+    'Recorded manually';
+  const recipients = normaliseUniqueIds(input.recipients);
+  const corrRepo = getCorrespondenceRepository();
+  const auditRepo = getAuditRepository();
+  const requestKey = input.requestKey?.trim() || null;
+
+  class ManualAbortError extends Error {
+    constructor(
+      public readonly code: ManualCorrespondenceFailureCode,
+      message: string,
+    ) {
+      super(message);
+    }
+  }
+
+  try {
+    const txResult = await corrRepo.withTenantTransaction(ctx, async (tx) => {
+      const parentCheck = await lockAndCheckParentForWriteInTx(
+        tx,
+        ctx,
+        access,
+        input.parentType,
+        input.parentId.trim(),
+      );
+      if (!parentCheck.ok) {
+        throw new ManualAbortError(parentCheck.code, parentCheck.error);
+      }
+
+      const partiesOk = await verifyPickedLinkedPartiesVisibleInTx(
+        tx,
+        ctx,
+        byId,
+        pickedPeople,
+        pickedOrgs,
+      );
+      if (!partiesOk) {
+        throw new ManualAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
+      }
+
+      // Share R1188 converted-matter resolution + linked party merging (`R1199`).
+      const resolvedLinkage = await resolveConvertedMatterAndLinkedPartiesInTx(
+        tx,
+        ctx,
+        {
+          matterId: parentCheck.matterId,
+          enquiryId: parentCheck.enquiryId,
+          quoteId: parentCheck.quoteId,
+          linkedPersonIds: [
+            ...parentCheck.linkedParties.personIds,
+            ...pickedPeople,
+          ],
+          linkedOrganisationIds: [
+            ...parentCheck.linkedParties.organisationIds,
+            ...pickedOrgs,
+          ],
+        },
+      );
+
+      const inserted = await corrRepo.insertManualEntryInTx(ctx, tx, {
+        channel: input.channel,
+        direction: input.direction,
+        category: input.category,
+        matterId: resolvedLinkage.matterId,
+        enquiryId: parentCheck.enquiryId,
+        quoteId: parentCheck.quoteId,
+        subject: input.subject.trim(),
+        summary: input.summary ?? '',
+        bodyText: safeBodyText,
+        senderDisplay,
+        recipients,
+        linkedPersonIds: resolvedLinkage.linkedPersonIds,
+        linkedOrganisationIds: resolvedLinkage.linkedOrganisationIds,
+        occurredAt: fieldCheck.occurredAtIso,
+        loggedById: byId,
+        requestKey,
+        attachments: attachmentInputs,
+      });
+
+      // R1199: Verify the actor can see the entry they are saving before commit.
+      if (inserted.created) {
+        const visibleToActor = await corrRepo.isEntryVisibleInTx(
+          ctx,
+          tx,
+          inserted.entry.id,
+          access.visibility,
+        );
+        if (!visibleToActor) {
+          throw new ManualAbortError('NOT_FOUND', UNIFORM_RECORD_NOT_FOUND.error);
+        }
+
+        // Zero-PII audit entry (`record_type = 'correspondence'`).
+        await auditRepo.appendAuditEntriesInTx(tx, ctx, [
+          {
+            recordType: 'correspondence',
+            recordId: inserted.entry.id,
+            action: 'create',
+            field: 'manual_entry',
+            oldValue: '',
+            newValue: `channel=${input.channel};category=${input.category};attachments=${attachmentInputs.length}`,
+            byId,
+            at: new Date().toISOString(),
+          },
+        ]);
+      }
+
+      return inserted;
+    });
+
+    // R1196: Same-actor replay returns the original entry; delete any duplicate files stored by the replay.
+    if (!txResult.created && storedRefs.length > 0) {
+      await cleanupAllStored('idempotent_replay_cleanup');
+    }
+
+    return {
+      ok: true,
+      entry: txResult.entry,
+      created: txResult.created,
+    };
+  } catch (err) {
+    await cleanupAllStored('manual_entry_tx_failed');
+    if (err instanceof ManualAbortError) {
+      return { ok: false, code: err.code, error: err.message };
+    }
+    const coded = err as { code?: string; message?: string };
+    if (coded?.code === CORRESPONDENCE_REQUEST_KEY_CONFLICT_CODE) {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        error:
+          'This request could not be completed. Please refresh and try again.',
+      };
+    }
+    throw err;
   }
 }

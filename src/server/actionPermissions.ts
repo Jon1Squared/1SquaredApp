@@ -1144,6 +1144,11 @@ export const ROUTE_PERMISSIONS = {
     key: { anyOf: ['document:download', 'document:view'] },
     enforcedBy: 'service',
   },
+  'POST /api/correspondence/upload': {
+    kind: 'permission',
+    key: { anyOf: ['matter:edit', 'enquiry:edit', 'quote:edit'] },
+    enforcedBy: 'service',
+  },
 } as const satisfies Record<string, ActionPolicy>;
 
 export type RegisteredRouteName = keyof typeof ROUTE_PERMISSIONS;

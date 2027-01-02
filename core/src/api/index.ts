@@ -959,6 +959,9 @@ export interface TenantConfiguration {
     readonly fallbackTeamId: string | null;
   };
   cdd?: CddConfiguration;
+  correspondence?: {
+    readonly maxAttachmentSizeBytes?: number;
+  };
   chasing?: ChasingConfiguration;
   engagement?: EngagementConfiguration;
   moneyOnAccount?: MoneyOnAccountConfiguration;

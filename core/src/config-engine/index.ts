@@ -3169,6 +3169,21 @@ const TenantConfigurationObjectSchema = z
       .describe(
         'Client Due Diligence (CDD) checklists, client-type and risk-tier mappings, re-check intervals, reminder schedule, and evidence limits (ADR 0039, S1-04)',
       ),
+    correspondence: z
+      .object({
+        maxAttachmentSizeBytes: z
+          .number()
+          .int()
+          .min(1024)
+          .max(26214400)
+          .default(10485760)
+          .optional(),
+      })
+      .strict()
+      .optional()
+      .describe(
+        'Permanent correspondence log settings including per-attachment upload size limit (ADR 0048, S2-09b).',
+      ),
     matterNumbering: z
       .object({
         pattern: z
@@ -4465,6 +4480,19 @@ export function loadAndValidateTenantConfig(
     };
   }
 
+  const baseCorrespondence = baseConfig.correspondence as
+    | Record<string, unknown>
+    | undefined;
+  const overlayCorrespondence = environmentOverlay.correspondence as
+    | Record<string, unknown>
+    | undefined;
+  if (baseCorrespondence || overlayCorrespondence) {
+    merged.correspondence = {
+      ...(baseCorrespondence ?? {}),
+      ...(overlayCorrespondence ?? {}),
+    };
+  }
+
   const baseKeyVault = baseConfig.keyVault as
     | Record<string, unknown>
     | undefined;
@@ -4986,6 +5014,8 @@ export function isSignInMfaRequiredForConfig(
 export const KeyDatesConfigSubSchema = TenantConfigurationObjectSchema.shape.keyDates;
 export const RegistersConfigSubSchema = TenantConfigurationObjectSchema.shape.registers;
 export const CddConfigSubSchema = TenantConfigurationObjectSchema.shape.cdd;
+export const CorrespondenceConfigSubSchema =
+  TenantConfigurationObjectSchema.shape.correspondence;
 export const MatterNumberingConfigSubSchema =
   TenantConfigurationObjectSchema.shape.matterNumbering;
 export const ChasingConfigSubSchema = TenantConfigurationObjectSchema.shape.chasing;
