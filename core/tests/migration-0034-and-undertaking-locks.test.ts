@@ -173,6 +173,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
     // (b) Saved layout without panel
     const ctxWithout = makeIsolatedCtx(tWithout);
     await runner.applyUp(ctxWithout, CORE_TENANT_MIGRATIONS);
+    await runner.rollbackVersion(ctxWithout, '0038');
     await runner.rollbackVersion(ctxWithout, '0037');
     await runner.rollbackVersion(ctxWithout, '0036');
     await runner.rollbackVersion(ctxWithout, '0035');
@@ -250,6 +251,7 @@ describe('Migration 0034, @platform/core-api 2.10.0, and undertaking core locks 
     // (c) Saved layout already containing panel (primaryPanels on partner, summaryPanels on fee_earner)
     const ctxWith = makeIsolatedCtx(tWith);
     await runner.applyUp(ctxWith, CORE_TENANT_MIGRATIONS);
+    await runner.rollbackVersion(ctxWith, '0038');
     await runner.rollbackVersion(ctxWith, '0037');
     await runner.rollbackVersion(ctxWith, '0036');
     await runner.rollbackVersion(ctxWith, '0035');

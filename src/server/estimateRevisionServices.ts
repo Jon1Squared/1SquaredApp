@@ -72,7 +72,6 @@ import {
   getEstimateRevisionRepository,
   getHrAndRbacRepository,
   getMatterRepository,
-  getPartyRepository,
   getPlatformExtensionHost,
   resolveVerifiedTenantConfiguration,
 } from '@/platform/tenantRuntime';
@@ -87,7 +86,7 @@ import {
   mergeRbacConfigOverlay,
   resolvePersonPermissionSet,
 } from './rbacRuntime';
-import { resolveDefaultServiceTenantContext } from './serviceSupport';
+import { loadStaffPeople, resolveDefaultServiceTenantContext } from './serviceSupport';
 
 function tryResolveEstimateTenantContext(
   explicitCtx: TenantContext | null | undefined,
@@ -667,10 +666,9 @@ async function resolveActorContext(
   readonly canSignOffCosts: boolean;
   readonly canEditMatter: boolean;
 }> {
-  const partyRepo = getPartyRepository();
   const hrRepo = getHrAndRbacRepository();
   const [allPeople, teams, savedRbac] = await Promise.all([
-    partyRepo.listAllPeople<Person>(ctx),
+    loadStaffPeople(ctx),
     hrRepo.listAllTeams<Team>(ctx),
     hrRepo.getRbacConfigOverride<Partial<RbacConfiguration>>(ctx),
   ]);

@@ -301,7 +301,12 @@ describe('Health & readiness endpoints (R580)', () => {
               runs: [],
             },
           },
-          { id: baseMatter.id, byId: 'P-000001', saveMode: 'submit_cleared' },
+          {
+            id: baseMatter.id,
+            byId: 'P-000001',
+            saveMode: 'submit_cleared',
+            estimateChangeReason: 'Updated estimate for R655 extension smoke test.',
+          },
         ),
       );
       expect(openRes.errors).toBeUndefined();
@@ -403,7 +408,12 @@ describe('Health & readiness endpoints (R580)', () => {
               runs: [],
             },
           },
-          { id: baseMatter.id, byId: 'P-000001', saveMode: 'submit_cleared' },
+          {
+            id: baseMatter.id,
+            byId: 'P-000001',
+            saveMode: 'submit_cleared',
+            estimateChangeReason: 'Updated estimate for R655 extension smoke test.',
+          },
         ),
       );
       expect(blockedOpenRes.matter).toBeNull();

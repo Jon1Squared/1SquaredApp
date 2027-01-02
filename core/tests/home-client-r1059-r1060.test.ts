@@ -224,7 +224,11 @@ describe('R1059 & R1060: rendered Home draft links, dedupe, and link labels', ()
         id: string,
         matterNumber: string,
         title: string,
-        opts?: { hasEthicalWall?: boolean; restrictedUsers?: string[] },
+        opts?: {
+          hasEthicalWall?: boolean;
+          restrictedUsers?: string[];
+          fieldsJson?: Record<string, unknown>;
+        },
       ) => {
         await tx.query(
           `INSERT INTO public.matters (
@@ -243,7 +247,7 @@ describe('R1059 & R1060: rendered Home draft links, dedupe, and link labels', ()
              'risk_rating.high', 'Cleared', FALSE, $6,
              'Signed & returned', NOW(), NOW(),
              '[]'::jsonb, $7::jsonb,
-             '{}'::jsonb, '{}'::jsonb, '{"teamMemberIds":[],"amlStatus":"Pending"}'::jsonb, '{}'::jsonb
+             $8::jsonb, '{}'::jsonb, '{"teamMemberIds":[],"amlStatus":"Pending"}'::jsonb, '{}'::jsonb
            FROM public.matters WHERE tenant_id = $1 AND id = $2`,
           [
             adminCtx.tenantId,
@@ -253,6 +257,7 @@ describe('R1059 & R1060: rendered Home draft links, dedupe, and link labels', ()
             title,
             Boolean(opts?.hasEthicalWall),
             JSON.stringify(opts?.restrictedUsers ?? []),
+            JSON.stringify(opts?.fieldsJson ?? {}),
           ],
         );
       };
@@ -260,7 +265,10 @@ describe('R1059 & R1060: rendered Home draft links, dedupe, and link labels', ()
       await insertMatter('MAT-R1059-DRAFT-1', 'DRAFT', 'R1059 Draft Alpha');
       await insertMatter('MAT-R1059-DRAFT-2', 'DRAFT', 'R1059 Draft Beta');
       await insertMatter('MAT-R1059-DRAFT-3', 'DRAFT', 'R1059 Draft Gamma');
-      await insertMatter('MAT-R1059-FIN', 'FIN-DUP-01', 'Finance Attention Overlap');
+      await insertMatter('MAT-R1059-FIN', 'FIN-DUP-01', 'Finance Attention Overlap', {
+        // S2-07 (R1225): linked matters measure budget usage against 1Squared's fee estimate.
+        fieldsJson: { matterCosts: { totalEstimateGbp: 1000 } },
+      });
       await insertMatter('MAT-R1059-BARRED', 'DRAFT', 'R1059 Barred Secret Draft', {
         hasEthicalWall: true,
         restrictedUsers: ['P-000003'],

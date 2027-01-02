@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  compareOneSquaredAndPmsEstimates,
   computeEstimateUsedPct,
   doesRevisionRequireClientAgreement,
   isNonDraftMatterNumber,
   resolveAuthoritativeBudgetExVatPence,
   resolveEffectiveWorkBasis,
-} from '../../../core/src/domain/costs/estimateBudget';
-import { compareOneSquaredAndPmsEstimates } from '../../../core/src/domain/costs/estimateComparison';
+} from '@platform/core';
 
 describe('S2-07: estimateBudget & estimateComparison helpers (R1219, R1220, R1225, R1226)', () => {
   it('identifies non-draft matter numbers consistently (R1226)', () => {

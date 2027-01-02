@@ -1171,7 +1171,12 @@ describe('B39: Required key dates on draft and prospective matters', () => {
             agreedFeeCapGbp: 30_000,
             riskAssessment: { answers: BASE_LOW_RISK_ANSWERS },
           },
-          { id: matter.id, byId: 'P-000001', saveMode: 'draft' },
+          {
+            id: matter.id,
+            byId: 'P-000001',
+            saveMode: 'draft',
+            estimateChangeReason: 'Raised estimate above sign-off threshold for B39 R955 test.',
+          },
         ),
       { roles: ['partner'], mfaVerified: false },
     );
