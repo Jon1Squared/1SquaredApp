@@ -2126,4 +2126,60 @@ describe('S2-09b: Manual correspondence, uploads, misfiled, refiling and barrier
     expect(anonPanelRow).toBeDefined();
     expect(anonPanelRow?.isAnonymised).toBe(true);
   });
+
+  it('9. R1209: body-only match is still found and ranks strictly below subject match with unchanged counts', async () => {
+    const searchRepo = new TenantSearchRepository();
+    const matter = seedMattersA[0]!;
+    const tok = `R1209RANK${randomUUID().slice(0, 6).toUpperCase()}`;
+
+    const bodyOnly = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'inbound',
+        category: 'general',
+        matterId: matter.id,
+        subject: 'Neutral subject alpha',
+        summary: 'Neutral summary alpha',
+        bodyText: `Message mentions ${tok} inside the body text only.`,
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+    const subjMatch = await corrRepo.withTenantTransaction(ctxA, (tx) =>
+      corrRepo.insertManualEntryInTx(ctxA, tx, {
+        channel: 'email',
+        direction: 'inbound',
+        category: 'general',
+        matterId: matter.id,
+        subject: `Subject mentions ${tok}`,
+        summary: 'Neutral summary beta',
+        bodyText: 'Neutral body text without token.',
+        senderDisplay: 'Client',
+        occurredAt: pastIso(),
+        loggedById: 'P-000001',
+      }),
+    );
+
+    const res = await searchRepo.searchRecords(ctxA, {
+      query: tok,
+      entityTypes: ['correspondence'],
+      actor: {
+        actorId: 'P-000001',
+        hasRestrictedMatterAccess: true,
+        canViewDocuments: true,
+        canViewQuotes: true,
+        canViewFinance: true,
+        canViewMoneyOnAccount: true,
+        canViewFinanceMatter: true,
+        canViewKeyDates: false,
+        permittedDiaryTeamIds: [],
+        canViewRegisters: false,
+        canManageUndertakings: false,
+      },
+    });
+    expect(res.totalCount).toBe(2);
+    expect(res.countsByType.correspondence).toBe(2);
+    expect(res.hits.map((h) => h.id)).toEqual([subjMatch.entry.id, bodyOnly.entry.id]);
+  });
 });

@@ -914,12 +914,12 @@ export class TenantSearchRepository extends TenantScopedRepository {
             + CASE WHEN (${CORRESPONDENCE_TRGM_EXPR}) ILIKE $5 THEN 10.0 ELSE 0.0 END
             + COALESCE(
                 CASE WHEN $7::text IS NOT NULL
-                  THEN ts_rank_cd(to_tsvector('simple', ${CORRESPONDENCE_FTS_EXPR}), to_tsquery('simple', $7)) * 18.0
+                  THEN ts_rank_cd(to_tsvector('simple', ${CORRESPONDENCE_TRGM_EXPR}), to_tsquery('simple', $7)) * 18.0
                   ELSE 0.0
                 END,
                 0.0
               )
-            + COALESCE(ts_rank_cd(to_tsvector('simple', ${CORRESPONDENCE_FTS_EXPR}), websearch_to_tsquery('simple', $4)) * 12.0, 0.0)
+            + COALESCE(ts_rank_cd(to_tsvector('simple', ${CORRESPONDENCE_TRGM_EXPR}), websearch_to_tsquery('simple', $4)) * 12.0, 0.0)
             + COALESCE(word_similarity($4::text, ${CORRESPONDENCE_TRGM_EXPR}) * 15.0, 0.0)
             + COALESCE(similarity(${CORRESPONDENCE_TRGM_EXPR}, $4::text) * 6.0, 0.0)
           )::double precision AS rank
