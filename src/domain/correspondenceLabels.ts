@@ -121,3 +121,15 @@ export interface CorrespondencePanelEntry {
   readonly isAnonymised?: boolean;
   readonly attachments: readonly CorrespondencePanelAttachment[];
 }
+
+/**
+ * Unwraps a Next.js `searchParams` entry that may be a string array when the same
+ * query parameter appears more than once (e.g. `?entry=COR-1&entry=COR-2`), always
+ * returning the first value without throwing (`R1208`).
+ */
+export function firstSearchParamValue(
+  value: string | readonly string[] | undefined,
+): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return typeof value === 'string' ? value : undefined;
+}

@@ -31,7 +31,11 @@ function buildE2eContext() {
 }
 
 test.describe('S2-09b: Manual correspondence, uploads, misfiled/refiling, and search deep-links', () => {
-  test('logs manual entry with PDF and .eml, downloads safely, searches & opens older entry pinned at top, flags misfiled, refiles, and restricts legal secretary from costs_update', async ({
+  test.afterAll(async () => {
+    await getGlobalTenantPostgresPoolManager().closeAllPools();
+  });
+
+  test('logs manual entry with PDF and .eml, downloads safely, searches & opens older entry pinned at top, flags misfiled, refiles by matter number, and restricts legal secretary from costs_update', async ({
     browser,
   }) => {
     const ctx = buildE2eContext();
@@ -173,7 +177,7 @@ test.describe('S2-09b: Manual correspondence, uploads, misfiled/refiling, and se
       });
 
       await page.getByTestId(`correspondence-refile-${olderEntryId}`).click();
-      await page.getByLabel(/Target record ID/).fill(matterB.id);
+      await page.getByLabel('Matter number').fill(`  ${matterB.matterNumber.toLowerCase()}  `);
       await page.getByTestId('correspondence-refile-submit-btn').click();
       await expect(page.getByTestId(`correspondence-refiled-link-${olderEntryId}`)).toBeVisible({
         timeout: 15_000,
@@ -216,7 +220,109 @@ test.describe('S2-09b: Manual correspondence, uploads, misfiled/refiling, and se
       });
     } finally {
       await secContext.close();
-      await getGlobalTenantPostgresPoolManager().closeAllPools();
+    }
+  });
+
+  test('R1208: switches to Correspondence tab on same-page search navigation and tolerates duplicate entry params', async ({
+    browser,
+  }) => {
+    const ctx = buildE2eContext();
+    const matterRepo = new TenantMatterRepository();
+    const corrRepo = new TenantCorrespondenceRepository();
+
+    const matters = (await matterRepo.listAllMattersUnfiltered<Matter>(ctx)).filter(
+      (m) => !m.isStaffMatter && !m.hasEthicalWall,
+    );
+    const matterA = matters[0]!;
+    const matterEntrySubject = `MatTabSwitch${crypto.randomBytes(5).toString('hex')}`;
+    const enqEntrySubject = `EnqTabSwitch${crypto.randomBytes(5).toString('hex')}`;
+    let matterEntryId = '';
+    let targetEnquiryId = '';
+    let enqEntryId = '';
+
+    await corrRepo.withTenantTransaction(ctx, async (tx) => {
+      const mEntry = await corrRepo.insertManualEntryInTx(ctx, tx, {
+        channel: 'letter',
+        direction: 'inbound',
+        category: 'general',
+        matterId: matterA.id,
+        subject: matterEntrySubject,
+        summary: 'Matter same-page tab switch test',
+        bodyText: 'Plain body.',
+        senderDisplay: 'Client',
+        occurredAt: '2026-10-02T10:00:00.000Z',
+        loggedById: 'P-000001',
+      });
+      matterEntryId = mEntry.entry.id;
+
+      const enqRow = await tx.query<{ id: string }>(
+        `SELECT id FROM public.enquiries
+          WHERE tenant_id = $1
+            AND status <> 'Draft'
+            AND anonymised_at IS NULL
+            AND converted_matter_id IS NULL
+          ORDER BY id ASC
+          LIMIT 1`,
+        [ctx.tenantId],
+      );
+      targetEnquiryId = enqRow.rows[0]!.id;
+      const eEntry = await corrRepo.insertManualEntryInTx(ctx, tx, {
+        channel: 'phone',
+        direction: 'inbound',
+        category: 'enquiry',
+        enquiryId: targetEnquiryId,
+        subject: enqEntrySubject,
+        summary: 'Enquiry same-page tab switch test',
+        bodyText: 'Plain body.',
+        senderDisplay: 'Prospect',
+        occurredAt: '2026-10-01T10:00:00.000Z',
+        loggedById: 'P-000001',
+      });
+      enqEntryId = eEntry.entry.id;
+    });
+
+    const partnerContext = await browser.newContext({
+      storageState: storageStatePathFor('partner'),
+    });
+    const page = await partnerContext.newPage();
+    try {
+      // Open matterA on Overview (no ?tab=correspondence), pick entry from search,
+      // confirm Correspondence tab opens without full reload, and manual tab click sticks.
+      await page.goto(`/matters/${matterA.id}`, { waitUntil: 'networkidle' });
+      await expect(page.getByTestId('correspondence-log-panel')).toHaveCount(0);
+      const matterSamePageSearch = page.getByRole('combobox', { name: 'Global search' }).first();
+      await matterSamePageSearch.fill(matterEntrySubject);
+      const matterSamePageHit = page.getByRole('option').filter({ hasText: matterEntrySubject }).first();
+      await expect(matterSamePageHit).toBeVisible({ timeout: 10_000 });
+      await matterSamePageHit.click();
+      await expect(page.getByTestId(`correspondence-from-search-${matterEntryId}`)).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.getByRole('tab', { name: 'Overview' }).click();
+      await expect(page.getByTestId('correspondence-log-panel')).toHaveCount(0);
+
+      // Open saved enquiry on Contact tab, pick its entry from search, confirm tab switches.
+      await page.goto(`/enquiries/${targetEnquiryId}`, { waitUntil: 'networkidle' });
+      await expect(page.getByTestId('correspondence-log-panel')).toHaveCount(0);
+      const enqSamePageSearch = page.getByRole('combobox', { name: 'Global search' }).first();
+      await enqSamePageSearch.fill(enqEntrySubject);
+      const enqSamePageHit = page.getByRole('option').filter({ hasText: enqEntrySubject }).first();
+      await expect(enqSamePageHit).toBeVisible({ timeout: 10_000 });
+      await enqSamePageHit.click();
+      await expect(page.getByTestId(`correspondence-from-search-${enqEntryId}`)).toBeVisible({
+        timeout: 10_000,
+      });
+
+      // Duplicate entry query parameter uses the first value and does not fail.
+      await page.goto(
+        `/matters/${matterA.id}?tab=correspondence&entry=${matterEntryId}&entry=COR-DUPLICATE`,
+        { waitUntil: 'networkidle' },
+      );
+      await expect(page.getByTestId(`correspondence-from-search-${matterEntryId}`)).toBeVisible({
+        timeout: 10_000,
+      });
+    } finally {
+      await partnerContext.close();
     }
   });
 });

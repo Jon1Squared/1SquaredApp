@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import { EnquiryFormClient } from '@/components/EnquiryFormClient';
 import { KeyDatesPanel } from '@/components/KeyDatesPanel';
+import { firstSearchParamValue } from '@/domain/correspondenceLabels';
 import { loadEnquiryDetailPageData, withOptionalPageActor } from '@/server/pageLoaders';
 import { recordRecentlyViewed } from '@/server/services';
 
@@ -11,13 +12,15 @@ export default async function EnquiryDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams?: Promise<{ tab?: string; entry?: string }>;
+  searchParams?: Promise<{ tab?: string | string[]; entry?: string | string[] }>;
 }) {
   const { id } = await params;
-  const search = searchParams ? await searchParams : {};
+  const rawSearch = searchParams ? await searchParams : {};
+  const tabParam = firstSearchParamValue(rawSearch.tab);
+  const entryParam = firstSearchParamValue(rawSearch.entry);
   return withOptionalPageActor(async (actor) => {
     const data = await loadEnquiryDetailPageData(actor.personId, id, {
-      highlightEntryId: search.entry,
+      highlightEntryId: entryParam,
     });
     if (!data) notFound();
 
@@ -29,7 +32,7 @@ export default async function EnquiryDetailPage({
         <EnquiryFormClient
           mode={enquiry.status === 'Draft' ? 'draft' : 'saved'}
           enquiry={enquiry}
-          initialTab={search.tab}
+          initialTab={tabParam}
           quotes={data.quotes}
           tasks={data.tasks}
           audit={data.audit}

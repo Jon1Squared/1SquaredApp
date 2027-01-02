@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { createSendIdempotencyController } from './sendIdempotency';
 import {
   anonymiseExpiredEnquiriesAction,
@@ -1671,9 +1671,25 @@ export function EnquiryFormClient({
     [tasks, enquiry],
   );
 
+  const enqSearchParams = useSearchParams();
+  const enqSpTab = enqSearchParams?.get('tab') ?? null;
+  const enqSpEntry = enqSearchParams?.get('entry') ?? null;
+  const enqCorrNavKey =
+    enqSpTab === 'correspondence' || Boolean(enqSpEntry)
+      ? `${enqSpTab ?? ''}|${enqSpEntry ?? ''}`
+      : null;
+  const [prevEnqCorrNavKey, setPrevEnqCorrNavKey] = useState<string | null>(enqCorrNavKey);
   const [savedPanelTab, setSavedPanelTab] = useState<'contact' | 'tasks' | 'audit' | 'correspondence'>(
-    initialTab === 'correspondence' ? 'correspondence' : 'contact',
+    initialTab === 'correspondence' || Boolean(enqSpEntry) ? 'correspondence' : 'contact',
   );
+  // R1208: Switch to Correspondence when URL tab/entry changes to a correspondence link,
+  // without reloading, losing unsaved edits, or overriding a manual tab click afterwards.
+  if (enqCorrNavKey !== prevEnqCorrNavKey) {
+    setPrevEnqCorrNavKey(enqCorrNavKey);
+    if (enqCorrNavKey !== null && savedPanelTab !== 'correspondence') {
+      setSavedPanelTab('correspondence');
+    }
+  }
 
   const nextTask = useMemo(() => {
     const openTasks = enquiryTasks.filter(

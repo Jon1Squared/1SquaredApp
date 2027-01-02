@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   logQuoteFollowUpAction,
   markQuoteSentOfflineAction,
@@ -131,9 +131,25 @@ export function QuoteDetailClient({
       ? 'revise'
       : 'detail',
   );
+  const quoteSearchParams = useSearchParams();
+  const quoteSpTab = quoteSearchParams?.get('tab') ?? null;
+  const quoteSpEntry = quoteSearchParams?.get('entry') ?? null;
+  const quoteCorrNavKey =
+    quoteSpTab === 'correspondence' || Boolean(quoteSpEntry)
+      ? `${quoteSpTab ?? ''}|${quoteSpEntry ?? ''}`
+      : null;
+  const [prevQuoteCorrNavKey, setPrevQuoteCorrNavKey] = useState<string | null>(quoteCorrNavKey);
   const [detailTab, setDetailTab] = useState<'details' | 'correspondence'>(
-    initialTab === 'correspondence' ? 'correspondence' : 'details',
+    initialTab === 'correspondence' || Boolean(quoteSpEntry) ? 'correspondence' : 'details',
   );
+  // R1208: Switch to Correspondence when URL tab/entry changes to a correspondence link,
+  // without reloading, losing unsaved edits, or overriding a manual tab click afterwards.
+  if (quoteCorrNavKey !== prevQuoteCorrNavKey) {
+    setPrevQuoteCorrNavKey(quoteCorrNavKey);
+    if (quoteCorrNavKey !== null && detailTab !== 'correspondence') {
+      setDetailTab('correspondence');
+    }
+  }
   const [followUpModalOpen, setFollowUpModalOpen] = useState(false);
   const [outcomeModalOpen, setOutcomeModalOpen] = useState(false);
 
